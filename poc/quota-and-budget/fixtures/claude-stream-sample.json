@@ -1,0 +1,102 @@
+{
+  "_fixture": {
+    "capturedWith": "Claude Code 2.1.310 on WSL2, signed in with a claude.ai Max subscription",
+    "anonymized": "uuid/session_id/request_id/message id replaced; cwd, memory paths, plugin paths, MCP server names and socket paths removed",
+    "turn": "claude -p --model claude-haiku-5-5 --output-format stream-json --verbose --no-session-persistence \"Reply only: OK\" (run in /tmp)",
+    "usageCommand": "claude -p --output-format stream-json --verbose --no-session-persistence \"/usage\" (0 input / 0 output tokens, model <synthetic>)",
+    "observedAt": "2026-12-17T19:40:57Z"
+  },
+  "turnEvents": [
+    {
+      "type": "rate_limit_event",
+      "rate_limit_info": {
+        "status": "allowed",
+        "resetsAt": 1797549600,
+        "rateLimitType": "five_hour",
+        "overageStatus": "rejected",
+        "overageDisabledReason": "org_level_disabled",
+        "isUsingOverage": false,
+        "unifiedWindows": {
+          "five_hour": { "utilization": 0.02, "resetsAt": 1797549600, "status": "allowed" },
+          "seven_day": { "utilization": 0.1, "resetsAt": 1797631200, "status": "allowed" }
+        }
+      },
+      "uuid": "00000000-0000-4000-8000-0000000000a1",
+      "session_id": "00000000-0000-4000-8000-0000000000s1"
+    },
+    {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "00000000-0000-4000-8000-0000000000s1",
+      "model": "claude-haiku-5-5",
+      "permissionMode": "default",
+      "apiKeySource": "none",
+      "claude_code_version": "2.1.310",
+      "output_style": "default",
+      "fast_mode_state": "off"
+    },
+    {
+      "type": "assistant",
+      "message": {
+        "model": "claude-haiku-5-5",
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "OK" }],
+        "usage": {
+          "input_tokens": 2,
+          "cache_creation_input_tokens": 49436,
+          "cache_read_input_tokens": 0,
+          "output_tokens": 1,
+          "service_tier": "standard"
+        }
+      },
+      "session_id": "00000000-0000-4000-8000-0000000000s1"
+    },
+    {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 1,
+      "duration_ms": 815,
+      "duration_api_ms": 1517,
+      "total_cost_usd": 0.0100145,
+      "usage": { "input_tokens": 2, "cache_creation_input_tokens": 49436, "cache_read_input_tokens": 0, "output_tokens": 4, "service_tier": "standard" },
+      "modelUsage": {
+        "claude-haiku-5-5": {
+          "inputTokens": 1173,
+          "outputTokens": 20,
+          "cacheReadInputTokens": 0,
+          "cacheCreationInputTokens": 49436,
+          "costUSD": 0.0100145,
+          "contextWindow": 1000000,
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "result": "OK",
+      "session_id": "00000000-0000-4000-8000-0000000000s1"
+    }
+  ],
+  "usageCommandEvent": {
+    "type": "assistant",
+    "message": { "model": "<synthetic>", "usage": { "input_tokens": 0, "output_tokens": 0 } },
+    "local_command_run": { "command": "usage", "args": "" },
+    "usage_report": {
+      "session": { "total_cost_usd": 0, "total_api_duration_ms": 0, "model_usage": {} },
+      "rate_limits": {
+        "limits": [
+          { "kind": "session", "group": "session", "percent": 2, "resets_at": "2026-12-17T23:20:00+00:00", "scope": null, "severity": "normal", "is_active": false },
+          { "kind": "weekly_all", "group": "weekly", "percent": 11, "resets_at": "2026-12-18T22:00:00+00:00", "scope": null, "severity": "normal", "is_active": true },
+          { "kind": "weekly_scoped", "group": "weekly", "percent": 0, "resets_at": "2026-12-18T22:00:00+00:00", "scope": { "model": { "display_name": "Fable" }, "surface": null }, "severity": "normal", "is_active": false }
+        ],
+        "extra_usage": { "is_enabled": false, "monthly_limit": null, "used_credits": null, "utilization": null, "currency": null }
+      }
+    }
+  },
+  "authStatusShape": {
+    "_note": "claude auth status --json, identifying fields removed; only these are needed",
+    "loggedIn": true,
+    "authMethod": "claude.ai",
+    "subscriptionType": "max"
+  }
+}

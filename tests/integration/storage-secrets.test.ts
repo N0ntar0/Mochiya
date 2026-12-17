@@ -109,6 +109,7 @@ function blob(tag: string): string {
     `contact ${s.email}`,
     `paths /home/${s.linuxUser}/repo /Users/${s.macUser}/repo C:\\Users\\${s.winUser}\\repo /mnt/c/Users/${s.wslUser}/repo`,
     `id ${s.uuid}`,
+    h1Vectors(`blob${tag}`),
   ].join('\n');
 }
 
@@ -120,8 +121,9 @@ function stderrSecret(tag: string): string {
 }
 
 /**
- * Phase 1 H1 の合成ベクター。引用符内の改行で途切れる Bearer、ログ行の途中に現れる Cookie、
- * 三重に JSON エスケープされた client_secret を 1 つの自由文にまとめる。
+ * Phase 1 H1 / 再レビュー HIGH-1 の合成ベクター。
+ * 引用符内改行 Bearer、行中 Cookie（大文字 COOKIE 含む）、三重 JSON エスケープおよび改行挟み JSON の client_secret、
+ * 小文字スキームの複数行 Proxy-Authorization: basic をまとめる。
  */
 function h1Vectors(tag: string): string {
   const s = {
@@ -130,12 +132,20 @@ function h1Vectors(tag: string): string {
     sid: `SYNTHsid${tag}`,
     pref: `SYNTHpref${tag}`,
     triple: `SYNTHtriple${tag}`,
+    upperCookieFirst: `SYNTHUpperCookieFirst${tag}`,
+    upperCookiePref: `SYNTHLeakCookie${tag}`,
+    multilineJson: `SYNTHLeakJson${tag}`,
+    basicFirst: `SYNTHBasicFirst${tag}`,
+    basicTail: `SYNTHLeakBasic${tag}`,
   };
   ALL_SECRETS.push(...Object.values(s));
   const tripleEscaped = JSON.stringify(JSON.stringify(JSON.stringify({ client_secret: s.triple })));
   return [
     `Authorization: Bearer "${s.bearerFirst}\n${s.bearerTail}"`,
     `log Cookie: sid="${s.sid}"; pref=${s.pref}`,
+    `log COOKIE: sid=${s.upperCookieFirst}; pref=${s.upperCookiePref}`,
+    `{"client_secret":\n "${s.multilineJson}"}`,
+    `Proxy-Authorization: basic "${s.basicFirst}\n${s.basicTail}"`,
     `payload ${tripleEscaped}`,
   ].join('\n');
 }
@@ -316,7 +326,22 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     endedAt: NOW,
   };
   storage.attempts.insert(withUnlisted(directAttempt, 'attempt'));
-  storage.attempts.update('attempt-direct', withUnlisted({ routeId: blob('attemptroute2') }, 'attemptpatch'));
+  // HIGH-4: routeId が設定済みの attempt は更新不可のため、別 ordinal で未終了 attempt を挿入して routeId=null からの更新も含め検証
+  const directAttempt2: AttemptRecord = {
+    attemptId: 'attempt-direct-2',
+    runId: run.runId,
+    taskId: 'task-direct',
+    ordinal: 2,
+    routeId: null,
+    status: 'PLANNED',
+    reservationStatus: null,
+    failureKind: null,
+    internalRetryCount: 0,
+    startedAt: null,
+    endedAt: null,
+  };
+  storage.attempts.insert(withUnlisted(directAttempt2, 'attempt2'));
+  storage.attempts.update('attempt-direct-2', withUnlisted({ routeId: blob('attemptroute2'), status: 'FAILED', endedAt: NOW }, 'attemptpatch'));
   const idemKey3 = `client_secret=synthIdemSecretThree`;
   rawIdempotencyKeys.push(idemKey3, 'synthIdemSecretThree');
   const directIntent: DispatchIntentRecord = {
@@ -463,7 +488,7 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     // ルート ID は混入させた任意文字列ではなく RouteKey から導出される
     assert.equal(first.launched, true);
     if (!first.launched) throw new Error('unexpected');
-    assert.equal(first.attempt.routeId, 'provider-a::model-a::high');
+    assert.equal(first.attempt.routeId, JSON.stringify(['provider-a', 'model-a', 'high']));
     const replay = await controller.dispatchTaskAttempt({
       runId: run.runId,
       taskId: task.taskId,

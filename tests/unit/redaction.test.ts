@@ -295,6 +295,9 @@ describe('redactText: トークン形式・鍵・識別子', () => {
     const samples = [
       'Authorization: Bearer abcSECRET123',
       'Cookie: a=1; b=2',
+      'log COOKIE: sid=First; pref=LeakCookie',
+      '{"client_secret":\n "LeakJson"}',
+      'Proxy-Authorization: basic "first\nLeakBasic"',
       `password='hunter2' client_secret=zzz123 {"token":"tttSECRET"}`,
       'mail me@example.com at /home/alice/x with 123e4567-e89b-12d3-a456-426614174000',
       'Bearer "quoted\nmultiline"',
@@ -306,6 +309,20 @@ describe('redactText: トークン形式・鍵・識別子', () => {
       const once = redactText(sample);
       assert.equal(redactText(once), once, sample);
     }
+  });
+
+  it('HIGH-1 回帰: 大文字 COOKIE・改行挟み JSON 秘密値・小文字 basic 複数行ヘッダーをすべて伏せる', () => {
+    const cookieOut = redactText('log COOKIE: sid=First; pref=LeakCookie');
+    assertNoLeak(cookieOut, 'First', 'LeakCookie');
+
+    const jsonOut = redactText('{"client_secret":\n "LeakJson"}');
+    assertNoLeak(jsonOut, 'LeakJson');
+
+    const basicOut = redactText('Proxy-Authorization: basic "first\nLeakBasic"');
+    assertNoLeak(basicOut, 'first', 'LeakBasic');
+
+    const inlineBasicOut = redactText('req Proxy-Authorization: basic "first\nLeakBasicInline"');
+    assertNoLeak(inlineBasicOut, 'first', 'LeakBasicInline');
   });
 
   it('秘密を含まない文章は変更しない', () => {

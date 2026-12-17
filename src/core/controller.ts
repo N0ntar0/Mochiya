@@ -14,7 +14,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { AgentLaunchResult, AgentLookupResult, AgentRunner, Storage } from './contracts/ports.ts';
-import { DispatchIntentStatusSchema, RouteKeySchema, TaskPacketSchema } from './contracts/schemas.ts';
+import { DispatchIntentStatusSchema, RouteKeySchema, TaskPacketSchema, WRITE_UNIT_ROLES } from './contracts/schemas.ts';
 import type {
   ApprovalGateId,
   ApprovalRecord,
@@ -46,10 +46,12 @@ import {
   assertDispatchIntentTransition,
   assertReservationTransition,
   assertRunTransition,
+  canTransitionDispatchIntent,
   isDispatchableRunStatus,
   isDispatchableTaskStatus,
   isTerminalAttemptStatus,
   isTerminalDispatchIntentStatus,
+  isUnresolvedReservationStatus,
 } from './state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -266,11 +268,15 @@ export class InvalidTaskPacketError extends Error {
   }
 }
 
+/** 妥当な Git コミットハッシュ（SHA-1 7–40 桁または SHA-256 64 桁の小文字 16 進）。`baseCommit` の誤拒否を避ける（M-1）。 */
+const GIT_COMMIT_SHA = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/;
+
 /**
- * 呼び出し元が型を迂回して渡したパケットも実行時に検証する（I4 / I10）。
- * - `TaskPacketSchema`（`permissions` の delegate / deploy / push は false 固定、書込みロールの `allowedPaths` 非空）
+ * 呼び出し元が型を迂回して渡したパケットも実行時に検証する（I4 / I8 / I10）。
+ * - `TaskPacketSchema`（`permissions` の delegate / deploy / push は false 固定、書込みロールの `allowedPaths` 非空、
+ *   読取専用修飾子/ロールの書込み禁止、スコープパスのリポジトリ内相対パス制約）
  * - `packet.taskId` とディスパッチ対象タスクの一致
- * - 伏せ字化で値が変わる（= 秘密値を含む）パケットの拒否
+ * - 伏せ字化で値が変わる（= 秘密値を含む）パケットの拒否（正当な Git SHA の `baseCommit` のみ `LONG_HEX` 誤検知を除外）
  */
 function validateDispatchPacket(packet: unknown, taskId: string): TaskPacket {
   const parsed = TaskPacketSchema.safeParse(packet);
@@ -279,10 +285,28 @@ function validateDispatchPacket(packet: unknown, taskId: string): TaskPacket {
     throw new InvalidTaskPacketError(`invalid task packet (${where})`);
   }
   if (parsed.data.taskId !== taskId) throw new InvalidTaskPacketError('task packet taskId does not match the dispatched task');
-  if (JSON.stringify(redactValue(parsed.data)) !== JSON.stringify(parsed.data)) {
+  const candidateForRedaction =
+    parsed.data.baseCommit !== null && GIT_COMMIT_SHA.test(parsed.data.baseCommit)
+      ? { ...parsed.data, baseCommit: null }
+      : parsed.data;
+  if (JSON.stringify(redactValue(candidateForRedaction)) !== JSON.stringify(candidateForRedaction)) {
     throw new InvalidTaskPacketError('task packet contains secret-like values; refusing to dispatch');
   }
   return parsed.data;
+}
+
+/** 読取専用の Run 修飾子（`plan` / `review`）に対し、書込可能な TaskPacket の起動を拒否する（AO-004 I8 / HIGH-5）。 */
+function assertPacketCompatibleWithRun(run: RunRecord, packet: TaskPacket): void {
+  if (run.modifier !== 'plan' && run.modifier !== 'review') return;
+  if (packet.allowedPaths.length > 0) {
+    throw new InvalidTaskPacketError(`I8: run modifier ${run.modifier} forbids non-empty allowedPaths`);
+  }
+  if (packet.meta === undefined || WRITE_UNIT_ROLES.includes(packet.meta.role)) {
+    throw new InvalidTaskPacketError(`I8: run modifier ${run.modifier} requires an explicit read-only packet role`);
+  }
+  if (run.modifier === 'review' && packet.meta.role !== 'review') {
+    throw new InvalidTaskPacketError('I8: run modifier review requires packet role review');
+  }
 }
 
 export class ControllerCore {
@@ -467,6 +491,7 @@ export class ControllerCore {
       if (runner === null) return { ok: false, result: { launched: false, reason: 'NO_RUNNER', intent: null } };
 
       const run = this.#requireRun(input.runId);
+      assertPacketCompatibleWithRun(run, packet);
       if (!isDispatchableRunStatus(run.status)) {
         return { ok: false, result: { launched: false, reason: 'RUN_NOT_DISPATCHABLE', intent: null } };
       }
@@ -476,15 +501,23 @@ export class ControllerCore {
         return { ok: false, result: { launched: false, reason: 'TASK_NOT_DISPATCHABLE', intent: null } };
       }
 
-      // 2. 同一タスクの排他（RG-HIGH-4b）: 冪等キーが違っても未解決の attempt / 意図があれば拒否
+      // 2. 同一タスクの排他（RG-HIGH-4b / AO-005 §7.1 / HIGH-2）:
+      // 冪等キーが違っても、未終了の attempt・未解決の意図・未精算予約（held/claimed/active）が残っていれば拒否
       const attempts = this.#storage.attempts.listByTask(input.taskId);
       const unresolved = this.#unresolvedIntentForTask(input.taskId);
-      if (unresolved !== null || attempts.some((a) => a.endedAt === null)) {
+      if (
+        unresolved !== null ||
+        attempts.some((a) => a.endedAt === null || isUnresolvedReservationStatus(a.reservationStatus))
+      ) {
         return { ok: false, result: { launched: false, reason: 'TASK_HAS_UNRESOLVED_ATTEMPT', intent: unresolved } };
       }
 
-      // 3. 永続化された累積の上限
-      const budget = evaluateRetryBudget(attempts, { route, internalRetryCount }, this.#policy);
+      // 3. 永続化された累積の上限（AO-004 §5: 再計画回数も maxAttemptsPerTask 累積へ加算: M-2）
+      const budget = evaluateRetryBudget(
+        attempts,
+        { route, internalRetryCount, replanCount: run.replanCount },
+        this.#policy,
+      );
       if (!budget.allowed) return { ok: false, result: { launched: false, reason: 'RETRY_LIMIT_EXCEEDED', intent: null, budget } };
 
       // 4. 起動前に attempt と意図を記録する
@@ -581,14 +614,23 @@ export class ControllerCore {
           label = 'lookup-failed';
         }
       }
-      const to = this.#storage.transaction(() => {
+      const { from, to } = this.#storage.transaction(() => {
         const current = this.#requireIntent(intent.idempotencyKeyHash);
+        // lookup の待機中に別経路で既に終端へ確定していれば、古い観測で上書き・中断せず次へ進む（M-4）
+        if (isTerminalDispatchIntentStatus(current.status)) {
+          return { from: current.status, to: current.status };
+        }
         const target = intentStatusFor(observed);
-        if (target === current.status) return current.status;
+        if (target === current.status) return { from: current.status, to: current.status };
+        const canReconcileViaDispatched =
+          current.status === 'INTENT_RECORDED' && (target === 'RECONCILED_COMPLETED' || target === 'RECONCILED_FAILED');
+        if (!canTransitionDispatchIntent(current.status, target) && !canReconcileViaDispatched) {
+          return { from: current.status, to: current.status };
+        }
         this.#reconcileTo(current, target, { externalRunId: observed.externalRunId ?? undefined });
-        return target;
+        return { from: current.status, to: target };
       });
-      reconciliations.push({ intentId: intent.intentId, from: intent.status, to, observed: label });
+      reconciliations.push({ intentId: intent.intentId, from, to, observed: label });
     }
 
     return { inspected: pending.length, reconciliations, relaunched: 0 };
@@ -684,9 +726,10 @@ export class ControllerCore {
       }
 
       const updated = this.#requireAttempt(attemptId);
+      const run = this.#requireRun(updated.runId);
       const budget = evaluateRetryBudget(
         this.#storage.attempts.listByTask(taskId),
-        { route: options.nextRoute ?? null },
+        { route: options.nextRoute ?? null, replanCount: run.replanCount },
         this.#policy,
       );
       const retryAllowed = finalized && classification.retryable && budget.allowed;

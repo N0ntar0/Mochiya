@@ -7,7 +7,11 @@
  * - 利益が証明できないときは直接実行（A/B）を選ぶ。`planMetrics` がなければ C/D の純利益は未証明として扱う。
  */
 import {
+  ExecutionEnvironmentSchema,
   ExecutionModeDecisionSchema,
+  PolicyConfigSchema,
+  SkillModifierSchema,
+  TaskAnalysisSchema,
   isDirtyBaseRepo,
   isPathWithin,
   normalizeRepoRelPath,
@@ -208,12 +212,14 @@ function evaluateBenefit(
   const codes: string[] = [];
   if (!consumptionOk && !wallClockOk) codes.push('NO_NET_BENEFIT');
 
-  const hasAnyScore = plan.score !== undefined || direct.score !== undefined;
-  if (hasAnyScore) {
+  // AO-005 §6: directPreferenceMargin > 0 のときは双方の有限スコアで優位幅を証明する必要がある（M-3）
+  if (thresholds.directPreferenceMargin > 0) {
     const planScoreValid = typeof plan.score === 'number' && Number.isFinite(plan.score);
     const directScoreValid = typeof direct.score === 'number' && Number.isFinite(direct.score);
     const margin = planScoreValid && directScoreValid ? (plan.score as number) - (direct.score as number) : null;
-    if (margin === null || margin + EPSILON < thresholds.directPreferenceMargin) codes.push('BELOW_DIRECT_PREFERENCE_MARGIN');
+    if (margin === null || margin + EPSILON < thresholds.directPreferenceMargin) {
+      codes.push('BELOW_DIRECT_PREFERENCE_MARGIN');
+    }
   }
   return { ok: codes.length === 0, codes, metricsPresent: true };
 }
@@ -264,17 +270,45 @@ function deriveParallelUnits(input: ModePlannerInput): ParallelUnitSpec[] {
   return allowedPaths.map((p, i) => ({ unitId: useNames ? (names?.[i] ?? `u${i + 1}`) : `u${i + 1}`, ownedPaths: [p] }));
 }
 
-function hasOwnershipOverlap(units: readonly ParallelUnitSpec[], parentAllowedPaths: readonly string[]): string | null {
+/**
+ * 並列単位の所有範囲・読取範囲が親スコープ（allowedPaths / excludedPaths / readOnlyPaths）と
+ * リポジトリ内相対パス制約を満たしているか検証する（HIGH-6）。
+ */
+function validateParallelUnitsAgainstParent(
+  units: readonly ParallelUnitSpec[],
+  scope: TaskAnalysis['scope'],
+): string | null {
   for (const unit of units) {
+    if (unit.ownedPaths.length === 0) {
+      return `unit ${unit.unitId ?? '?'} has empty ownedPaths`;
+    }
     for (const p of unit.ownedPaths) {
       if (normalizeRepoRelPath(p) === null) {
         return `unit ${unit.unitId ?? '?'} has invalid or escaping path: ${p}`;
       }
-      if (parentAllowedPaths.length > 0 && !parentAllowedPaths.some((parentPath) => isPathWithin(p, parentPath))) {
+      if (scope.allowedPaths.length === 0 || !scope.allowedPaths.some((parentPath) => isPathWithin(p, parentPath))) {
         return `unit ${unit.unitId ?? '?'} path "${p}" is outside parent allowedPaths`;
+      }
+      if (scope.excludedPaths.some((ex) => pathsOverlap(p, ex))) {
+        return `unit ${unit.unitId ?? '?'} path "${p}" overlaps parent excludedPaths`;
+      }
+      if (scope.readOnlyPaths.some((ro) => pathsOverlap(p, ro))) {
+        return `unit ${unit.unitId ?? '?'} path "${p}" overlaps parent readOnlyPaths`;
+      }
+    }
+    for (const ro of unit.readOnlyPaths ?? []) {
+      if (normalizeRepoRelPath(ro) === null) {
+        return `unit ${unit.unitId ?? '?'} has invalid or escaping readOnlyPath: ${ro}`;
       }
     }
   }
+  return null;
+}
+
+function hasOwnershipOverlap(units: readonly ParallelUnitSpec[], scope: TaskAnalysis['scope']): string | null {
+  const scopeError = validateParallelUnitsAgainstParent(units, scope);
+  if (scopeError !== null) return scopeError;
+
   for (let i = 0; i < units.length; i += 1) {
     for (let j = i + 1; j < units.length; j += 1) {
       const a = units[i];
@@ -283,9 +317,11 @@ function hasOwnershipOverlap(units: readonly ParallelUnitSpec[], parentAllowedPa
       if (a.ownedPaths.some((pa) => b.ownedPaths.some((pb) => pathsOverlap(pa, pb)))) {
         return 'unit allowedPaths overlap after path normalization';
       }
-      // 一方の readOnlyPaths が他方の ownedPaths と重なる場合は暗黙の順序依存があるため並列実行不可（H8）
-      const aReadsBOwned = (a.readOnlyPaths ?? []).some((ro) => b.ownedPaths.some((own) => pathsOverlap(ro, own)));
-      const bReadsAOwned = (b.readOnlyPaths ?? []).some((ro) => a.ownedPaths.some((own) => pathsOverlap(ro, own)));
+      // 親の readOnlyPaths を継承した実効 readOnlyPaths も含め、他単位の ownedPaths と重なれば並列不可（H8 / HIGH-6）
+      const aReadOnly = a.readOnlyPaths ?? scope.readOnlyPaths;
+      const bReadOnly = b.readOnlyPaths ?? scope.readOnlyPaths;
+      const aReadsBOwned = aReadOnly.some((ro) => b.ownedPaths.some((own) => pathsOverlap(ro, own)));
+      const bReadsAOwned = bReadOnly.some((ro) => a.ownedPaths.some((own) => pathsOverlap(ro, own)));
       if (aReadsBOwned || bReadsAOwned) {
         return 'a unit readOnlyPaths overlaps another unit ownedPaths (implicit ordering dependency)';
       }
@@ -335,7 +371,11 @@ function approvalGatesFor(riskLevel: RiskLevel, requirePlanGate: boolean): Appro
  * 出力は `ExecutionModeDecisionSchema` で検証済み（不整合は例外にしてフェイルクローズする）。
  */
 export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
-  const { analysis, environment, policy, modifier } = input;
+  // M-5: 直接呼び出しでも I6 を含む入力契約をフェイルクローズで検証する
+  const analysis = TaskAnalysisSchema.parse(input.analysis);
+  const environment = ExecutionEnvironmentSchema.parse(input.environment);
+  const policy = PolicyConfigSchema.parse(input.policy);
+  const modifier = SkillModifierSchema.parse(input.modifier);
   const modePolicy = policy.modePolicy;
   const reasons: string[] = [];
 
@@ -371,17 +411,26 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
   const maxChildren = Math.min(environment.maxChildConcurrency, policy.maxChildConcurrency, modePolicy.maxChildConcurrency, 3);
   const maxRunMinutes = Math.min(policy.maxRunMinutes, modePolicy.maxRunMinutes);
 
+  // 親スコープから実効的に書込み可能なパスを導出する（逸脱パス・excludedPaths / readOnlyPaths で覆われたパスを除外: HIGH-6）
+  const effectiveAllowed = analysis.scope.allowedPaths.filter(
+    (p) =>
+      normalizeRepoRelPath(p) !== null &&
+      !analysis.scope.excludedPaths.some((ex) => isPathWithin(p, ex)) &&
+      !analysis.scope.readOnlyPaths.some((ro) => isPathWithin(p, ro)),
+  );
+
   // --- 委譲適格（構造条件。純利益は別に評価する）---
   const delegationRejects: string[] = [];
   if (load < modePolicy.delegationMinLoad) delegationRejects.push('LOAD_BELOW_MIN');
   if (Math.abs(complexity - load) < modePolicy.delegationMinGap) delegationRejects.push('GAP_BELOW_MIN');
   if (analysis.ambiguity.level === 'high') delegationRejects.push('AMBIGUITY_HIGH');
-  if (analysis.scope.allowedPaths.length < 1 || analysis.acceptanceCriteria.length < 1) delegationRejects.push('SCOPE_UNBOUNDED');
+  if (effectiveAllowed.length < 1 || analysis.acceptanceCriteria.length < 1) delegationRejects.push('SCOPE_UNBOUNDED');
   if (maxChildren < 1 || modePolicy.maxDelegationDepth < 1) delegationRejects.push('DELEGATION_DISABLED');
   const delegationStructural = delegationRejects.length === 0;
 
   // --- 並列適格 ---
   const parallelSpecs = deriveParallelUnits(input);
+  const parallelScopeError = validateParallelUnitsAgainstParent(parallelSpecs, analysis.scope);
   const parallelRejects: string[] = [];
   if (separability === 'none') parallelRejects.push('SEPARABILITY_NONE');
   if (parallelSpecs.length < 2) parallelRejects.push('UNITS_BELOW_MIN');
@@ -409,9 +458,7 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
       suppressions.push({ code: 'SHARED_CONTRACT_EDIT', detail: 'multiple units must edit the same contract/shared type' });
     }
     const overlapDetail =
-      input.overlappingOwnership === true
-        ? 'unit allowedPaths overlap'
-        : hasOwnershipOverlap(parallelSpecs, analysis.scope.allowedPaths);
+      input.overlappingOwnership === true ? 'unit allowedPaths overlap' : hasOwnershipOverlap(parallelSpecs, analysis.scope);
     if (overlapDetail !== null) {
       suppressions.push({ code: 'OVERLAPPING_OWNERSHIP', detail: overlapDetail });
     }
@@ -493,7 +540,7 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
 
   // --- 実行単位 ---
   const ctx: UnitContext = { analysis, modifier, complexity };
-  const allowed = analysis.scope.allowedPaths;
+  const allowed = effectiveAllowed;
   const implementTier = tierFor(complexity, modifier);
   const childTier = Math.min(3, implementTier) as 0 | 1 | 2 | 3 | 4;
 
@@ -537,8 +584,9 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
       break;
     }
     case 'C': {
-      // D から降格した C は同じ単位を順次実行する。チェックポイント分割が単位数を上回るときは分割単位に作り直す。
-      const chainSpecs = downgradeToC ? parallelSpecs : null;
+      // D から降格した C は、親スコープ制約を満たす単位に限り順次実行する。
+      // 範囲外・逸脱パスを含む単位は引き継がず、実効的な親 allowedPaths へフォールバックする（HIGH-6）。
+      const chainSpecs = downgradeToC && parallelScopeError === null ? parallelSpecs : null;
       const wanted = sequentialSplit ? Math.max(segments, chainSpecs?.length ?? 1) : (chainSpecs?.length ?? 1);
       units = sequentialChain(wanted, chainSpecs && chainSpecs.length === wanted ? chainSpecs : null, sequentialSplit ? 'c' : 'u');
       if (sequentialSplit) segments = units.length;

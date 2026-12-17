@@ -56,31 +56,37 @@ const PEM_BLOCK =
 /** `scheme://user:pass@host` の認証情報部分。 */
 const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi;
 
-/** 行頭のヘッダー風 `Name: value`（折り返し継続行を含む）。名前が秘密キーなら値を伏せる。 */
-const HEADER_LINE = /^([ \t]*)([A-Za-z][A-Za-z0-9_-]*)([ \t]*:[ \t]*)([^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*)/gm;
+/** 行頭のヘッダー風 `Name:` 接頭辞。名前が秘密キーのときだけ値を読む（非秘密行の未閉引用符で後続行を飛ばさない）。 */
+const HEADER_PREFIX = /^([ \t]*)([A-Za-z][A-Za-z0-9_-]*)([ \t]*:[ \t]*)/gm;
+const HEADER_VALUE_AT =
+  /(?:[A-Za-z0-9_-]+[ \t]+)?(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/y;
 
-/** 引用符で囲まれた Cookie ヘッダー（`curl -H 'Cookie: a=1; b=2' https://...` 等）。閉じ引用符までを伏せて後続の URL 等を保つ。 */
-const QUOTED_INLINE_COOKIE = /(["'`])((?:[Ss]et-)?[Cc]ookie)([ \t]*:[ \t]*)([^\r\n]*?)\1/g;
+/** 行頭・行中を問わない `Authorization:` / `Proxy-Authorization:` ヘッダー（大文字小文字不問・複数行引用値含む）。 */
+const AUTH_HEADER =
+  /(?<![A-Za-z0-9_-])((?:proxy-)?authorization)([ \t]*:[ \t]*(?:\r?\n[ \t]+)?)((?:[a-z0-9_-]+[ \t]+)?(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n]+(?:\r?\n[ \t]+[^\r\n]*)*))/gi;
 
-/** 行頭以外（`log Cookie: sid="a"; pref=b` 等）の未引用 Cookie ヘッダー。行末まで複数 Cookie（引用符付き含む）をすべて伏せる。 */
-const INLINE_COOKIE = /(?<![A-Za-z0-9_-])((?:[Ss]et-)?[Cc]ookie)([ \t]*:[ \t]*)([^\r\n]+)/g;
+/** 引用符で囲まれた Cookie / Set-Cookie ヘッダー（大文字小文字不問）。閉じ引用符までを伏せて後続の URL 等を保つ。 */
+const QUOTED_INLINE_COOKIE = /(["'`])((?:set-)?cookie)([ \t]*:[ \t]*)([^\r\n]*?)\1/gi;
+
+/** 行頭以外（`log COOKIE: sid=First; pref=LeakCookie` 等）の未引用 Cookie ヘッダー。行末（引用内改行含む）まで伏せる。 */
+const INLINE_COOKIE =
+  /(?<![A-Za-z0-9_-])((?:set-)?cookie)([ \t]*:[ \t]*)((?:[^\r\n"']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')+)/gi;
 
 /**
- * `Bearer` / `Basic` / `Token` スキーム。引用符付き（複数行・多重エスケープを含む）・単独の値・改行で折り返された継続トークンを伏せる。
- * `Token` / `Basic` は英文中の語との衝突を減らすため、先頭大文字または全大文字のみを対象にする（小文字はヘッダー規則が担う）。
+ * `Bearer` / `Basic` / `Token` スキーム。引用符付き（複数行・多重エスケープ・小文字スキーム含む）・単独の値・
+ * 改行で折り返された継続トークンを伏せる。未引用の `basic` / `token` 小文字は英文との衝突を避け、ヘッダー規則が担う。
  */
 const AUTH_SCHEME =
-  /\b([Bb][Ee][Aa][Rr][Ee][Rr]|Basic|BASIC|Token|TOKEN)([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;()<>]{3,}(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*)/g;
+  /\b(?:([Bb][Ee][Aa][Rr][Ee][Rr]|Basic|BASIC|Token|TOKEN)([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;()<>]{3,}(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*)|([Bb][Aa][Ss][Ii][Cc]|[Tt][Oo][Kk][Ee][Nn])([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))/g;
 
 /** `--password abc` / `-token abc` 形式のコマンドライン引数。 */
 const CLI_FLAG = /(^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']+)/gm;
 
 /**
- * `key=value` / `key: value` / `"key": "value"`（任意深度の JSON 文字列化エスケープ `\"` / `\\\"` / `\\\\\\\"` を含む）。
- * キーと区切りだけを先に見つけ、秘密キーのときに限って値を読む。値まで一括で消費すると、
- * `failed: client_secret=…` のように無関係なラベルが直前にあるだけで内側の秘密キーを見落とすため。
+ * `key=value` / `key: value` / `"key":\n "value"`（区切り直後の改行・任意深度の JSON 文字列化エスケープを含む）。
+ * キーと区切りだけを先に見つけ、秘密キーのときに限って値を読む。
  */
-const KEY_SEP = /(?<![A-Za-z0-9_])(\\*["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*[:=][ \t]*)/g;
+const KEY_SEP = /(?<![A-Za-z0-9_])(\\*["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*[:=][ \t]*(?:\r?\n[ \t]*)?)/g;
 const VALUE_AT = /(\\+["'])[\s\S]*?\1|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;&}]+/y;
 
 const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
@@ -133,6 +139,23 @@ function redactKeyValues(text: string): string {
   return out + text.slice(cursor);
 }
 
+/** `HEADER_PREFIX` に一致した秘密ヘッダーの値を伏せる（複数行引用値・折り返し継続行を含む）。 */
+function redactHeaderLines(text: string): string {
+  let out = '';
+  let cursor = 0;
+  for (const match of text.matchAll(HEADER_PREFIX)) {
+    const [whole, , name = ''] = match;
+    const valueStart = match.index + whole.length;
+    if (match.index < cursor || !isSensitiveKey(name)) continue;
+    HEADER_VALUE_AT.lastIndex = valueStart;
+    const value = HEADER_VALUE_AT.exec(text)?.[0];
+    if (value === undefined || value.trim() === '' || value.trimStart().startsWith(REDACTED)) continue;
+    out += text.slice(cursor, valueStart) + REDACTED;
+    cursor = valueStart + value.length;
+  }
+  return out + text.slice(cursor);
+}
+
 /** 自由文から秘密値・個人情報を伏せる。冪等。 */
 export function redactText(text: string): string {
   let out = text;
@@ -140,13 +163,22 @@ export function redactText(text: string): string {
   out = out.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
   out = out.replace(URL_USERINFO, `$1${REDACTED}@`);
 
-  // 引用符付き複数行 Bearer/Basic/Token を先に処理し、行頭ヘッダー規則が途中改行で切り落とすのを防ぐ（H1）
-  out = out.replace(AUTH_SCHEME, (_m, scheme: string, space: string, value: string) => `${scheme}${space}${maskValue(value)}`);
-
-  out = out.replace(HEADER_LINE, (match, indent: string, name: string, sep: string, value: string) => {
-    if (!isSensitiveKey(name) || value.trim() === '') return match;
-    return `${indent}${name}${sep}${REDACTED}`;
+  // 引用符付き複数行 Bearer/Basic/Token（小文字スキーム含む）および Authorization ヘッダーを先に処理する（H1）
+  out = out.replace(AUTH_HEADER, (match, name: string, sep: string, value: string) => {
+    if (value.trimStart().startsWith(REDACTED)) return match;
+    return `${name}${sep}${REDACTED}`;
   });
+  out = out.replace(
+    AUTH_SCHEME,
+    (_m, s1: string | undefined, sp1: string | undefined, v1: string | undefined, s2: string | undefined, sp2: string | undefined, v2: string | undefined) => {
+      const scheme = s1 ?? s2 ?? '';
+      const space = sp1 ?? sp2 ?? ' ';
+      const value = v1 ?? v2 ?? '';
+      return `${scheme}${space}${maskValue(value)}`;
+    },
+  );
+
+  out = redactHeaderLines(out);
   out = out.replace(QUOTED_INLINE_COOKIE, (_m, quote: string, name: string, sep: string) => `${quote}${name}${sep}${REDACTED}${quote}`);
   out = out.replace(INLINE_COOKIE, (match, name: string, sep: string, value: string) => {
     if (value.startsWith(REDACTED)) return match;

@@ -1,0 +1,57 @@
+# Mochiya タスクパケット テンプレート（AO-004 §7.4 / TaskPacket schemaVersion 1）
+#
+# 子（委譲先）へ渡す「限定された作業指示」。コピーして <...> を埋めて使う。
+# 含めない: 親スレッドの全履歴 / 無関係なファイル内容 / 他の単位の作業詳細 /
+#           秘密・環境変数の値・認証情報 / 実機の絶対パス / モデル選定の内部判断・予算の詳細。
+# 大きな資料は全文を貼らず meta.references にパスまたは Issue 参照で渡す。
+schemaVersion: 1
+taskId: <task-id>                     # 例: issue-123-admin-user-list
+objective: <目的を 1〜2 文で>
+specRef: <owner/repo#123>             # 任意
+specRevision: <取得時刻またはハッシュ>   # 任意
+baseCommit: <sha>                     # Git 未初期化などで取得できなければ null（Mode D では不可）
+
+# 書き込みを許可する範囲（並列単位間で重複しない所有範囲）。書込タスクでは空にしない。
+allowedPaths: [<path/to/owned-dir>]
+# 参照のみ。変更しない（契約・共有型など）。
+readOnlyPaths: [<path/to/contract-dir>]
+# 触れてはならない範囲。越える必要が出たら作業を止めて親へ報告する。
+excludedPaths: [<path/to/excluded-dir>]
+
+constraints:
+  - 既存の API 契約・公開インターフェースを維持する
+  - 依存パッケージを追加しない
+  - 範囲外のファイルを変更しない
+assumptions: []
+
+acceptanceCriteria:                   # 検証可能な完了条件（1 件以上）
+  - <関連テストが成功する>
+  - <Issue / 仕様の要件を満たす>
+
+requiredChecks: [typecheck, targeted-tests]   # 実行できなかった検査は not-run と報告する（PASS にしない）
+dependencies: []
+
+# 常に false（本版では変更不可）。子は delegate_task・ネイティブサブエージェントを使わない。
+permissions:
+  delegate: false
+  deploy: false
+  push: false
+
+# 子 → 親の引き継ぎ。派遣時は決定事項だけ埋め、完了時に子が更新して返す。
+handoff:
+  decisions: []                       # 親が下した決定・確定済みの前提
+  changedFiles: []                    # 実際に変更したファイル（親が allowedPaths と差分で照合する）
+  testResults: []                     # 例: { command: "<cmd>", result: pass|fail|not-run, evidence: "<要約>" }
+  unresolved: []
+  # report:                           # 子の自己申告（親は子スレッドの活動も事後確認する）
+  #   status: succeeded|failed|blocked|needs-input
+  #   scopeDeviation: []
+  #   delegationAttempted: false
+
+meta:
+  mode: <A|B|C|D|E>
+  unitId: u1
+  role: implement                     # analyze | design | implement | review | integrate
+  modifier: default                   # default | plan | review | economy | quality
+  references: [<docs/design/example.md>]
+  maxRunMinutes: 60

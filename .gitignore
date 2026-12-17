@@ -1,0 +1,7 @@
+/LOCAL_RUN.md
+*:Zone.Identifier
+.env
+.env.*
+!.env.example
+node_modules/
+.mochiya/

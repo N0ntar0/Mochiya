@@ -1,0 +1,118 @@
+{
+  "_fixture": {
+    "purpose": "Normalized PoolSnapshot edge cases for P0-04 / P0-08 / P0-09. All values are synthetic.",
+    "now": "2026-12-18T00:00:00Z",
+    "maxSnapshotAgeSeconds": 300
+  },
+  "cases": {
+    "null-remaining": {
+      "description": "Codex returned primary: null. Must not read as 0% used / 100% left.",
+      "snapshot": {
+        "poolId": "codex:codex", "provider": "codex", "plan": "plus", "observedAt": "2026-12-17T23:59:30Z", "source": "fixture",
+        "windows": [
+          { "windowId": "primary", "kind": "5h", "usedPercent": null, "resetsAt": null },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 7, "resetsAt": "2026-12-24T00:00:00Z" }
+        ]
+      },
+      "expect": { "ok": false, "reason": "null-remaining:primary", "action": "refresh" }
+    },
+    "stale": {
+      "description": "Observed 15 minutes ago with a 5 minute limit.",
+      "snapshot": {
+        "poolId": "codex:codex", "provider": "codex", "plan": "plus", "observedAt": "2026-12-17T23:45:00Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 10, "resetsAt": "2026-12-18T03:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 7, "resetsAt": "2026-12-24T00:00:00Z" }
+        ]
+      },
+      "expect": { "ok": false, "reason": "stale", "action": "refresh" }
+    },
+    "expired": {
+      "description": "5h window reset an hour ago; the stored 95% belongs to the previous window.",
+      "snapshot": {
+        "poolId": "codex:codex", "provider": "codex", "plan": "plus", "observedAt": "2026-12-17T23:58:00Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 95, "resetsAt": "2026-12-17T23:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 7, "resetsAt": "2026-12-24T00:00:00Z" }
+        ]
+      },
+      "expect": { "ok": false, "reason": "past-reset:5h", "action": "refresh" }
+    },
+    "just-past-reset": {
+      "description": "Fresh snapshot (30s old) but the 5h reset passed one second ago. Not 100%: refresh.",
+      "snapshot": {
+        "poolId": "codex:codex", "provider": "codex", "plan": "plus", "observedAt": "2026-12-17T23:59:30Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 99, "resetsAt": "2026-12-17T23:59:59Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 7, "resetsAt": "2026-12-24T00:00:00Z" }
+        ]
+      },
+      "expect": { "ok": false, "reason": "past-reset:5h", "action": "refresh" }
+    },
+    "anomalous-value": {
+      "description": "usedPercent outside 0-100.",
+      "snapshot": {
+        "poolId": "codex:codex", "provider": "codex", "plan": "plus", "observedAt": "2026-12-17T23:59:30Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 140, "resetsAt": "2026-12-18T03:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 7, "resetsAt": "2026-12-24T00:00:00Z" }
+        ]
+      },
+      "expect": { "ok": false, "reason": "anomalous-value:5h", "action": "refresh" }
+    },
+    "short-ok-weekly-exhausted": {
+      "description": "5h has 90 points left; the weekly window is at 100%.",
+      "snapshot": {
+        "poolId": "claudeAgent:subscription", "provider": "claudeAgent", "plan": "max", "observedAt": "2026-12-17T23:59:30Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 10, "resetsAt": "2026-12-18T03:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 100, "resetsAt": "2026-12-21T00:00:00Z" }
+        ]
+      },
+      "expect": { "ok": false, "reason": "window-exhausted:weekly", "action": "exclude" }
+    },
+    "external-consumption-delta": {
+      "description": "Between two reads the 5h window moved 20 -> 28. Our settled task accounts for 5; 3 came from elsewhere.",
+      "before": {
+        "poolId": "codex:codex", "provider": "codex", "plan": "plus", "observedAt": "2026-12-17T23:50:00Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 20, "resetsAt": "2026-12-18T03:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 40, "resetsAt": "2026-12-24T00:00:00Z" }
+        ]
+      },
+      "settledTask": { "estimate": { "5h": 6, "weekly": 1 }, "actual": { "5h": 5, "weekly": 1 }, "settledAt": "2026-12-17T23:55:00Z" },
+      "after": {
+        "poolId": "codex:codex", "provider": "codex", "plan": "plus", "observedAt": "2026-12-17T23:59:00Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 28, "resetsAt": "2026-12-18T03:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 41, "resetsAt": "2026-12-24T00:00:00Z" }
+        ]
+      },
+      "expect": { "effectiveRemaining5h": 72, "unattributed5h": 3, "attributed5h": 5 }
+    },
+    "plan-downgrade": {
+      "description": "Max -> Pro. The old Max figures and priority must not be used; launched work is kept for reconciliation.",
+      "before": {
+        "poolId": "claudeAgent:subscription", "provider": "claudeAgent", "plan": "max", "observedAt": "2026-12-17T23:58:00Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 20, "resetsAt": "2026-12-18T03:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 30, "resetsAt": "2026-12-21T00:00:00Z" }
+        ]
+      },
+      "staleOldPlan": {
+        "poolId": "claudeAgent:subscription", "provider": "claudeAgent", "plan": "max", "observedAt": "2026-12-17T23:59:00Z", "source": "fixture-cached",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 21, "resetsAt": "2026-12-18T03:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 30, "resetsAt": "2026-12-21T00:00:00Z" }
+        ]
+      },
+      "after": {
+        "poolId": "claudeAgent:subscription", "provider": "claudeAgent", "plan": "pro", "observedAt": "2026-12-17T23:59:45Z", "source": "fixture",
+        "windows": [
+          { "windowId": "5h", "kind": "5h", "usedPercent": 70, "resetsAt": "2026-12-18T03:00:00Z" },
+          { "windowId": "weekly", "kind": "weekly", "usedPercent": 85, "resetsAt": "2026-12-21T00:00:00Z" }
+        ]
+      }
+    }
+  }
+}

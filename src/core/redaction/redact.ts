@@ -86,14 +86,6 @@ const AUTH_SCHEME =
 /** `--password abc` / `-token abc` 形式のコマンドライン引数。 */
 const CLI_FLAG = /(^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']+)/gm;
 
-/**
- * `key=value` / `key: value` / `"key":\n\n "value"` / `{\"key\":\\n\\n \"value\"}` / `{"key"\n: "value"}`
- * （区切り前後の空白・複数空行・JSON エスケープ空白 `\\n`/`\\r`/`\\t`・任意深度の JSON 文字列化エスケープを含む: R4-HIGH-1）。
- * キーと区切りだけを先に見つけ、秘密キーのときに限って値を読む。
- */
-const KEY_SEP = /(?<![A-Za-z0-9_])(\\*["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1((?:\s|\\+[nrt])*[:=](?:\s|\\+[nrt])*)/g;
-const VALUE_AT = /(\\+["'])[\s\S]*?\1|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;&}]+/y;
-
 const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
 
 /** プロバイダー API キー・トークンの既知形式。 */
@@ -111,7 +103,7 @@ const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}
 
 /** ユーザーホーム配下のパス（ユーザー名を含む接頭辞を `<HOME>` に置換する）。 */
 const WSL_WINDOWS_HOME = /(?<![A-Za-z0-9_.-])\/mnt\/[A-Za-z]\/Users\/[^/\s"'`]+/gi;
-const WSL_UNC_HOME = /\\\\+wsl(?:\$|\.localhost)\\+[^\\\s"']+\\+home\\+[^\\\s"']+/gi;
+const WSL_UNC_HOME = /(?<!\\)\\\\+wsl(?:\$|\.localhost)\\+[^\\\s"']+\\+home\\+[^\\\s"']+/gi;
 const WINDOWS_HOME = /[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}[^\\/\r\n"'<>|?*:]+/gi;
 const MACOS_HOME = /(?<![A-Za-z0-9_.-])\/Users\/[^/\s"'`]+/g;
 const LINUX_HOME = /(?<![A-Za-z0-9_.-])\/home\/[^/\s"'`]+/g;
@@ -133,20 +125,258 @@ function isFullyRedactedValue(value: string): boolean {
   return trimmed === REDACTED || trimmed === `"${REDACTED}"` || trimmed === `'${REDACTED}'`;
 }
 
-/** `KEY_SEP` に一致した秘密キーの値を伏せる。 */
+function isIdentStart(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isIdentChar(code: number): boolean {
+  return isIdentStart(code) || (code >= 48 && code <= 57) || code === 46 || code === 45;
+}
+
+function isWordChar(code: number): boolean {
+  return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+/** 位置 `pos` が JSON エスケープ空白（`\n`, `\r`, `\t`, `\u0009`/`000a`/`000d`/`0020`、多重 `\` 含む）なら終端位置を、違えば -1 を返す。 */
+function matchEscapedSpace(text: string, pos: number): number {
+  const n = text.length;
+  if (pos >= n || text.charCodeAt(pos) !== 92 /* \ */) return -1;
+  let bs = pos;
+  while (bs < n && text.charCodeAt(bs) === 92) bs += 1;
+  if (bs >= n) return -1;
+  const ch = text[bs];
+  if (ch === 'n' || ch === 'r' || ch === 't') return bs + 1;
+  if ((ch === 'u' || ch === 'U') && bs + 5 <= n) {
+    const hex = text.slice(bs + 1, bs + 5).toLowerCase();
+    if (hex === '0009' || hex === '000a' || hex === '000d' || hex === '0020') return bs + 5;
+  }
+  return -1;
+}
+
+/** 空白および JSON エスケープ空白を線形時間 O(k) で読み飛ばす（R4-HIGH-1 / R5-LOW-1 / R5-LOW-2）。 */
+function skipSpaceOrEscapedSpace(text: string, pos: number): number {
+  let i = pos;
+  const n = text.length;
+  while (i < n) {
+    const code = text.charCodeAt(i);
+    if (code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11) {
+      i += 1;
+      continue;
+    }
+    const escEnd = matchEscapedSpace(text, i);
+    if (escEnd !== -1) {
+      i = escEnd;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/** `pos` から秘密値（多重エスケープ引用符・引用符付き文字列・未引用トークン）を線形時間で読み取る。 */
+function readValueEnd(text: string, pos: number): number {
+  const n = text.length;
+  if (pos >= n) return pos;
+  const first = text[pos];
+  if (first === '\\') {
+    let bs = pos;
+    while (bs < n && text.charCodeAt(bs) === 92) bs += 1;
+    if (bs < n && (text[bs] === '"' || text[bs] === "'")) {
+      const delim = text.slice(pos, bs + 1);
+      const closeIdx = text.indexOf(delim, bs + 1);
+      if (closeIdx !== -1) return closeIdx + delim.length;
+    }
+  }
+  if (first === '"' || first === "'") {
+    let i = pos + 1;
+    while (i < n) {
+      const ch = text[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === first) return i + 1;
+      i += 1;
+    }
+    return n;
+  }
+  let i = pos;
+  while (i < n) {
+    if (matchEscapedSpace(text, i) !== -1) break;
+    const ch = text[i] ?? '';
+    if (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\r' ||
+      ch === '\n' ||
+      ch === '"' ||
+      ch === "'" ||
+      ch === '`' ||
+      ch === ',' ||
+      ch === ';' ||
+      ch === '&' ||
+      ch === '}'
+    ) {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * 線形時間 O(N) のキー・値スキャナ（R5-HIGH-1 / R5-LOW-1 / R5-LOW-2）。
+ * - `key=value` / `key: value` / `"key"\n:\n"value"` / 多重 JSON 文字列化（`\"` / `\\\"` / `\n` / `\t` / `\u000a`）をすべて検出し、
+ *   秘密キーのときだけ値を伏せる。
+ * - `\n`・`\t`・`\` の大量連続入力でもバックトラックせず線形時間で完了する。
+ */
 function redactKeyValues(text: string): string {
+  const n = text.length;
   let out = '';
   let cursor = 0;
-  for (const match of text.matchAll(KEY_SEP)) {
-    const [whole, , key = ''] = match;
-    const valueStart = match.index + whole.length;
-    if (match.index < cursor || !isSensitiveKey(key)) continue;
-    VALUE_AT.lastIndex = valueStart;
-    const value = VALUE_AT.exec(text)?.[0];
-    if (value === undefined || isFullyRedactedValue(value)) continue;
-    out += text.slice(cursor, valueStart) + maskValue(value);
-    cursor = valueStart + value.length;
+  let i = 0;
+  let escapedBoundary = -1;
+
+  while (i < n) {
+    const ch = text[i] ?? '';
+
+    // 1. バックスラッシュ始まり: エスケープ空白は区切りとして読み飛ばし、エスケープ引用符はキー候補として検査する
+    if (ch === '\\') {
+      const escSpaceEnd = matchEscapedSpace(text, i);
+      if (escSpaceEnd !== -1) {
+        escapedBoundary = escSpaceEnd;
+        i = escSpaceEnd;
+        continue;
+      }
+      let bs = i;
+      while (bs < n && text.charCodeAt(bs) === 92) bs += 1;
+      if (bs >= n || (text[bs] !== '"' && text[bs] !== "'")) {
+        // 引用符もエスケープ空白も続かない連続 `\` は一括スキップ（O(N) 保証）
+        i = bs;
+        continue;
+      }
+      const quoteChar = text[bs]!;
+      const openQuote = text.slice(i, bs + 1);
+      const keyStart = bs + 1;
+      if (keyStart >= n || !isIdentStart(text.charCodeAt(keyStart))) {
+        i = bs + 1;
+        continue;
+      }
+      let keyEnd = keyStart + 1;
+      while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
+      let afterClose = -1;
+      if (text.startsWith(openQuote, keyEnd)) {
+        afterClose = keyEnd + openQuote.length;
+      } else {
+        let cbs = keyEnd;
+        while (cbs < n && text.charCodeAt(cbs) === 92) cbs += 1;
+        if (cbs > keyEnd && cbs < n && text[cbs] === quoteChar) afterClose = cbs + 1;
+      }
+      if (afterClose === -1) {
+        i = keyEnd;
+        continue;
+      }
+      const key = text.slice(keyStart, keyEnd);
+      if (!isSensitiveKey(key)) {
+        i = afterClose;
+        continue;
+      }
+      const sepPos = skipSpaceOrEscapedSpace(text, afterClose);
+      if (sepPos >= n || (text[sepPos] !== ':' && text[sepPos] !== '=')) {
+        i = afterClose;
+        continue;
+      }
+      const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
+      const valueEnd = readValueEnd(text, valueStart);
+      if (valueEnd <= valueStart) {
+        i = valueStart;
+        continue;
+      }
+      const value = text.slice(valueStart, valueEnd);
+      if (!isFullyRedactedValue(value)) {
+        out += text.slice(cursor, valueStart) + maskValue(value);
+        cursor = valueEnd;
+      }
+      i = valueEnd;
+      continue;
+    }
+
+    // 2. 通常引用符で囲まれたキー（`"client_secret": ...` / `'password': ...`）
+    if (ch === '"' || ch === "'") {
+      const keyStart = i + 1;
+      if (keyStart >= n || !isIdentStart(text.charCodeAt(keyStart))) {
+        i += 1;
+        continue;
+      }
+      let keyEnd = keyStart + 1;
+      while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
+      if (keyEnd >= n || text[keyEnd] !== ch) {
+        i += 1;
+        continue;
+      }
+      const afterClose = keyEnd + 1;
+      const key = text.slice(keyStart, keyEnd);
+      if (!isSensitiveKey(key)) {
+        i = afterClose;
+        continue;
+      }
+      const sepPos = skipSpaceOrEscapedSpace(text, afterClose);
+      if (sepPos >= n || (text[sepPos] !== ':' && text[sepPos] !== '=')) {
+        i = afterClose;
+        continue;
+      }
+      const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
+      const valueEnd = readValueEnd(text, valueStart);
+      if (valueEnd <= valueStart) {
+        i = valueStart;
+        continue;
+      }
+      const value = text.slice(valueStart, valueEnd);
+      if (!isFullyRedactedValue(value)) {
+        out += text.slice(cursor, valueStart) + maskValue(value);
+        cursor = valueEnd;
+      }
+      i = valueEnd;
+      continue;
+    }
+
+    // 3. 未引用キー（`token=X` / `\ttoken=X` / `client_secret: X`）
+    if (isIdentStart(text.charCodeAt(i))) {
+      const atBoundary = i === 0 || i === escapedBoundary || !isWordChar(text.charCodeAt(i - 1));
+      let keyEnd = i + 1;
+      while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
+      if (!atBoundary) {
+        i = keyEnd;
+        continue;
+      }
+      const key = text.slice(i, keyEnd);
+      if (!isSensitiveKey(key)) {
+        i = keyEnd;
+        continue;
+      }
+      const sepPos = skipSpaceOrEscapedSpace(text, keyEnd);
+      if (sepPos >= n || (text[sepPos] !== ':' && text[sepPos] !== '=')) {
+        i = keyEnd;
+        continue;
+      }
+      const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
+      const valueEnd = readValueEnd(text, valueStart);
+      if (valueEnd <= valueStart) {
+        i = valueStart;
+        continue;
+      }
+      const value = text.slice(valueStart, valueEnd);
+      if (!isFullyRedactedValue(value)) {
+        out += text.slice(cursor, valueStart) + maskValue(value);
+        cursor = valueEnd;
+      }
+      i = valueEnd;
+      continue;
+    }
+
+    i += 1;
   }
+
   return out + text.slice(cursor);
 }
 

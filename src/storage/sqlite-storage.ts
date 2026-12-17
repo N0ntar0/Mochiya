@@ -295,11 +295,29 @@ WHEN (OLD.ended_at IS NOT NULL OR OLD.status IN (${TERMINAL_ATTEMPTS}))
 BEGIN SELECT RAISE(ABORT, 'cannot attach a new reservation to a finished attempt'); END;
 `;
 
+/** v5（R5 INFO）: 単一 UPDATE による同時終了＋新規予約付与（OLD/NEW 両方）も SQLite トリガーで拒否する。 */
+const SCHEMA_V5 = `
+DROP TRIGGER IF EXISTS attempts_no_new_reservation_after_end;
+
+CREATE TRIGGER IF NOT EXISTS attempts_no_new_reservation_after_end
+BEFORE UPDATE OF reservation_status ON attempts
+WHEN (
+    OLD.ended_at IS NOT NULL
+    OR NEW.ended_at IS NOT NULL
+    OR OLD.status IN (${TERMINAL_ATTEMPTS})
+    OR NEW.status IN (${TERMINAL_ATTEMPTS})
+  )
+  AND OLD.reservation_status IS NULL
+  AND NEW.reservation_status IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'cannot attach a new reservation to a finished attempt'); END;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
   { version: 3, sql: SCHEMA_V3 },
   { version: 4, sql: SCHEMA_V4 },
+  { version: 5, sql: SCHEMA_V5 },
 ];
 
 interface TransactionAsyncContext {

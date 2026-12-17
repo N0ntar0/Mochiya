@@ -1327,5 +1327,18 @@ describe('横断的な性質', () => {
     assert.ok(reviewUnit);
     assert.ok(reviewUnit.readOnlyPaths.includes('src'));
     assert.ok(reviewUnit.readOnlyPaths.includes('contracts'));
+
+    // R5-MED-1: 許可方向の判定（親 allowedPaths=['src'] に対して子 ownedPaths=['SRC/x']）は大文字小文字を厳密区別して拒否する
+    const strictAllow = plan({
+      analysis: adapterAnalysis({ allowedPaths: ['src'] }),
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['SRC/a'] },
+        { unitId: 'u2', ownedPaths: ['src/b'] },
+      ],
+    });
+    assert.notEqual(strictAllow.decision.mode, 'D');
+    assert.ok(strictAllow.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+    assert.ok(strictAllow.decision.units.every((u) => !u.ownedPaths.includes('SRC/a')));
   });
 });

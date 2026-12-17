@@ -323,11 +323,26 @@ describe('redactText: トークン形式・鍵・識別子', () => {
       ['Cookie: sid="abc\nQuotedProbe"; pref=More', ['abc', 'QuotedProbe', 'More']],
       [JSON.stringify('{"client_secret":\n\n "StringifiedDoubleNl"}'), ['StringifiedDoubleNl']],
       ['{"client_secret"\n: "PreColonNl"}', ['PreColonNl']],
+      [JSON.stringify(JSON.stringify({ client_secret: 'TabJsonSecret' }, null, '\t')), ['TabJsonSecret']],
+      [JSON.stringify('{\n"client_secret": "AfterNlKeySecret"}'), ['AfterNlKeySecret']],
+      [JSON.stringify('{"a":1,\n"client_secret"\n:\n"MultiNlKeySecret"}'), ['MultiNlKeySecret']],
+      ['\\ttoken=EscTabTokenSecret', ['EscTabTokenSecret']],
+      ['{"client_secret":\\u000a"UnicodeNlSecret"}', ['UnicodeNlSecret']],
     ];
     for (const [sample, forbidden] of probes) {
       const once = redactText(sample);
       assertNoLeak(once, ...forbidden);
       assert.equal(redactText(once), once, `idempotent: ${sample}`);
+    }
+  });
+
+  it('R5-LOW-1 回帰: \\n や \\ の大量連続入力（100,000 文字）でも線形時間（< 500ms）で完了する', () => {
+    for (const payload of ['\\n'.repeat(50_000), '\\'.repeat(100_000)]) {
+      const started = performance.now();
+      const out = redactText(payload);
+      const elapsed = performance.now() - started;
+      assert.equal(out, payload);
+      assert.ok(elapsed < 500, `expected linear time (<500ms), got ${elapsed.toFixed(1)}ms`);
     }
   });
 

@@ -314,18 +314,26 @@ export function normalizeRepoRelPath(raw: string): string | null {
   return normalized;
 }
 
-/** `child` が `parent` と同一またはその配下に収まるか（Windows/macOS 互換のため大文字小文字不問、不正パスは常に false: R4-MED-1）。 */
+/** `child` が `parent` と同一またはその配下に収まるか（許可方向の判定のため大文字小文字を厳密区別、不正パスは常に false: R5-MED-1）。 */
 export function isPathWithin(child: string, parent: string): boolean {
-  const nc = normalizeRepoRelPath(child)?.toLowerCase() ?? null;
-  const np = normalizeRepoRelPath(parent)?.toLowerCase() ?? null;
+  const nc = normalizeRepoRelPath(child);
+  const np = normalizeRepoRelPath(parent);
   if (nc === null || np === null) return false;
   return nc === np || nc.startsWith(`${np}/`);
 }
 
-/** 2 つのパスが正規化後に接頭辞関係（同一または一方が他方の配下）にあるか（大文字小文字不問、不正パスは安全側に倒す: R4-MED-1）。 */
+/** 禁止・矛盾判定用の大文字小文字不問・Unicode NFC 正規化済み包含判定（Windows/macOS で除外範囲のすり抜けを防ぐ: R4-MED-1 / R5-MED-1）。 */
+export function isPathWithinInsensitive(child: string, parent: string): boolean {
+  const nc = normalizeRepoRelPath(child)?.normalize('NFC').toLowerCase() ?? null;
+  const np = normalizeRepoRelPath(parent)?.normalize('NFC').toLowerCase() ?? null;
+  if (nc === null || np === null) return false;
+  return nc === np || nc.startsWith(`${np}/`);
+}
+
+/** 2 つのパスが正規化後に接頭辞関係（同一または一方が他方の配下）にあるか（禁止・重複判定のため大文字小文字不問＋NFC、不正パスは安全側に倒す: R4-MED-1 / R5-MED-1）。 */
 export function pathsOverlap(a: string, b: string): boolean {
-  const na = normalizeRepoRelPath(a)?.toLowerCase() ?? null;
-  const nb = normalizeRepoRelPath(b)?.toLowerCase() ?? null;
+  const na = normalizeRepoRelPath(a)?.normalize('NFC').toLowerCase() ?? null;
+  const nb = normalizeRepoRelPath(b)?.normalize('NFC').toLowerCase() ?? null;
   if (na === null || nb === null) return true;
   return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
 }
@@ -550,18 +558,18 @@ export const TaskPacketSchema = z
         }
       }
     }
-    // HIGH-5: 矛盾するスコープ（allowedPaths が excludedPaths / readOnlyPaths に含まれる、readOnlyPaths が excludedPaths と重複）を拒否
+    // HIGH-5 / R4-MED-1 / R5-MED-1: 矛盾・禁止判定は大文字小文字不問＋NFC でフェイルクローズ
     for (let i = 0; i < packet.allowedPaths.length; i += 1) {
       const ap = packet.allowedPaths[i];
       if (ap === undefined || normalizeRepoRelPath(ap) === null) continue;
-      if (packet.excludedPaths.some((ex) => isPathWithin(ap, ex))) {
+      if (packet.excludedPaths.some((ex) => isPathWithinInsensitive(ap, ex))) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['allowedPaths', i],
           message: 'allowedPaths contradicts excludedPaths',
         });
       }
-      if (packet.readOnlyPaths.some((ro) => isPathWithin(ap, ro))) {
+      if (packet.readOnlyPaths.some((ro) => isPathWithinInsensitive(ap, ro))) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['allowedPaths', i],
@@ -573,7 +581,7 @@ export const TaskPacketSchema = z
       const ro = packet.readOnlyPaths[i];
       if (ro === undefined || normalizeRepoRelPath(ro) === null) continue;
       // R4-MED-2: allowedPaths と対称に、`readOnlyPaths` 自体が `excludedPaths` の内側にある矛盾を拒否（親ディレクトリ + 配下カーブアウトは許可）
-      if (packet.excludedPaths.some((ex) => isPathWithin(ro, ex))) {
+      if (packet.excludedPaths.some((ex) => isPathWithinInsensitive(ro, ex))) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['readOnlyPaths', i],

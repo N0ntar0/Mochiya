@@ -15,6 +15,7 @@ import {
   TaskAnalysisSchema,
   isDirtyBaseRepo,
   isPathWithin,
+  isPathWithinInsensitive,
   normalizeRepoRelPath,
   pathsOverlap,
 } from '../contracts/schemas.ts';
@@ -349,8 +350,8 @@ function validateParallelUnitsAgainstParent(
       if (normalizeRepoRelPath(ro) === null) {
         return `unit ${unit.unitId ?? '?'} has invalid or escaping readOnlyPath: ${ro}`;
       }
-      // AO-004 §3: excludedPaths は参照（readOnlyPaths）も含む禁止範囲（HIGH-6 / R4-MED-2）
-      if (scope.excludedPaths.some((ex) => isPathWithin(ro, ex))) {
+      // AO-004 §3: excludedPaths は参照（readOnlyPaths）も含む禁止範囲（大文字小文字不問で禁止側フェイルクローズ: HIGH-6 / R5-MED-1）
+      if (scope.excludedPaths.some((ex) => isPathWithinInsensitive(ro, ex))) {
         return `unit ${unit.unitId ?? '?'} readOnlyPath "${ro}" contradicts parent excludedPaths`;
       }
     }
@@ -462,18 +463,18 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
   const maxChildren = Math.min(environment.maxChildConcurrency, policy.maxChildConcurrency, modePolicy.maxChildConcurrency, 3);
   const maxRunMinutes = Math.min(policy.maxRunMinutes, modePolicy.maxRunMinutes);
 
-  // 親スコープから実効的な書込み・読取りパスを導出する（逸脱パス・excludedPaths 重複を除去: HIGH-6）
+  // 親スコープから実効的な書込み・読取りパスを導出する（禁止・除外判定は大文字小文字不問: HIGH-6 / R5-MED-1）
   const effectiveAllowed = analysis.scope.allowedPaths
     .map((p) => normalizeRepoRelPath(p))
     .filter(
       (p): p is string =>
         p !== null &&
-        !analysis.scope.excludedPaths.some((ex) => isPathWithin(p, ex)) &&
-        !analysis.scope.readOnlyPaths.some((ro) => isPathWithin(p, ro)),
+        !analysis.scope.excludedPaths.some((ex) => isPathWithinInsensitive(p, ex)) &&
+        !analysis.scope.readOnlyPaths.some((ro) => isPathWithinInsensitive(p, ro)),
     );
   const effectiveParentReadOnly = analysis.scope.readOnlyPaths
     .map((p) => normalizeRepoRelPath(p))
-    .filter((p): p is string => p !== null && !analysis.scope.excludedPaths.some((ex) => isPathWithin(p, ex)));
+    .filter((p): p is string => p !== null && !analysis.scope.excludedPaths.some((ex) => isPathWithinInsensitive(p, ex)));
 
   // --- 委譲適格（構造条件。純利益は別に評価する）---
   const delegationRejects: string[] = [];

@@ -25,7 +25,13 @@ import type {
   AgentLookupResult,
   AgentRunner,
 } from '../../src/core/contracts/ports.ts';
-import { ReservationStatusSchema, RunStatusSchema } from '../../src/core/contracts/schemas.ts';
+import {
+  AttemptStatusSchema,
+  DecisionRecordSchema,
+  ReservationStatusSchema,
+  RunStatusSchema,
+  TaskStatusSchema,
+} from '../../src/core/contracts/schemas.ts';
 import type {
   DispatchIntentStatus,
   ExecutionEnvironment,
@@ -36,26 +42,30 @@ import type {
   TaskAnalysis,
   TaskPacket,
 } from '../../src/core/contracts/schemas.ts';
-import { ControllerCore } from '../../src/core/controller.ts';
-import type { DispatchResult } from '../../src/core/controller.ts';
+import { ControllerCore, InvalidTaskPacketError } from '../../src/core/controller.ts';
+import type { DispatchResult, DispatchTaskAttemptInput } from '../../src/core/controller.ts';
 import { level5 } from '../../src/core/mode-planner/planner.ts';
 import type { PlanMetrics } from '../../src/core/mode-planner/planner.ts';
-import { classifyFailure, evaluateRetryBudget } from '../../src/core/recovery/failure-classifier.ts';
+import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from '../../src/core/recovery/failure-classifier.ts';
 import { hashIdempotencyKey } from '../../src/core/redaction/redact.ts';
 import {
   InvalidStateTransitionError,
   assertDispatchIntentTransition,
   assertReservationTransition,
   assertRunTransition,
+  canTransitionAttempt,
   canTransitionDispatchIntent,
   canTransitionReservation,
   canTransitionRun,
+  canTransitionTask,
+  isTerminalAttemptStatus,
   isTerminalDispatchIntentStatus,
   isTerminalReservationStatus,
   isTerminalRunStatus,
+  isTerminalTaskStatus,
   isUnresolvedDispatchIntentStatus,
 } from '../../src/core/state-machine/state-machine.ts';
-import { SqliteStorage } from '../../src/storage/index.ts';
+import { SqliteStorage, StorageValidationError } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const policy: PolicyConfig = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
@@ -134,13 +144,19 @@ interface Harness {
   taskId: string;
 }
 
+/** ディスパッチ可能な状態（PLANNED）の Run と PENDING の Task を用意する。 */
 function harness(dbPath = ':memory:', runner = new MockRunner()): Harness {
   const storage = new SqliteStorage({ dbPath });
   const controller = new ControllerCore({ storage, policy, runner, now: () => new Date(NOW) });
   const run = controller.createRun({ modifier: 'default' });
+  controller.transitionRun(run.runId, 'ANALYZED');
+  controller.transitionRun(run.runId, 'PLANNED');
   const task = controller.createTask({ runId: run.runId, objective: 'implement feature' });
   return { storage, runner, controller, runId: run.runId, taskId: task.taskId };
 }
+
+/** 外部実行の終了を確認済みとして失敗を記録する。 */
+const CONFIRMED = { externalTerminationConfirmed: true } as const;
 
 function reopen(dbPath: string, runner = new MockRunner()): { storage: SqliteStorage; runner: MockRunner; controller: ControllerCore } {
   const storage = new SqliteStorage({ dbPath });
@@ -194,7 +210,7 @@ describe('状態機械: Run の単調遷移', () => {
 
   it('Controller 経由の遷移を永続化し、終端後の遷移は SQLite でも拒否される', () => {
     const h = harness();
-    for (const s of ['ANALYZED', 'PLANNED', 'RESERVED', 'RUNNING', 'VERIFYING', 'SUCCEEDED'] as const) {
+    for (const s of ['RESERVED', 'RUNNING', 'VERIFYING', 'SUCCEEDED'] as const) {
       assert.equal(h.controller.transitionRun(h.runId, s).status, s);
     }
     assert.throws(() => h.controller.transitionRun(h.runId, 'REPLAN'), InvalidStateTransitionError);
@@ -301,7 +317,7 @@ describe('RG-HIGH-4a: 終端の予約・意図は再オープンしない', () =
         () => h.controller.reconcileIntent(`intent-${terminal}`, { state: 'unknown', found: false }),
         InvalidStateTransitionError,
       );
-      const intent = h.storage.dispatchIntents.getByIdempotencyKeyHash(`intent-${terminal}`);
+      const intent = h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey(`intent-${terminal}`));
       assert.ok(intent);
       assert.throws(() => h.storage.dispatchIntents.updateStatus(intent.intentId, 'DISPATCHED', NOW), InvalidStateTransitionError);
       h.storage.close();
@@ -342,7 +358,7 @@ describe('RG-HIGH-4b: 未解決の attempt があるタスクへ別キーで並�
       h.runner.behavior = behavior;
       const first = dispatch(h, 'key-attempt-1');
       if (behavior !== 'hang') await first;
-      assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash('key-attempt-1')?.status, state);
+      assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('key-attempt-1'))?.status, state);
 
       h.runner.behavior = 'ok';
       const second = await dispatch(h, 'key-attempt-2-different');
@@ -350,7 +366,7 @@ describe('RG-HIGH-4b: 未解決の attempt があるタスクへ別キーで並�
       if (second.launched) throw new Error('unexpected');
       assert.equal(second.reason, 'TASK_HAS_UNRESOLVED_ATTEMPT');
       assert.equal(h.runner.launches.length, 1, '2 回目の launch は呼ばれない');
-      assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash('key-attempt-2-different'), null);
+      assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('key-attempt-2-different')), null);
       assert.equal(h.storage.attempts.listByTask(h.taskId).length, 1);
       h.storage.close();
     });
@@ -461,7 +477,7 @@ describe('再起動復旧: INTENT_RECORDED（クラッシュ）と UNKNOWN_OUTCO
     const h = harness(dbPath);
     h.runner.behavior = 'hang';
     void dispatch(h, 'crash-key');
-    const recorded = h.storage.dispatchIntents.getByIdempotencyKeyHash('crash-key');
+    const recorded = h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('crash-key'));
     assert.equal(recorded?.status, 'INTENT_RECORDED', 'launch 前に write-ahead で記録済み');
     assert.equal(h.runner.launches.length, 1);
     h.storage.close(); // プロセス停止を模擬（launch の応答は永遠に来ない）
@@ -481,7 +497,7 @@ describe('再起動復旧: INTENT_RECORDED（クラッシュ）と UNKNOWN_OUTCO
       report.reconciliations.map((x) => [x.from, x.to, x.observed]),
       [['INTENT_RECORDED', 'DISPATCHED', 'running']],
     );
-    const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash('crash-key');
+    const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('crash-key'));
     assert.equal(intent?.status, 'DISPATCHED');
     assert.equal(intent?.externalRunId, 'ext-recovered');
     const attempt = r.storage.attempts.get(intent?.attemptId ?? '');
@@ -519,7 +535,7 @@ describe('再起動復旧: INTENT_RECORDED（クラッシュ）と UNKNOWN_OUTCO
     const second = await r.controller.recoverOnRestart();
     assert.deepEqual(second.reconciliations.map((x) => x.to), ['UNKNOWN_OUTCOME'], '何度復旧しても UNKNOWN_OUTCOME に留まる');
     assert.equal(r.runner.launches.length, 0);
-    const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash('crash-missing');
+    const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('crash-missing'));
     assert.equal(r.storage.attempts.get(intent?.attemptId ?? '')?.endedAt, null, 'タスクの排他は解放しない');
     r.storage.close();
   });
@@ -544,7 +560,7 @@ describe('再起動復旧: INTENT_RECORDED（クラッシュ）と UNKNOWN_OUTCO
       report.reconciliations.map((x) => [x.from, x.to]),
       [['UNKNOWN_OUTCOME', 'RECONCILED_COMPLETED']],
     );
-    const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash('lost-key');
+    const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('lost-key'));
     const attempt = r.storage.attempts.get(intent?.attemptId ?? '');
     assert.equal(attempt?.status, 'SUCCEEDED');
     assert.equal(attempt?.endedAt, NOW);
@@ -577,7 +593,7 @@ describe('再起動復旧: INTENT_RECORDED（クラッシュ）と UNKNOWN_OUTCO
     assert.equal(report.inspected, 3);
     const expected = ['RECONCILED_COMPLETED', 'RECONCILED_FAILED', 'CANCELLED'];
     for (let i = 0; i < 3; i += 1) {
-      const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash(`crash-terminal-${i}`);
+      const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey(`crash-terminal-${i}`));
       assert.equal(intent?.status, expected[i]);
       assert.notEqual(r.storage.attempts.get(intent?.attemptId ?? '')?.endedAt, null);
     }
@@ -646,8 +662,8 @@ describe('失敗分類（保守的）', () => {
 
 describe('累積リトライ予算（永続化・再起動後も有効）', () => {
   it('純関数: maxAttemptsPerTask は内部リトライを含めて数える', () => {
-    assert.equal(evaluateRetryBudget([], { routeId: 'r', internalRetryCount: 3 }, policy).allowed, true);
-    const over = evaluateRetryBudget([], { routeId: 'r', internalRetryCount: 4 }, policy);
+    assert.equal(evaluateRetryBudget([], { route: ROUTE_A, internalRetryCount: 3 }, policy).allowed, true);
+    const over = evaluateRetryBudget([], { route: ROUTE_A, internalRetryCount: 4 }, policy);
     assert.equal(over.allowed, false);
     assert.equal(over.exceededLimit, 'maxAttemptsPerTask');
     assert.equal(over.counts.effectiveAttempts, 5);
@@ -657,14 +673,14 @@ describe('累積リトライ予算（永続化・再起動後も有効）', () =
     const dbPath = tempDbPath('same failure');
     const h = harness(dbPath);
     const a1 = launched(await dispatch(h, 'sf-1'));
-    const f1 = h.controller.classifyAndRecordFailure(h.taskId, a1.attempt.attemptId, { message: '2 tests failed' });
+    const f1 = h.controller.classifyAndRecordFailure(h.taskId, a1.attempt.attemptId, { message: '2 tests failed' }, CONFIRMED);
     assert.equal(f1.classification.kind, 'code_test_failure');
     assert.equal(f1.retryAllowed, true);
     assert.equal(f1.nextAction, 'retry_same_route');
     assert.equal(f1.intent?.status, 'RECONCILED_FAILED');
 
     const a2 = launched(await dispatch(h, 'sf-2'));
-    const f2 = h.controller.classifyAndRecordFailure(h.taskId, a2.attempt.attemptId, { errorCode: 'test_failure' });
+    const f2 = h.controller.classifyAndRecordFailure(h.taskId, a2.attempt.attemptId, { errorCode: 'test_failure' }, CONFIRMED);
     assert.equal(f2.retryAllowed, false);
     assert.equal(f2.budget.exceededLimit, 'maxSameFailureRetries');
     const { runId, taskId } = h;
@@ -678,7 +694,7 @@ describe('累積リトライ予算（永続化・再起動後も有効）', () =
     assert.equal(a3.budget?.exceededLimit, 'maxSameFailureRetries');
     assert.equal(a3.budget?.counts.sameFailureRetries, 2);
     assert.equal(r.runner.launches.length, 0);
-    assert.equal(r.storage.dispatchIntents.getByIdempotencyKeyHash('sf-3'), null, '拒否時は意図を記録しない');
+    assert.equal(r.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('sf-3')), null, '拒否時は意図を記録しない');
     r.storage.close();
   });
 
@@ -691,7 +707,7 @@ describe('累積リトライ予算（永続化・再起動後も有効）', () =
       const signal = signals[i];
       if (route === undefined || signal === undefined) throw new Error('fixture');
       const a = launched(await dispatch(h, `ms-${i}`, route));
-      h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, signal);
+      h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, signal, CONFIRMED);
     }
     const back = await dispatch(h, 'ms-3', ROUTE_A);
     assert.equal(back.launched, false);
@@ -710,12 +726,12 @@ describe('累積リトライ予算（永続化・再起動後も有効）', () =
     const dbPath = tempDbPath('attempts');
     const h = harness(dbPath);
     const a1 = launched(await dispatch(h, 'ma-1'));
-    h.controller.classifyAndRecordFailure(h.taskId, a1.attempt.attemptId, { errorCode: 'ETIMEDOUT' }, { internalRetryCount: 2 });
+    h.controller.classifyAndRecordFailure(h.taskId, a1.attempt.attemptId, { errorCode: 'ETIMEDOUT' }, { ...CONFIRMED, internalRetryCount: 2 });
     assert.equal(h.storage.attempts.get(a1.attempt.attemptId)?.internalRetryCount, 2);
 
     const a2 = launched(await dispatch(h, 'ma-2'));
     assert.equal(a2.budget.counts.effectiveAttempts, 4, '1 + 2（内部）+ 1');
-    h.controller.classifyAndRecordFailure(h.taskId, a2.attempt.attemptId, { message: 'lint failed' });
+    h.controller.classifyAndRecordFailure(h.taskId, a2.attempt.attemptId, { message: 'lint failed' }, CONFIRMED);
     const { runId, taskId } = h;
     h.storage.close();
 
@@ -732,7 +748,7 @@ describe('累積リトライ予算（永続化・再起動後も有効）', () =
   it('unknown・入力待ちは再試行を許可せず、チェックポイントを残す', async () => {
     const h = harness();
     const a = launched(await dispatch(h, 'unk-1'));
-    const f = h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, { rateLimitResetAt: '2026-12-18T05:00:00.000Z' });
+    const f = h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, { rateLimitResetAt: '2026-12-18T05:00:00.000Z' }, CONFIRMED);
     assert.equal(f.classification.kind, 'unknown');
     assert.equal(f.retryAllowed, false);
     assert.equal(f.nextAction, 'inspect');
@@ -856,7 +872,7 @@ describe('Dry run E2E: AgentRunner を呼ばずに Mode A–E を判定して記
     assert.equal(h.runner.launches.length, 0);
     assert.equal(h.storage.decisions.listByRun(h.runId).length, cases.length);
     assert.equal(h.storage.attempts.listByTask(h.taskId).length, 0, 'attempt を作らない');
-    assert.equal(h.storage.runs.get(h.runId)?.status, 'RECEIVED', 'Run の状態を変えない');
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PLANNED', 'Run の状態を変えない');
     h.storage.close();
   });
 
@@ -913,7 +929,7 @@ describe('承認ゲートとトランザクション', () => {
       );
     });
     assert.deepEqual(h.storage.checkpoints.listByRun(h.runId).map((c) => c.reason), ['kept']);
-    assert.throws(() => h.storage.transaction(() => Promise.resolve(1)), TypeError);
+    assert.throws(() => h.storage.transaction(() => Promise.resolve(1)), /Async callbacks are not allowed/);
     h.storage.close();
   });
 });
@@ -923,19 +939,561 @@ describe('空白を含むパスでのファイル DB 永続化', () => {
     const dbPath = tempDbPath('persist');
     assert.match(dbPath, / /);
     const h = harness(dbPath);
-    h.controller.transitionRun(h.runId, 'ANALYZED');
+    h.controller.transitionRun(h.runId, 'RESERVED');
     const a = launched(await dispatch(h, 'persist-key'));
     h.controller.recordCheckpoint({ runId: h.runId, taskId: h.taskId, reason: 'persist', summary: 'checkpoint' });
     const approval = h.controller.requestApproval({ runId: h.runId, gate: 'G-RESULT' });
     h.storage.close();
 
     const r = reopen(dbPath);
-    assert.equal(r.storage.runs.get(h.runId)?.status, 'ANALYZED');
+    assert.equal(r.storage.runs.get(h.runId)?.status, 'RESERVED');
     assert.equal(r.storage.tasks.get(h.taskId)?.objective, 'implement feature');
     assert.equal(r.storage.attempts.get(a.attempt.attemptId)?.status, 'RUNNING');
-    assert.equal(r.storage.dispatchIntents.getByIdempotencyKeyHash('persist-key')?.status, 'DISPATCHED');
+    assert.equal(r.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('persist-key'))?.status, 'DISPATCHED');
     assert.equal(r.storage.checkpoints.listByRun(h.runId)[0]?.reason, 'persist');
     assert.equal(r.storage.approvals.get(approval.approvalId)?.gate, 'G-RESULT');
     r.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-007 Wave 2 独立レビュー指摘（H2–H7 / M3 / M6）の回帰テスト
+// ---------------------------------------------------------------------------
+
+describe('H2: 冪等キーは Controller 境界で 1 回だけハッシュ化し、ストレージは生キーを拒否する', () => {
+  const SPOOFED = `idk_${'a'.repeat(32)}`;
+
+  it('idk_<32 hex> を装った生キーもハッシュされ、偽装文字列そのものは保存・照合に使われない', async () => {
+    const h = harness();
+    const result = launched(await dispatch(h, SPOOFED));
+    assert.equal(result.intent.idempotencyKeyHash, hashIdempotencyKey(SPOOFED));
+    assert.notEqual(result.intent.idempotencyKeyHash, SPOOFED);
+    assert.equal(h.runner.launches[0]?.idempotencyKeyHash, hashIdempotencyKey(SPOOFED));
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(SPOOFED), null, '偽装文字列は既存ハッシュと衝突しない');
+    const dumped = JSON.stringify(h.storage.inspectPersistedTablesForTest());
+    assert.ok(!dumped.includes(SPOOFED));
+    // 照合も同じ生キーで行える（Controller がハッシュ化する）
+    assert.equal(h.controller.reconcileIntent(SPOOFED, { state: 'completed' }).status, 'RECONCILED_COMPLETED');
+    h.storage.close();
+  });
+
+  it('ストレージの insert / getByIdempotencyKeyHash は生キーを再ハッシュせずに拒否する（例外に値を含めない）', async () => {
+    const h = harness();
+    const a = launched(await dispatch(h, 'h2-key'));
+    const raw = 'raw Authorization: Bearer synthH2RawKey';
+    assert.throws(
+      () => h.storage.dispatchIntents.getByIdempotencyKeyHash(raw),
+      (e: unknown) => e instanceof StorageValidationError && !e.message.includes('synthH2RawKey'),
+    );
+    const t2 = h.controller.createTask({ runId: h.runId, objective: 'other' });
+    h.storage.attempts.insert({ ...a.attempt, attemptId: 'attempt-h2', taskId: t2.taskId, ordinal: 1 });
+    const intent = {
+      ...a.intent,
+      intentId: 'intent-h2',
+      taskId: t2.taskId,
+      attemptId: 'attempt-h2',
+      idempotencyKeyHash: raw,
+    };
+    assert.throws(() => h.storage.dispatchIntents.insert(intent), StorageValidationError);
+    assert.throws(() => h.storage.dispatchIntents.insert({ ...intent, idempotencyKeyHash: 'IDK_' + 'A'.repeat(32) }), StorageValidationError);
+    h.storage.dispatchIntents.insert({ ...intent, idempotencyKeyHash: hashIdempotencyKey('h2-other') });
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('h2-other'))?.intentId, 'intent-h2');
+    h.storage.close();
+  });
+});
+
+describe('H3: outbox は外部起動の前に必ずコミットされ、非同期コールバックのトランザクションは拒否される', () => {
+  it('外側のトランザクション内から dispatchTaskAttempt を呼ぶと、意図を書かず launch もせずに拒否する', async () => {
+    const h = harness();
+    let pending: Promise<DispatchResult> | undefined;
+    h.storage.transaction(() => {
+      assert.equal(h.storage.isInTransaction(), true);
+      pending = dispatch(h, 'h3-inside-tx');
+      return null;
+    });
+    assert.equal(h.storage.isInTransaction(), false);
+    assert.ok(pending);
+    await assert.rejects(pending, /cannot run inside an outer transaction/);
+    assert.equal(h.runner.launches.length, 0);
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('h3-inside-tx')), null);
+    assert.equal(h.storage.attempts.listByTask(h.taskId).length, 0);
+    h.storage.close();
+  });
+
+  it('外側が後でロールバックしても、launch 済みなのに意図が消える経路が無い', async () => {
+    const h = harness();
+    let pending: Promise<DispatchResult> | undefined;
+    assert.throws(() =>
+      h.storage.transaction(() => {
+        pending = dispatch(h, 'h3-rollback');
+        throw new Error('outer abort');
+      }),
+    );
+    assert.ok(pending);
+    await assert.rejects(pending, /outer transaction/);
+    assert.equal(h.runner.launches.length, 0);
+    h.storage.close();
+  });
+
+  it('Promise / thenable を返すコールバックは即座にロールバックして拒否する（入れ子も同様）', async () => {
+    const h = harness();
+    assert.throws(
+      () =>
+        h.storage.transaction(() => {
+          h.controller.recordCheckpoint({ runId: h.runId, reason: 'sync-before-async', summary: 's' });
+          return Promise.reject(new Error('deferred'));
+        }),
+      /Async callbacks are not allowed inside synchronous SQLite transaction/,
+    );
+    assert.throws(
+      () => h.storage.transaction(() => ({ then: (resolve: (v: number) => void) => resolve(1) })),
+      /Async callbacks are not allowed/,
+    );
+    h.storage.transaction(() => {
+      h.controller.recordCheckpoint({ runId: h.runId, reason: 'outer-kept', summary: 's' });
+      assert.throws(
+        () =>
+          h.storage.transaction(async () => {
+            h.controller.recordCheckpoint({ runId: h.runId, reason: 'inner-async', summary: 's' });
+            await Promise.resolve();
+          }),
+        /Async callbacks are not allowed/,
+      );
+    });
+    assert.deepEqual(h.storage.checkpoints.listByRun(h.runId).map((c) => c.reason), ['outer-kept']);
+    assert.equal(h.storage.isInTransaction(), false);
+    h.storage.close();
+  });
+});
+
+describe('H4: 外部実行の終了が未確認の失敗ではタスク排他を解放しない', () => {
+  it('INTENT_RECORDED 中の timeout は終了確認フラグがあっても意図を終端にせず endedAt も付けない', async () => {
+    const h = harness();
+    h.runner.behavior = 'hang';
+    void dispatch(h, 'h4-recorded');
+    const intent = h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('h4-recorded'));
+    assert.equal(intent?.status, 'INTENT_RECORDED');
+    const f = h.controller.classifyAndRecordFailure(h.taskId, intent?.attemptId ?? '', { errorCode: 'timeout' }, CONFIRMED);
+    assert.equal(f.classification.kind, 'transient_infra');
+    assert.equal(f.finalized, false);
+    assert.equal(f.retryAllowed, false);
+    assert.equal(f.nextAction, 'await_termination');
+    assert.equal(f.intent?.status, 'INTENT_RECORDED');
+    assert.equal(f.attempt.endedAt, null);
+    assert.equal(f.attempt.failureKind, 'transient_infra', '分類は暫定記録する');
+    h.runner.behavior = 'ok';
+    const second = await dispatch(h, 'h4-recorded-2');
+    assert.equal(second.launched, false);
+    if (second.launched) throw new Error('unexpected');
+    assert.equal(second.reason, 'TASK_HAS_UNRESOLVED_ATTEMPT');
+    h.storage.close();
+  });
+
+  it('UNKNOWN_OUTCOME 中の入力待ちは pause_for_user で、照合まで排他を保持する', async () => {
+    const h = harness();
+    h.runner.behavior = 'throw';
+    const lost = await dispatch(h, 'h4-unknown');
+    if (lost.launched || lost.reason !== 'LAUNCH_OUTCOME_UNKNOWN') throw new Error('expected unknown outcome');
+    const f = h.controller.classifyAndRecordFailure(h.taskId, lost.attempt.attemptId, { status: 'needs-input' }, CONFIRMED);
+    assert.equal(f.finalized, false);
+    assert.equal(f.nextAction, 'pause_for_user');
+    assert.equal(f.intent?.status, 'UNKNOWN_OUTCOME');
+    assert.equal(f.attempt.endedAt, null);
+    h.storage.close();
+  });
+
+  it('DISPATCHED でも終了未確認なら照合待ち。reconcileIntent で failed を確定すると暫定分類が記録され排他が解放される', async () => {
+    const h = harness();
+    const a = launched(await dispatch(h, 'h4-dispatched'));
+    for (const signal of [{ errorCode: 'timeout' }, { message: 'segfault' }, { status: 'waiting' }, { message: '2 tests failed' }]) {
+      const f = h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, signal);
+      assert.equal(f.finalized, false, JSON.stringify(signal));
+      assert.equal(f.intent?.status, 'DISPATCHED');
+      assert.equal(f.attempt.endedAt, null);
+      assert.equal(f.attempt.status, 'RUNNING');
+    }
+    assert.equal(h.storage.attempts.get(a.attempt.attemptId)?.failureKind, 'code_test_failure');
+    assert.equal(h.controller.reconcileIntent('h4-dispatched', { state: 'failed' }).status, 'RECONCILED_FAILED');
+    const ended = h.storage.attempts.get(a.attempt.attemptId);
+    assert.equal(ended?.status, 'FAILED');
+    assert.equal(ended?.failureKind, 'code_test_failure');
+    assert.equal(ended?.endedAt, NOW);
+    launched(await dispatch(h, 'h4-dispatched-next'));
+    h.storage.close();
+  });
+
+  it('DISPATCHED かつ終了確認済みなら attempt を終了させる', async () => {
+    const h = harness();
+    const a = launched(await dispatch(h, 'h4-confirmed'));
+    const f = h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, { errorCode: 'test_failure' }, CONFIRMED);
+    assert.equal(f.finalized, true);
+    assert.equal(f.intent?.status, 'RECONCILED_FAILED');
+    assert.equal(f.attempt.status, 'FAILED');
+    assert.equal(f.attempt.endedAt, NOW);
+    h.storage.close();
+  });
+});
+
+describe('H5: Task / Attempt の終端単調性・PAUSED のディスパッチ拒否・replanCount', () => {
+  it('Task / Attempt の遷移表: 終端からはどこへも遷移しない', () => {
+    for (const from of TaskStatusSchema.options.filter(isTerminalTaskStatus)) {
+      for (const to of TaskStatusSchema.options) assert.equal(canTransitionTask(from, to), false, `${from} -> ${to}`);
+    }
+    for (const from of AttemptStatusSchema.options.filter(isTerminalAttemptStatus)) {
+      for (const to of AttemptStatusSchema.options) assert.equal(canTransitionAttempt(from, to), false, `${from} -> ${to}`);
+    }
+    assert.equal(canTransitionTask('PENDING', 'RUNNING'), true);
+    assert.equal(canTransitionTask('PAUSED', 'RUNNING'), true);
+    assert.equal(canTransitionAttempt('PLANNED', 'RUNNING'), true);
+    assert.equal(canTransitionAttempt('UNKNOWN_OUTCOME', 'RUNNING'), true);
+    assert.equal(canTransitionAttempt('RUNNING', 'PLANNED'), false);
+  });
+
+  it('リポジトリと SQLite トリガーの両方で、終端の Task / Attempt の再オープンと ended_at の変更を拒否する', async () => {
+    const dbPath = tempDbPath('h5 monotonic');
+    const h = harness(dbPath);
+    const a = launched(await dispatch(h, 'h5-key'));
+    h.controller.reconcileIntent('h5-key', { state: 'completed' });
+    h.storage.tasks.update(h.taskId, { status: 'RUNNING' });
+    h.storage.tasks.update(h.taskId, { status: 'SUCCEEDED' });
+    assert.throws(() => h.storage.tasks.update(h.taskId, { status: 'PENDING' }), InvalidStateTransitionError);
+    assert.throws(() => h.storage.attempts.update(a.attempt.attemptId, { status: 'RUNNING' }), InvalidStateTransitionError);
+    assert.throws(() => h.storage.attempts.update(a.attempt.attemptId, { endedAt: '2027-01-01T00:00:00.000Z' }), StorageValidationError);
+    assert.throws(() => h.storage.attempts.update(a.attempt.attemptId, { failureKind: 'unknown' }), StorageValidationError);
+    h.storage.close();
+
+    const raw = new DatabaseSync(dbPath);
+    assert.throws(() => raw.prepare("UPDATE tasks SET status = 'PENDING' WHERE task_id = ?").run(h.taskId), /terminal task cannot be reopened/);
+    assert.throws(
+      () => raw.prepare("UPDATE attempts SET status = 'RUNNING' WHERE attempt_id = ?").run(a.attempt.attemptId),
+      /terminal attempt cannot be reopened/,
+    );
+    assert.throws(
+      () => raw.prepare("UPDATE attempts SET ended_at = '2027-01-01T00:00:00.000Z' WHERE attempt_id = ?").run(a.attempt.attemptId),
+      /ended_at is immutable/,
+    );
+    assert.throws(
+      () => raw.prepare("UPDATE attempts SET failure_kind = 'unknown' WHERE attempt_id = ?").run(a.attempt.attemptId),
+      /failure kind of a finished attempt is immutable/,
+    );
+    raw.close();
+  });
+
+  for (const status of ['RECEIVED', 'ANALYZED', 'PAUSED'] as const) {
+    it(`Run が ${status} ならディスパッチを拒否する（意図・attempt を書かない）`, async () => {
+      const h = harness();
+      if (status === 'PAUSED') h.controller.transitionRun(h.runId, 'PAUSED');
+      const run = status === 'PAUSED' ? { runId: h.runId } : h.controller.createRun({ modifier: 'default' });
+      if (status === 'ANALYZED') h.controller.transitionRun(run.runId, 'ANALYZED');
+      const taskId = status === 'PAUSED' ? h.taskId : h.controller.createTask({ runId: run.runId, objective: 'x' }).taskId;
+      const result = await dispatch({ controller: h.controller, runId: run.runId, taskId }, `h5-run-${status}`);
+      assert.equal(result.launched, false);
+      if (result.launched) throw new Error('unexpected');
+      assert.equal(result.reason, 'RUN_NOT_DISPATCHABLE');
+      assert.equal(h.runner.launches.length, 0);
+      assert.equal(h.storage.attempts.listByTask(taskId).length, 0);
+      h.storage.close();
+    });
+  }
+
+  for (const status of ['PAUSED', 'SUCCEEDED', 'CANCELLED', 'FAILED'] as const) {
+    it(`Task が ${status} ならディスパッチを拒否する`, async () => {
+      const h = harness();
+      if (status === 'SUCCEEDED') h.storage.tasks.update(h.taskId, { status: 'RUNNING' });
+      h.storage.tasks.update(h.taskId, { status });
+      const result = await dispatch(h, `h5-task-${status}`);
+      assert.equal(result.launched, false);
+      if (result.launched) throw new Error('unexpected');
+      assert.equal(result.reason, 'TASK_NOT_DISPATCHABLE');
+      assert.equal(h.runner.launches.length, 0);
+      h.storage.close();
+    });
+  }
+
+  it('完了済み（RECONCILED_COMPLETED / SUCCEEDED）や取消済みの attempt を失敗に書き換えない', async () => {
+    const h = harness();
+    const done = launched(await dispatch(h, 'h5-done'));
+    h.controller.reconcileIntent('h5-done', { state: 'completed' });
+    assert.throws(
+      () => h.controller.classifyAndRecordFailure(h.taskId, done.attempt.attemptId, { errorCode: 'test_failure' }, CONFIRMED),
+      InvalidStateTransitionError,
+    );
+    const after = h.storage.attempts.get(done.attempt.attemptId);
+    assert.equal(after?.status, 'SUCCEEDED');
+    assert.equal(after?.failureKind, null);
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('h5-done'))?.status, 'RECONCILED_COMPLETED');
+
+    const cancelled = launched(await dispatch(h, 'h5-cancel'));
+    h.controller.reconcileIntent('h5-cancel', { state: 'cancelled' });
+    assert.throws(
+      () => h.controller.classifyAndRecordFailure(h.taskId, cancelled.attempt.attemptId, { message: 'lint failed' }),
+      InvalidStateTransitionError,
+    );
+    assert.equal(h.storage.attempts.get(cancelled.attempt.attemptId)?.status, 'CANCELLED');
+    h.storage.close();
+  });
+
+  it('REPLAN 遷移で replanCount を同じトランザクションで増やし、チェックポイントを残す（減少は SQLite が拒否）', () => {
+    const dbPath = tempDbPath('h5 replan');
+    const h = harness(dbPath);
+    assert.equal(h.controller.transitionRun(h.runId, 'REPLAN').replanCount, 1);
+    h.controller.transitionRun(h.runId, 'PLANNED');
+    assert.equal(h.controller.transitionRun(h.runId, 'REPLAN').replanCount, 2);
+    assert.deepEqual(
+      h.storage.checkpoints.listByRun(h.runId).filter((c) => c.reason === 'replan').map((c) => c.summary).sort(),
+      ['replan #1 from PLANNED', 'replan #2 from PLANNED'],
+    );
+    h.storage.close();
+    const raw = new DatabaseSync(dbPath);
+    assert.throws(() => raw.prepare('UPDATE runs SET replan_count = 0 WHERE run_id = ?').run(h.runId), /replan count cannot decrease/);
+    raw.close();
+  });
+});
+
+describe('H6: 累積上限を迂回させない（内部リトライの単調性・カノニカルなルート ID・照合失敗の種別）', () => {
+  it('internalRetryCount は単調非減少: 0 の再記録で 3 を消せない（リポジトリ・トリガーとも拒否）', async () => {
+    const dbPath = tempDbPath('h6 internal');
+    const h = harness(dbPath);
+    const a = launched(await dispatch(h, 'h6-internal'));
+    h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, { errorCode: 'timeout' }, { internalRetryCount: 3 });
+    h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, { errorCode: 'timeout' }, { internalRetryCount: 0 });
+    assert.equal(h.storage.attempts.get(a.attempt.attemptId)?.internalRetryCount, 3);
+    assert.throws(() => h.storage.attempts.update(a.attempt.attemptId, { internalRetryCount: 0 }), StorageValidationError);
+    h.storage.close();
+    const raw = new DatabaseSync(dbPath);
+    assert.throws(
+      () => raw.prepare('UPDATE attempts SET internal_retry_count = 0 WHERE attempt_id = ?').run(a.attempt.attemptId),
+      /internal retry count cannot decrease/,
+    );
+    raw.close();
+  });
+
+  it('ルート ID は常に RouteKey から導出し、呼び出し元の任意文字列で複数モデルを 1 ルートに見せかけられない', async () => {
+    const h = harness();
+    const first = launched(
+      await h.controller.dispatchTaskAttempt({
+        ...({ routeId: 'same-fake-route' } as object),
+        runId: h.runId,
+        taskId: h.taskId,
+        idempotencyKey: 'h6-route-0',
+        route: ROUTE_A,
+        packet: packet(h.taskId),
+      } as DispatchTaskAttemptInput),
+    );
+    assert.equal(first.attempt.routeId, canonicalRouteId(ROUTE_A));
+    assert.equal(first.attempt.routeId, 'provider-a::model-a::high');
+    assert.equal(first.intent.routeId, 'provider-a::model-a::high');
+    h.controller.reconcileIntent('h6-route-0', { state: 'failed', failureKind: 'transient_infra' });
+    let last: DispatchResult | undefined;
+    for (const [i, modelId] of ['model-b', 'model-c', 'model-d'].entries()) {
+      last = await h.controller.dispatchTaskAttempt({
+        ...({ routeId: 'same-fake-route' } as object),
+        runId: h.runId,
+        taskId: h.taskId,
+        idempotencyKey: `h6-route-${i + 1}`,
+        route: { ...ROUTE_A, modelId },
+        packet: packet(h.taskId),
+      } as DispatchTaskAttemptInput);
+      const failureKind = (['code_test_failure', 'design_quality_failure', 'unknown'] as const)[i];
+      if (last.launched) h.controller.reconcileIntent(`h6-route-${i + 1}`, { state: 'failed', ...(failureKind === undefined ? {} : { failureKind }) });
+    }
+    assert.ok(last);
+    assert.equal(last.launched, false);
+    if (last.launched) throw new Error('unexpected');
+    assert.equal(last.reason, 'RETRY_LIMIT_EXCEEDED');
+    assert.equal(last.budget?.exceededLimit, 'maxModelSwitches');
+    assert.equal(last.budget?.counts.modelSwitches, 3, '4 つの異なるモデルは同じ偽ルート ID でも 3 回の切替として数える');
+    h.storage.close();
+  });
+
+  it('reconcileIntent / recoverOnRestart で failed を確定すると failureKind を必ず記録する（既定 unknown）', async () => {
+    const dbPath = tempDbPath('h6 failure kind');
+    const h = harness(dbPath);
+    const a1 = launched(await dispatch(h, 'h6-fk-1'));
+    h.controller.reconcileIntent('h6-fk-1', { state: 'failed' });
+    assert.equal(h.storage.attempts.get(a1.attempt.attemptId)?.failureKind, 'unknown');
+    const a2 = launched(await dispatch(h, 'h6-fk-2'));
+    h.controller.reconcileIntent('h6-fk-2', { state: 'failed', failureKind: 'code_test_failure' });
+    assert.equal(h.storage.attempts.get(a2.attempt.attemptId)?.failureKind, 'code_test_failure');
+    h.runner.behavior = 'hang';
+    void dispatch(h, 'h6-fk-3');
+    h.storage.close();
+
+    const runner = new MockRunner();
+    runner.lookupResults.set(hashIdempotencyKey('h6-fk-3'), { found: true, externalRunId: 'ext-3', state: 'failed', observedRoute: null });
+    const r = reopen(dbPath, runner);
+    await r.controller.recoverOnRestart();
+    const intent = r.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey('h6-fk-3'));
+    assert.equal(intent?.status, 'RECONCILED_FAILED');
+    const attempt = r.storage.attempts.get(intent?.attemptId ?? '');
+    assert.equal(attempt?.failureKind, 'unknown');
+    assert.notEqual(attempt?.endedAt, null);
+    // 照合で確定した失敗も maxSameFailureRetries の累積に入る（unknown が 2 件）
+    const next = await r.controller.dispatchTaskAttempt({
+      runId: intent?.runId ?? '',
+      taskId: intent?.taskId ?? '',
+      idempotencyKey: 'h6-fk-4',
+      route: ROUTE_A,
+      packet: packet(intent?.taskId ?? ''),
+    });
+    assert.equal(next.launched, false);
+    if (next.launched) throw new Error('unexpected');
+    assert.equal(next.reason, 'RETRY_LIMIT_EXCEEDED');
+    assert.equal(next.budget?.counts.sameFailureRetries, 2);
+    r.storage.close();
+  });
+});
+
+describe('H7: ディスパッチ前に TaskPacket を実行時検証し、秘密値を含むパケットを拒否する', () => {
+  function badDispatch(h: Harness, key: string, p: unknown) {
+    return h.controller.dispatchTaskAttempt({
+      runId: h.runId,
+      taskId: h.taskId,
+      idempotencyKey: key,
+      route: ROUTE_A,
+      packet: p as TaskPacket,
+    });
+  }
+
+  function assertNothingWritten(h: Harness, key: string): void {
+    assert.equal(h.runner.launches.length, 0);
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey(key)), null);
+    assert.equal(h.storage.attempts.listByTask(h.taskId).length, 0);
+  }
+
+  for (const [name, mutate] of [
+    ['permissions.delegate: true', (p: TaskPacket) => ({ ...p, permissions: { ...p.permissions, delegate: true } })],
+    ['permissions.deploy: true', (p: TaskPacket) => ({ ...p, permissions: { ...p.permissions, deploy: true } })],
+    ['permissions.push: true', (p: TaskPacket) => ({ ...p, permissions: { ...p.permissions, push: true } })],
+    ['書込みロールで allowedPaths が空', (p: TaskPacket) => ({ ...p, allowedPaths: [] })],
+    ['未知のプロパティ', (p: TaskPacket) => ({ ...p, stderr: 'x' })],
+    ['acceptanceCriteria が空', (p: TaskPacket) => ({ ...p, acceptanceCriteria: [] })],
+  ] as const) {
+    it(`型を迂回した不正なパケット（${name}）は意図を書かず launch もしない`, async () => {
+      const h = harness();
+      await assert.rejects(badDispatch(h, `h7-${name}`, mutate(packet(h.taskId))), InvalidTaskPacketError);
+      assertNothingWritten(h, `h7-${name}`);
+      h.storage.close();
+    });
+  }
+
+  it('packet.taskId がディスパッチ対象と一致しなければ拒否する', async () => {
+    const h = harness();
+    await assert.rejects(badDispatch(h, 'h7-mismatch', packet('task_other')), /taskId does not match/);
+    assertNothingWritten(h, 'h7-mismatch');
+    h.storage.close();
+  });
+
+  it('秘密値を含むパケットは拒否し、エラーにも値を含めない', async () => {
+    const h = harness();
+    const leaky = { ...packet(h.taskId), constraints: ['use header Authorization: Bearer synthPacketSecretH7'] };
+    await assert.rejects(
+      badDispatch(h, 'h7-secret', leaky),
+      (e: unknown) => e instanceof InvalidTaskPacketError && !e.message.includes('synthPacketSecretH7'),
+    );
+    assertNothingWritten(h, 'h7-secret');
+    assert.ok(!JSON.stringify(h.storage.inspectPersistedTablesForTest()).includes('synthPacketSecretH7'));
+    h.storage.close();
+  });
+});
+
+describe('M3: 構造化された errorCode を自由文より優先する', () => {
+  it("{ errorCode: 'test_failure', message: 'rate limit tests failed' } は code_test_failure（枯渇を仮定しない）", () => {
+    const c = classifyFailure({ errorCode: 'test_failure', message: 'rate limit tests failed' });
+    assert.equal(c.kind, 'code_test_failure');
+    assert.equal(c.assumeQuotaExhausted, false);
+    assert.deepEqual(c.evidence, ['errorCode:code-test']);
+  });
+
+  it('各種エラーコードは本文に別種のキーワードがあってもコードの種別になる', () => {
+    const cases: [string, string, string][] = [
+      ['test_failed', 'HTTP 429 too many requests', 'code_test_failure'],
+      ['typecheck_failed', 'permission denied', 'code_test_failure'],
+      ['lint_failed', 'connection reset', 'code_test_failure'],
+      ['quality_gate_failed', 'usage limit reached', 'design_quality_failure'],
+      ['rate_limit_exceeded', '3 tests failed', 'quota_rate_limit'],
+      ['http_429', 'quality gate rejected', 'quota_rate_limit'],
+      ['permission_denied', 'rate limited', 'permission_or_input_required'],
+      ['approval_required', 'timed out', 'permission_or_input_required'],
+      ['cancelled', 'rate limit exceeded', 'cancelled'],
+      ['ETIMEDOUT', 'approval required', 'transient_infra'],
+      ['timeout', 'tests failed', 'transient_infra'],
+    ];
+    for (const [errorCode, message, kind] of cases) {
+      assert.equal(classifyFailure({ errorCode, message }).kind, kind, `${errorCode} / ${message}`);
+    }
+    // 未知のコードは本文のヒューリスティックへ縮退する
+    assert.equal(classifyFailure({ errorCode: 'E_SOMETHING', message: 'rate limit exceeded' }).kind, 'quota_rate_limit');
+  });
+});
+
+describe('M6: recoverOnRestart は DISPATCHED の意図も照合し、クラッシュ後に排他が残り続けない', () => {
+  const cases = [
+    { state: 'completed', found: true, to: 'RECONCILED_COMPLETED', ended: true },
+    { state: 'failed', found: true, to: 'RECONCILED_FAILED', ended: true },
+    { state: 'cancelled', found: true, to: 'CANCELLED', ended: true },
+    { state: 'running', found: true, to: 'DISPATCHED', ended: false },
+    { state: 'unknown', found: false, to: 'UNKNOWN_OUTCOME', ended: false },
+  ] as const;
+
+  for (const c of cases) {
+    it(`DISPATCHED → 外部 ${c.found ? c.state : 'not-found'} → ${c.to}`, async () => {
+      const dbPath = tempDbPath(`m6 ${c.state}`);
+      const h = harness(dbPath);
+      const a = launched(await dispatch(h, `m6-${c.state}`));
+      const { runId, taskId } = h;
+      h.storage.close(); // 実行中にクラッシュ
+
+      const runner = new MockRunner();
+      if (c.found) {
+        runner.lookupResults.set(hashIdempotencyKey(`m6-${c.state}`), { found: true, externalRunId: 'ext-1', state: c.state, observedRoute: null });
+      }
+      const r = reopen(dbPath, runner);
+      const report = await r.controller.recoverOnRestart();
+      assert.equal(report.inspected, 1);
+      assert.equal(report.relaunched, 0);
+      assert.deepEqual(report.reconciliations.map((x) => [x.from, x.to]), [['DISPATCHED', c.to]]);
+      assert.deepEqual(runner.lookups, [hashIdempotencyKey(`m6-${c.state}`)]);
+      const attempt = r.storage.attempts.get(a.attempt.attemptId);
+      assert.equal(attempt?.endedAt !== null, c.ended);
+      if (c.state === 'failed') assert.equal(attempt?.failureKind, 'unknown');
+      if (c.state === 'cancelled') assert.equal(attempt?.failureKind, 'cancelled');
+      const next = await r.controller.dispatchTaskAttempt({ runId, taskId, idempotencyKey: `m6-${c.state}-next`, route: ROUTE_A, packet: packet(taskId) });
+      assert.equal(next.launched, c.ended, '終端に照合できたときだけ次の attempt を起動できる');
+      r.storage.close();
+    });
+  }
+});
+
+describe('M4: 決定ログの数値マップは秘密キー名の項目を落とし、読み戻しがスキーマに適合する', () => {
+  it('components / planEpochs の秘密キーは "[REDACTED]" 文字列にせず項目ごと除く', () => {
+    const h = harness();
+    const record = {
+      decisionId: 'decision-m4',
+      runId: h.runId,
+      taskId: h.taskId,
+      attemptId: null,
+      decidedAt: NOW,
+      policyVersion: 1,
+      catalogVersion: 'c1',
+      weightPreset: 'balanced',
+      snapshotIds: [],
+      planEpochs: { 'pool-a': 1, api_key: 2 },
+      requested: { routeId: null, source: 'router' as const },
+      selected: null,
+      executed: 'pending' as const,
+      billingPath: { class: 'unknown' as const, verification: 'unverified' as const, evidence: [] },
+      candidates: [{ planId: 'mode-A', score: 1, components: { suitability: 0.5, password: 2, client_secret: 3 } }],
+      exclusions: [],
+      outcome: 'selected' as const,
+      summary: 's',
+    };
+    h.storage.decisions.insert(record);
+    const stored = h.storage.decisions.get('decision-m4');
+    assert.ok(stored);
+    DecisionRecordSchema.parse(stored);
+    assert.deepEqual(stored.candidates[0]?.components, { suitability: 0.5 });
+    assert.deepEqual(stored.planEpochs, { 'pool-a': 1 });
+    h.storage.close();
   });
 });

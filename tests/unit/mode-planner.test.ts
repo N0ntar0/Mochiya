@@ -419,9 +419,88 @@ describe('受入例 4: Mode D の自動抑止（8 コードを個別に検証）
     assert.deepEqual(result.decision.suppressions.map((s) => s.code), ['SHARED_LOCKFILE_EDIT']);
   });
 
-  it('計画比較がなくても、抑止で降格した C は同じ単位を順次実行するだけなので成立する', () => {
+  it('計画比較がない場合、抑止で降格した C は純利益未証明のため直接実行（A/B）へ倒す（M2）', () => {
     const result = plan({ analysis: adapterAnalysis(), sharedLockfileConflict: true });
-    assert.equal(result.decision.mode, 'C');
+    assert.equal(result.decision.mode, 'A');
+    assert.deepEqual(result.decision.suppressions.map((s) => s.code), ['SHARED_LOCKFILE_EDIT']);
+  });
+
+  it('M2 回帰: Direct 90 点に対して並列スコアが null や NaN のときは Mode D を採用しない', () => {
+    const resNull = plan({
+      analysis: adapterAnalysis(),
+      planMetrics: {
+        direct: { demandUpper: 100, wallClockMinutes: 100, score: 90 },
+        parallel: { demandUpper: 80, wallClockMinutes: 50, score: null },
+      },
+    });
+    assert.notEqual(resNull.decision.mode, 'D');
+
+    const resNaN = plan({
+      analysis: adapterAnalysis(),
+      planMetrics: {
+        direct: { demandUpper: 100, wallClockMinutes: 100, score: 90 },
+        parallel: { demandUpper: 80, wallClockMinutes: 50, score: Number.NaN },
+      },
+    });
+    assert.notEqual(resNaN.decision.mode, 'D');
+  });
+
+  it('H8 回帰: パス正規化後の重複（src/a と src/b/../a）、リポジトリ外逸脱、親範囲外、読取依存の並列化を抑止する', () => {
+    const dotdot = plan({
+      analysis: adapterAnalysis({ allowedPaths: ['src'] }),
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['src/a'] },
+        { unitId: 'u2', ownedPaths: ['src/b/../a'] },
+      ],
+    });
+    assert.notEqual(dotdot.decision.mode, 'D');
+    assert.ok(dotdot.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+
+    const escapeRepo = plan({
+      analysis: adapterAnalysis({ allowedPaths: ['src'] }),
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['src/a'] },
+        { unitId: 'u2', ownedPaths: ['../outside'] },
+      ],
+    });
+    assert.notEqual(escapeRepo.decision.mode, 'D');
+    assert.ok(escapeRepo.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+
+    const outsideParent = plan({
+      analysis: adapterAnalysis({ allowedPaths: ['src/a'] }),
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['src/a/one'] },
+        { unitId: 'u2', ownedPaths: ['src/other'] },
+      ],
+    });
+    assert.notEqual(outsideParent.decision.mode, 'D');
+    assert.ok(outsideParent.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+
+    const readWriteDep = plan({
+      analysis: adapterAnalysis({ allowedPaths: ['src'] }),
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['src/contracts'], readOnlyPaths: [] },
+        { unitId: 'u2', ownedPaths: ['src/app'], readOnlyPaths: ['src/contracts'] },
+      ],
+    });
+    assert.notEqual(readWriteDep.decision.mode, 'D');
+    assert.ok(readWriteDep.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+  });
+
+  it('M1 回帰: policy.review.independentFor に normal を追加した場合は Mode A でも independent レビューを要求する', () => {
+    const strictPolicy = mergePolicies(policy, {
+      review: { independentFor: ['normal', 'high', 'critical'] },
+    });
+    const result = plan({
+      analysis: analysis({ complexity: 1, load: 1, risk: 'normal' }),
+      policy: strictPolicy,
+    });
+    assert.equal(result.decision.mode, 'A');
+    assert.equal(result.decision.requiredReview, 'independent');
   });
 
   it('economy は降格 C の純利益閾値（0.25）も引き上げる', () => {
@@ -769,7 +848,7 @@ describe('純利益の境界値（minConsumptionSaving 0.15 / minWallClock 0.30 
   const modeFor = (planMetrics: PlanMetrics | undefined, a: TaskAnalysis = analysis({ complexity: 3, load: 5, separability: 'none' })) =>
     plan({ analysis: a, planMetrics }).decision.mode;
   const withDelegation = (demandUpper: number | null, score?: number): PlanMetrics => ({
-    direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+    direct: { demandUpper: 100, wallClockMinutes: 100, ...(score !== undefined ? { score: 70 } : {}) },
     delegation: { demandUpper, wallClockMinutes: 100, ...(score !== undefined ? { score } : {}) },
   });
 
@@ -820,7 +899,7 @@ describe('純利益の境界値（minConsumptionSaving 0.15 / minWallClock 0.30 
   });
 
   const parallel = (demandUpper: number, wallClockMinutes: number, score?: number): PlanMetrics => ({
-    direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+    direct: { demandUpper: 100, wallClockMinutes: 100, ...(score !== undefined ? { score: 70 } : {}) },
     parallel: { demandUpper, wallClockMinutes, ...(score !== undefined ? { score } : {}) },
   });
 

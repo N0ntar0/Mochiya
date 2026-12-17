@@ -426,13 +426,28 @@ describe('hashIdempotencyKey', () => {
     assert.equal(hashes.size, inputs.length);
   });
 
-  it('すでにハッシュ形式なら再ハッシュしない（冪等）が、形式が違えばハッシュする', () => {
-    const hashed = hashIdempotencyKey('x');
-    assert.equal(hashIdempotencyKey(hashed), hashed);
+  it('ハッシュ形式を装った生キーも例外なくハッシュ化し、生文字列の保存・衝突を防ぐ（H2）', () => {
+    const spoofed = `idk_${'a'.repeat(32)}`;
+    const hashed = hashIdempotencyKey(spoofed);
+    assert.match(hashed, /^idk_[0-9a-f]{32}$/);
+    assert.notEqual(hashed, spoofed);
+    const first = hashIdempotencyKey('x');
+    assert.notEqual(hashIdempotencyKey(first), first);
     const upper = `idk_${'A'.repeat(32)}`;
     assert.notEqual(hashIdempotencyKey(upper), upper);
     const short = `idk_${'a'.repeat(31)}`;
     assert.notEqual(hashIdempotencyKey(short), short);
+  });
+
+  it('H1 回帰: 複数行引用 Bearer・引用付きインライン Cookie・三重 JSON エスケープを伏せる', () => {
+    const multilineBearer = 'Authorization: Bearer "first\nSYNTHtail"';
+    assertNoLeak(redactText(multilineBearer), 'first', 'SYNTHtail');
+
+    const inlineCookie = 'log Cookie: sid="SYNTHsid"; pref=SYNTHpref';
+    assertNoLeak(redactText(inlineCookie), 'SYNTHsid', 'SYNTHpref');
+
+    const tripleJson = JSON.stringify(JSON.stringify(JSON.stringify({ client_secret: 'SYNTHtriple' })));
+    assertNoLeak(redactText(tripleJson), 'SYNTHtriple');
   });
 });
 

@@ -6,6 +6,7 @@
  * - 不変条件 I1–I10（AO-004 §7.2）のうち、スキーマで検証できるものは `superRefine` で強制する。
  *   I10（秘密値の非含有）は永続化境界の `redact.ts` が担う。
  */
+import { posix } from 'node:path';
 import { z } from 'zod';
 
 // ---------------------------------------------------------------------------
@@ -275,12 +276,31 @@ export type ModeCandidate = z.infer<typeof ModeCandidateSchema>;
 const ReviewRequirementSchema = z.enum(['none', 'self', 'independent']);
 export type ReviewRequirement = z.infer<typeof ReviewRequirementSchema>;
 
-/** 2 つのパスが接頭辞関係（同一または一方が他方の配下）にあるか。 */
+/**
+ * リポジトリ相対パスを正規化する（`..` の解決・`\`→`/`）。
+ * 空・絶対パス・ドライブレター付き・リポジトリ外逸脱（`..` で始まる）は `null` を返す（H8）。
+ */
+export function normalizeRepoRelPath(raw: string): string | null {
+  const replaced = raw.trim().replace(/\\/g, '/');
+  if (replaced === '' || replaced.startsWith('/') || /^[A-Za-z]:/.test(replaced)) return null;
+  const normalized = posix.normalize(replaced).replace(/\/+$/, '');
+  if (normalized === '' || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
+  return normalized;
+}
+
+/** `child` が `parent` と同一またはその配下に収まるか（不正パスは常に false）。 */
+export function isPathWithin(child: string, parent: string): boolean {
+  const nc = normalizeRepoRelPath(child);
+  const np = normalizeRepoRelPath(parent);
+  if (nc === null || np === null) return false;
+  return nc === np || nc.startsWith(`${np}/`);
+}
+
+/** 2 つのパスが正規化後に接頭辞関係（同一または一方が他方の配下）にあるか。不正パスは安全側（重複扱い）に倒す。 */
 export function pathsOverlap(a: string, b: string): boolean {
-  const norm = (p: string): string => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
-  const na = norm(a);
-  const nb = norm(b);
-  if (na === '' || nb === '') return true;
+  const na = normalizeRepoRelPath(a);
+  const nb = normalizeRepoRelPath(b);
+  if (na === null || nb === null) return true;
   return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
 }
 

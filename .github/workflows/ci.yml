@@ -30,10 +30,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: "npm"
@@ -66,10 +66,10 @@ jobs:
     needs: [verify-linux]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: "npm"
@@ -86,10 +86,11 @@ jobs:
       - name: Config YAML & Zod schema validation
         run: npm run check:config
 
-      - name: Unit & integration tests (Windows native)
-        run: |
-          npm run test:unit
-          npm run test:integration
+      - name: Unit tests & Phase 1 checks (Windows native)
+        run: npm run test:unit
+
+      - name: Integration & secret-redaction tests (Windows native)
+        run: npm run test:integration
 
   compat-macos:
     name: Compatibility (macOS / Node 24)
@@ -101,10 +102,10 @@ jobs:
     needs: [verify-linux]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: "npm"
@@ -121,7 +122,8 @@ jobs:
       - name: Config YAML & Zod schema validation
         run: npm run check:config
 
-      - name: Unit & integration tests (macOS)
-        run: |
-          npm run test:unit
-          npm run test:integration
+      - name: Unit tests & Phase 1 checks (macOS)
+        run: npm run test:unit
+
+      - name: Integration & secret-redaction tests (macOS)
+        run: npm run test:integration

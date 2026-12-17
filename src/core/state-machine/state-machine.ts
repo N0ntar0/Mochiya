@@ -1,18 +1,18 @@
 /**
  * 単調な状態機械（AO-004 §7 / AO-005 §7.1 / Phase 0 RG-HIGH-4a）。
  *
- * - Run・予約（Reservation）・ディスパッチ意図（DispatchIntent）の遷移表を持ち、表にない遷移はすべて拒否する。
+ * - Run・Task・Attempt・予約（Reservation）・ディスパッチ意図（DispatchIntent）の遷移表を持ち、表にない遷移はすべて拒否する。
  * - 終端状態からはどこへも遷移しない。`not-started` 照合や再起動復旧であっても、精算済み・解放済みの予約や
  *   照合済みの意図を再オープンしない（Phase 0 で `settled` 予約が `not-started` で再開された欠陥の回帰防止）。
  * - 同一状態への遷移も「遷移」ではないため拒否する（冪等な無変化は呼び出し側で判定する）。
  */
-import type { DispatchIntentStatus, ReservationStatus, RunStatus } from '../contracts/schemas.ts';
+import type { AttemptStatus, DispatchIntentStatus, ReservationStatus, RunStatus, TaskStatus } from '../contracts/schemas.ts';
 
 // ---------------------------------------------------------------------------
 // エラー
 // ---------------------------------------------------------------------------
 
-export type StateMachineName = 'run' | 'reservation' | 'dispatch_intent' | 'approval';
+export type StateMachineName = 'run' | 'task' | 'attempt' | 'reservation' | 'dispatch_intent' | 'approval';
 
 /** 遷移表にない遷移（終端からの再オープンを含む）。 */
 export class InvalidStateTransitionError extends Error {
@@ -92,6 +92,82 @@ export function canTransitionRun(from: RunStatus, to: RunStatus): boolean {
 
 export function assertRunTransition(from: RunStatus, to: RunStatus): void {
   if (!canTransitionRun(from, to)) throw new InvalidStateTransitionError('run', from, to);
+}
+
+/** ディスパッチを受け付けてよい Run の状態。`PAUSED` と終端は拒否する。 */
+const RUN_DISPATCHABLE: ReadonlySet<RunStatus> = new Set<RunStatus>(['PLANNED', 'RESERVED', 'RUNNING', 'REPLAN']);
+
+export function isDispatchableRunStatus(status: RunStatus): boolean {
+  return RUN_DISPATCHABLE.has(status);
+}
+
+// ---------------------------------------------------------------------------
+// Task
+// ---------------------------------------------------------------------------
+
+const TASK_TERMINAL: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['SUCCEEDED', 'CANCELLED', 'FAILED']);
+
+/**
+ * Task の遷移表。PENDING → RUNNING → SUCCEEDED が正常系。`PAUSED` からは PENDING / RUNNING へ再開できる。
+ * 終端（SUCCEEDED / CANCELLED / FAILED）からはどこへも遷移しない。
+ */
+const TASK_TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
+  PENDING: ['RUNNING', 'PAUSED', 'CANCELLED', 'FAILED'],
+  RUNNING: ['SUCCEEDED', 'PAUSED', 'CANCELLED', 'FAILED'],
+  PAUSED: ['PENDING', 'RUNNING', 'CANCELLED', 'FAILED'],
+  SUCCEEDED: [],
+  CANCELLED: [],
+  FAILED: [],
+};
+
+/** ディスパッチを受け付けてよい Task の状態。 */
+const TASK_DISPATCHABLE: ReadonlySet<TaskStatus> = new Set<TaskStatus>(['PENDING', 'RUNNING']);
+
+export function isTerminalTaskStatus(status: TaskStatus): boolean {
+  return TASK_TERMINAL.has(status);
+}
+
+export function isDispatchableTaskStatus(status: TaskStatus): boolean {
+  return TASK_DISPATCHABLE.has(status);
+}
+
+export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
+  return TASK_TRANSITIONS[from].includes(to);
+}
+
+export function assertTaskTransition(from: TaskStatus, to: TaskStatus): void {
+  if (!canTransitionTask(from, to)) throw new InvalidStateTransitionError('task', from, to);
+}
+
+// ---------------------------------------------------------------------------
+// Attempt
+// ---------------------------------------------------------------------------
+
+const ATTEMPT_TERMINAL: ReadonlySet<AttemptStatus> = new Set<AttemptStatus>(['SUCCEEDED', 'FAILED', 'CANCELLED']);
+
+/**
+ * Attempt の遷移表。PLANNED → RUNNING → SUCCEEDED | FAILED | CANCELLED。応答喪失は UNKNOWN_OUTCOME を経由して
+ * 照合で確定する。終端（SUCCEEDED / FAILED / CANCELLED）は再オープンしない。
+ */
+const ATTEMPT_TRANSITIONS: Readonly<Record<AttemptStatus, readonly AttemptStatus[]>> = {
+  PLANNED: ['RUNNING', 'UNKNOWN_OUTCOME', 'SUCCEEDED', 'FAILED', 'CANCELLED'],
+  RUNNING: ['UNKNOWN_OUTCOME', 'SUCCEEDED', 'FAILED', 'CANCELLED'],
+  UNKNOWN_OUTCOME: ['RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED'],
+  SUCCEEDED: [],
+  FAILED: [],
+  CANCELLED: [],
+};
+
+export function isTerminalAttemptStatus(status: AttemptStatus): boolean {
+  return ATTEMPT_TERMINAL.has(status);
+}
+
+export function canTransitionAttempt(from: AttemptStatus, to: AttemptStatus): boolean {
+  return ATTEMPT_TRANSITIONS[from].includes(to);
+}
+
+export function assertAttemptTransition(from: AttemptStatus, to: AttemptStatus): void {
+  if (!canTransitionAttempt(from, to)) throw new InvalidStateTransitionError('attempt', from, to);
 }
 
 // ---------------------------------------------------------------------------

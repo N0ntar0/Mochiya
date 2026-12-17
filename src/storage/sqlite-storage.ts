@@ -6,9 +6,11 @@
  *   任意のエラーオブジェクトが付いていても、列に対応しないプロパティは SQLite に到達しない。
  * - 伏せ字化: 自由文の列・JSON 列はすべて `redactText` / `redactValue` を通してから書く。
  *   識別子の列は伏せ字化すると一意性が壊れるため、伏せ字化で変化する値（秘密値・UUID・パス等を含む ID）を拒否する。
- * - 冪等キー: 書込み・検索の両方で `hashIdempotencyKey` を通す。列には `idk_<32 hex>` 以外を入れられない CHECK を置く。
+ * - 冪等キー: 生キーのハッシュ化は Controller 境界で 1 回だけ行う。ストレージはハッシュ済みの `idk_<32 hex>` だけを
+ *   受け付け（再ハッシュしない）、生の文字列は書込み・検索とも拒否する。列にも同じ形式の CHECK を置く。
  * - 排他: 同一タスクの未解決 attempt / 未解決ディスパッチ意図は、部分 UNIQUE インデックスで SQLite 自身が拒否する。
- * - 単調性: リポジトリで遷移表を検査し、さらにトリガーで終端状態の再オープンを拒否する（二重の防御）。
+ * - 単調性: リポジトリで遷移表を検査し、さらにトリガーで終端状態の再オープン・`ended_at` の変更・
+ *   累積カウンタ（`internal_retry_count` / `replan_count`）の減少を拒否する（二重の防御）。
  */
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
@@ -53,13 +55,15 @@ import type {
   RunStatus,
   TaskRecord,
 } from '../core/contracts/schemas.ts';
-import { hashIdempotencyKey, redactText, redactValue } from '../core/redaction/redact.ts';
+import { isIdempotencyKeyHash, isSensitiveKey, redactText, redactValue } from '../core/redaction/redact.ts';
 import {
   InvalidStateTransitionError,
   TaskConcurrencyConflictError,
+  assertAttemptTransition,
   assertDispatchIntentTransition,
   assertReservationTransition,
   assertRunTransition,
+  assertTaskTransition,
 } from '../core/state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -86,7 +90,6 @@ export class DuplicateIdempotencyKeyError extends Error {
 // スキーマ
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION = 1;
 
 /** Zod の列挙から SQL の `IN (...)` リストを作る（列挙値は固定の識別子のみ）。 */
 function sqlList(values: readonly string[]): string {
@@ -95,6 +98,8 @@ function sqlList(values: readonly string[]): string {
 
 const UNRESOLVED_INTENTS = sqlList(['INTENT_RECORDED', 'DISPATCHED', 'UNKNOWN_OUTCOME']);
 const TERMINAL_INTENTS = sqlList(['RECONCILED_COMPLETED', 'RECONCILED_FAILED', 'CANCELLED']);
+const TERMINAL_TASKS = sqlList(['SUCCEEDED', 'CANCELLED', 'FAILED']);
+const TERMINAL_ATTEMPTS = sqlList(['SUCCEEDED', 'FAILED', 'CANCELLED']);
 
 const SCHEMA_V1 = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -221,6 +226,44 @@ WHEN OLD.ended_at IS NOT NULL AND NEW.ended_at IS NULL
 BEGIN SELECT RAISE(ABORT, 'finished attempt cannot be reopened'); END;
 `;
 
+/** v2（H5 / H6）: Task・Attempt の終端と累積カウンタの単調性を SQLite 側でも強制する。 */
+const SCHEMA_V2 = `
+CREATE TRIGGER IF NOT EXISTS tasks_no_terminal_reopen
+BEFORE UPDATE OF status ON tasks
+WHEN OLD.status IN (${TERMINAL_TASKS}) AND NEW.status IS NOT OLD.status
+BEGIN SELECT RAISE(ABORT, 'terminal task cannot be reopened'); END;
+
+CREATE TRIGGER IF NOT EXISTS attempts_no_terminal_status_reopen
+BEFORE UPDATE OF status ON attempts
+WHEN OLD.status IN (${TERMINAL_ATTEMPTS}) AND NEW.status IS NOT OLD.status
+BEGIN SELECT RAISE(ABORT, 'terminal attempt cannot be reopened'); END;
+
+CREATE TRIGGER IF NOT EXISTS attempts_ended_at_immutable
+BEFORE UPDATE OF ended_at ON attempts
+WHEN OLD.ended_at IS NOT NULL AND NEW.ended_at IS NOT OLD.ended_at
+BEGIN SELECT RAISE(ABORT, 'attempt ended_at is immutable once set'); END;
+
+CREATE TRIGGER IF NOT EXISTS attempts_failure_kind_immutable_after_end
+BEFORE UPDATE OF failure_kind ON attempts
+WHEN OLD.ended_at IS NOT NULL AND NEW.failure_kind IS NOT OLD.failure_kind
+BEGIN SELECT RAISE(ABORT, 'failure kind of a finished attempt is immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS attempts_internal_retry_count_monotonic
+BEFORE UPDATE OF internal_retry_count ON attempts
+WHEN NEW.internal_retry_count < OLD.internal_retry_count
+BEGIN SELECT RAISE(ABORT, 'internal retry count cannot decrease'); END;
+
+CREATE TRIGGER IF NOT EXISTS runs_replan_count_monotonic
+BEFORE UPDATE OF replan_count ON runs
+WHEN NEW.replan_count < OLD.replan_count
+BEGIN SELECT RAISE(ABORT, 'replan count cannot decrease'); END;
+`;
+
+const MIGRATIONS: readonly { version: number; sql: string }[] = [
+  { version: 1, sql: SCHEMA_V1 },
+  { version: 2, sql: SCHEMA_V2 },
+];
+
 /** 秘密値の非残留を検査する対象（全ドメインテーブル）。 */
 export const DOMAIN_TABLES = [
   'runs',
@@ -263,6 +306,30 @@ function safeText(value: string): string {
 
 function safeTextOrNull(value: string | null | undefined): string | null {
   return value === null || value === undefined ? null : redactText(value);
+}
+
+/**
+ * ハッシュ済みの冪等キー（`idk_<32 hex>`）だけを受け付ける。ストレージでは再ハッシュせず、生キーは拒否する（H2）。
+ * 例外メッセージには入力値を含めない。
+ */
+function requireIdempotencyKeyHash(value: unknown): string {
+  if (typeof value !== 'string' || !isIdempotencyKeyHash(value)) {
+    throw new StorageValidationError('idempotencyKeyHash must be a pre-hashed idk_<32 hex> value (raw keys are rejected)');
+  }
+  return value;
+}
+
+/**
+ * 数値マップ（`Record<string, number>`）から秘密キー名の項目を落とし、残りのキー名を伏せ字化する。
+ * 数値を `"[REDACTED]"` に置き換えるとスキーマ（数値）に反するため、値ではなく項目ごと除く（M4）。
+ */
+function sanitizeNumericMap(map: Readonly<Record<string, number>>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [key, value] of Object.entries(map)) {
+    if (isSensitiveKey(key)) continue;
+    Object.defineProperty(out, redactText(key), { value, enumerable: true, writable: true, configurable: true });
+  }
+  return out;
 }
 
 /** Zod 検証。失敗時は入力値を含まないメッセージ（パスとコードのみ）で例外にする。 */
@@ -393,6 +460,7 @@ function toApproval(row: Row): ApprovalRecord {
 
 /**
  * 決定ログをスキーマの既知フィールドだけで組み立て直す（入れ子も含めて未知のプロパティを落とす）。
+ * 数値マップ（`planEpochs` / `candidates[].components`）は秘密キー名の項目を除く。
  */
 function pickDecision(d: DecisionRecord): DecisionRecord {
   return {
@@ -405,7 +473,7 @@ function pickDecision(d: DecisionRecord): DecisionRecord {
     catalogVersion: d.catalogVersion,
     weightPreset: d.weightPreset,
     snapshotIds: [...d.snapshotIds],
-    planEpochs: Object.fromEntries(Object.entries(d.planEpochs)),
+    planEpochs: sanitizeNumericMap(d.planEpochs),
     requested: { routeId: d.requested.routeId, source: d.requested.source },
     selected:
       d.selected === null
@@ -421,7 +489,7 @@ function pickDecision(d: DecisionRecord): DecisionRecord {
     candidates: d.candidates.map((c) => ({
       planId: c.planId,
       score: c.score,
-      ...(c.components === undefined ? {} : { components: Object.fromEntries(Object.entries(c.components)) }),
+      ...(c.components === undefined ? {} : { components: sanitizeNumericMap(c.components) }),
     })),
     exclusions: d.exclusions.map((e) => ({ routeId: e.routeId, filter: e.filter, reason: e.reason })),
     outcome: d.outcome,
@@ -470,7 +538,11 @@ export class SqliteStorage implements Storage {
   /**
    * `fn` を単一トランザクションで実行する。最外側は `BEGIN IMMEDIATE`（書込みロックを先に取り、
    * 検査と書込みの間に他プロセスが割り込まない）。入れ子はセーブポイントで外側に合流し、
-   * 内側の例外は内側の変更だけを巻き戻して再送出する。非同期関数は受け付けない。
+   * 内側の例外は内側の変更だけを巻き戻して再送出する。
+   *
+   * 非同期関数は受け付けない: `fn` が Promise / thenable を返したら、その場で（セーブポイントまたは
+   * トランザクション全体を）ロールバックして例外にする。await 後の書込みがコミット済み・ロールバック済みの
+   * トランザクションの外で走る経路を作らないため（H3）。
    */
   transaction<T>(fn: () => T): T {
     if (this.#depth > 0) {
@@ -504,6 +576,10 @@ export class SqliteStorage implements Storage {
     }
   }
 
+  isInTransaction(): boolean {
+    return this.#depth > 0;
+  }
+
   close(): void {
     if (this.#db.isOpen) this.#db.close();
   }
@@ -520,22 +596,33 @@ export class SqliteStorage implements Storage {
   }
 
   static #ensureSync<T>(value: T): T {
-    if (value instanceof Promise) {
-      throw new TypeError('Storage.transaction does not accept async functions');
+    if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+      const then: unknown = (value as { then?: unknown }).then;
+      if (typeof then === 'function') {
+        // 拒否された Promise が未処理例外にならないよう握りつぶす（呼び出し元へは下の例外で知らせる）
+        try {
+          (then as (onFulfilled: () => void, onRejected: () => void) => unknown).call(value, () => {}, () => {});
+        } catch {
+          // thenable の then 自体が例外を投げても、ロールバックと拒否は変わらない
+        }
+        throw new TypeError('Async callbacks are not allowed inside synchronous SQLite transaction');
+      }
     }
     return value;
   }
 
   #migrate(): void {
     this.#db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL) STRICT');
-    const applied = this.#db.prepare('SELECT version FROM schema_migrations WHERE version = ?').get(SCHEMA_VERSION);
-    if (applied !== undefined) return;
-    this.transaction(() => {
-      this.#db.exec(SCHEMA_V1);
-      this.#db
-        .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
-        .run(SCHEMA_VERSION, new Date().toISOString());
-    });
+    for (const migration of MIGRATIONS) {
+      const applied = this.#db.prepare('SELECT version FROM schema_migrations WHERE version = ?').get(migration.version);
+      if (applied !== undefined) continue;
+      this.transaction(() => {
+        this.#db.exec(migration.sql);
+        this.#db
+          .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+          .run(migration.version, new Date().toISOString());
+      });
+    }
   }
 
   #get(sql: string, ...params: SQLInputValue[]): Row | undefined {
@@ -606,6 +693,18 @@ export class SqliteStorage implements Storage {
           this.#run('UPDATE runs SET status = ?, updated_at = ? WHERE run_id = ?', s, at, runId);
         });
       },
+      incrementReplanCount: (runId, updatedAt) => {
+        const at = validate(RunRecordSchema.shape.updatedAt, updatedAt, 'updatedAt');
+        return this.transaction(() => {
+          this.#requireChanged(
+            this.#run('UPDATE runs SET replan_count = replan_count + 1, updated_at = ? WHERE run_id = ?', at, runId),
+            'run',
+          );
+          const current = this.runs.get(runId);
+          if (current === null) throw new StorageValidationError('run not found');
+          return current.replanCount;
+        });
+      },
       list: (filter) => {
         const rows =
           filter?.status === undefined
@@ -654,26 +753,32 @@ export class SqliteStorage implements Storage {
       },
       listByRun: (runId) => this.#all('SELECT * FROM tasks WHERE run_id = ? ORDER BY created_at, task_id', runId).map(toTask),
       update: (taskId, patch) => {
-        const sets: string[] = [];
-        const params: SQLInputValue[] = [];
-        if (patch.unitId !== undefined) {
-          sets.push('unit_id = ?');
-          params.push(safeIdOrNull(patch.unitId, 'unitId'));
-        }
-        if (patch.objective !== undefined) {
-          sets.push('objective = ?');
-          params.push(safeText(validate(TaskRecordSchema.shape.objective, patch.objective, 'objective')));
-        }
-        if (patch.status !== undefined) {
-          sets.push('status = ?');
-          params.push(validate(TaskStatusSchema, patch.status, 'task status'));
-        }
-        if (patch.updatedAt !== undefined) {
-          sets.push('updated_at = ?');
-          params.push(validate(TaskRecordSchema.shape.updatedAt, patch.updatedAt, 'updatedAt'));
-        }
-        if (sets.length === 0) return;
-        this.#requireChanged(this.#run(`UPDATE tasks SET ${sets.join(', ')} WHERE task_id = ?`, ...params, taskId), 'task');
+        this.transaction(() => {
+          const current = this.tasks.get(taskId);
+          if (current === null) throw new StorageValidationError('task not found');
+          const sets: string[] = [];
+          const params: SQLInputValue[] = [];
+          if (patch.unitId !== undefined) {
+            sets.push('unit_id = ?');
+            params.push(safeIdOrNull(patch.unitId, 'unitId'));
+          }
+          if (patch.objective !== undefined) {
+            sets.push('objective = ?');
+            params.push(safeText(validate(TaskRecordSchema.shape.objective, patch.objective, 'objective')));
+          }
+          if (patch.status !== undefined && patch.status !== current.status) {
+            const next = validate(TaskStatusSchema, patch.status, 'task status');
+            assertTaskTransition(current.status, next);
+            sets.push('status = ?');
+            params.push(next);
+          }
+          if (patch.updatedAt !== undefined) {
+            sets.push('updated_at = ?');
+            params.push(validate(TaskRecordSchema.shape.updatedAt, patch.updatedAt, 'updatedAt'));
+          }
+          if (sets.length === 0) return;
+          this.#run(`UPDATE tasks SET ${sets.join(', ')} WHERE task_id = ?`, ...params, taskId);
+        });
       },
     };
   }
@@ -744,9 +849,11 @@ export class SqliteStorage implements Storage {
             sets.push('route_id = ?');
             params.push(safeTextOrNull(validate(AttemptRecordSchema.shape.routeId, patch.routeId, 'routeId')));
           }
-          if (patch.status !== undefined) {
+          if (patch.status !== undefined && patch.status !== current.status) {
+            const next = validate(AttemptStatusSchema, patch.status, 'attempt status');
+            assertAttemptTransition(current.status, next);
             sets.push('status = ?');
-            params.push(validate(AttemptStatusSchema, patch.status, 'attempt status'));
+            params.push(next);
           }
           if (patch.reservationStatus !== undefined && patch.reservationStatus !== current.reservationStatus) {
             const next = validate(ReservationStatusSchema.nullable(), patch.reservationStatus, 'reservation status');
@@ -755,21 +862,27 @@ export class SqliteStorage implements Storage {
             sets.push('reservation_status = ?');
             params.push(next);
           }
-          if (patch.failureKind !== undefined) {
+          if (patch.failureKind !== undefined && patch.failureKind !== current.failureKind) {
+            if (current.endedAt !== null) throw new StorageValidationError('failure kind of a finished attempt is immutable');
             sets.push('failure_kind = ?');
             params.push(validate(FailureKindSchema.nullable(), patch.failureKind, 'failure kind'));
           }
           if (patch.internalRetryCount !== undefined) {
+            const next = validate(AttemptRecordSchema.shape.internalRetryCount.unwrap(), patch.internalRetryCount, 'internalRetryCount');
+            // 累積の内部リトライ回数は減らせない（H6: 0 の再記録で過去の 3 を消させない）
+            if (next < (current.internalRetryCount ?? 0)) throw new StorageValidationError('internalRetryCount cannot decrease');
             sets.push('internal_retry_count = ?');
-            params.push(validate(AttemptRecordSchema.shape.internalRetryCount.unwrap(), patch.internalRetryCount, 'internalRetryCount'));
+            params.push(next);
           }
           if (patch.startedAt !== undefined) {
             sets.push('started_at = ?');
             params.push(validate(AttemptRecordSchema.shape.startedAt, patch.startedAt, 'startedAt'));
           }
-          if (patch.endedAt !== undefined) {
-            if (patch.endedAt === null && current.endedAt !== null) {
-              throw new StorageValidationError('finished attempt cannot be reopened');
+          if (patch.endedAt !== undefined && patch.endedAt !== current.endedAt) {
+            if (current.endedAt !== null) {
+              throw new StorageValidationError(
+                patch.endedAt === null ? 'finished attempt cannot be reopened' : 'attempt endedAt is immutable once set',
+              );
             }
             sets.push('ended_at = ?');
             params.push(validate(AttemptRecordSchema.shape.endedAt, patch.endedAt, 'endedAt'));
@@ -792,8 +905,8 @@ export class SqliteStorage implements Storage {
           DispatchIntentRecordSchema,
           {
             intentId: safeId(record.intentId, 'intentId'),
-            // 生の冪等キーが渡されても列には不可逆ハッシュしか入らない
-            idempotencyKeyHash: hashIdempotencyKey(String(record.idempotencyKeyHash)),
+            // ハッシュ化は Controller 境界で済んでいる。生キーはここで拒否し、再ハッシュしない（H2）
+            idempotencyKeyHash: requireIdempotencyKeyHash(record.idempotencyKeyHash),
             runId: safeId(record.runId, 'runId'),
             taskId: safeId(record.taskId, 'taskId'),
             attemptId: safeId(record.attemptId, 'attemptId'),
@@ -832,7 +945,7 @@ export class SqliteStorage implements Storage {
       getByIdempotencyKeyHash: (idempotencyKeyHash) => {
         const row = this.#get(
           'SELECT * FROM dispatch_intents WHERE idempotency_key_hash = ?',
-          hashIdempotencyKey(idempotencyKeyHash),
+          requireIdempotencyKeyHash(idempotencyKeyHash),
         );
         return row === undefined ? null : toIntent(row);
       },
@@ -874,7 +987,8 @@ export class SqliteStorage implements Storage {
         safeId(picked.taskId, 'taskId');
         safeIdOrNull(picked.attemptId, 'attemptId');
         const d = validate(DecisionRecordSchema, picked, 'decision');
-        const redacted = redactValue(d) as DecisionRecord;
+        // 伏せ字化した後もスキーマに適合することを確かめてから書く（読み戻しで検証に失敗させない: M4）
+        const redacted = validate(DecisionRecordSchema, redactValue(d), 'redacted decision');
         this.#run(
           `INSERT INTO decisions (decision_id, run_id, task_id, attempt_id, decided_at, outcome, summary, record_json)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,

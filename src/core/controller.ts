@@ -2,13 +2,19 @@
  * バックエンド中立の Controller コア（AO-007）。
  *
  * - 状態は `Storage` ポートにのみ永続化し、実行は `AgentRunner` ポートにのみ委ねる（SQLite・T3 の具体型を知らない）。
- * - ディスパッチは write-ahead outbox: attempt と意図（`INTENT_RECORDED`）を先に記録してから `launch` を呼ぶ。
+ * - ディスパッチは write-ahead outbox: attempt と意図（`INTENT_RECORDED`）を先に記録・コミットしてから `launch` を呼ぶ。
+ *   外側のトランザクション内からの呼び出しは拒否する（外側のロールバックで outbox が消えたまま起動しないため）。
  *   応答喪失・例外は `UNKNOWN_OUTCOME` として残し、意図の削除・タスク排他の解放・生エラーの保存をしない。
+ * - 生の冪等キーはこの境界で 1 回だけハッシュ化し、以降（ストレージ・AgentRunner）はハッシュだけを扱う。
+ * - 起動前に TaskPacket を実行時検証し、秘密値を含むパケットは意図を書かずに拒否する（I4 / I10）。
  * - 再起動時は未解決の意図を `lookup` で照合するだけで、盲目的な再起動（二重起動）をしない。
  * - 同一タスクの並行起動（RG-HIGH-4b）と累積リトライ上限は、記録と同じトランザクション内で検査する。
+ *   ルート切替はカノニカルなルート ID（`RouteKey` から導出）で数える。
+ * - 失敗の分類と外部実行の終了確認は分ける。終了が確認されるまで attempt を終了させず、タスク排他を保つ。
  */
 import { randomBytes } from 'node:crypto';
 import type { AgentLaunchResult, AgentLookupResult, AgentRunner, Storage } from './contracts/ports.ts';
+import { DispatchIntentStatusSchema, RouteKeySchema, TaskPacketSchema } from './contracts/schemas.ts';
 import type {
   ApprovalGateId,
   ApprovalRecord,
@@ -31,17 +37,19 @@ import type {
 } from './contracts/schemas.ts';
 import { planExecutionMode } from './mode-planner/planner.ts';
 import type { ModePlannerInput, ModePlanResult } from './mode-planner/planner.ts';
-import { classifyFailure, evaluateRetryBudget } from './recovery/failure-classifier.ts';
+import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from './recovery/failure-classifier.ts';
 import type { FailureClassification, FailureSignal, RetryBudgetEvaluation } from './recovery/failure-classifier.ts';
-import { hashIdempotencyKey, summarizeError } from './redaction/redact.ts';
+import { hashIdempotencyKey, redactValue, summarizeError } from './redaction/redact.ts';
 import {
   InvalidStateTransitionError,
   UNRESOLVED_DISPATCH_INTENT_STATUSES,
   assertDispatchIntentTransition,
   assertReservationTransition,
   assertRunTransition,
+  isDispatchableRunStatus,
+  isDispatchableTaskStatus,
+  isTerminalAttemptStatus,
   isTerminalDispatchIntentStatus,
-  isTerminalRunStatus,
 } from './state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -94,9 +102,9 @@ export interface DispatchTaskAttemptInput {
   taskId: string;
   /** 呼び出し元の冪等キー。生の値は永続化せず、ハッシュだけを記録・照合に使う。 */
   idempotencyKey: string;
+  /** 起動先ルート。記録・累積カウントに使うルート ID は常にここから導出する（呼び出し元の任意文字列は受け付けない）。 */
   route: RouteKey;
-  /** 省略時は `providerInstanceId/modelId/reasoningEffort`。 */
-  routeId?: string;
+  /** 実行時に `TaskPacketSchema` で検証し、`taskId` の一致と秘密値の非混入を確かめてから使う。 */
   packet: TaskPacket;
   providerOptions?: Record<string, string | boolean>;
   isolation?: 'worktree' | 'none';
@@ -107,7 +115,8 @@ export interface DispatchTaskAttemptInput {
 
 export type DispatchRejectReason =
   | 'NO_RUNNER'
-  | 'RUN_TERMINAL'
+  | 'RUN_NOT_DISPATCHABLE'
+  | 'TASK_NOT_DISPATCHABLE'
   | 'IDEMPOTENCY_KEY_EXISTS'
   | 'TASK_HAS_UNRESOLVED_ATTEMPT'
   | 'RETRY_LIMIT_EXCEEDED';
@@ -139,6 +148,8 @@ export interface ObservedRunState {
   state: AgentLookupResult['state'];
   found?: boolean;
   externalRunId?: string | null;
+  /** `failed` を確定するときの失敗種別。省略時は記録済みの暫定分類、それも無ければ `unknown`。 */
+  failureKind?: FailureKind;
 }
 
 export interface IntentReconciliation {
@@ -155,10 +166,32 @@ export interface RecoveryReport {
   relaunched: 0;
 }
 
-export type FailureNextAction = 'retry_same_route' | 'reroute' | 'replan' | 'pause_for_user' | 'stop' | 'inspect';
+/** `await_termination`: 外部実行の終了が未確認のため、照合（`reconcileIntent` / `recoverOnRestart`）を待つ。 */
+export type FailureNextAction =
+  | 'retry_same_route'
+  | 'reroute'
+  | 'replan'
+  | 'pause_for_user'
+  | 'stop'
+  | 'inspect'
+  | 'await_termination';
+
+export interface RecordFailureOptions {
+  /** この attempt の実行基盤側の内部リトライ回数。記録済みの値より小さければ無視する（単調非減少）。 */
+  internalRetryCount?: number;
+  /** 次に使う予定のルート。省略時は直近の attempt と同じルートで続行するとみなして予算を評価する。 */
+  nextRoute?: RouteKey;
+  /**
+   * 外部実行の終了を呼び出し元が確認済みか。true かつ意図が `DISPATCHED`（または意図なし）のときだけ attempt を終了させる。
+   * それ以外は分類だけを暫定記録し、タスク排他を保持したまま照合を待つ。
+   */
+  externalTerminationConfirmed?: boolean;
+}
 
 export interface FailureRecordResult {
   classification: FailureClassification;
+  /** attempt を終了（`endedAt` + 終端の意図）させたか。false なら排他を保持したまま照合待ち。 */
+  finalized: boolean;
   attempt: AttemptRecord;
   intent: DispatchIntentRecord | null;
   checkpoint: CheckpointRecord;
@@ -180,6 +213,12 @@ export interface RecordCheckpointInput {
 // ControllerCore
 // ---------------------------------------------------------------------------
 
+interface IntentTransitionOptions {
+  externalRunId?: string | undefined;
+  startedAt?: string;
+  failureKind?: FailureKind | undefined;
+}
+
 /** 観測された外部実行状態 → 意図の遷移先。`unknown` / 未発見は `UNKNOWN_OUTCOME`。 */
 function intentStatusFor(observed: ObservedRunState): DispatchIntentStatus {
   if (observed.found === false) return 'UNKNOWN_OUTCOME';
@@ -198,14 +237,14 @@ function intentStatusFor(observed: ObservedRunState): DispatchIntentStatus {
 }
 
 /** 意図の状態に対応する attempt の状態と、attempt を終了させるか。 */
-function attemptOutcomeFor(status: DispatchIntentStatus): { status: AttemptStatus; finish: boolean; failureKind?: FailureKind } {
+function attemptOutcomeFor(status: DispatchIntentStatus): { status: AttemptStatus; finish: boolean } {
   switch (status) {
     case 'RECONCILED_COMPLETED':
       return { status: 'SUCCEEDED', finish: true };
     case 'RECONCILED_FAILED':
       return { status: 'FAILED', finish: true };
     case 'CANCELLED':
-      return { status: 'CANCELLED', finish: true, failureKind: 'cancelled' };
+      return { status: 'CANCELLED', finish: true };
     case 'DISPATCHED':
       return { status: 'RUNNING', finish: false };
     case 'INTENT_RECORDED':
@@ -217,6 +256,33 @@ function attemptOutcomeFor(status: DispatchIntentStatus): { status: AttemptStatu
 
 function defaultIdFactory(prefix: string): string {
   return `${prefix}_${randomBytes(12).toString('hex')}`;
+}
+
+/** ディスパッチ前の TaskPacket 検証に失敗した。メッセージにはパケットの値を含めない。 */
+export class InvalidTaskPacketError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidTaskPacketError';
+  }
+}
+
+/**
+ * 呼び出し元が型を迂回して渡したパケットも実行時に検証する（I4 / I10）。
+ * - `TaskPacketSchema`（`permissions` の delegate / deploy / push は false 固定、書込みロールの `allowedPaths` 非空）
+ * - `packet.taskId` とディスパッチ対象タスクの一致
+ * - 伏せ字化で値が変わる（= 秘密値を含む）パケットの拒否
+ */
+function validateDispatchPacket(packet: unknown, taskId: string): TaskPacket {
+  const parsed = TaskPacketSchema.safeParse(packet);
+  if (!parsed.success) {
+    const where = parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}:${i.code}`).join(', ');
+    throw new InvalidTaskPacketError(`invalid task packet (${where})`);
+  }
+  if (parsed.data.taskId !== taskId) throw new InvalidTaskPacketError('task packet taskId does not match the dispatched task');
+  if (JSON.stringify(redactValue(parsed.data)) !== JSON.stringify(parsed.data)) {
+    throw new InvalidTaskPacketError('task packet contains secret-like values; refusing to dispatch');
+  }
+  return parsed.data;
 }
 
 export class ControllerCore {
@@ -260,11 +326,24 @@ export class ControllerCore {
     return this.#requireRun(record.runId);
   }
 
+  /** Run を遷移する。`REPLAN` への遷移では同じトランザクションで `replanCount` を増やし、チェックポイントを残す。 */
   transitionRun(runId: string, nextStatus: RunStatus): RunRecord {
     return this.#storage.transaction(() => {
       const current = this.#requireRun(runId);
       assertRunTransition(current.status, nextStatus);
-      this.#storage.runs.updateStatus(runId, nextStatus, this.#timestamp());
+      const at = this.#timestamp();
+      this.#storage.runs.updateStatus(runId, nextStatus, at);
+      if (nextStatus === 'REPLAN') {
+        const replanCount = this.#storage.runs.incrementReplanCount(runId, at);
+        this.#insertCheckpoint({
+          runId,
+          taskId: null,
+          reason: 'replan',
+          fromMode: current.mode,
+          toMode: null,
+          summary: `replan #${replanCount} from ${current.status}`,
+        });
+      }
       return this.#requireRun(runId);
     });
   }
@@ -365,9 +444,18 @@ export class ControllerCore {
   // -------------------------------------------------------------------------
 
   async dispatchTaskAttempt(input: DispatchTaskAttemptInput): Promise<DispatchResult> {
+    // outbox の意図は launch 前にコミットされていなければならない。外側のトランザクションが後で
+    // ロールバックすると、意図が消えたまま外部で起動済みになるため、ここで拒否する（H3）。
+    if (this.#storage.isInTransaction()) {
+      throw new Error('dispatchTaskAttempt cannot run inside an outer transaction: outbox intent must commit before external launch');
+    }
     const runner = this.#runner;
+    const packet = validateDispatchPacket(input.packet, input.taskId);
+    const route = RouteKeySchema.parse(input.route);
+    // 生の冪等キーはここで 1 回だけハッシュ化する（`idk_` 形式を装った生キーもハッシュされる: H2）
     const idempotencyKeyHash = hashIdempotencyKey(input.idempotencyKey);
-    const routeId = input.routeId ?? `${input.route.providerInstanceId}/${input.route.modelId}/${input.route.reasoningEffort}`;
+    const routeId = canonicalRouteId(route);
+    const internalRetryCount = Math.max(0, Math.trunc(input.internalRetryCount ?? 0));
 
     const prepared = this.#storage.transaction(():
       | { ok: false; result: DispatchResult }
@@ -379,9 +467,14 @@ export class ControllerCore {
       if (runner === null) return { ok: false, result: { launched: false, reason: 'NO_RUNNER', intent: null } };
 
       const run = this.#requireRun(input.runId);
-      if (isTerminalRunStatus(run.status)) return { ok: false, result: { launched: false, reason: 'RUN_TERMINAL', intent: null } };
+      if (!isDispatchableRunStatus(run.status)) {
+        return { ok: false, result: { launched: false, reason: 'RUN_NOT_DISPATCHABLE', intent: null } };
+      }
       const task = this.#requireTask(input.taskId);
       if (task.runId !== input.runId) throw new Error('task does not belong to the run');
+      if (!isDispatchableTaskStatus(task.status)) {
+        return { ok: false, result: { launched: false, reason: 'TASK_NOT_DISPATCHABLE', intent: null } };
+      }
 
       // 2. 同一タスクの排他（RG-HIGH-4b）: 冪等キーが違っても未解決の attempt / 意図があれば拒否
       const attempts = this.#storage.attempts.listByTask(input.taskId);
@@ -391,7 +484,7 @@ export class ControllerCore {
       }
 
       // 3. 永続化された累積の上限
-      const budget = evaluateRetryBudget(attempts, { routeId, internalRetryCount: input.internalRetryCount ?? 0 }, this.#policy);
+      const budget = evaluateRetryBudget(attempts, { route, internalRetryCount }, this.#policy);
       if (!budget.allowed) return { ok: false, result: { launched: false, reason: 'RETRY_LIMIT_EXCEEDED', intent: null, budget } };
 
       // 4. 起動前に attempt と意図を記録する
@@ -405,7 +498,7 @@ export class ControllerCore {
         status: 'PLANNED',
         reservationStatus: null,
         failureKind: null,
-        internalRetryCount: Math.max(0, Math.trunc(input.internalRetryCount ?? 0)),
+        internalRetryCount,
         startedAt: null,
         endedAt: null,
       };
@@ -436,23 +529,23 @@ export class ControllerCore {
         runId: input.runId,
         taskId: input.taskId,
         attemptId: prepared.attempt.attemptId,
-        route: input.route,
+        route,
         providerOptions: input.providerOptions ?? {},
-        packet: input.packet,
+        packet,
         isolation: input.isolation ?? 'none',
         workspaceRef: input.workspaceRef ?? null,
       });
     } catch (error) {
       // 応答喪失: 起動されたかは不明。意図を残し、排他も解放しない。生のエラーは保存しない。
       const { intent, attempt } = this.#storage.transaction(() => {
-        this.#applyIntentStatus(prepared.intent, 'UNKNOWN_OUTCOME', undefined);
+        this.#applyIntentStatus(prepared.intent, 'UNKNOWN_OUTCOME', {});
         return { intent: this.#requireIntent(idempotencyKeyHash), attempt: this.#requireAttempt(prepared.attempt.attemptId) };
       });
       return { launched: false, reason: 'LAUNCH_OUTCOME_UNKNOWN', intent, attempt, error: summarizeError(error) };
     }
 
     const { intent, attempt } = this.#storage.transaction(() => {
-      this.#applyIntentStatus(prepared.intent, 'DISPATCHED', launch.externalRunId, launch.startedAt);
+      this.#applyIntentStatus(prepared.intent, 'DISPATCHED', { externalRunId: launch.externalRunId, startedAt: launch.startedAt });
       return { intent: this.#requireIntent(idempotencyKeyHash), attempt: this.#requireAttempt(prepared.attempt.attemptId) };
     });
     return { launched: true, intent, attempt, launch, budget: prepared.budget };
@@ -463,14 +556,13 @@ export class ControllerCore {
   // -------------------------------------------------------------------------
 
   /**
-   * 再起動時の復旧。`INTENT_RECORDED`（起動途中で停止）と `UNKNOWN_OUTCOME`（応答喪失）の意図を
-   * `lookup` で照合する。起動は一切行わない。照合できなければ `UNKNOWN_OUTCOME` に留めて人の判断を待つ。
+   * 再起動時の復旧。未解決の意図（`INTENT_RECORDED`: 起動途中で停止 / `DISPATCHED`: 実行中にクラッシュ /
+   * `UNKNOWN_OUTCOME`: 応答喪失）をすべて `lookup` で照合する。起動は一切行わない。
+   * 外部で終了していれば終端へ遷移して attempt を終了させ（タスク排他を解放）、実行中なら `DISPATCHED` のまま、
+   * 照合できなければ `UNKNOWN_OUTCOME` に留めて人の判断を待つ。
    */
   async recoverOnRestart(): Promise<RecoveryReport> {
-    const pending = [
-      ...this.#storage.dispatchIntents.listByStatus('INTENT_RECORDED'),
-      ...this.#storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME'),
-    ];
+    const pending = UNRESOLVED_DISPATCH_INTENT_STATUSES.flatMap((status) => this.#storage.dispatchIntents.listByStatus(status));
     const reconciliations: IntentReconciliation[] = [];
 
     for (const intent of pending) {
@@ -493,7 +585,7 @@ export class ControllerCore {
         const current = this.#requireIntent(intent.idempotencyKeyHash);
         const target = intentStatusFor(observed);
         if (target === current.status) return current.status;
-        this.#reconcileTo(current, target, observed.externalRunId ?? undefined);
+        this.#reconcileTo(current, target, { externalRunId: observed.externalRunId ?? undefined });
         return target;
       });
       reconciliations.push({ intentId: intent.intentId, from: intent.status, to, observed: label });
@@ -504,6 +596,8 @@ export class ControllerCore {
 
   /**
    * 外部で観測した実行状態で意図を照合する。終端の意図は再オープンしない（同じ終端への再照合も拒否する）。
+   * `failed` の確定時は attempt に必ず失敗種別を記録する（`maxSameFailureRetries` の累積に含めるため）。
+   * `idempotencyKey` は呼び出し元の生キーで、ここで 1 回だけハッシュ化する。
    */
   reconcileIntent(idempotencyKey: string, observed: ObservedRunState): DispatchIntentRecord {
     const hash = hashIdempotencyKey(idempotencyKey);
@@ -514,7 +608,10 @@ export class ControllerCore {
         throw new InvalidStateTransitionError('dispatch_intent', current.status, target);
       }
       if (target === current.status) return current;
-      this.#reconcileTo(current, target, observed.externalRunId ?? undefined);
+      this.#reconcileTo(current, target, {
+        externalRunId: observed.externalRunId ?? undefined,
+        ...(observed.failureKind === undefined ? {} : { failureKind: observed.failureKind }),
+      });
       return this.#requireIntent(hash);
     });
   }
@@ -534,41 +631,70 @@ export class ControllerCore {
   // -------------------------------------------------------------------------
 
   /**
-   * 失敗を保守的に分類して attempt を終了させ、未解決の意図を照合済みにし、チェックポイントを残す。
-   * 次の attempt を起動してよいかを累積上限で評価して返す（起動はしない）。
-   * 入力シグナルの自由文は分類にのみ使い、永続化しない。
+   * 失敗を保守的に分類して記録し、チェックポイントを残す。次の attempt を起動してよいかを累積上限で評価して返す
+   * （起動はしない）。入力シグナルの自由文は分類にのみ使い、永続化しない。
+   *
+   * 分類と外部実行の終了は分けて扱う（H4）。attempt を終了（`endedAt` + 終端の意図）させるのは、
+   * 呼び出し元が `externalTerminationConfirmed: true` を渡し、かつ意図が `DISPATCHED`（または意図なし）のときだけ。
+   * `INTENT_RECORDED` / `UNKNOWN_OUTCOME` の意図や、終了未確認の失敗（入力待ち・タイムアウト・不明など）は
+   * 分類を暫定記録するだけで、タスク排他を保持したまま `reconcileIntent` / `recoverOnRestart` の照合を待つ。
+   *
+   * 終了済み・終端の attempt（成功・取消を含む）への再記録は `InvalidStateTransitionError` で拒否する。
    */
   classifyAndRecordFailure(
     taskId: string,
     attemptId: string,
     signal: FailureSignal,
-    options: { internalRetryCount?: number; nextRouteId?: string } = {},
+    options: RecordFailureOptions = {},
   ): FailureRecordResult {
     const classification = classifyFailure(signal);
+    const terminalAttemptStatus: AttemptStatus = classification.kind === 'cancelled' ? 'CANCELLED' : 'FAILED';
     return this.#storage.transaction(() => {
       const attempt = this.#requireAttempt(attemptId);
       if (attempt.taskId !== taskId) throw new Error('attempt does not belong to the task');
-      const at = this.#timestamp();
 
-      const intent = this.#intentForAttempt(attemptId);
-      if (intent !== null && !isTerminalDispatchIntentStatus(intent.status)) {
-        this.#reconcileTo(intent, classification.kind === 'cancelled' ? 'CANCELLED' : 'RECONCILED_FAILED', undefined);
+      const intent = this.#anyIntentForAttempt(attemptId);
+      if (attempt.endedAt !== null || isTerminalAttemptStatus(attempt.status)) {
+        throw new InvalidStateTransitionError('attempt', attempt.status, terminalAttemptStatus);
+      }
+      if (intent !== null && isTerminalDispatchIntentStatus(intent.status)) {
+        throw new InvalidStateTransitionError('dispatch_intent', intent.status, terminalAttemptStatus);
       }
 
+      // 分類（暫定）と内部リトライ回数を先に記録する。内部リトライ回数は単調非減少。
+      const internalRetryCount =
+        options.internalRetryCount === undefined
+          ? undefined
+          : Math.max(attempt.internalRetryCount ?? 0, Math.max(0, Math.trunc(options.internalRetryCount)));
       this.#storage.attempts.update(attemptId, {
-        status: classification.kind === 'cancelled' ? 'CANCELLED' : 'FAILED',
         failureKind: classification.kind,
-        ...(attempt.endedAt === null ? { endedAt: at } : {}),
-        ...(options.internalRetryCount === undefined
-          ? {}
-          : { internalRetryCount: Math.max(0, Math.trunc(options.internalRetryCount)) }),
+        ...(internalRetryCount === undefined ? {} : { internalRetryCount }),
       });
 
+      const finalized =
+        options.externalTerminationConfirmed === true && (intent === null || intent.status === 'DISPATCHED');
+      if (finalized) {
+        if (intent !== null) {
+          this.#reconcileTo(intent, classification.kind === 'cancelled' ? 'CANCELLED' : 'RECONCILED_FAILED', {
+            failureKind: classification.kind,
+          });
+        } else {
+          this.#storage.attempts.update(attemptId, { status: terminalAttemptStatus, endedAt: this.#timestamp() });
+        }
+      }
+
       const updated = this.#requireAttempt(attemptId);
-      const nextRouteId = options.nextRouteId ?? updated.routeId ?? 'unrouted';
-      const budget = evaluateRetryBudget(this.#storage.attempts.listByTask(taskId), { routeId: nextRouteId }, this.#policy);
-      const retryAllowed = classification.retryable && budget.allowed;
-      const nextAction = ControllerCore.#nextActionFor(classification, retryAllowed);
+      const budget = evaluateRetryBudget(
+        this.#storage.attempts.listByTask(taskId),
+        { route: options.nextRoute ?? null },
+        this.#policy,
+      );
+      const retryAllowed = finalized && classification.retryable && budget.allowed;
+      const nextAction: FailureNextAction = finalized
+        ? ControllerCore.#nextActionFor(classification, retryAllowed)
+        : classification.kind === 'permission_or_input_required'
+          ? 'pause_for_user'
+          : 'await_termination';
 
       const checkpoint = this.#insertCheckpoint({
         runId: updated.runId,
@@ -576,11 +702,11 @@ export class ControllerCore {
         reason: `failure:${classification.kind}`,
         fromMode: null,
         toMode: null,
-        summary: `attempt ${updated.ordinal} ${classification.kind}; action=${classification.action}; next=${nextAction}; budget=${budget.reason}`,
+        summary: `attempt ${updated.ordinal} ${classification.kind}; finalized=${finalized}; action=${classification.action}; next=${nextAction}; budget=${budget.reason}`,
       });
 
       const finalIntent = intent === null ? null : this.#requireIntent(intent.idempotencyKeyHash);
-      return { classification, attempt: updated, intent: finalIntent, checkpoint, budget, retryAllowed, nextAction };
+      return { classification, finalized, attempt: updated, intent: finalIntent, checkpoint, budget, retryAllowed, nextAction };
     });
   }
 
@@ -664,33 +790,34 @@ export class ControllerCore {
    * 照合結果へ遷移する。`INTENT_RECORDED` の意図が外部で完了・失敗していた場合は、起動されていた事実を
    * 反映して `DISPATCHED` を経由する（遷移表を飛び越えない）。
    */
-  #reconcileTo(intent: DispatchIntentRecord, target: DispatchIntentStatus, externalRunId: string | undefined): void {
+  #reconcileTo(intent: DispatchIntentRecord, target: DispatchIntentStatus, options: IntentTransitionOptions): void {
     if (intent.status === 'INTENT_RECORDED' && (target === 'RECONCILED_COMPLETED' || target === 'RECONCILED_FAILED')) {
-      this.#applyIntentStatus(intent, 'DISPATCHED', externalRunId);
-      this.#applyIntentStatus(this.#requireIntent(intent.idempotencyKeyHash), target, undefined);
+      this.#applyIntentStatus(intent, 'DISPATCHED', { externalRunId: options.externalRunId });
+      this.#applyIntentStatus(this.#requireIntent(intent.idempotencyKeyHash), target, { failureKind: options.failureKind });
       return;
     }
-    this.#applyIntentStatus(intent, target, externalRunId);
+    this.#applyIntentStatus(intent, target, options);
   }
 
-  /** 意図と対応する attempt を一緒に遷移する（トランザクション内で呼ぶ）。 */
-  #applyIntentStatus(
-    intent: DispatchIntentRecord,
-    target: DispatchIntentStatus,
-    externalRunId: string | undefined,
-    startedAt?: string,
-  ): void {
+  /**
+   * 意図と対応する attempt を一緒に遷移する（トランザクション内で呼ぶ）。
+   * 失敗の確定（`RECONCILED_FAILED`）では attempt の `failureKind` を必ず埋める（明示 > 暫定分類 > `unknown`）。
+   * 成功の確定では暫定の失敗分類を消す（成功した attempt を同種失敗の累積に数えない）。
+   */
+  #applyIntentStatus(intent: DispatchIntentRecord, target: DispatchIntentStatus, options: IntentTransitionOptions): void {
     assertDispatchIntentTransition(intent.status, target);
     const at = this.#timestamp();
-    this.#storage.dispatchIntents.updateStatus(intent.intentId, target, at, externalRunId);
+    this.#storage.dispatchIntents.updateStatus(intent.intentId, target, at, options.externalRunId);
 
     const attempt = this.#storage.attempts.get(intent.attemptId);
     if (attempt === null) return;
     const outcome = attemptOutcomeFor(target);
     const patch: Partial<Omit<AttemptRecord, 'attemptId' | 'runId' | 'taskId'>> = { status: outcome.status };
-    if (target === 'DISPATCHED' && attempt.startedAt === null) patch.startedAt = startedAt ?? at;
+    if (target === 'DISPATCHED' && attempt.startedAt === null) patch.startedAt = options.startedAt ?? at;
+    if (target === 'RECONCILED_FAILED') patch.failureKind = options.failureKind ?? attempt.failureKind ?? 'unknown';
+    if (target === 'CANCELLED') patch.failureKind = 'cancelled';
+    if (target === 'RECONCILED_COMPLETED') patch.failureKind = null;
     if (outcome.finish && attempt.endedAt === null) patch.endedAt = at;
-    if (outcome.failureKind !== undefined && attempt.failureKind === null) patch.failureKind = outcome.failureKind;
     this.#storage.attempts.update(attempt.attemptId, patch);
   }
 
@@ -702,8 +829,9 @@ export class ControllerCore {
     return null;
   }
 
-  #intentForAttempt(attemptId: string): DispatchIntentRecord | null {
-    for (const status of UNRESOLVED_DISPATCH_INTENT_STATUSES) {
+  /** attempt に対応する意図（状態を問わない）。 */
+  #anyIntentForAttempt(attemptId: string): DispatchIntentRecord | null {
+    for (const status of DispatchIntentStatusSchema.options) {
       const found = this.#storage.dispatchIntents.listByStatus(status).find((i) => i.attemptId === attemptId);
       if (found !== undefined) return found;
     }

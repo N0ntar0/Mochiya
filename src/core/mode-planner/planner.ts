@@ -6,7 +6,13 @@
  * - 修飾子は Mode E の優先・Mode D の 8 つの抑止・リスク下限・品質下限・並列上限を動かせない。
  * - 利益が証明できないときは直接実行（A/B）を選ぶ。`planMetrics` がなければ C/D の純利益は未証明として扱う。
  */
-import { ExecutionModeDecisionSchema, isDirtyBaseRepo, pathsOverlap } from '../contracts/schemas.ts';
+import {
+  ExecutionModeDecisionSchema,
+  isDirtyBaseRepo,
+  isPathWithin,
+  normalizeRepoRelPath,
+  pathsOverlap,
+} from '../contracts/schemas.ts';
 import type {
   ApprovalGateId,
   ExecutionEnvironment,
@@ -202,8 +208,11 @@ function evaluateBenefit(
   const codes: string[] = [];
   if (!consumptionOk && !wallClockOk) codes.push('NO_NET_BENEFIT');
 
-  if (typeof plan.score === 'number') {
-    const margin = typeof direct.score === 'number' ? plan.score - direct.score : null;
+  const hasAnyScore = plan.score !== undefined || direct.score !== undefined;
+  if (hasAnyScore) {
+    const planScoreValid = typeof plan.score === 'number' && Number.isFinite(plan.score);
+    const directScoreValid = typeof direct.score === 'number' && Number.isFinite(direct.score);
+    const margin = planScoreValid && directScoreValid ? (plan.score as number) - (direct.score as number) : null;
     if (margin === null || margin + EPSILON < thresholds.directPreferenceMargin) codes.push('BELOW_DIRECT_PREFERENCE_MARGIN');
   }
   return { ok: codes.length === 0, codes, metricsPresent: true };
@@ -255,15 +264,34 @@ function deriveParallelUnits(input: ModePlannerInput): ParallelUnitSpec[] {
   return allowedPaths.map((p, i) => ({ unitId: useNames ? (names?.[i] ?? `u${i + 1}`) : `u${i + 1}`, ownedPaths: [p] }));
 }
 
-function hasOwnershipOverlap(units: readonly ParallelUnitSpec[]): boolean {
+function hasOwnershipOverlap(units: readonly ParallelUnitSpec[], parentAllowedPaths: readonly string[]): string | null {
+  for (const unit of units) {
+    for (const p of unit.ownedPaths) {
+      if (normalizeRepoRelPath(p) === null) {
+        return `unit ${unit.unitId ?? '?'} has invalid or escaping path: ${p}`;
+      }
+      if (parentAllowedPaths.length > 0 && !parentAllowedPaths.some((parentPath) => isPathWithin(p, parentPath))) {
+        return `unit ${unit.unitId ?? '?'} path "${p}" is outside parent allowedPaths`;
+      }
+    }
+  }
   for (let i = 0; i < units.length; i += 1) {
     for (let j = i + 1; j < units.length; j += 1) {
       const a = units[i];
       const b = units[j];
-      if (a && b && a.ownedPaths.some((pa) => b.ownedPaths.some((pb) => pathsOverlap(pa, pb)))) return true;
+      if (!a || !b) continue;
+      if (a.ownedPaths.some((pa) => b.ownedPaths.some((pb) => pathsOverlap(pa, pb)))) {
+        return 'unit allowedPaths overlap after path normalization';
+      }
+      // 一方の readOnlyPaths が他方の ownedPaths と重なる場合は暗黙の順序依存があるため並列実行不可（H8）
+      const aReadsBOwned = (a.readOnlyPaths ?? []).some((ro) => b.ownedPaths.some((own) => pathsOverlap(ro, own)));
+      const bReadsAOwned = (b.readOnlyPaths ?? []).some((ro) => a.ownedPaths.some((own) => pathsOverlap(ro, own)));
+      if (aReadsBOwned || bReadsAOwned) {
+        return 'a unit readOnlyPaths overlaps another unit ownedPaths (implicit ordering dependency)';
+      }
     }
   }
-  return false;
+  return null;
 }
 
 function baseReview(mode: ExecutionMode): ReviewRequirement {
@@ -277,9 +305,16 @@ function baseReview(mode: ExecutionMode): ReviewRequirement {
   }
 }
 
-/** 取り込んだ修飾子・リスクに応じて必要レビューを決める。リスク由来の独立レビューは下げない。 */
-function requiredReviewFor(mode: ExecutionMode, modifier: SkillModifier, riskLevel: RiskLevel): ReviewRequirement {
-  if (riskLevel === 'high' || riskLevel === 'critical' || modifier === 'review') return 'independent';
+/** 取り込んだ修飾子・リスク・マージ済み review ポリシーに応じて必要レビューを決める。リスク由来の独立レビューは下げない（M1）。 */
+function requiredReviewFor(
+  mode: ExecutionMode,
+  modifier: SkillModifier,
+  riskLevel: RiskLevel,
+  independentFor: readonly RiskLevel[],
+): ReviewRequirement {
+  if (riskLevel === 'high' || riskLevel === 'critical' || modifier === 'review' || independentFor.includes(riskLevel)) {
+    return 'independent';
+  }
   const base = baseReview(mode);
   if (modifier === 'quality') return base === 'none' ? 'self' : 'independent';
   return base;
@@ -373,8 +408,12 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
     if (input.sharedContractConflict === true) {
       suppressions.push({ code: 'SHARED_CONTRACT_EDIT', detail: 'multiple units must edit the same contract/shared type' });
     }
-    if (input.overlappingOwnership === true || hasOwnershipOverlap(parallelSpecs)) {
-      suppressions.push({ code: 'OVERLAPPING_OWNERSHIP', detail: 'unit allowedPaths overlap' });
+    const overlapDetail =
+      input.overlappingOwnership === true
+        ? 'unit allowedPaths overlap'
+        : hasOwnershipOverlap(parallelSpecs, analysis.scope.allowedPaths);
+    if (overlapDetail !== null) {
+      suppressions.push({ code: 'OVERLAPPING_OWNERSHIP', detail: overlapDetail });
     }
     if (!input.quotaHeadroomOk || environment.freeChildSlots < 2 || maxChildren < 2) {
       suppressions.push({
@@ -393,9 +432,8 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
   const benefitD = evaluateBenefit('parallel', input.planMetrics, thresholds, modifier);
   const benefitC = evaluateBenefit('delegation', input.planMetrics, thresholds, modifier);
 
-  // 抑止で D から降格する C は、同じ単位を順次実行するだけで新たな消費を増やさない。
-  // 委譲側の計画比較が揃っていて利益がないと示された場合のみ拒否する。
-  const downgradeToC = parallelEligible && suppressions.length > 0 && delegationStructural && !(benefitC.metricsPresent && !benefitC.ok);
+  // 抑止で D から降格する C でも、委譲の純利益・5 点差が証明されない場合は直接実行（A/B）へ倒す（M2）
+  const downgradeToC = parallelEligible && suppressions.length > 0 && delegationStructural && benefitC.ok;
   const directToC = delegationStructural && benefitC.ok;
 
   // --- モード決定（§4.2 の順序で最初に成立したもの）---
@@ -523,7 +561,7 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
       break;
   }
 
-  const requiredReview = requiredReviewFor(mode, modifier, risk.level);
+  const requiredReview = requiredReviewFor(mode, modifier, risk.level, policy.review.independentFor);
   const reviewerNeeded = requiredReview === 'independent';
   const reviewerUnit = (dependsOn: string[]): ExecutionUnit =>
     makeUnit(ctx, {

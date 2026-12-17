@@ -39,7 +39,8 @@ npm run check:skills       # 単一正本 skills/mochiya/ と配置先のバイ�
 npm run check:config       # config/*.yaml の構文・Zod スキーマ検証
 npm run test:unit          # 単体テスト + Phase 1 検証テスト
 npm run test:integration   # 統合テスト + 全永続テーブル秘密値非残留テスト
-npm test                   # 上記一括実行
+npm run test:poc-gates     # Phase 0 PoC および Phase 2 必須回帰ゲート（HIGH 7 件）
+npm test                   # 上記一括実行（型チェック・Skill同期・設定検証・単体・統合・PoCゲート）
 ```
 
 - 未実行・環境不備のテストを PASS 扱いしない（`not-run` と明記）。

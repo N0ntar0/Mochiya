@@ -4,6 +4,8 @@
  * 7 つのドメインテーブル（runs / tasks / attempts / dispatch_intents / decisions / checkpoints / approvals）の
  * すべてに 1 行以上の実データを入れ、すべての書込み経路へ書込み経路ごとに異なる合成秘密値を注入する。
  * その後、全テーブルの全行と DB ファイル（WAL を含む）の生バイトに、合成秘密値が 1 つも残っていないことを検証する。
+ * WAL は close 前（チェックポイント前）にも走査する（M5）。H1 の合成ベクター（引用符内の改行・ログ行中の Cookie・
+ * 三重 JSON エスケープの client_secret・`idk_` 形式を装った生の冪等キー）も含める。
  *
  * 秘密値はすべて合成（実在の資格情報ではない）。実 LLM・プロバイダー認証は使わない。
  * 実行: node --test tests/integration/storage-secrets.test.ts
@@ -17,6 +19,9 @@ import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
 import type { AgentLaunchRequest, AgentLaunchResult, AgentLookupResult, AgentRunner } from '../../src/core/contracts/ports.ts';
+import {
+  DecisionRecordSchema,
+} from '../../src/core/contracts/schemas.ts';
 import type {
   ApprovalRecord,
   AttemptRecord,
@@ -31,6 +36,7 @@ import type {
   TaskRecord,
 } from '../../src/core/contracts/schemas.ts';
 import { ControllerCore } from '../../src/core/controller.ts';
+import type { DispatchTaskAttemptInput } from '../../src/core/controller.ts';
 import { level5 } from '../../src/core/mode-planner/planner.ts';
 import { hashIdempotencyKey } from '../../src/core/redaction/redact.ts';
 import { DOMAIN_TABLES, SqliteStorage, StorageValidationError } from '../../src/storage/index.ts';
@@ -111,6 +117,32 @@ function stderrSecret(tag: string): string {
   const value = `synthRawStderrOnly${tag}`;
   ALL_SECRETS.push(value);
   return value;
+}
+
+/**
+ * Phase 1 H1 の合成ベクター。引用符内の改行で途切れる Bearer、ログ行の途中に現れる Cookie、
+ * 三重に JSON エスケープされた client_secret を 1 つの自由文にまとめる。
+ */
+function h1Vectors(tag: string): string {
+  const s = {
+    bearerFirst: `synthH1First${tag}`,
+    bearerTail: `SYNTHtail${tag}`,
+    sid: `SYNTHsid${tag}`,
+    pref: `SYNTHpref${tag}`,
+    triple: `SYNTHtriple${tag}`,
+  };
+  ALL_SECRETS.push(...Object.values(s));
+  const tripleEscaped = JSON.stringify(JSON.stringify(JSON.stringify({ client_secret: s.triple })));
+  return [
+    `Authorization: Bearer "${s.bearerFirst}\n${s.bearerTail}"`,
+    `log Cookie: sid="${s.sid}"; pref=${s.pref}`,
+    `payload ${tripleEscaped}`,
+  ].join('\n');
+}
+
+/** 型にない `routeId` を呼び出し元が混入させても、ルート ID は RouteKey から導出される（H6）。 */
+function withSpoofedRouteId(input: DispatchTaskAttemptInput, tag: string): DispatchTaskAttemptInput {
+  return Object.assign({}, input, { routeId: blob(tag) });
 }
 
 function withUnlisted<T extends object>(record: T, tag: string): T {
@@ -203,7 +235,9 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
   const rawIdempotencyKeys: string[] = [];
 
   // --- runs ---------------------------------------------------------------
-  const run = controller.createRun({ modifier: 'default', summary: blob('runsummary'), catalogVersion: blob('runcatalog') });
+  const run = controller.createRun({ modifier: 'default', summary: `${blob('runsummary')}\n${h1Vectors('runsummary')}`, catalogVersion: blob('runcatalog') });
+  controller.transitionRun(run.runId, 'ANALYZED');
+  controller.transitionRun(run.runId, 'PLANNED');
   const directRun: RunRecord = {
     runId: 'run-direct',
     status: 'RECEIVED',
@@ -236,33 +270,35 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
   const idemKey1 = `idem-1 Authorization: Bearer synthIdemSecretOne ${randomUUID()}`;
   rawIdempotencyKeys.push(idemKey1, 'synthIdemSecretOne');
   runner.externalRunId = blob('externalrun');
-  const first = await controller.dispatchTaskAttempt({
-    runId: run.runId,
-    taskId: task.taskId,
-    idempotencyKey: idemKey1,
-    route: ROUTE,
-    routeId: blob('routeid'),
-    packet: packet(task.taskId),
-  });
+  const first = await controller.dispatchTaskAttempt(
+    withSpoofedRouteId({ runId: run.runId, taskId: task.taskId, idempotencyKey: idemKey1, route: ROUTE, packet: packet(task.taskId) }, 'routeid'),
+  );
   assert.equal(first.launched, true);
   if (!first.launched) throw new Error('not launched');
   const failure = controller.classifyAndRecordFailure(task.taskId, first.attempt.attemptId, {
     errorCode: 'test_failure',
     message: blob('failuremessage'),
     rateLimitResetAt: blob('resetat'),
-  });
+  }, { externalTerminationConfirmed: true });
 
   // 応答喪失: 例外メッセージ・stderr は永続化しない
   const idemKey2 = `idem-2 password='synthIdemSecretTwo'`;
   rawIdempotencyKeys.push(idemKey2, 'synthIdemSecretTwo');
   runner.throwNext = true;
-  const lost = await controller.dispatchTaskAttempt({
+  const lost = await controller.dispatchTaskAttempt(
+    withSpoofedRouteId({ runId: run.runId, taskId: task.taskId, idempotencyKey: idemKey2, route: ROUTE, packet: packet(task.taskId) }, 'routeid2'),
+  );
+
+  // H2: `idk_<32 hex>` を装った生の冪等キーも Controller 境界でハッシュされ、偽装文字列そのものは残らない
+  const spoofedKey = `idk_${'a'.repeat(32)}`;
+  rawIdempotencyKeys.push(spoofedKey);
+  const spoofTask = controller.createTask({ runId: run.runId, objective: h1Vectors('spooftask') });
+  const spoofed = await controller.dispatchTaskAttempt({
     runId: run.runId,
-    taskId: task.taskId,
-    idempotencyKey: idemKey2,
+    taskId: spoofTask.taskId,
+    idempotencyKey: spoofedKey,
     route: ROUTE,
-    routeId: blob('routeid2'),
-    packet: packet(task.taskId),
+    packet: packet(spoofTask.taskId),
   });
 
   // 直接書込み（許可リスト外プロパティ付き・生の冪等キー）
@@ -285,7 +321,7 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
   rawIdempotencyKeys.push(idemKey3, 'synthIdemSecretThree');
   const directIntent: DispatchIntentRecord = {
     intentId: 'intent-direct',
-    // 型の上ではハッシュだが、生の秘密キーを渡してもハッシュしか保存されないことを確認する
+    // 型の上ではハッシュだが生の秘密キーを渡す。ストレージは再ハッシュせずに拒否する（下で検証）
     idempotencyKeyHash: idemKey3,
     runId: run.runId,
     taskId: 'task-direct',
@@ -296,7 +332,13 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     createdAt: NOW,
     updatedAt: NOW,
   };
-  storage.dispatchIntents.insert(withUnlisted(directIntent, 'intent'));
+  let rawKeyInsertError: unknown = null;
+  try {
+    storage.dispatchIntents.insert(withUnlisted(directIntent, 'intentraw'));
+  } catch (error) {
+    rawKeyInsertError = error;
+  }
+  storage.dispatchIntents.insert(withUnlisted({ ...directIntent, idempotencyKeyHash: hashIdempotencyKey(idemKey3) }, 'intent'));
 
   // --- decisions ------------------------------------------------------------
   const dry = controller.planDryRun({
@@ -335,7 +377,9 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
       { class: 'subscription-verified' as const, verification: 'verified' as const, evidence: [blob('decevidence')] },
       'decbilling',
     ),
-    candidates: [withUnlisted({ planId: blob('deccandidate'), score: 10, components: { suitability: 1, password: 2 } }, 'deccand')],
+    candidates: [
+      withUnlisted({ planId: blob('deccandidate'), score: 10, components: { suitability: 1, password: 2, client_secret: 3 } }, 'deccand'),
+    ],
     exclusions: [withUnlisted({ routeId: blob('decexclroute'), filter: 'HF-1' as const, reason: blob('decexclreason') }, 'decexcl')],
     outcome: 'selected',
     summary: blob('decsummary'),
@@ -343,7 +387,7 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
   storage.decisions.insert(withUnlisted(directDecision, 'decision'));
 
   // --- checkpoints --------------------------------------------------------
-  controller.recordCheckpoint({ runId: run.runId, taskId: task.taskId, reason: blob('cpreason'), summary: blob('cpsummary') });
+  controller.recordCheckpoint({ runId: run.runId, taskId: task.taskId, reason: blob('cpreason'), summary: `${blob('cpsummary')}\n${h1Vectors('cpsummary')}` });
   const directCheckpoint: CheckpointRecord = {
     checkpointId: 'checkpoint-direct',
     runId: run.runId,
@@ -396,15 +440,30 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     assert.equal(storage.runs.get(secretId), null);
   });
 
-  it('冪等キーはハッシュで保存され、生キーでも完全一致で照合できる', async () => {
+  it('冪等キーはハッシュで保存され、ストレージは生キーを（書込み・検索とも）拒否する', async () => {
+    assert.ok(rawKeyInsertError instanceof StorageValidationError, 'raw key insert must be rejected');
+    assert.ok(!rawKeyInsertError.message.includes('synthIdemSecretThree'));
     for (const key of [idemKey1, idemKey2, idemKey3]) {
-      const intent = storage.dispatchIntents.getByIdempotencyKeyHash(key);
-      assert.ok(intent, 'raw key lookup');
+      assert.throws(
+        () => storage.dispatchIntents.getByIdempotencyKeyHash(key),
+        (e: unknown) => e instanceof StorageValidationError && !e.message.includes('synthIdem'),
+      );
+      const intent = storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey(key));
+      assert.ok(intent, 'hashed key lookup');
       assert.equal(intent.idempotencyKeyHash, hashIdempotencyKey(key));
       assert.match(intent.idempotencyKeyHash, /^idk_[0-9a-f]{32}$/);
-      assert.deepEqual(storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey(key)), intent);
     }
-    assert.equal(storage.dispatchIntents.getByIdempotencyKeyHash(`${idemKey1}x`), null, '1 文字違いは一致しない');
+    assert.equal(storage.dispatchIntents.getByIdempotencyKeyHash(hashIdempotencyKey(`${idemKey1}x`)), null, '1 文字違いは一致しない');
+    // 偽装した生キーはハッシュされ、偽装文字列では照合できない
+    assert.equal(spoofed.launched, true);
+    if (!spoofed.launched) throw new Error('unexpected');
+    assert.equal(spoofed.intent.idempotencyKeyHash, hashIdempotencyKey(spoofedKey));
+    assert.notEqual(spoofed.intent.idempotencyKeyHash, spoofedKey);
+    assert.equal(storage.dispatchIntents.getByIdempotencyKeyHash(spoofedKey), null);
+    // ルート ID は混入させた任意文字列ではなく RouteKey から導出される
+    assert.equal(first.launched, true);
+    if (!first.launched) throw new Error('unexpected');
+    assert.equal(first.attempt.routeId, 'provider-a::model-a::high');
     const replay = await controller.dispatchTaskAttempt({
       runId: run.runId,
       taskId: task.taskId,
@@ -444,6 +503,10 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
   it('読み出したレコード（決定ログの JSON 列を含む）にも許可リスト外のプロパティが無い', () => {
     const decision = storage.decisions.get('decision-direct');
     assert.ok(decision);
+    // M4: 数値マップの秘密キーは項目ごと除かれ、読み戻しがスキーマに適合する
+    DecisionRecordSchema.parse(decision);
+    assert.deepEqual(decision.candidates[0]?.components, { suitability: 1 });
+    for (const d of storage.decisions.listByRun(run.runId)) DecisionRecordSchema.parse(d);
     const json = JSON.stringify(decision);
     assert.ok(!json.includes('stderr') && !json.includes('rawOutput'), json);
     assert.deepEqual(Object.keys(decision.requested).sort(), ['routeId', 'source']);
@@ -451,15 +514,30 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     assert.deepEqual(Object.keys(storage.runs.get('run-direct') ?? {}).sort(), Object.keys(directRun).sort());
   });
 
-  it('DB ファイル（WAL を含む）の生バイトにも合成秘密値が無い', () => {
-    storage.close();
-    const files = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].filter((f) => existsSync(f));
-    assert.ok(files.length >= 1);
-    for (const file of files) {
-      const bytes = readFileSync(file).toString('latin1');
+  function assertNoSecretBytes(file: string, label: string): void {
+    const raw = readFileSync(file);
+    // latin1 と utf8 の両方で走査する（マルチバイト文字の境界で取りこぼさない）
+    for (const bytes of [raw.toString('latin1'), raw.toString('utf8')]) {
       for (const secret of [...ALL_SECRETS, ...rawIdempotencyKeys]) {
-        assert.ok(!bytes.includes(secret), `${file.endsWith('-wal') ? 'WAL' : 'DB'} file leaks ${JSON.stringify(secret)}`);
+        assert.ok(!bytes.includes(secret), `${label} leaks ${JSON.stringify(secret)}`);
       }
+    }
+  }
+
+  it('close 前（チェックポイント前）の DB と WAL の生バイトにも合成秘密値が無い（M5）', () => {
+    const walPath = `${dbPath}-wal`;
+    assert.ok(existsSync(walPath), 'WAL file must exist before close');
+    assert.ok(readFileSync(walPath).length > 0, 'WAL file must contain frames before close');
+    assertNoSecretBytes(dbPath, 'DB file (before close)');
+    assertNoSecretBytes(walPath, 'WAL file (before close)');
+  });
+
+  it('close 後の DB ファイル（と残っていれば WAL / SHM）の生バイトにも合成秘密値が無い', () => {
+    storage.close();
+    assert.ok(existsSync(dbPath));
+    assertNoSecretBytes(dbPath, 'DB file (after close)');
+    for (const file of [`${dbPath}-wal`, `${dbPath}-shm`].filter((f) => existsSync(f))) {
+      assertNoSecretBytes(file, `${file.endsWith('-wal') ? 'WAL' : 'SHM'} file (after close)`);
     }
   });
 });

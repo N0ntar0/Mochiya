@@ -1,21 +1,47 @@
-# Mochiya | Phase 0 改訂版
-2026-12-18 ・ 初回引き渡し用 ・ 実機未検証
+# Mochiya（餅屋）
 
-## T3 Codeで開始する
+契約済みの複数 AI コーディングエージェント（プロバイダー・モデル・推論強度・使用量プール）の適性と残量を踏まえ、タスクに必要な品質を保ちながら実行モードと担当モデルを判断するローカル動作の独立 OSS オーケストレーターです（最初の統合先: T3 Code、非改造前提、Linux / Windows ネイティブ / macOS 対応・WSL2 非必須）。
 
-1. ZIPを空の作業フォルダに展開し、README.md がある階層をT3 Codeで開く。
-2. 新規スレッドで通常の **Gemini 4 Neon / High** を選ぶ。Orchestrator (Neon) は二重委譲を避けるため今回使わない。候補が出ない場合は利用可能なモデルで読み取り調査だけを始め、相違を記録する。
-3. 次の一文を送る。
+- **現在のフェーズ**: **Phase 1 完了（Skill MVP / 助言モード）** — Phase 2（外部 Controller・SQLite 原子予約・MCP 強制）着手前
+- **採用アーキテクチャ**: [ADR-001 段階的ハイブリッド構成](docs/adr/001-t3-integration.md)
 
-> START_PROMPT.md と LOCAL_RUN.md を読み、MochiyaのPhase 0を実施してください。最初に実際のモデルと委譲経路を確認し、検証結果とPhase 1への移行判断を報告して停止してください。
+> **Phase 1 の位置づけ（重要）**: Phase 1 の `mochiya` Skill は**明示起動・助言モード**です。予算予約・並列上限・スコープ・再委譲禁止のプログラム強制は未実装であり（Phase 2 対象）、通常チャット送信前の自動モデル切替は T3 Code 公開 API 非対応（`unsupported`）です。
 
-4. [判定一覧](docs/research/REPORT.md) と [統合方式の判断](docs/adr/001-t3-integration.md) を確認する。未判定は未実施。
+---
 
-## 読み方
+## クイックスタート（Phase 1 Skill MVP）
 
-- [初回指示](START_PROMPT.md) が今回の作業範囲を定める。[要求仕様](REQUIREMENTS.md) は将来の構想を含む。
-- [検証計画](PHASE0.md) の10項目を [Issue草案](ISSUE_BACKLOG.md) に紐付ける。AO番号はローカルの論理ID。
-- まず環境を特定し、使用枠の取得可否を優先する。利用条件と残量が確認できない経路では模擬データを使う。検証できない項目には理由を記録し、独立した調査を続ける。
-- 成果物はこのフォルダに記録し、破壊的な試験や失敗注入は隔離した一時環境に限定する。公開、登録、追加課金は行わない。
+詳細な手順・修飾子・プロバイダー別互換表・カスタマイズ方法は **[Phase 1 Skill 利用ガイド（日本語マニュアル）](docs/manual/phase1-skill-guide.md)** を参照してください。
 
-この配布物は仕様と記録用テンプレートのみ。Mochiya本体のインストールは不要。
+```bash
+# 1. 単一正本 skills/mochiya/ からプロジェクト内配置（.agents / .claude）へ同期（グローバル設定は変更しません）
+node scripts/sync-skills.ts
+
+# 2. バイト一致の検証
+node scripts/sync-skills.ts --check
+
+# 3. Phase 1 自動検証テスト（Node.js 24 / 外部依存なし）
+node --test tests/phase1/skill-mvp.test.ts
+```
+
+T3 Code 上で **Restart agent session** 後、以下のように明示起動します（単体 CLI では Claude / Antigravity は `/mochiya`、Codex は `$mochiya`）：
+
+- `$mochiya <開発指示>` — 標準（分析 → モード判定 → モデル選定 → 実行・検証）
+- `$mochiya plan <開発指示>` — 計画のみ（編集・子の起動を行わない）
+- `$mochiya review <対象>` — 読み取り専用の独立レビュー
+- `$mochiya economy <開発指示>` — 品質下限内で消費効率優先
+- `$mochiya quality <開発指示>` — 品質・検証優先
+
+---
+
+## 主要ドキュメント
+
+| 領域 | ドキュメント |
+|---|---|
+| 利用マニュアル | [Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md) |
+| 確定・提案仕様 | [AO-001 全体設計原則（確定）](docs/specs/AO-001-design-principles.md) / [AO-004 タスク分析・実行モード](docs/specs/AO-004-task-analysis-and-modes.md) / [AO-005 ルーティング・使用枠管理](docs/specs/AO-005-routing-and-quota.md) |
+| アーキテクチャ決定 | [ADR-001 T3 Code 統合方式](docs/adr/001-t3-integration.md) |
+| 設定テンプレート（匿名） | [policies.yaml](config/policies.yaml) / [models.example.yaml](config/models.example.yaml) / [task-packet.template.yaml](config/task-packet.template.yaml) |
+| 検証記録 | [Phase 0 判定一覧](docs/research/REPORT.md) / [Phase 1 実機検証記録](docs/research/phase1-skill-verification.md) / [委譲確認票・独立レビュー](docs/research/dispatch.md) / [利用条件](docs/research/providers.md) |
+| バックログ・Phase 2 ゲート | [ISSUE_BACKLOG.md](ISSUE_BACKLOG.md) / [Phase 2 必須回帰ゲート（HIGH 7 件）](poc/phase2-regression-gates/README.md) |
+| 初期構想・検証計画 | [REQUIREMENTS.md](REQUIREMENTS.md) / [PHASE0.md](PHASE0.md) |

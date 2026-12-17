@@ -83,9 +83,9 @@ Skill は**明示起動のときだけ**動く設計です（`disable-model-invo
 | 環境 | 起動方法 | 配置の読み込み元 | メモ |
 |---|---|---|---|
 | **T3 Code** | `$mochiya`、`:mochiya`、またはスラッシュ（`/`）メニューから選択 | 使用中のプロバイダーに応じる（下の 3 行） | 新しい Skill を入れたら **Restart agent session** |
-| **Claude Code**（`claudeAgent`） | `/mochiya`（T3 Code 上では `$mochiya`） | `.claude/skills/mochiya/` | `disable-model-invocation: true` により、ユーザーが呼んだときだけ読み込まれる |
-| **Codex**（`codex`） | `$mochiya`（Skill 名の参照） | `.agents/skills/mochiya/` | `agents/openai.yaml` の `allow_implicit_invocation: false` で暗黙起動を禁止 |
-| **Antigravity**（`antigravity`） | `$mochiya` / `:mochiya` | `.agents/skills/mochiya/`（`.gemini/skills` があればそちらが優先） | Skill を自動で読み込む。**個別に非表示にはできない**ため、起動は呼び出し時の指示に依存する |
+| **Claude Code**（`claudeAgent`） | `/mochiya`（T3 Code 上では `$mochiya`） | `.claude/skills/mochiya/` | `disable-model-invocation: true` により、ユーザーが呼んだときだけ読み込まれる（WSL2/Linux 実測済み） |
+| **Codex**（`codex`） | `$mochiya`（Skill 名の参照） | `.agents/skills/mochiya/` | `agents/openai.yaml` の `allow_implicit_invocation: false` で暗黙起動を禁止（WSL2/Linux 実測済み） |
+| **Antigravity**（`antigravity`） | T3 Code 上は `$mochiya` / `:mochiya`、**`agy` 単体 CLI では `/mochiya`** | `.agents/skills/mochiya/`（`.gemini/skills` があればそちらが優先） | 単体 `agy` CLI では `$mochiya` は展開されないため `/mochiya` を使う（WSL2/Linux 実測済み）。個別非表示は非対応 |
 
 - 呼び出し文字（`$` / `:` / `/`）の使える範囲は T3 Code や各 CLI のバージョンで変わります。候補に出る形式を使ってください。
 - Skill はプロンプト指示です。モデルが従わない可能性は残ります。`AGENTS.md` / `CLAUDE.md` に併記しても強制にはなりません。

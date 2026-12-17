@@ -178,11 +178,14 @@ const IN_FLIGHT: ReservationState[] = ["reserved", "launching", "started", "unkn
 // Redaction
 // ---------------------------------------------------------------------------------------------
 
+const SENSITIVE_KEY_RE = /^(?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|secret|cookie|session_?key|bearer_?token)$/i;
+
 const REDACTIONS: Array<[RegExp, string]> = [
-  [/("?(?:access_token|refresh_token|id_token|api_?key|authorization|password|secret|cookie|session_?key)"?\s*[:=]\s*)("[^"]*"|[^\s,}]+)/gi, '$1"<redacted>"'],
-  [/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <token>"],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <token>"],
+  [/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, "Basic <token>"],
   [/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "<jwt>"],
   [/\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,})/g, "<token>"],
+  [/("?(?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|secret|cookie|session_?key)"?\s*[:=]\s*)("[^"]*"|(?:Bearer|Basic|Token)\s+[^\s,}"']+|[^\s,}"']+)/gi, '$1"<redacted>"'],
   [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<email>"],
   [/\/mnt\/[a-z]\/Users\/[^/\s"'\\]+/gi, "~"],
   [/[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)[^\\/\s"']+/gi, "~"],
@@ -196,6 +199,20 @@ export function redact(text: string): string {
   let out = text;
   for (const [pattern, replacement] of REDACTIONS) out = out.replace(pattern, replacement);
   return out;
+}
+
+/** Recursively redacts structured fields before serialization so JSON stays valid and key-based secrets never leak. */
+export function redactValue(value: unknown): unknown {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactValue(item));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = SENSITIVE_KEY_RE.test(k) ? "<redacted>" : redactValue(v);
+    }
+    return out;
+  }
+  return value;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -317,8 +334,8 @@ export class SqliteStorage implements Storage {
         row.planEpoch,
         row.priority,
         row.status,
-        row.snapshot ? JSON.stringify(row.snapshot) : null,
-        row.invalidatedReason,
+        row.snapshot ? JSON.stringify(redactValue(row.snapshot)) : null,
+        row.invalidatedReason ? redact(row.invalidatedReason) : null,
       );
   }
 
@@ -384,7 +401,7 @@ export class SqliteStorage implements Storage {
         redact(d.subject),
         d.outcome,
         redact(d.reason),
-        d.detail === undefined ? null : redact(JSON.stringify(d.detail)),
+        d.detail === undefined ? null : JSON.stringify(redactValue(d.detail)),
       );
   }
 

@@ -523,21 +523,25 @@ describe("9. secrets never reach the decision log", () => {
     "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
     "Bearer abc.def.ghi",
+    "abc.def.ghi",
+    "tok-body-987654",
+    "dXNlcjpwYXNzMTIzNA==",
     "123e4567-e89b-12d3-a456-426614174000",
     "hunter2",
   ];
 
-  it("redact() strips tokens, emails, home paths and account ids", () => {
+  it("redact() strips tokens (including Bearer token bodies), emails, home paths and account ids", () => {
     const text = redact(
       `user alice@example.com at /home/alice/.claude and /Users/alice/x and C:\\Users\\alice\\AppData and /mnt/c/Users/alice/x ` +
         `key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA gh ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAA jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl ` +
-        `Authorization: Bearer abc.def.ghi org 123e4567-e89b-12d3-a456-426614174000 password=hunter2`,
+        `Authorization: Bearer abc.def.ghi Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNA== Authorization=Bearer tok-body-987654 ` +
+        `org 123e4567-e89b-12d3-a456-426614174000 password=hunter2`,
     );
     for (const s of secrets) assert.ok(!text.includes(s), `left ${s} in: ${text}`);
     assert.match(text, /~\/\.claude/);
   });
 
-  it("decision rows written by the engine and by callers are stored redacted", () => {
+  it("decision rows and all persisted tables never store raw secret values", () => {
     const { engine, storage } = setup();
     engine.reserve({ idempotencyKey: "alice@example.com:/home/alice/proj", taskId: "/home/alice/proj", routeId: "unknown/mystery", estimate: { "5h": 1 } });
     storage.appendDecision({
@@ -547,7 +551,8 @@ describe("9. secrets never reach the decision log", () => {
       outcome: "failed",
       reason: "stderr: Authorization: Bearer abc.def.ghi for alice@example.com",
       detail: {
-        access_token: "hunter2",
+        authorization: "Bearer tok-body-987654",
+        nested: { access_token: "hunter2", basic: "Basic dXNlcjpwYXNzMTIzNA==" },
         cwd: "C:\\Users\\alice\\proj",
         wsl: "/mnt/c/Users/alice/proj",
         mac: "/Users/alice/proj",
@@ -557,8 +562,12 @@ describe("9. secrets never reach the decision log", () => {
         orgId: "123e4567-e89b-12d3-a456-426614174000",
       },
     });
-    const raw = (storage.db.prepare("SELECT * FROM decisions").all() as Array<Record<string, unknown>>).map((r) => JSON.stringify(r)).join("\n");
-    for (const s of secrets) assert.ok(!raw.includes(s.replace(/\\/g, "\\\\")) && !raw.includes(s), `decision log leaked ${s}`);
+    const tables = ["decisions", "pools", "reservations", "drift"];
+    const raw = tables
+      .flatMap((t) => storage.db.prepare(`SELECT * FROM ${t}`).all() as Array<Record<string, unknown>>)
+      .map((r) => JSON.stringify(r))
+      .join("\n");
+    for (const s of secrets) assert.ok(!raw.includes(s.replace(/\\/g, "\\\\")) && !raw.includes(s), `persisted tables leaked ${s}`);
     assert.equal(storage.listDecisions().length, 2);
   });
 });

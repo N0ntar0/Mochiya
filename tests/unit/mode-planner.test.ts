@@ -107,11 +107,11 @@ const ADAPTER_PATHS = ['adapters/a', 'adapters/b', 'adapters/c'];
 const adapterAnalysis = (o: AnalysisOptions = {}): TaskAnalysis =>
   analysis({ complexity: 3, load: 5, separability: 'independent', allowedPaths: ADAPTER_PATHS, readOnlyPaths: ['contracts'], ...o });
 
-/** AO-004 §9 例 3 の計画比較（直接 100/100、委譲 80/100、並列 85/55）。 */
+/** AO-004 §9 例 3 の計画比較（直接 100/100/70点、委譲 80/100/80点、並列 85/55/85点）。 */
 const EXAMPLE_METRICS: PlanMetrics = {
-  direct: { demandUpper: 100, wallClockMinutes: 100 },
-  delegation: { demandUpper: 80, wallClockMinutes: 100 },
-  parallel: { demandUpper: 85, wallClockMinutes: 55 },
+  direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+  delegation: { demandUpper: 80, wallClockMinutes: 100, score: 80 },
+  parallel: { demandUpper: 85, wallClockMinutes: 55, score: 85 },
 };
 
 function input(over: Partial<ModePlannerInput> & { analysis: TaskAnalysis }): ModePlannerInput {
@@ -719,9 +719,9 @@ describe('修飾子', () => {
     assert.ok(candidate(insufficient, 'C').rejectedBy.includes('NO_NET_BENEFIT'));
 
     const strong: PlanMetrics = {
-      direct: { demandUpper: 100, wallClockMinutes: 100 },
-      delegation: { demandUpper: 75, wallClockMinutes: 100 },
-      parallel: { demandUpper: 75, wallClockMinutes: 55 },
+      direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+      delegation: { demandUpper: 75, wallClockMinutes: 100, score: 80 },
+      parallel: { demandUpper: 75, wallClockMinutes: 55, score: 85 },
     };
     const adopted = plan({ analysis: adapterAnalysis(), planMetrics: strong, modifier: 'economy' });
     assert.equal(adopted.decision.mode, 'D');
@@ -729,8 +729,8 @@ describe('修飾子', () => {
 
   it('economy: 壁時計の短縮だけでは並列を採用しない（消費の最小化が目的）', () => {
     const wallOnly: PlanMetrics = {
-      direct: { demandUpper: 100, wallClockMinutes: 100 },
-      parallel: { demandUpper: 100, wallClockMinutes: 40 },
+      direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+      parallel: { demandUpper: 100, wallClockMinutes: 40, score: 85 },
     };
     assert.equal(plan({ analysis: adapterAnalysis(), planMetrics: wallOnly, modifier: 'default' }).decision.mode, 'D');
     assert.equal(plan({ analysis: adapterAnalysis(), planMetrics: wallOnly, modifier: 'economy' }).decision.mode, 'A');
@@ -794,7 +794,10 @@ describe('委譲適格（Mode C）の境界値', () => {
   const delegation = (c: number, l: number, extra: Partial<AnalysisOptions> = {}) =>
     plan({
       analysis: analysis({ complexity: c, load: l, separability: 'none', ...extra }),
-      planMetrics: { direct: { demandUpper: 100, wallClockMinutes: 100 }, delegation: { demandUpper: 80, wallClockMinutes: 100 } },
+      planMetrics: {
+        direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+        delegation: { demandUpper: 80, wallClockMinutes: 100, score: 80 },
+      },
     }).decision.mode;
 
   it('complexity 4 / load 4: 差が 0 で委譲しない → Mode B', () => {
@@ -847,9 +850,9 @@ describe('委譲適格（Mode C）の境界値', () => {
 describe('純利益の境界値（minConsumptionSaving 0.15 / minWallClock 0.30 / directPreferenceMargin 5）', () => {
   const modeFor = (planMetrics: PlanMetrics | undefined, a: TaskAnalysis = analysis({ complexity: 3, load: 5, separability: 'none' })) =>
     plan({ analysis: a, planMetrics }).decision.mode;
-  const withDelegation = (demandUpper: number | null, score?: number): PlanMetrics => ({
-    direct: { demandUpper: 100, wallClockMinutes: 100, ...(score !== undefined ? { score: 70 } : {}) },
-    delegation: { demandUpper, wallClockMinutes: 100, ...(score !== undefined ? { score } : {}) },
+  const withDelegation = (demandUpper: number | null, score = 80): PlanMetrics => ({
+    direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+    delegation: { demandUpper, wallClockMinutes: 100, score },
   });
 
   it('消費削減: 14.9% は不採用、15.0% は採用', () => {
@@ -898,9 +901,9 @@ describe('純利益の境界値（minConsumptionSaving 0.15 / minWallClock 0.30 
     assert.ok(candidate(result, 'C').rejectedBy.includes('PLAN_METRICS_MISSING'));
   });
 
-  const parallel = (demandUpper: number, wallClockMinutes: number, score?: number): PlanMetrics => ({
-    direct: { demandUpper: 100, wallClockMinutes: 100, ...(score !== undefined ? { score: 70 } : {}) },
-    parallel: { demandUpper, wallClockMinutes, ...(score !== undefined ? { score } : {}) },
+  const parallel = (demandUpper: number, wallClockMinutes: number, score = 85): PlanMetrics => ({
+    direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+    parallel: { demandUpper, wallClockMinutes, score },
   });
 
   it('Mode D の壁時計短縮: 29% は不採用、30% は採用（消費削減なしでも）', () => {
@@ -920,9 +923,9 @@ describe('純利益の境界値（minConsumptionSaving 0.15 / minWallClock 0.30 
 
   it('D が不採用で C に利益があれば Mode C を選ぶ（手順 4）', () => {
     const metrics: PlanMetrics = {
-      direct: { demandUpper: 100, wallClockMinutes: 100 },
-      delegation: { demandUpper: 80, wallClockMinutes: 100 },
-      parallel: { demandUpper: 100, wallClockMinutes: 90 },
+      direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+      delegation: { demandUpper: 80, wallClockMinutes: 100, score: 80 },
+      parallel: { demandUpper: 100, wallClockMinutes: 90, score: 80 },
     };
     const result = plan({ analysis: adapterAnalysis(), planMetrics: metrics });
     assert.equal(result.decision.mode, 'C');
@@ -1004,10 +1007,10 @@ describe('見積り所要時間 > maxRunMinutes（60 分）のチェックポイ
   });
 
   it('Mode D: 並列単位のまま、各単位をチェックポイント対象にする', () => {
-    const metrics: PlanMetrics = { ...EXAMPLE_METRICS, parallel: { demandUpper: 85, wallClockMinutes: 130 } };
+    const metrics: PlanMetrics = { ...EXAMPLE_METRICS, parallel: { demandUpper: 85, wallClockMinutes: 130, score: 85 } };
     const result = plan({
       analysis: adapterAnalysis({ minutes: 300 }),
-      planMetrics: { ...metrics, direct: { demandUpper: 100, wallClockMinutes: 300 } },
+      planMetrics: { ...metrics, direct: { demandUpper: 100, wallClockMinutes: 300, score: 70 } },
     });
     assert.equal(result.decision.mode, 'D');
     assert.equal(result.checkpoint.strategy, 'per-unit');
@@ -1154,5 +1157,87 @@ describe('横断的な性質', () => {
     const a = adapterAnalysis({ separability: 'partial' });
     a.separability.sharedParts = ['contracts'];
     assert.equal(plan({ analysis: a, planMetrics: EXAMPLE_METRICS }).decision.mode, 'D');
+  });
+
+  it('M-3 回帰: Direct と候補の双方で score を省略しても 5 点差未証明として直接実行（A/B）へ倒す', () => {
+    const noScores: PlanMetrics = {
+      direct: { demandUpper: 100, wallClockMinutes: 100 },
+      delegation: { demandUpper: 80, wallClockMinutes: 100 },
+      parallel: { demandUpper: 80, wallClockMinutes: 50 },
+    };
+    const resD = plan({ analysis: adapterAnalysis(), planMetrics: noScores });
+    assert.equal(resD.decision.mode, 'A');
+    assert.ok(candidate(resD, 'D').rejectedBy.includes('BELOW_DIRECT_PREFERENCE_MARGIN'));
+    assert.ok(candidate(resD, 'C').rejectedBy.includes('BELOW_DIRECT_PREFERENCE_MARGIN'));
+
+    const resNoWt = plan({ analysis: adapterAnalysis(), planMetrics: noScores, environment: env({ worktreeAvailable: false }) });
+    assert.equal(resNoWt.decision.mode, 'A');
+  });
+
+  it('M-5 回帰: TaskAnalysisSchema に違反する入力（estimatedDemand.entries=[]）を直接渡しても拒否する', () => {
+    const bad = adapterAnalysis();
+    bad.estimatedDemand.entries = [];
+    assert.throws(() => planExecutionMode(input({ analysis: bad, planMetrics: EXAMPLE_METRICS })));
+  });
+
+  it('HIGH-6 回帰: 親 allowedPaths=[]・excludedPaths・readOnlyPaths 継承・降格先での逸脱パス保持をすべて防ぐ', () => {
+    // 1. 親 allowedPaths=[] で子が src/a, src/b を主張しても Mode D にしない
+    const emptyParent = plan({
+      analysis: adapterAnalysis({ allowedPaths: [] }),
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['src/a'] },
+        { unitId: 'u2', ownedPaths: ['src/b'] },
+      ],
+    });
+    assert.notEqual(emptyParent.decision.mode, 'D');
+    assert.ok(emptyParent.decision.units.every((u) => u.ownedPaths.length === 0));
+
+    // 2. 親 excludedPaths=['src/a'] に対して子が src/a を所有する計画は D を抑止し、降格先にも src/a を残さない
+    const excludedAnalysis = adapterAnalysis({ allowedPaths: ['src/a', 'src/b'] });
+    excludedAnalysis.scope.excludedPaths = ['src/a'];
+    const excluded = plan({
+      analysis: excludedAnalysis,
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['src/a'] },
+        { unitId: 'u2', ownedPaths: ['src/b'] },
+      ],
+    });
+    assert.notEqual(excluded.decision.mode, 'D');
+    assert.ok(excluded.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+    assert.ok(excluded.decision.units.every((u) => !u.ownedPaths.includes('src/a')));
+
+    // 3. 親 readOnlyPaths=['src/a'] が子へ継承される場合も D を抑止し、降格先にも src/a を残さない
+    const inheritedRo = plan({
+      analysis: adapterAnalysis({ allowedPaths: ['src/a', 'src/b'], readOnlyPaths: ['src/a'] }),
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['src/a'] },
+        { unitId: 'u2', ownedPaths: ['src/b'] },
+      ],
+    });
+    assert.notEqual(inheritedRo.decision.mode, 'D');
+    assert.ok(inheritedRo.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+    assert.ok(inheritedRo.decision.units.every((u) => !u.ownedPaths.includes('src/a')));
+
+    // 4. 親 allowedPaths=['src']、子に ../escape / /escape / src2/x が含まれても Mode D を抑止し、降格 C に逸脱パスを残さない
+    for (const badPath of ['../escape', '/escape', 'src2/x']) {
+      const res = plan({
+        analysis: adapterAnalysis({ allowedPaths: ['src'] }),
+        planMetrics: EXAMPLE_METRICS,
+        units: [
+          { unitId: 'u1', ownedPaths: ['src/a'] },
+          { unitId: 'u2', ownedPaths: [badPath] },
+        ],
+      });
+      assert.notEqual(res.decision.mode, 'D', badPath);
+      assert.ok(res.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'), badPath);
+      assert.ok(
+        res.decision.units.every((u) => u.ownedPaths.every((p) => p !== badPath)),
+        `降格先でも ${badPath} を保持しない`,
+      );
+      assert.deepEqual(res.decision.units[0]?.ownedPaths, ['src'], badPath);
+    }
   });
 });

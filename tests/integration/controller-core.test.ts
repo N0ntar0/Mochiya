@@ -50,6 +50,7 @@ import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from '../../sr
 import { hashIdempotencyKey } from '../../src/core/redaction/redact.ts';
 import {
   InvalidStateTransitionError,
+  TaskConcurrencyConflictError,
   assertDispatchIntentTransition,
   assertReservationTransition,
   assertRunTransition,
@@ -823,9 +824,9 @@ function analysis(o: AnalysisOptions): TaskAnalysis {
 }
 
 const EXAMPLE_METRICS: PlanMetrics = {
-  direct: { demandUpper: 100, wallClockMinutes: 100 },
-  delegation: { demandUpper: 80, wallClockMinutes: 100 },
-  parallel: { demandUpper: 85, wallClockMinutes: 55 },
+  direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+  delegation: { demandUpper: 80, wallClockMinutes: 100, score: 80 },
+  parallel: { demandUpper: 85, wallClockMinutes: 55, score: 85 },
 };
 const ADAPTERS = { separability: 'independent', allowedPaths: ['adapters/a', 'adapters/b', 'adapters/c'], readOnlyPaths: ['contracts'] } as const;
 
@@ -1281,8 +1282,8 @@ describe('H6: 累積上限を迂回させない（内部リトライの単調性
       } as DispatchTaskAttemptInput),
     );
     assert.equal(first.attempt.routeId, canonicalRouteId(ROUTE_A));
-    assert.equal(first.attempt.routeId, 'provider-a::model-a::high');
-    assert.equal(first.intent.routeId, 'provider-a::model-a::high');
+    assert.equal(first.attempt.routeId, JSON.stringify(['provider-a', 'model-a', 'high']));
+    assert.equal(first.intent.routeId, JSON.stringify(['provider-a', 'model-a', 'high']));
     h.controller.reconcileIntent('h6-route-0', { state: 'failed', failureKind: 'transient_infra' });
     let last: DispatchResult | undefined;
     for (const [i, modelId] of ['model-b', 'model-c', 'model-d'].entries()) {
@@ -1494,6 +1495,274 @@ describe('M4: 決定ログの数値マップは秘密キー名の項目を落と
     DecisionRecordSchema.parse(stored);
     assert.deepEqual(stored.candidates[0]?.components, { suitability: 0.5 });
     assert.deepEqual(stored.planEpochs, { 'pool-a': 1 });
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 独立再レビュー指摘（HIGH-1..5 / M-1 / M-2 / M-4）の回帰ゲート
+// ---------------------------------------------------------------------------
+
+describe('再レビュー回帰ゲート: HIGH-1..5 / M-1 / M-2 / M-4', () => {
+  it('HIGH-1 (TaskPacket): 改行挟み JSON の client_secret を含む TaskPacket を起動前に拒否する', async () => {
+    const h = harness();
+    const badPacket: TaskPacket = { ...packet(h.taskId), objective: '{"client_secret":\n "LeakJson"}' };
+    await assert.rejects(
+      () => h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-h1-pkt', route: ROUTE_A, packet: badPacket }),
+      (err: unknown) => err instanceof InvalidTaskPacketError && !err.message.includes('LeakJson'),
+    );
+    assert.equal(h.runner.launches.length, 0);
+    h.storage.close();
+  });
+
+  it('HIGH-2: 未精算予約（active / held / unknown_outcome）を残した終了 attempt がある間は次 attempt と重複予約を拒否する', async () => {
+    const dbPath = tempDbPath('rr-high2-reservation');
+    const h = harness(dbPath);
+    const a = launched(
+      await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-h2-a', route: ROUTE_A, packet: packet(h.taskId) }),
+    );
+    h.controller.transitionReservation(a.attempt.attemptId, 'held');
+    h.controller.transitionReservation(a.attempt.attemptId, 'claimed');
+    h.controller.transitionReservation(a.attempt.attemptId, 'active');
+    h.controller.reconcileIntent('rr-h2-a', { state: 'failed', failureKind: 'transient_infra' });
+
+    // A は FAILED だが reservationStatus=active（未精算）なので B の起動を拒否
+    const blocked = await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-h2-b', route: ROUTE_A, packet: packet(h.taskId) });
+    assert.equal(blocked.launched, false);
+    if (blocked.launched) throw new Error('unexpected');
+    assert.equal(blocked.reason, 'TASK_HAS_UNRESOLVED_ATTEMPT');
+    assert.equal(h.runner.launches.length, 1);
+
+    // Storage 層でも同一タスクへ 2 件目の未精算予約を設定できない（SQLite UNIQUE インデックス）
+    h.storage.attempts.insert({
+      attemptId: 'attempt-manual-b',
+      runId: h.runId,
+      taskId: h.taskId,
+      ordinal: 2,
+      routeId: canonicalRouteId(ROUTE_A),
+      status: 'PLANNED',
+      reservationStatus: null,
+      failureKind: null,
+      internalRetryCount: 0,
+      startedAt: null,
+      endedAt: NOW,
+    });
+    assert.throws(
+      () => h.storage.attempts.update('attempt-manual-b', { reservationStatus: 'held' }),
+      TaskConcurrencyConflictError,
+    );
+
+    // A の予約を settled にすると次の attempt が起動できる
+    h.controller.transitionReservation(a.attempt.attemptId, 'settled');
+    const next = launched(
+      await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-h2-c', route: ROUTE_A, packet: packet(h.taskId) }),
+    );
+    assert.equal(next.attempt.ordinal, 3);
+    h.storage.close();
+  });
+
+  it('HIGH-3: 拒否済みの非同期 transaction からの遅延継続（ネスト含む）は dispatch・外部起動できない', async () => {
+    const h = harness();
+    assert.throws(
+      () =>
+        h.storage.transaction(async () => {
+          await Promise.resolve();
+          await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-h3-1', route: ROUTE_A, packet: packet(h.taskId) });
+        }),
+      /Async callbacks are not allowed/,
+    );
+    assert.throws(
+      () =>
+        h.storage.transaction(() =>
+          h.storage.transaction(async () => {
+            await Promise.resolve();
+            await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-h3-2', route: ROUTE_A, packet: packet(h.taskId) });
+          }),
+        ),
+      /Async callbacks are not allowed/,
+    );
+    // マイクロタスクおよび次ティックを消化しても起動 0 件・意図 0 件のまま
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(h.runner.launches.length, 0);
+    assert.equal(h.storage.attempts.listByTask(h.taskId).length, 0);
+
+    // トランザクション外の正規呼出しは正常に起動できる
+    const ok = launched(
+      await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-h3-ok', route: ROUTE_A, packet: packet(h.taskId) }),
+    );
+    assert.equal(ok.launched, true);
+    h.storage.close();
+  });
+
+  it('HIGH-4: `::` を含む経路タプルが衝突せずモデル切替上限が効き、確定済み routeId の変更も拒否される', async () => {
+    const dbPath = tempDbPath('rr-high4-route');
+    const h = harness(dbPath);
+    const routeX: RouteKey = { providerInstanceId: 'prov', modelId: 'sub::b', reasoningEffort: 'high' };
+    const routeY: RouteKey = { providerInstanceId: 'prov::sub', modelId: 'b', reasoningEffort: 'high' };
+    assert.notEqual(canonicalRouteId(routeX), canonicalRouteId(routeY));
+
+    const kinds = ['transient_infra', 'code_test_failure', 'design_quality_failure'] as const;
+    const sequence = [routeX, routeY, routeX, routeY];
+    let last: DispatchResult | undefined;
+    for (let i = 0; i < sequence.length; i += 1) {
+      const route = sequence[i];
+      if (!route) throw new Error('unreachable');
+      last = await h.controller.dispatchTaskAttempt({
+        runId: h.runId,
+        taskId: h.taskId,
+        idempotencyKey: `rr-h4-${i}`,
+        route,
+        packet: packet(h.taskId),
+      });
+      if (last.launched) {
+        const fk = kinds[i];
+        h.controller.reconcileIntent(`rr-h4-${i}`, { state: 'failed', ...(fk ? { failureKind: fk } : {}) });
+      }
+    }
+    assert.ok(last);
+    assert.equal(last.launched, false);
+    if (last.launched) throw new Error('unexpected');
+    assert.equal(last.reason, 'RETRY_LIMIT_EXCEEDED');
+    assert.equal(last.budget?.exceededLimit, 'maxModelSwitches');
+    assert.equal(last.budget?.counts.modelSwitches, 3);
+
+    // 終了済み attempt の routeId を null へ書き換えて迂回できない（Storage API・生 SQLite 両方で拒否）
+    const firstAttempt = h.storage.attempts.listByTask(h.taskId)[0];
+    assert.ok(firstAttempt);
+    assert.throws(() => h.storage.attempts.update(firstAttempt.attemptId, { routeId: null }), StorageValidationError);
+    h.storage.close();
+
+    const raw = new DatabaseSync(dbPath);
+    assert.throws(
+      () => raw.prepare('UPDATE attempts SET route_id = NULL WHERE attempt_id = ?').run(firstAttempt.attemptId),
+      /attempt route_id is immutable once set/,
+    );
+    raw.close();
+  });
+
+  it('HIGH-5: review / plan 修飾子の Run は書込パケットやリポジトリ外パスを拒否し、正当な読取専用パケットのみ許可する', async () => {
+    for (const modifier of ['review', 'plan'] as const) {
+      const h = harness();
+      const roRun = h.controller.createRun({ modifier });
+      h.controller.transitionRun(roRun.runId, 'ANALYZED');
+      h.controller.transitionRun(roRun.runId, 'PLANNED');
+      const roTask = h.controller.createTask({ runId: roRun.runId, objective: 'read only' });
+
+      // role: implement の書込パケットはスキーマおよび Controller の両方で拒否
+      const writePacket: TaskPacket = {
+        ...packet(roTask.taskId),
+        meta: { mode: 'A', unitId: 'u1', role: 'implement', modifier },
+      };
+      await assert.rejects(
+        () => h.controller.dispatchTaskAttempt({ runId: roRun.runId, taskId: roTask.taskId, idempotencyKey: `rr-h5-${modifier}-w`, route: ROUTE_A, packet: writePacket }),
+        InvalidTaskPacketError,
+      );
+
+      // meta 省略＋allowedPaths 非空も読取専用 Run で拒否
+      await assert.rejects(
+        () => h.controller.dispatchTaskAttempt({ runId: roRun.runId, taskId: roTask.taskId, idempotencyKey: `rr-h5-${modifier}-nometa`, route: ROUTE_A, packet: packet(roTask.taskId) }),
+        InvalidTaskPacketError,
+      );
+
+      // ../outside を含む allowedPaths も拒否
+      const escapePacket: TaskPacket = { ...packet(h.taskId), allowedPaths: ['../outside'] };
+      await assert.rejects(
+        () => h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: `rr-h5-${modifier}-esc`, route: ROUTE_A, packet: escapePacket }),
+        InvalidTaskPacketError,
+      );
+
+      // 正当な読取専用パケットは許可
+      const roPacket: TaskPacket = {
+        ...packet(roTask.taskId),
+        allowedPaths: [],
+        readOnlyPaths: ['src/core'],
+        meta: { mode: 'A', unitId: 'r1', role: modifier === 'review' ? 'review' : 'design', modifier },
+      };
+      const ok = await h.controller.dispatchTaskAttempt({ runId: roRun.runId, taskId: roTask.taskId, idempotencyKey: `rr-h5-${modifier}-ok`, route: ROUTE_A, packet: roPacket });
+      assert.equal(ok.launched, true);
+      assert.equal(h.runner.launches.length, 1);
+      h.storage.close();
+    }
+  });
+
+  it('M-1: baseCommit の 40 桁 Git SHA は正当なコミットハッシュとして受理し、秘密値入り baseCommit は拒否する', async () => {
+    const h = harness();
+    const realSha = 'ff7ae6d9e5e774a17f0736d0758b53f1086dd07a';
+    const ok = await h.controller.dispatchTaskAttempt({
+      runId: h.runId,
+      taskId: h.taskId,
+      idempotencyKey: 'rr-m1-sha',
+      route: ROUTE_A,
+      packet: { ...packet(h.taskId), baseCommit: realSha },
+    });
+    assert.equal(ok.launched, true);
+
+    const secretBase = { ...packet(h.taskId), baseCommit: 'Bearer synthBaseCommitSecret' };
+    await assert.rejects(
+      () => h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-m1-sec', route: ROUTE_A, packet: secretBase }),
+      InvalidTaskPacketError,
+    );
+    h.storage.close();
+  });
+
+  it('M-2: PLANNED → REPLAN → PLANNED の累積再計画回数を maxAttemptsPerTask 上限に含める', async () => {
+    const h = harness();
+    for (let i = 0; i < policy.maxAttemptsPerTask; i += 1) {
+      h.controller.transitionRun(h.runId, 'REPLAN');
+      h.controller.transitionRun(h.runId, 'PLANNED');
+    }
+    assert.equal(h.storage.runs.get(h.runId)?.replanCount, policy.maxAttemptsPerTask);
+    const res = await h.controller.dispatchTaskAttempt({
+      runId: h.runId,
+      taskId: h.taskId,
+      idempotencyKey: 'rr-m2-after-replans',
+      route: ROUTE_A,
+      packet: packet(h.taskId),
+    });
+    assert.equal(res.launched, false);
+    if (res.launched) throw new Error('unexpected');
+    assert.equal(res.reason, 'RETRY_LIMIT_EXCEEDED');
+    assert.equal(res.budget?.exceededLimit, 'maxAttemptsPerTask');
+    assert.equal(res.budget?.counts.effectiveAttempts, policy.maxAttemptsPerTask + 1);
+    h.storage.close();
+  });
+
+  it('M-4: recoverOnRestart の lookup 待機中に別経路で終端確定しても例外で中断せず残りの意図を照合する', async () => {
+    const h = harness();
+    const task2 = h.controller.createTask({ runId: h.runId, objective: 'second task' });
+    await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-m4-1', route: ROUTE_A, packet: packet(h.taskId) });
+    await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: task2.taskId, idempotencyKey: 'rr-m4-2', route: ROUTE_A, packet: packet(task2.taskId) });
+
+    const hash1 = hashIdempotencyKey('rr-m4-1');
+    const hash2 = hashIdempotencyKey('rr-m4-2');
+    const keyByHash = new Map<string, string>([
+      [hash1, 'rr-m4-1'],
+      [hash2, 'rr-m4-2'],
+    ]);
+    const lookups: string[] = [];
+    const racyRunner: AgentRunner = {
+      launch: () => Promise.reject(new Error('must not launch during recovery')),
+      lookup: async (keyHash) => {
+        lookups.push(keyHash);
+        if (lookups.length === 1) {
+          // 1 件目の待機中に別経路で既に RECONCILED_COMPLETED へ確定し、lookup 自体は古い running 応答を返す
+          const rawKey = keyByHash.get(keyHash);
+          if (!rawKey) throw new Error('unexpected hash');
+          h.controller.reconcileIntent(rawKey, { state: 'completed', externalRunId: 'ext-1' });
+          return { found: true, externalRunId: 'ext-1', state: 'running', observedRoute: null };
+        }
+        return { found: true, externalRunId: 'ext-2', state: 'completed', observedRoute: null };
+      },
+      cancel: () => Promise.resolve(),
+    };
+    const recoveryController = new ControllerCore({ storage: h.storage, policy, runner: racyRunner, now: () => new Date(NOW) });
+    const report = await recoveryController.recoverOnRestart();
+    assert.equal(report.inspected, 2);
+    assert.equal(report.relaunched, 0);
+    assert.deepEqual(new Set(lookups), new Set([hash1, hash2]), '1 件目の競合で中断せず 2 件目も照合する');
+    assert.equal(lookups.length, 2);
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hash1)?.status, 'RECONCILED_COMPLETED');
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hash2)?.status, 'RECONCILED_COMPLETED');
     h.storage.close();
   });
 });

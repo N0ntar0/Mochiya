@@ -218,17 +218,19 @@ export interface RetryBudgetEvaluation {
 }
 
 /**
- * ルートの正規識別子（`providerInstanceId::modelId::reasoningEffort`）。累積の切替回数はこの値で数えるため、
- * 呼び出し元が任意の文字列を渡して複数モデルを 1 つのルートに見せかけることはできない（H6）。
+ * ルートの衝突しない正規識別子（JSON タプル `[providerInstanceId, modelId, reasoningEffort]`）。
+ * 区切り文字 `::` を含む ID 同士（例: `prov` + `sub::b` vs `prov::sub` + `b`）でも衝突せず、
+ * 呼び出し元が複数モデルを 1 つのルートに見せかけることはできない（H6 / HIGH-4）。
  */
 export function canonicalRouteId(route: RouteKey): string {
-  return `${route.providerInstanceId}::${route.modelId}::${route.reasoningEffort}`;
+  return JSON.stringify([route.providerInstanceId, route.modelId, route.reasoningEffort]);
 }
 
 /**
- * 次の attempt を起動してよいかを、永続化済みの attempt 履歴から累積で評価する。
+ * 次の attempt を起動してよいかを、永続化済みの attempt 履歴と再計画回数から累積で評価する。
  *
- * - effectiveAttempts = Σ(1 + 各 attempt の internalRetryCount) + 1 + next.internalRetryCount
+ * - effectiveAttempts = Σ(1 + 各 attempt の internalRetryCount) + replanCount + 1 + next.internalRetryCount
+ *   （AO-004 §5: 昇格・降格による再計画回数も `maxAttemptsPerTask` 累積上限に加算する: M-2）
  * - modelSwitches = attempt 順（ordinal 昇順）に並べたルート列 + 次のルートの隣接差分の数。次のルートは
  *   `RouteKey` から `canonicalRouteId` で導出する（`null` は直近の attempt と同じルートで続行する意味）
  * - sameFailureRetries = 直近に失敗した種別と同じ failureKind を持つ過去 attempt の数（連続でなくても累積）
@@ -237,7 +239,7 @@ export function canonicalRouteId(route: RouteKey): string {
  */
 export function evaluateRetryBudget(
   attempts: readonly AttemptRecord[],
-  next: { route: RouteKey | null; internalRetryCount?: number },
+  next: { route: RouteKey | null; internalRetryCount?: number; replanCount?: number },
   policy: RetryBudgetPolicy,
 ): RetryBudgetEvaluation {
   const ordered = [...attempts].sort((a, b) => a.ordinal - b.ordinal);
@@ -245,8 +247,9 @@ export function evaluateRetryBudget(
   const nextRouteId = next.route === null ? (history.at(-1) ?? null) : canonicalRouteId(next.route);
 
   const nextInternal = Math.max(0, Math.trunc(next.internalRetryCount ?? 0));
+  const replans = Math.max(0, Math.trunc(next.replanCount ?? 0));
   const effectiveAttempts =
-    ordered.reduce((sum, a) => sum + 1 + Math.max(0, a.internalRetryCount ?? 0), 0) + 1 + nextInternal;
+    ordered.reduce((sum, a) => sum + 1 + Math.max(0, a.internalRetryCount ?? 0), 0) + replans + 1 + nextInternal;
 
   const routes = nextRouteId === null ? history : [...history, nextRouteId];
   let modelSwitches = 0;

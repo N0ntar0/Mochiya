@@ -12,6 +12,7 @@
  * - 単調性: リポジトリで遷移表を検査し、さらにトリガーで終端状態の再オープン・`ended_at` の変更・
  *   累積カウンタ（`internal_retry_count` / `replan_count`）の減少を拒否する（二重の防御）。
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type { z } from 'zod';
@@ -259,10 +260,36 @@ WHEN NEW.replan_count < OLD.replan_count
 BEGIN SELECT RAISE(ABORT, 'replan count cannot decrease'); END;
 `;
 
+/** v3（HIGH-2 / HIGH-4）: 未精算予約の同一タスク排他と経路履歴の不変性を SQLite 側でも強制する。 */
+const SCHEMA_V3 = `
+CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_unresolved_reservation_per_task
+  ON attempts(task_id)
+  WHERE reservation_status IS NOT NULL AND reservation_status NOT IN ('settled', 'released');
+
+CREATE TRIGGER IF NOT EXISTS attempts_route_id_immutable
+BEFORE UPDATE OF route_id ON attempts
+WHEN (OLD.route_id IS NOT NULL OR OLD.ended_at IS NOT NULL) AND NEW.route_id IS NOT OLD.route_id
+BEGIN SELECT RAISE(ABORT, 'attempt route_id is immutable once set'); END;
+
+CREATE TRIGGER IF NOT EXISTS dispatch_intents_route_id_immutable
+BEFORE UPDATE OF route_id ON dispatch_intents
+WHEN NEW.route_id IS NOT OLD.route_id
+BEGIN SELECT RAISE(ABORT, 'dispatch intent route_id is immutable'); END;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
+  { version: 3, sql: SCHEMA_V3 },
 ];
+
+interface TransactionAsyncContext {
+  storage: SqliteStorage;
+  parent: TransactionAsyncContext | undefined;
+  abortedAsync: boolean;
+}
+
+const txAsyncContext = new AsyncLocalStorage<TransactionAsyncContext>();
 
 /** 秘密値の非残留を検査する対象（全ドメインテーブル）。 */
 export const DOMAIN_TABLES = [
@@ -545,12 +572,15 @@ export class SqliteStorage implements Storage {
    * トランザクションの外で走る経路を作らないため（H3）。
    */
   transaction<T>(fn: () => T): T {
+    this.#assertNotAbortedAsync();
+    const ctx: TransactionAsyncContext = { storage: this, parent: txAsyncContext.getStore(), abortedAsync: false };
+
     if (this.#depth > 0) {
       const name = `mochiya_sp_${(this.#savepointSeq += 1)}`;
       this.#db.exec(`SAVEPOINT ${name}`);
       this.#depth += 1;
       try {
-        const result = SqliteStorage.#ensureSync(fn());
+        const result = SqliteStorage.#ensureSync(txAsyncContext.run(ctx, fn), ctx);
         this.#db.exec(`RELEASE SAVEPOINT ${name}`);
         return result;
       } catch (error) {
@@ -565,7 +595,7 @@ export class SqliteStorage implements Storage {
     this.#db.exec('BEGIN IMMEDIATE');
     this.#depth = 1;
     try {
-      const result = SqliteStorage.#ensureSync(fn());
+      const result = SqliteStorage.#ensureSync(txAsyncContext.run(ctx, fn), ctx);
       this.#db.exec('COMMIT');
       return result;
     } catch (error) {
@@ -577,7 +607,20 @@ export class SqliteStorage implements Storage {
   }
 
   isInTransaction(): boolean {
-    return this.#depth > 0;
+    return this.#depth > 0 || this.#isInAbortedAsyncContext();
+  }
+
+  #isInAbortedAsyncContext(): boolean {
+    for (let ctx = txAsyncContext.getStore(); ctx !== undefined; ctx = ctx.parent) {
+      if (ctx.storage === this && ctx.abortedAsync) return true;
+    }
+    return false;
+  }
+
+  #assertNotAbortedAsync(): void {
+    if (this.#isInAbortedAsyncContext()) {
+      throw new TypeError('Cannot use storage from a rejected async transaction continuation');
+    }
   }
 
   close(): void {
@@ -595,10 +638,12 @@ export class SqliteStorage implements Storage {
     return out;
   }
 
-  static #ensureSync<T>(value: T): T {
+  static #ensureSync<T>(value: T, ctx: TransactionAsyncContext): T {
     if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
       const then: unknown = (value as { then?: unknown }).then;
       if (typeof then === 'function') {
+        // await 後の継続がストレージや外部起動へ到達するのを防ぐため、非同期コンテキストを汚染済みとしてマークする（HIGH-3）
+        ctx.abortedAsync = true;
         // 拒否された Promise が未処理例外にならないよう握りつぶす（呼び出し元へは下の例外で知らせる）
         try {
           (then as (onFulfilled: () => void, onRejected: () => void) => unknown).call(value, () => {}, () => {});
@@ -634,6 +679,7 @@ export class SqliteStorage implements Storage {
   }
 
   #run(sql: string, ...params: SQLInputValue[]): number {
+    this.#assertNotAbortedAsync();
     return Number(this.#db.prepare(sql).run(...params).changes);
   }
 
@@ -845,7 +891,11 @@ export class SqliteStorage implements Storage {
           if (patch.ordinal !== undefined && patch.ordinal !== current.ordinal) {
             throw new StorageValidationError('attempt ordinal is immutable');
           }
-          if (patch.routeId !== undefined) {
+          if (patch.routeId !== undefined && patch.routeId !== current.routeId) {
+            // 起動時に確定した経路履歴および終了済み attempt の経路は変更不可（HIGH-4）
+            if (current.routeId !== null || current.endedAt !== null) {
+              throw new StorageValidationError('attempt routeId is immutable once set');
+            }
             sets.push('route_id = ?');
             params.push(safeTextOrNull(validate(AttemptRecordSchema.shape.routeId, patch.routeId, 'routeId')));
           }
@@ -888,7 +938,14 @@ export class SqliteStorage implements Storage {
             params.push(validate(AttemptRecordSchema.shape.endedAt, patch.endedAt, 'endedAt'));
           }
           if (sets.length === 0) return;
-          this.#run(`UPDATE attempts SET ${sets.join(', ')} WHERE attempt_id = ?`, ...params, attemptId);
+          try {
+            this.#run(`UPDATE attempts SET ${sets.join(', ')} WHERE attempt_id = ?`, ...params, attemptId);
+          } catch (error) {
+            if (uniqueViolationOn(error, 'attempts.task_id')) {
+              throw new TaskConcurrencyConflictError(current.taskId, 'TASK_HAS_UNRESOLVED_RESERVATION');
+            }
+            throw error;
+          }
         });
       },
     };

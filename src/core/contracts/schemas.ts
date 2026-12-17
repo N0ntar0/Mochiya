@@ -482,14 +482,47 @@ export const TaskPacketSchema = z
   })
   .strict()
   .superRefine((packet, ctx) => {
-    // I7: 書込ロール（またはロール不明）のパケットは allowedPaths が空であってはならない
+    const readOnlyModifier = packet.meta?.modifier === 'plan' || packet.meta?.modifier === 'review';
     const writes = packet.meta === undefined || WRITE_UNIT_ROLES.includes(packet.meta.role);
-    if (writes && packet.allowedPaths.length < 1) {
+    // I8: plan / review 修飾子は書込ロールおよび書込許可パスを禁止する
+    if (readOnlyModifier && packet.meta !== undefined && WRITE_UNIT_ROLES.includes(packet.meta.role)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['meta', 'role'],
+        message: `I8: modifier ${packet.meta.modifier} must not use write role ${packet.meta.role}`,
+      });
+    }
+    if ((readOnlyModifier || !writes) && packet.allowedPaths.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['allowedPaths'],
+        message: 'I8: read-only modifier or role must have empty allowedPaths',
+      });
+    }
+    // I7: 書込ロール（またはロール不明）のパケットは allowedPaths が空であってはならない
+    if (!readOnlyModifier && writes && packet.allowedPaths.length < 1) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['allowedPaths'],
         message: 'I7: allowedPaths must be non-empty for write roles',
       });
+    }
+    // すべてのスコープパスはリポジトリ内の相対パスでなければならない（../escape や絶対パスを拒否）
+    for (const [field, paths] of [
+      ['allowedPaths', packet.allowedPaths],
+      ['readOnlyPaths', packet.readOnlyPaths],
+      ['excludedPaths', packet.excludedPaths],
+    ] as const) {
+      for (let i = 0; i < paths.length; i += 1) {
+        const p = paths[i];
+        if (p !== undefined && normalizeRepoRelPath(p) === null) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [field, i],
+            message: `${field} contains invalid or repo-escaping path`,
+          });
+        }
+      }
     }
     if (packet.meta?.mode === 'D' && packet.baseCommit === null) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseCommit'], message: 'mode D requires baseCommit' });

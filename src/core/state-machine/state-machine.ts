@@ -29,7 +29,10 @@ export class InvalidStateTransitionError extends Error {
   }
 }
 
-export type TaskConcurrencyConflictReason = 'TASK_HAS_UNRESOLVED_ATTEMPT' | 'TASK_HAS_UNRESOLVED_INTENT';
+export type TaskConcurrencyConflictReason =
+  | 'TASK_HAS_UNRESOLVED_ATTEMPT'
+  | 'TASK_HAS_UNRESOLVED_INTENT'
+  | 'TASK_HAS_UNRESOLVED_RESERVATION';
 
 /** 同一タスクに未解決の attempt / 意図があるのに、別の起動を記録しようとした（RG-HIGH-4b）。 */
 export class TaskConcurrencyConflictError extends Error {
@@ -187,6 +190,11 @@ const RESERVATION_TRANSITIONS: Readonly<Record<ReservationStatus, readonly Reser
 
 export function isTerminalReservationStatus(status: ReservationStatus): boolean {
   return RESERVATION_TERMINAL.has(status);
+}
+
+/** 未精算・未解放の予約（`held` / `claimed` / `active` / `unknown_outcome`）であるか。AO-005 §7.1 の同一タスク 1 件制限に使う。 */
+export function isUnresolvedReservationStatus(status: ReservationStatus | null): boolean {
+  return status !== null && !RESERVATION_TERMINAL.has(status);
 }
 
 /** `from` が null（予約なし）の場合は `held` の新規作成のみを許す。 */

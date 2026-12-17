@@ -1,0 +1,781 @@
+# AO-004 | タスク分析・実行モード仕様
+
+- **論理ID**: AO-004
+- **ステータス**: **提案（Proposed）**（2026-12-18・Phase 1 仕様初版）。実機運用（AO-006 Skill MVP）での検証前のため、本書の判定基準・数値は初期仮説であり、実績で調整する（`REQUIREMENTS.md` §2）。
+- **対象範囲**: `REQUIREMENTS.md` §4（タスク分析）、§5（実行モード）、§9（タスクパケット）、§10（品質ゲート・権限）
+- **関連文書**: [AO-001 設計原則](./AO-001-design-principles.md), [AO-005 ルーティング・使用枠管理](./AO-005-routing-and-quota.md), [ADR-001](../adr/001-t3-integration.md), [入口と親モデル制御](../research/entrypoint.md), [委譲・並列・worktree](../research/delegation.md), [ISSUE_BACKLOG.md](../../ISSUE_BACKLOG.md)
+- **利用者（下流）**: AO-005（ルーティング）, AO-006（Phase 1 Skill MVP）, AO-007（Phase 2 Controller core）。本書は Task Analysis・実行モード・Skill 修飾子・Task Packet スキーマの**単一の正本**である。`SKILL.md` や Controller 実装は本書を要約・実装してよいが、条件名・閾値・スキーマ名を変更してはならない。
+
+---
+
+## 1. 目的と位置づけ
+
+本書は、ユーザーの開発指示を **どう分析し（§3）、どの実行モードで進め（§4–5）、どの修飾子で調整し（§6）、何を子に渡すか（§7）** を定義する。モデル・推論強度・使用量プールの選定は別軸であり、本書ではモードごとの**最低 Tier と能力要件**の提示までを扱い、具体的な候補選定は AO-005 に委ねる（`REQUIREMENTS.md` §5「モードとモデルは別に選ぶ」）。
+
+設計上の不変条件:
+
+1. 単体実行と複数エージェント実行を対等な候補として比較し、**明確な利益がなければ直接実行（Mode A/B）を選ぶ**。
+2. 親（分析・パケット作成・レビュー・統合を行うモデル）の消費も計画コストに含める。
+3. 品質下限・課金許可・権限・承認ゲートは、モード・修飾子・ユーザー指示のいずれによっても緩めない（AO-001 MUST-1/2/4）。
+4. 助言のみで強制できない事項を「強制済み」と表現しない（AO-001 MUST-7、§8）。
+
+---
+
+## 2. 用語と強制レベル
+
+| 用語 | 意味 |
+|---|---|
+| 親 | Skill を明示起動された、または Controller に管理されるオーケストレーション側のスレッド/モデル。分析・パケット作成・統合・最終検証を担う。 |
+| 子 | 親が `TaskPacket` を渡して起動する実行スレッド。再委譲しない（`permissions.delegate: false`）。 |
+| 実行単位（unit） | 1 つの `TaskPacket` に対応する作業の最小まとまり。 |
+| 助言（advisory） | プロンプト・Skill 指示によるもの。モデルが従わなくてもプログラムは止めない。 |
+| 強制（enforced） | Controller / MCP / 決定的コードが実行経路で保証するもの。**管理経路内に限る**（AO-001 §3.3、ADR-001 §2）。 |
+| 抑止（suppression） | 条件成立時に特定モードを自動的に候補から外す仕組み。修飾子・ユーザー指示で免除できない（§4.4）。 |
+
+検証ステータスは AO-001 §3.3 に従う（`verified / proposed / unsupported / blocked`）。本書の各仕様は `proposed`、通常チャット送信前の自動ルーティングは `unsupported`（§8）。
+
+---
+
+## 3. タスク分析
+
+### 3.1 分析軸一覧
+
+各軸は**独立に**評価する。特に `complexity` と `implementationLoad` を混同しない（§3.2）。AI 出力はスキーマ検証を通す（Phase 1 は Skill による自己検証、Phase 2 は Zod）。
+
+| 軸 | 型・値 | 意味 | 主な用途 |
+|---|---|---|---|
+| `kind` | `research` / `documentation` / `ui` / `feature` / `bugfix` / `refactor` / `migration` / `review` / `ops` | 作業の種類 | リスク下限、必須検証、適性 |
+| `complexity` | 1–5 | 必要な**推論・設計の深さ** | モデル Tier・推論強度の下限、Mode B 判定 |
+| `implementationLoad` | 1–5 | **変更量・作業時間・テスト負荷** | 委譲・並列の利益判定、実行時間上限、消費見積り |
+| `risk` | `low` / `normal` / `high` / `critical` | 失敗時の影響と不可逆性 | Mode E、品質ゲート、承認 |
+| `scope` | `repo`, `allowedPaths`, `readOnlyPaths`, `excludedPaths`, `dependencies`, `outOfScope` | 作業の境界 | パケット、所有範囲、差分スコープ検証 |
+| `separability` | `none` / `partial` / `independent` | 独立した実行単位へ分けられる度合い | Mode C/D 判定 |
+| `ambiguity` | `low` / `medium` / `high` | 仕様の曖昧さ | ユーザー確認、`plan` 誘導 |
+| `requiredCapabilities` | 文字列集合（例: `ui`, `db`, `security`, `long-context`, `browser`） | 必要な能力 | モデル適性（AO-005） |
+| `acceptanceCriteria` | 検証可能な完了条件の列 | 完了判定 | パケット、品質ゲート |
+| `estimatedDemand` | プール/モデル別の消費区間 + 不確実性（親の消費を含む） | 計画比較・予約 | モード比較、AO-005 予約 |
+
+### 3.2 `complexity` と `implementationLoad` の分離
+
+**なぜ直交軸として扱うか**
+
+- `complexity` は「どれだけ難しく考える必要があるか」であり、**どの能力水準のモデルを割り当てるか**（Tier・推論強度）を決める。
+- `implementationLoad` は「どれだけ作業量があるか」であり、**委譲・並列化で利益が出るか**、実行時間・消費がどれだけ膨らむか、テスト負荷をどう扱うかを決める。
+- 両者は相関しがちだが代替できない。混同すると (a) 数行の難解な修正を無駄に分割して親のコンテキストと消費を浪費する、(b) 機械的な大量編集に高価な高性能モデルを長時間張り付ける、という誤判断を生む。
+
+**乖離する例**
+
+| 象限 | 例 | complexity | implementationLoad | 帰結 |
+|---|---|---|---|---|
+| 高 / 低 | 競合状態の原因究明と 5 行の修正 | 5 | 1 | 高性能モデル 1 体で完結（Mode B）。委譲しても利益がない。 |
+| 低 / 高 | 120 ファイルにわたる機械的な API 名変更 | 2 | 5 | 親が仕様を固め、安価な適格モデルへ限定パケットで委譲（Mode C）。機械変換は決定的スクリプト（Tier 0）を優先。独立部分があれば Mode D 候補。 |
+| 高 / 高 | 新規サブシステムの設計と実装 | 4 | 4 | 設計を高性能モデル、実装を適格モデルへ（Mode C）。独立性があれば D。リスク次第で E。 |
+| 低 / 低 | 文言の誤字修正 | 1 | 1 | 直接実行（Mode A）。 |
+
+**採点の初期目安（初期仮説）**
+
+| 値 | complexity（推論・設計の深さ） | implementationLoad（量・時間・テスト） |
+|---|---|---|
+| 1 | 定型・機械的（文言、設定値） | 1 ファイル・数行。テスト不要または自明。数分 |
+| 2 | 局所ロジック。既知パターンの適用 | 〜3 ファイル・〜50 行。関連テストを実行。〜15 分 |
+| 3 | 複数ファイルにまたがる標準的な設計判断 | 〜10 ファイル・〜300 行、または複数段階。〜30–60 分 |
+| 4 | 非自明な設計、状態・並行性・複数モジュール整合 | 〜30 ファイル。広範なテスト実行。既定の実行時間上限（`maxRunMinutes: 60`）に近い |
+| 5 | 難解な設計、原因不明の重大障害、未知領域、アーキテクチャ変更 | 30 ファイル超または複数モジュール。長時間テスト。上限超過があり得るため明示設定が必要 |
+
+不確実な場合は区間（低い値と高い値）で見積り、**判定には高い値を使う**。`rationale` に根拠を 1 行で記録する。
+
+### 3.3 その他の軸の定義
+
+**`risk`**（影響と不可逆性で決める。変更量では決めない）
+
+| 値 | 目安 |
+|---|---|
+| `low` | 文書・文言・テスト専用・内部ツール。容易に戻せる |
+| `normal` | 通常の機能・バグ修正。関連テストで検証可能 |
+| `high` | 認証・権限、公開 API/契約、データモデル互換、コア並行処理、CI/ビルド設定、依存の大幅更新 |
+| `critical` | 秘密情報の扱い、本番データ移行、破壊的操作、デプロイ、課金・セキュリティ境界、不可逆な外部公開 |
+
+- **リスク下限（risk floor）**: 認証・権限・秘密情報・DB スキーマ/移行・本番設定・CI/CD に触れる場合は少なくとも `high`。本番データ・不可逆操作は `critical`。AI 分析・ユーザー指示のいずれも下限を**下げられない**（AO-001 MUST-4）。上げることは常に可能。
+- `excludedPaths` の境界を越える必要が判明したら、リスクを再評価し停止・承認へ進む（§5）。
+
+**`scope`**
+
+| フィールド | 意味 |
+|---|---|
+| `repo` | 対象リポジトリ（論理名または識別子。実機の絶対パスは記録しない） |
+| `allowedPaths` | 書き込みを許可する範囲（実行単位間で重複しない所有範囲） |
+| `readOnlyPaths` | 参照のみ可（契約・共有型など） |
+| `excludedPaths` | 触れてはならない範囲 |
+| `dependencies` | 既知の依存（他タスク、パッケージ、Issue） |
+| `outOfScope` | 今回やらないことの明示 |
+
+**`separability`**（判定は所有範囲で行う）
+
+| 値 | 条件 |
+|---|---|
+| `none` | 変更が相互に依存し、単一の整合した判断が必要。所有範囲を分割できない |
+| `partial` | 共有部分（契約・共有型・lockfile 等）があるが、先行単位または統合担当へ切り出せば残りは分割できる |
+| `independent` | `allowedPaths` が互いに素で、実行順序の依存も共有ファイルの並行編集もない |
+
+**`ambiguity` とユーザー確認**
+
+- 「答えによって `mode`・`scope`・`risk`・`acceptanceCriteria` のいずれかが変わる」不明点のみユーザーへ確認する（まとめて最大 3 問、推奨既定値付き）。
+- 判断に影響しない不明点は `assumptions` に記録して進める。
+- `ambiguity: high` かつ計画を左右する場合は、**実行に入らず** `plan` 相当の出力（§6）と未解決質問を返す。
+
+**`estimatedDemand`**
+
+- 単位は使用枠ウィンドウに対する消費の割合ポイント（`window-percent`）の区間 `[low, high]` と不確実性。モデル固有枠と契約共有枠（`accountPoolId`）を別エントリとして持つ（AO-005）。
+- **親の消費を必ず含める**: `parent-analysis`（分析）、`parent-packet`（パケット作成・監視）、`review`（レビュー）、`integration`（統合・統合テスト）、`retry-margin`（再試行余裕）。子の実行（`child-execution`）だけを比較してはならない。
+- 使用量が不明（`unknown`）なら `unit: unknown`。残量 100% や無制限とみなさない（AO-001 MUST-2）。Phase 1 では定性的な相対見積り（小・中・大）でもよいが、「不明」を明記する。
+
+### 3.4 段階的分析（Staged Analysis）
+
+| 段階 | 内容 | 条件・禁止事項 |
+|---|---|---|
+| S0 自明性判定 | 要求が完全に特定され、対象が既知の少数ファイル、リスク下限キーワードなし、曖昧さなし | 満たせば**分析サブエージェントを起動しない**。軸を直接埋めて S3 へ |
+| S1 事前調査 | 対象ファイル、`specRef` の Issue/仕様、プロジェクトの `AGENTS.md` / `CLAUDE.md` 等の規約、関連テスト、Git 状態（読み取りのみ）を確認 | 決定的ツール（検索・一覧・`git status`）を優先。追加調査は対象ファイルと関連 Issue から始める |
+| S2 親による構造化 | 親が `TaskAnalysis` を埋める | 通常はここまでで完了 |
+| S2' 追加分析（任意） | S1–S2 後も `complexity`/`risk`/影響範囲が不確実で、**判断が変わる**場合のみ、読み取り専用の分析子を**最大 1 体**起動 | 自明なタスクでは起動禁止。子は `delegate: false`。親込みの分析コストが誤判断で失う見込み損失を下回る場合に限る。並列上限に算入 |
+| S3 モード決定 | §4 の手順 | — |
+| S4 ユーザー確認 | §3.3 の確認条件を満たす場合のみ | 非対話環境では保守的に停止し、`plan` 形式で未解決質問を返す |
+
+---
+
+## 4. 実行モード（Mode A–E）と選択規則
+
+### 4.1 モード定義
+
+| モード | 適用 | 実行体 | 分割・委譲 | 検証 |
+|---|---|---|---|---|
+| **A Direct** | 小規模・低リスク | 現スレッドの適格モデル 1 体 | **委譲なし** | リスクに応じた §10 の検証 |
+| **B Specialist** | 難解（`complexity ≥ 4`）だが密結合 | 高性能モデル 1 体 | **分割しない** | 同上 + 自己レビュー |
+| **C Delegation** | 設計と実装の負荷差が大きい | 親が設計・パケット作成、子が限定実装 | 子 1 体ずつ。必要情報のみ | 親が差分・テスト証拠を検証 |
+| **D Parallel** | 真に独立した複数単位で並列の純利益あり | DAG で並列子 + 統合担当 | 独立 worktree、所有範囲が互いに素 | 単位ごと検証 + 統合テスト |
+| **E Critical** | `risk: high` または `critical` | 高性能モデル + 独立レビュー | 実装は 1 体（本版では分割しない） | 独立レビュー + 承認ゲート |
+
+補足:
+
+- **Mode A**: 現スレッドのモデルが品質下限を満たす場合にのみ選ぶ。自明なタスクでは、より安価なモデルへ委譲しても親のパケット作成・監視コストが節約を上回りやすいため委譲しない。現スレッドのモデルが適格でない場合は、実行中ターンのモデル変更が不可のため、チェックポイントを出力して切替を案内するか、タスク全体を適格な 1 体へ渡す（Mode B と同じ扱い）。
+- **Mode B**: 実行体が親自身でない場合は、タスク**全体**を 1 つのパケットとして単一の子へ渡す（分割ではない）。設計を親が行い実装だけを渡す Mode C とは、親が設計判断を持たない点で区別する。
+- **Mode C の 2 方向**: ① 実装量重視（`complexity ≤ load − 2`）— 親が仕様を固め、安価な適格モデルが大量編集を担当（機械変換は Tier 0 を優先）。② 設計重視（`complexity ≥ load + 2` かつ `load ≥ 3`）— 高性能モデルが設計メモを作り、適格モデルが実装し、親が差分検証。`load ≤ 2` の高 complexity は B（委譲しても利益がない）。
+- **Mode E**: 実装は 1 体で行い、独立レビューは別の子（親は関与者のため原則レビュアーにならない、§6.3）。E 内での並列分割は本版の対象外とする（再評価は Phase 3）。
+
+### 4.2 選択手順（優先順位つき・最初に成立したものを採用）
+
+```text
+入力: TaskAnalysis, ExecutionEnvironment(Git 状態・並列余力), ModePolicy, 修飾子
+前提: ハード制約（品質下限・権限・課金許可・使用可能モデル・枠）は AO-005 が先に適用する。
+      該当候補がなければ PAUSED（モード選択以前に停止）。
+
+0. ambiguity が high かつ計画を左右する → 実行せず plan 相当出力 + 確認（§3.3）
+1. risk ∈ {high, critical}                         → Mode E        （他のモード判定より常に優先）
+2. 並列適格(§4.3) ∧ 抑止条件なし(§4.4) ∧ 純利益あり(§4.5) → Mode D
+3. 並列適格 ∧ 抑止条件あり ∧ 委譲適格(§4.3)       → Mode C        （D から降格）
+4. 委譲適格 ∧ 純利益あり                           → Mode C
+5. complexity ≥ 4（2〜4 を満たさず単体が最善）     → Mode B
+6. それ以外                                         → Mode A
+   ※ 見積り所要時間 > maxRunMinutes の場合は、単一の連続実行にせずチェックポイント分割
+     （順次の Mode C）または明示的な長期設定を要求する。
+```
+
+- `economy` / `quality` 修飾子は 5・6 の境界と 4 の純利益閾値のみを動かす（§6）。1 の Mode E と §4.4 の抑止は動かせない。
+- 同順位・同利益の場合は、既存文脈の継続（現スレッド）、次いで安定した ID 順（AO-005 のタイブレークに従う）。
+
+### 4.3 適格条件
+
+**委譲適格（Mode C）** — すべて満たす:
+
+1. `implementationLoad ≥ 3` かつ `|complexity − implementationLoad| ≥ 2`
+2. 境界が明確なパケットを作れる: `allowedPaths` を限定でき、`acceptanceCriteria` が検証可能、`ambiguity ≤ medium`
+3. 委譲部分を設計判断込みで渡した後の単位の complexity が 3 以下（子が下位 Tier でも成立する）
+4. 委譲深さは 1。`permissions.delegate: false`
+5. 純利益あり（§4.5）
+
+**並列適格（Mode D）** — すべて満たす:
+
+1. `separability` が `independent`、または共有部分を先行単位/統合担当へ切り出した後に 2 単位以上へ分けられる `partial`
+2. 単位間で `allowedPaths` が互いに素（パス接頭辞を考慮）。一方の `readOnlyPaths` が他方の `allowedPaths` に含まれる場合は、その契約が固定（変更しない）と明示されない限り依存関係として順序づける
+3. 共有型・契約・lockfile は先行単位または統合担当に割り当て済み（並列単位が同時に編集しない）
+4. 単位数が 2 以上、各単位が単独でテスト可能、統合順序を決定的に定められる
+
+### 4.4 Mode D の自動抑止条件（非免除）
+
+次の**いずれか 1 つでも**成立したら Mode D を候補から外す。修飾子（`quality` 含む）、ユーザーの口頭指示、設定でも免除できない。解消できるのはユーザー自身の対応（コミット/stash、Git 初期化の承認等）後の**再分析**だけである。
+
+| コード | 条件 | 判定方法（読み取りのみ・クロスプラットフォーム） | 備考 |
+|---|---|---|---|
+| `GIT_NOT_INITIALIZED` | 対象が Git リポジトリでない、または初回コミットがない | `git rev-parse --is-inside-work-tree`、`git rev-parse --verify HEAD` | T3 の worktree 作成も不可（`project-settings.md`）。`git init` と初回コミットはユーザー承認が必要で、Mochiya は自動で行わない |
+| `DIRTY_BASE_REPO` | ベース repo に未コミット変更（未追跡を含む）がある、または merge/rebase/cherry-pick が進行中 | `git status --porcelain` が空でない、進行中操作の検出 | ユーザーの作業を上書きしないため。変更が 1 件でも抑止する。無視（ignore）済みファイルは対象外 |
+| `SHARED_LOCKFILE_EDIT` | 2 つ以上の並列単位が同一の lockfile / 依存定義を編集する必要があり、先行単位・統合担当へ切り出せない | 各単位の予定変更パスの積集合 | 切り出せるなら再計画してから判定（§4.3-3） |
+| `SHARED_CONTRACT_EDIT` | 2 つ以上の並列単位が同一の契約・共有型・生成物を編集する必要があり、切り出せない | 同上 | — |
+| `OVERLAPPING_OWNERSHIP` | 並列単位の `allowedPaths` が重複する | パス接頭辞の積集合 | — |
+| `INSUFFICIENT_HEADROOM` | 並列余力が不足: 空きスロット < 並列に必要な子数（レビュア枠を含む）、または並列計画の上側消費を全関連ウィンドウに予約できない（残量不明を含む） | 並列上限、枠スナップショット（AO-005） | 不明は不足として扱う |
+| `INTEGRATION_RISK_HIGH` | 統合リスクが高い: 単位間の意味的依存が残る、統合テストを定義できない、大規模な競合が見込まれる | 分析結果と依存関係 | 判断根拠を決定ログに記録 |
+| `WORKTREE_UNAVAILABLE` | 隔離 worktree を作成できない | 作成可否の確認 | — |
+
+**抑止時の降格先**（§4.2 の 3→4→5→6 に従う）: 委譲適格なら Mode C（子は同時に 1 体）、そうでなければ complexity に応じて Mode B または A。単位は順次実行し、worktree は使わない。降格先でも次の保護を守る:
+
+- `DIRTY_BASE_REPO` の場合: 子の `allowedPaths` が未コミット変更のあるパスと**重なるなら編集を始めず**、ユーザーへコミット/stash を依頼する。重ならなくても、変更前にその旨を報告する。
+- `GIT_NOT_INITIALIZED` の場合: 差分ベースのスコープ検証ができないため、`scopeVerification: reported-only`（子の自己申告のみ）と明記し、`git init` の承認を提案する。
+- 抑止の理由は `suppressions` と決定ログに必ず残し、ユーザーへ表示する。
+
+### 4.5 計画比較と純利益
+
+- 候補は個々のモデルではなく**実行計画**（単体・委譲・並列）として比較する。
+- 計画の上側消費は、**親の消費を含めて**次で見積る。
+
+```text
+planDemandUpper(pool) =
+    parentAnalysis + parentPacketAuthoring + parentMonitoring
+  + Σ childExecutionUpper
+  + reviewUpper          // 独立レビュー（必要な場合）
+  + integrationUpper     // 統合・統合テスト（Mode D）
+  + retryMargin
+```
+
+- 委譲・並列を採用する条件は、基準計画（A または B の直接実行）に対し、(i) 拘束力のあるプール（最も枯渇に近いウィンドウ）の上側消費の削減、または (ii) 壁時計時間の短縮が、最小改善幅を超え、かつ品質下限を満たすこと。
+- 最小改善幅は初期仮説とし、設定で調整する（§7.5）。利益が明確でなければ**直接実行**を選ぶ。往復を避けるため、モード切替にも最小改善幅とクールダウンを設ける。
+
+### 4.6 再委譲禁止・並列上限・コンテキスト
+
+| 項目 | 規則 |
+|---|---|
+| 再委譲 | 子の `permissions.delegate` は常に `false`。子は `delegate_task` やプロバイダー固有のネイティブサブエージェントを使わない。委譲深さは 1。分析子も同様 |
+| 子の同時実行数 | 既定 **2**、設定により最大 **3**（上限 3 を超える設定は無効）。AO-001 MUST-6 |
+| 算入対象 | 実行中の子（実装・分析・**独立レビュア**）すべて。親は子の上限に含めないが全体予算には含める |
+| 枠の優先 | スロット待ちが生じた場合、レビュアは新規の実装単位より優先して割り当てる（レビュー待ちで飢餓させない） |
+| 並列を超える単位数 | 上限に収まるよう波（wave）に分けて順次起動する |
+| パケットの内容 | 目的・仕様参照・決定事項・対象ファイル・禁止事項・完了条件のみ。**親の全履歴を渡さない**（§7.3） |
+
+---
+
+## 5. モード遷移（途中変更）
+
+遷移は常に**チェックポイント**（変更中の作業の保存・理由の記録）を伴い、作業を破棄しない（AO-001 MUST-3）。親の実行中ターンのモデル変更は前提にせず、遷移は「次の作業単位の開始」または「アイドル化後の再開」で行う（[entrypoint.md](../research/entrypoint.md)）。遷移も 1 回の再計画（attempt）として数え、初期上限（総 attempt 4、モデル変更 2、同一失敗の再試行 1）に服する（`REQUIREMENTS.md` §8）。
+
+| 種別 | トリガー | 遷移 | 承認 |
+|---|---|---|---|
+| **昇格（リスク）** | 作業中に `high`/`critical` 要素（認証・秘密・スキーマ・本番・不可逆操作）が判明 | 任意 → **E**。直ちに停止し、再分析と承認ゲートへ | 必須 |
+| **昇格（難易度）** | 設計/品質上の失敗、`complexity` の上方修正 | A → B、C → B、必要なら B → E（リスク次第） | 不要（リスクが上がらない限り） |
+| **範囲拡大** | `allowedPaths` 外の編集が必要、`excludedPaths` に触れる | 停止 → 再計画。`excludedPaths` は承認必須 | `excludedPaths` は必須 |
+| **D → C/B/A（降格）** | Mode D 中に抑止条件が新たに成立（衝突、余力喪失、統合リスク上昇、worktree 失敗） | 新規の子の起動を止め、完了済み・実行中の単位は保全。残りを順次（C）へ。未コミット変更の検出時は子の起動もしない | 不要（通知する） |
+| **C → B** | 同一パケットで 2 回失敗、設計見直しが必要 | 子の成果を保全し、高性能モデル 1 体が継続 | 不要 |
+| **降格（新作業単位）** | 難所を解決した後の**新しい作業単位**が低 complexity/低 risk | B/E → A/C へ（新単位のみ） | 不要。ただし**リスクは下げない**（下げるのは新たな分析結果がリスク下限を下回るときのみで、既に変更済みの単位には元のレビュー要件が残る） |
+| **スコープ縮小** | ユーザーによる要件削減 | 再分析 | 不要 |
+
+- 実行中の単位を途中で別モードへ書き換えない。必ず保存してから次単位で適用する。
+- 不明な状態（応答喪失、重複起動の疑い）では二重起動せず停止し、既存スレッドを照合する（`REQUIREMENTS.md` §8）。
+
+---
+
+## 6. Skill 運用修飾子
+
+Skill は `$mochiya`（またはプロバイダー固有の同等の明示起動）で呼ばれたときのみ動作する。修飾子は**任意**で、単一指定とする（複数指定は曖昧なためユーザーへ選択を求め、非対話環境では `plan` に倒す）。
+
+### 6.1 共通不変条件（全修飾子）
+
+修飾子は**モード選択の制約を変えるだけ**で、次を緩めない。
+
+1. 安全制約・権限（`push` / `deploy` / 破壊的操作 / 秘密情報）と承認ゲート
+2. 課金: 追加課金経路（`paid-api`）は `allowPaidApi: true` まで無効。課金区分が不明な経路も同様
+3. 品質下限（リスクに応じた必須検証、最低 Tier・能力）
+4. 並列・再委譲・再試行の上限、Mode D の抑止条件、Mode E の優先
+5. 使用量不明時の保守的扱い（残量 100% と見なさない）
+
+### 6.2 修飾子別の規定
+
+| 修飾子 | 目的 | モード選択への影響 | 禁止事項 |
+|---|---|---|---|
+| `default` | **明示 `$mochiya` 起動のみ**で適用される標準動作。バランスの取れた分析と実行 | §4.2 の手順をそのまま適用。§3.4 の段階的分析を実施 | 通常チャットへの自動適用は行わない（§8） |
+| `plan` | 分析と計画のみ | 手順は実施するが**実行しない**。`TaskAnalysis`・`ExecutionModeDecision`・`TaskPacket` 草案と未解決質問を出力。読み取り専用調査のみ可 | ファイル編集、実装用の子の起動、検証の改変、課金を伴う起動。Dry run に相当（AI 分析の有無を表示） |
+| `review` | 読み取り専用の独立レビュー（§6.3） | 実行モードは「単一レビュア」（Mode A/E のレビュー部分）。編集は行わない | ファイル編集、レビュー対象の修正、実装者の結論のみを根拠にすること |
+| `economy` | 品質下限内での消費最小化 | 直接実行（A/B）を優先。C/D の純利益の最小改善幅を**引き上げる**。任意レビュー・過剰な分割を省く。分析子を起動しない | 品質下限の引下げ、必須レビュー（`high`/`critical`）の省略、検証の省略、より低い Tier への降格（下限未満） |
+| `quality` | 能力・検証を厚くする | 同一 complexity でもより高い Tier/推論強度を優先。`complexity = 3` かつ密結合なら B を選び得る。独立レビューを早い段階（計画後・実装後）へ前倒し | 不要な分割、並列上限の超過、課金経路の開放、枠不足時の強行（候補なしは PAUSED） |
+
+### 6.3 `review` 修飾子と独立性の確認
+
+「独立レビュー」とは、**実装・設計に関与していない（uninvolved）モデル**が、実装者の結論ではなく**要件・差分・テスト証拠**を受け取って行うレビューである（`REQUIREMENTS.md` §10）。
+
+- **関与者**: 変更を書いたスレッド/モデル、およびその変更が従う設計・パケットを作成したスレッド/モデル（通常は親）。
+- **確認手順**: レビュアーのスレッド ID・モデル識別（`providerInstanceId + modelId`）が関与者の集合に含まれないことを確認する。確認に使う情報（実装スレッド、使用モデル）は決定ログ/実行記録から取得する。
+- **独立性の判定（`reviewIndependence`）**:
+
+| 値 | 条件 | ゲート扱い |
+|---|---|---|
+| `independent` | 別スレッド、かつ関与者と異なる `modelId`（または別プロバイダー） | `high`/`critical` の独立レビュー要件を満たす |
+| `non-independent` | 同一モデルの新規スレッド、または関与したモデル自身（自己レビュー） | **要件を満たさない**。理由と共に「非独立レビュー」と表示 |
+| `unreviewed` | 適格なレビュア不在（枠・権限・課金・並列上限） | **未レビュー**と明示。完了扱いにしない |
+
+- 独立レビュアーを用意できない場合は `PASS` とせず、`reviewStatus: unreviewed`（または `non-independent`）を理由付きで報告し、`high`/`critical` では結果採用（承認ゲート G-RESULT）へ進めない。ユーザーが人手で判断する場合も、Mochiya の記録上は「独立レビュー済み」にならない。
+- レビュー結果は重大度順の指摘（根拠となる差分・テスト証拠付き）と `reviewIndependence` を含める。レビュアーはファイルを編集しない（権限と指示で制限。強制範囲は §8）。
+
+---
+
+## 7. Task Analysis・実行モード決定・Task Packet スキーマ
+
+`REQUIREMENTS.md` §9 の YAML と整合させる。Phase 2 の Zod 契約はここから導出する。バージョンは `schemaVersion` で管理する。モデル名・契約名・実機パス・個人情報は含めない。
+
+### 7.1 TypeScript 定義
+
+```ts
+type TaskKind =
+  | 'research' | 'documentation' | 'ui' | 'feature' | 'bugfix'
+  | 'refactor' | 'migration' | 'review' | 'ops';
+type Level5 = 1 | 2 | 3 | 4 | 5;
+type RiskLevel = 'low' | 'normal' | 'high' | 'critical';
+type Separability = 'none' | 'partial' | 'independent';
+type Ambiguity = 'low' | 'medium' | 'high';
+type ExecutionMode = 'A' | 'B' | 'C' | 'D' | 'E';
+type SkillModifier = 'default' | 'plan' | 'review' | 'economy' | 'quality';
+
+interface ScoredAxis {
+  score: Level5;
+  /** 判定根拠（1 行） */
+  rationale: string;
+  confidence: 'low' | 'medium' | 'high';
+  /** 不確実な場合の区間。判定には high 側を使う */
+  range?: { low: Level5; high: Level5 };
+}
+
+interface TaskScope {
+  /** 論理名または識別子。実機の絶対パスは記録しない */
+  repo: string;
+  allowedPaths: string[];
+  readOnlyPaths: string[];
+  excludedPaths: string[];
+  dependencies: string[];
+  outOfScope: string[];
+}
+
+type DemandRole =
+  | 'parent-analysis' | 'parent-packet' | 'child-execution'
+  | 'review' | 'integration' | 'retry-margin';
+
+interface DemandEntry {
+  /** 契約共有枠（accountPoolId）またはモデル固有枠の識別子（AO-005） */
+  poolId: string;
+  windowId?: string;
+  /** AO-005 の RouteKey / routeId (`providerInstanceId::modelId::reasoningEffort`) に対応する参照キー。ルーティング前は省略 */
+  modelKey?: string;
+  role: DemandRole;
+  unit: 'window-percent' | 'unknown';
+  /** 区間（上側見積りを予約に使う）。unit が unknown のとき省略 */
+  low?: number;
+  high?: number;
+  uncertainty: 'low' | 'medium' | 'high';
+  basis: 'measured' | 'heuristic' | 'unknown';
+}
+
+interface EstimatedDemand {
+  entries: DemandEntry[];
+  /** 親の分析・レビュー・統合を含めた合計の上側見積り（プール別、不明は null） */
+  totalUpperByPool: Record<string, number | null>;
+  estimatedWallClockMinutes?: { low: number; high: number };
+}
+
+interface TaskAnalysis {
+  schemaVersion: 1;
+  taskId: string;
+  objective: string;
+  specRef?: string;          // 例: owner/repo#123
+  specRevision?: string;     // 取得時刻またはハッシュ
+  kind: TaskKind;
+  complexity: ScoredAxis;           // 推論・設計の深さ
+  implementationLoad: ScoredAxis;   // 変更量・時間・テスト負荷
+  risk: { level: RiskLevel; floorReasons: string[] };
+  scope: TaskScope;
+  separability: { level: Separability; units?: string[]; sharedParts?: string[] };
+  ambiguity: { level: Ambiguity; openQuestions: string[] };
+  requiredCapabilities: string[];
+  acceptanceCriteria: string[];
+  estimatedDemand: EstimatedDemand;
+  assumptions: string[];
+  analysis: {
+    method: 'deterministic' | 'parent-ai' | 'analysis-subagent';
+    stage: 'S0' | 'S1' | 'S2' | 'S2prime';
+    analyzedAt: string; // UTC ISO 8601
+  };
+}
+
+interface ExecutionEnvironment {
+  isGitRepo: boolean;
+  hasInitialCommit: boolean;
+  baseCommit: string | null;
+  dirty: boolean;
+  dirtyPaths: string[];
+  inProgressOperation: 'merge' | 'rebase' | 'cherry-pick' | null;
+  worktreeAvailable: boolean;
+  freeChildSlots: number;
+  maxChildConcurrency: 2 | 3;
+  observedAt: string;
+}
+
+type SuppressionCode =
+  | 'GIT_NOT_INITIALIZED' | 'DIRTY_BASE_REPO' | 'SHARED_LOCKFILE_EDIT'
+  | 'SHARED_CONTRACT_EDIT' | 'OVERLAPPING_OWNERSHIP' | 'INSUFFICIENT_HEADROOM'
+  | 'INTEGRATION_RISK_HIGH' | 'WORKTREE_UNAVAILABLE';
+
+type ApprovalGateId = 'G-PLAN' | 'G-OPERATE' | 'G-RESULT';
+
+interface ExecutionUnit {
+  unitId: string;
+  role: 'analyze' | 'design' | 'implement' | 'review' | 'integrate';
+  dependsOn: string[];
+  ownedPaths: string[];
+  readOnlyPaths: string[];
+  isolation: 'worktree' | 'none';
+  /** モデルは AO-005 が決める。ここでは下限と能力のみ指定する */
+  executor: { minTier: 0 | 1 | 2 | 3 | 4; capabilities: string[]; modelKey: string | null };
+  packetRef: string | null;   // 直接実行（Mode A）では null 可
+}
+
+interface ModeCandidate {
+  mode: ExecutionMode;
+  eligible: boolean;
+  rejectedBy: string[];       // 理由コード（例: RISK_GATE, NO_NET_BENEFIT, 抑止コード）
+  planDemandUpper?: Record<string, number | null>;
+  wallClockMinutes?: number;
+}
+
+interface ExecutionModeDecision {
+  schemaVersion: 1;
+  decisionId: string;
+  taskId: string;
+  mode: ExecutionMode;
+  modifier: SkillModifier;
+  candidates: ModeCandidate[];
+  suppressions: { code: SuppressionCode; detail: string }[];
+  units: ExecutionUnit[];                 // Mode A/B/E は 1 実装単位、C/D は複数可
+  integration?: { owner: 'parent'; order: string[] };
+  concurrency: { maxChildren: 2 | 3; plannedPeak: number; reviewerCounted: true };
+  requiredReview: 'none' | 'self' | 'independent';
+  approvalGates: ApprovalGateId[];
+  environment: ExecutionEnvironment;
+  enforcement: { level: 'advisory' | 'enforced'; unenforced: string[] };
+  transitions: { from: ExecutionMode; to: ExecutionMode; reason: string; at: string }[];
+  reasons: string[];
+  policyVersion: number;
+  decidedAt: string;
+}
+
+interface TaskPacket {
+  schemaVersion: 1;
+  taskId: string;
+  objective: string;
+  specRef?: string;
+  specRevision?: string;
+  baseCommit: string | null;   // Git 未初期化など取得不能なら null（Mode D では不可）
+  allowedPaths: string[];
+  readOnlyPaths: string[];
+  excludedPaths: string[];
+  constraints: string[];
+  assumptions?: string[];
+  acceptanceCriteria: string[];
+  requiredChecks: string[];
+  dependencies: string[];
+  permissions: {
+    delegate: false;  // 常に false（再委譲禁止）
+    deploy: false;
+    push: false;
+  };
+  handoff: Handoff;
+  meta?: {
+    mode: ExecutionMode;
+    unitId: string;
+    role: ExecutionUnit['role'];
+    modifier: SkillModifier;
+    references?: string[];            // 元資料へのパス・Issue 参照（全文を貼らない）
+    maxRunMinutes?: number;
+  };
+}
+
+interface Handoff {
+  decisions: string[];
+  changedFiles: string[];
+  testResults: { command: string; result: 'pass' | 'fail' | 'not-run'; evidence?: string }[];
+  unresolved: string[];
+  /** 子の自己申告（事後監査と照合する） */
+  report?: {
+    status: 'succeeded' | 'failed' | 'blocked' | 'needs-input';
+    scopeDeviation: string[];
+    delegationAttempted: boolean;
+  };
+}
+```
+
+### 7.2 検証規則（スキーマ不変条件）
+
+| # | 規則 |
+|---|---|
+| I1 | `risk.level ∈ {high, critical}` ならば `mode === 'E'` |
+| I2 | `mode ∈ {A, B, E}` ならば実装単位は 1。`mode === 'D'` ならば実装単位は 2 以上で、各単位の `ownedPaths` が互いに素 |
+| I3 | `mode === 'D'` ならば `suppressions` が空、`environment.isGitRepo && hasInitialCommit && !dirty && inProgressOperation === null && worktreeAvailable`、各単位の `isolation === 'worktree'`、`baseCommit` が共通 |
+| I4 | `TaskPacket.permissions.delegate === false`（型でリテラル固定）。`deploy` / `push` も本版では常に `false` |
+| I5 | `concurrency.plannedPeak ≤ maxChildren`（独立レビュアー・分析子を算入）。`maxChildren ≤ 3` |
+| I6 | `estimatedDemand` は親の消費（`parent-analysis` 等）を含む。子の消費のみの見積りは無効 |
+| I7 | `acceptanceCriteria` は 1 件以上。書込タスクの `allowedPaths` は空でない |
+| I8 | `modifier === 'plan'` または `'review'` ならば編集を伴う単位を含まない |
+| I9 | `risk.level ∈ {high, critical}` ならば `requiredReview === 'independent'` かつ `approvalGates` に `G-RESULT` を含む。`critical` は加えて `G-PLAN` を含む |
+| I10 | 秘密情報・環境変数の値・認証情報を、いずれのフィールドにも含めない（AO-001 MUST-5） |
+
+### 7.3 ハンドオフ契約
+
+**親 → 子（派遣時）**: 次のみを含める。大きな資料は全文を貼らず、パス・Issue 参照（`meta.references`）で渡す。
+
+| 含める | 含めない |
+|---|---|
+| 目的、`specRef` / `specRevision`、`baseCommit` | 親スレッドの全履歴 |
+| `allowedPaths` / `readOnlyPaths` / `excludedPaths`、制約 | 無関係なファイル内容、他単位の作業詳細 |
+| 親が下した決定事項（`handoff.decisions`）、確定済みの前提 | 秘密・環境変数の値・認証情報 |
+| 完了条件、必須チェック、禁止事項（`delegate: false`、push/deploy 禁止） | モデル選定の内部判断、予算・使用枠の詳細 |
+| 先行単位の結果（依存する場合のみ。`handoff` に要約） | 実装者の結論を根拠として強調する文言（レビュー時） |
+
+**子 → 親（完了時）**: `handoff` を更新して返す。
+
+- `changedFiles`: 実際の変更ファイル。親は `allowedPaths` と**差分で照合**する（強制範囲は §8）。
+- `testResults`: 実行コマンドと結果。**未実行・環境不備は `not-run` とし、PASS にしない**（`REQUIREMENTS.md` §10）。基準コミットでの既存失敗と新規失敗は可能な範囲で区別する。
+- `decisions` / `unresolved`: 下流単位と親の再計画に使う。
+- `report.delegationAttempted`: 再委譲を試みたか（自己申告）。親は子スレッドの活動も事後確認する（[delegation.md](../research/delegation.md)）。
+- 親は成果を受領しても、自己判断で子の結論を採用せず、差分とテスト証拠で検証する。
+
+### 7.4 YAML 例（TaskPacket）
+
+```yaml
+schemaVersion: 1
+taskId: issue-123-admin-user-list
+objective: 管理画面にユーザー一覧を追加する
+specRef: owner/repo#123
+specRevision: 2026-12-18T00:00:00Z
+baseCommit: <sha>
+allowedPaths: [apps/admin, packages/ui]
+readOnlyPaths: [packages/api-contracts]
+excludedPaths: [apps/hp, apps/brainer]
+constraints:
+  - 既存 API 契約を維持する
+  - 依存パッケージを追加しない
+acceptanceCriteria:
+  - 関連テストが成功する
+  - Issue の要件を満たす
+requiredChecks: [typecheck, targeted-tests]
+dependencies: []
+permissions:
+  delegate: false
+  deploy: false
+  push: false
+handoff:
+  decisions: []
+  changedFiles: []
+  testResults: []
+  unresolved: []
+meta:
+  mode: C
+  unitId: u1
+  role: implement
+  modifier: default
+  references: [docs/design/admin-user-list.md]
+  maxRunMinutes: 60
+```
+
+### 7.5 モードポリシー設定（初期仮説）
+
+数値は初期仮説で、実績により調整する。**安全に関わる値（抑止条件・並列上限の最大 3・`delegate: false`・Mode E の優先）は設定で緩和できない**。プロジェクト設定・実行時上書きは上位制約を緩和できない（`REQUIREMENTS.md` §12）。
+
+```yaml
+modePolicy:
+  version: 1
+  specialistMinComplexity: 4          # Mode B の下限
+  delegationMinLoad: 3                # Mode C の実装負荷下限
+  delegationMinGap: 2                 # |complexity − implementationLoad|
+  maxChildConcurrency: 2              # 既定 2、最大 3（超過は無効）
+  maxAnalysisSubagents: 1
+  maxDelegationDepth: 1
+  minConsumptionSaving: 0.15          # 拘束プールの上側消費の削減率（C/D 採用の最小改善幅）
+  minWallClockSavingForParallel: 0.30 # Mode D 採用の最小時間短縮率
+  modeSwitchCooldownTurns: 1
+  maxRunMinutes: 60
+  economy:
+    minConsumptionSaving: 0.25        # 委譲・並列採用の閾値を引き上げる
+  quality:
+    specialistMinComplexity: 3        # 密結合なら complexity 3 から B
+```
+
+---
+
+## 8. 非目標と強制境界（Phase 1 と Phase 2）
+
+### 8.1 非目標
+
+- **通常チャット送信前の透過的自動ルーティング（モデル自動切替・Skill 自動適用）は `unsupported`**。T3 Code `v0.1.16` に送信前フックの公開 API がない（[entrypoint.md](../research/entrypoint.md)、AO-001 §3.3）。標準入口は**明示起動**（Skill: `$mochiya` 等、Phase 2〜は `mochiya` CLI または明示 Workflow）に限る。通常チャットで修飾子なしの依頼が来ても、本仕様の判定は自動では走らない。
+- 実行中のターンの途中でのモデル切替（親の自己待機デッドロックを避けるため、チェックポイント保存・アイドル化後に次ターンで切替）。
+- 子スレッドの再委譲・プロバイダー固有ネイティブサブエージェントのプログラム遮断（`unsupported`）。
+- UI 直接送信や他アプリによる枠外消費の事前ブロック（`unsupported`）。
+- 規約・認証・制限の回避、追加課金経路の自動開放（`blocked`）。
+- Mode E 内での並列分割、4 体以上の並列、複数端末をまたぐ分散制御（本版の対象外）。
+
+### 8.2 強制境界マトリクス
+
+**Phase 1 の Skill はすべて助言であり、プログラムによる自動強制は未実装**である。Skill は出力の冒頭に「助言のみ・予算、並列、スコープ、再委譲禁止の自動強制は未実装」と表示しなければならない（AO-001 MUST-7、AO-006 受入⑤）。
+
+| 項目 | Phase 1（Skill MVP） | Phase 2（Controller / MCP）管理経路 | 備考 |
+|---|---|---|---|
+| モード判定（§4.2） | **助言**: 親が手順に従い判定。従わなくても止まらない | **強制**: Controller の決定的コードが判定し、`dispatch_task` が結果以外の起動を拒否 | 判断（AI）と強制（コード）を分離（SHOULD-2） |
+| Mode D 抑止（§4.4） | **助言**: 親が読み取りの Git コマンドで確認し従う。非免除と明記 | **強制**: 決定的チェックが worktree 作成・並列起動を拒否 | 未コミット変更やユーザー作業を上書きしない |
+| 使用枠・予算予約 | **助言**: 手動確認と定性的な見積り。不明は不明と表示 | **強制**: SQLite 原子予約、課金/unknown の遮断 | 管理経路外の消費は制御外 |
+| 並列・同時実行上限 | **助言**: 親が自制（算入規則は §4.6） | **強制**: 永続スロット管理 | 管理経路外の起動は止められない |
+| スコープ（`allowedPaths` 等） | **助言**: パケットで指示、親が差分を目視確認 | **統合前に強制**: 差分ベース検証（read-only への書込・lockfile 衝突・rename 迂回等を拒否）。**書込時点の強制は不可** | 実行中の書込禁止は強制できない（[delegation.md](../research/delegation.md)） |
+| 再委譲禁止 | **助言**: パケット指示のみ | **強制は不可（`unsupported`）**: 事後監査（子スレッド活動・自己申告）で検知し、違反時は停止・承認へ | 子には T3 MCP の `delegate_task` とネイティブサブエージェントが見える |
+| 独立レビュー | **助言/手動確認**: 関与者との照合は親が実施。不可なら `unreviewed` | **強制**: 品質ゲートが `reviewIndependence` を検査 | 非独立では通過させない |
+| 承認ゲート | **助言**: 親が停止してユーザーへ確認（従わなければ止まらない） | **強制**: 状態機械が承認記録まで `PAUSED`（管理経路内） | 破壊的操作・push・本番は常に承認必須 |
+| スキーマ検証 | **助言**: Skill の自己検証（§7.2 の I1–I10） | **強制**: Zod 検証、不正入力の拒否 | — |
+| モード遷移（§5） | **手動**: チェックポイントと再分析 | **強制**: `REPLAN` 状態、attempt 上限の永続カウント | 初期上限は §5 |
+| 決定ログ | 会話内の要約（候補・除外理由・抑止コード・根拠） | SQLite の決定ログ（秘密値の非保存を検証） | — |
+| 親モデルの切替 | 自ターン内で行わない。委譲またはチェックポイントで終了 | アイドル確認 → `configure` → `send` | デッドロック回避手順は AO-006 |
+
+---
+
+## 9. 受入例（Worked Acceptance Examples）
+
+数値は説明用の例示値（相対）で、実績ではない。各例で `ExecutionModeDecision` の主要部のみを示す。
+
+### 例 1: 低リスクの文言・誤字修正 → Mode A
+
+- **依頼**: 設定画面のボタン文言「保村」を「保存」に直す。
+- **分析（S0）**: 対象文字列を検索して 1 ファイルと特定。分析子は起動しない。
+- **軸**: `kind: ui`、`complexity 1`、`implementationLoad 1`、`risk low`、`separability none`、`ambiguity low`、`allowedPaths: [該当ファイル]`、`acceptanceCriteria: [文言が置換される, 表示崩れがない]`。
+- **判定**: 手順 6 で **Mode A**（現スレッドの適格モデル 1 体、委譲なし）。
+- **候補の除外**: C は `implementationLoad < 3`（`NO_NET_BENEFIT`）。D は並列適格でない。B は `complexity < 4`。
+- **検証**: 差分確認と関連 Lint/型チェック。`TaskPacket` は不要（委譲しない）。
+
+```yaml
+mode: A
+modifier: default
+units: [{unitId: u1, role: implement, isolation: none, packetRef: null}]
+requiredReview: none
+approvalGates: []
+enforcement: {level: advisory, unenforced: [budget, concurrency, scope]}
+```
+
+### 例 2: 密結合の難題 → Mode B（分割しない）
+
+- **依頼**: 3 つのモジュールにまたがる状態遷移で、まれに二重処理が起きる原因を特定して直す。
+- **分析（S1→S2）**: 関連コードとログを確認。共有状態を介して相互依存。
+- **軸**: `kind: bugfix`、`complexity 5`、`implementationLoad 2`、`risk normal`、`separability none`、`ambiguity medium`（再現条件は調査で確定可能なため確認不要）、`acceptanceCriteria: [再現テストが追加され成功する, 既存テストが成功する]`。
+- **判定**: 手順 5 で **Mode B**。`separability: none` かつ `load ≤ 2` のため、委譲しても親のパケット作成・監視コストが利益を上回らない。
+- **実行体**: 高性能モデル 1 体。現スレッドが不適格なら、タスク全体を 1 パケットで単一の子へ渡す（分割ではない）。
+- **検証**: 再現テストを先に書く。自己レビュー。リスクが上がる場面（認証・データ移行に及ぶ等）が見つかれば Mode E へ昇格（§5）。
+
+```yaml
+mode: B
+candidates:
+  - {mode: D, eligible: false, rejectedBy: [SEPARABILITY_NONE]}
+  - {mode: C, eligible: false, rejectedBy: [LOAD_BELOW_MIN, NO_NET_BENEFIT]}
+units: [{unitId: u1, role: implement, executor: {minTier: 4}}]
+requiredReview: self
+```
+
+### 例 3: 独立した大規模変更（クリーンな Git リポジトリ）→ Mode D
+
+- **依頼**: 3 つの独立したアダプター（`adapters/a`, `adapters/b`, `adapters/c`）に同じ新インターフェース対応を追加する。共通の契約型は変更しない。
+- **環境**: Git 初期化済み、初回コミット済み、未コミット変更なし、`baseCommit` を固定、worktree 作成可、空きスロット 2。
+- **軸**: `kind: feature`、`complexity 3`、`implementationLoad 5`、`risk normal`、`separability independent`、`readOnlyPaths: [contracts]`、lockfile の変更なし。
+- **判定**: 手順 2 で **Mode D**。並列適格（所有範囲が互いに素）、抑止条件なし。
+- **計画比較（例示・相対）**: 直接実行（A）は上側消費 100・壁時計 100、Mode C（順次委譲）は消費 90（親 15 + 子 75）・壁時計 100、Mode D は消費 95（親 20: 分析・パケット 3 本・統合 + 子 75）・壁時計 55。D は壁時計の短縮が閾値 30% を超えるため採用。
+- **DAG と所有**: u1/u2/u3 は `dependsOn: []`、それぞれ独立 worktree と `ownedPaths` を持つ。同時実行の上限が 2 なので、(u1, u2) を並列実行し、完了後に u3 を起動する（3 に設定された環境なら 3 体並列）。
+- **統合**: 統合担当（親）のみが順序を決め（u1 → u2 → u3）、統合ブランチへ統合して統合テストを実行。保護ブランチへの直接書込・自動 merge は行わない。差分スコープ検証（`allowedPaths` 外の変更がないこと）を統合前に実施。
+
+```yaml
+mode: D
+suppressions: []
+concurrency: {maxChildren: 2, plannedPeak: 2, reviewerCounted: true}
+units:
+  - {unitId: u1, role: implement, dependsOn: [], ownedPaths: [adapters/a], isolation: worktree}
+  - {unitId: u2, role: implement, dependsOn: [], ownedPaths: [adapters/b], isolation: worktree}
+  - {unitId: u3, role: implement, dependsOn: [], ownedPaths: [adapters/c], isolation: worktree}
+integration: {owner: parent, order: [u1, u2, u3]}
+requiredReview: self
+```
+
+**修飾子による差（同一依頼）**
+
+| 修飾子 | 結果 |
+|---|---|
+| `plan` | 上記の分析・DAG・パケット草案のみを出力し、実行しない |
+| `economy` | 委譲・並列の最小改善幅が引き上がる（§7.5）。D の利益がその閾値を満たす場合のみ D。満たさなければ直接実行（A）へ倒す。品質下限と検証は変えない |
+| `quality` | D のまま分割を増やさず、より高い Tier を優先し、u1 完了時点で早期にレビューを入れる |
+| `review` | 実行しない。統合後の差分に対する独立レビューのみ（§6.3） |
+
+### 例 4: 同じ変更を、ダーティまたは Git 未初期化のリポジトリで行う → Mode D 自動抑止
+
+- **依頼**: 例 3 と同じ。ただし次のいずれか。
+  - (a) ベース repo に未コミット変更がある（`DIRTY_BASE_REPO`）。
+  - (b) ワークスペースが Git リポジトリでない（`GIT_NOT_INITIALIZED`）。
+- **判定**: 例 3 の軸は同じで並列適格だが、§4.4 により **Mode D は自動抑止**される。ユーザーが「並列で」と指示しても、`quality` を付けても免除されない（理由を表示する）。
+- **降格**: 手順 3 で、委譲適格（`load 5`、gap 2、境界の明確なパケット）なので **Mode C**。子は同時に 1 体、各アダプターを順次実行し、worktree は使わない。
+- **保護**:
+  - (a) 未コミット変更のパスと `allowedPaths` が重なる場合は編集を開始せず、コミット/stash を依頼する。重ならない場合も、変更前に未コミット変更があることを報告する。
+  - (b) `scopeVerification: reported-only` と明記し、`git init` ＋初回コミットを**ユーザー承認の提案**として示す（Mochiya は自動で行わない）。
+- **再開**: ユーザーがコミット/stash した後に再分析すれば、例 3 の判定へ戻り得る。
+
+```yaml
+mode: C
+suppressions:
+  - {code: DIRTY_BASE_REPO, detail: "git status --porcelain が空でない"}   # (b) は GIT_NOT_INITIALIZED
+candidates:
+  - {mode: D, eligible: false, rejectedBy: [DIRTY_BASE_REPO]}
+concurrency: {maxChildren: 2, plannedPeak: 1, reviewerCounted: true}
+units:
+  - {unitId: u1, role: implement, ownedPaths: [adapters/a], isolation: none}
+  - {unitId: u2, role: implement, dependsOn: [u1], ownedPaths: [adapters/b], isolation: none}
+  - {unitId: u3, role: implement, dependsOn: [u2], ownedPaths: [adapters/c], isolation: none}
+reasons: ["Mode D は抑止。順次委譲（Mode C）へ降格"]
+```
+
+### 例 5: 高/重大リスクのセキュリティ・移行タスク → Mode E
+
+- **依頼**: 認証トークンの保存方式を変更し、既存利用者データを新方式へ移行する（本番データを含み得る）。
+- **分析（S1→S2→必要なら S4）**: `kind: migration`、`complexity 4`、`implementationLoad 3`、`risk critical`（秘密情報・本番データ・不可逆）。`ambiguity medium`: 「ロールバック要件」と「移行の実施主体」は計画を左右するためユーザーへ確認（推奨既定値付き）。
+- **判定**: 手順 1 で **Mode E**（他の条件より優先）。`economy` を指定されても `E` は変わらない。
+- **実行体**: 高性能モデル 1 体が実装。**独立レビュー**は、実装者・設計者（親）に関与していない別モデルの子が、要件・差分・テスト証拠を受けて行う（§6.3）。実装とレビューは時間的に重ならず、同時に算入されるのは通常 1〜2 体。
+- **承認ゲート**:
+  - `G-PLAN`: 実装開始前。移行計画、ロールバック手順、対象範囲をユーザーが承認。
+  - `G-OPERATE`: 本番・外部への操作や破壊的操作を行う前（本仕様では実行しない。手順を提示して承認を待つ）。
+  - `G-RESULT`: 独立レビューと統合テストの結果を示してから、採用・統合・外部への反映へ進む前。
+- **必須検証**: 関連テスト、仕様適合、統合テスト、ローカルでの移行リハーサル、復旧手順の確認。`permissions.push` / `deploy` は `false`。
+- **独立レビューを用意できない場合**: `reviewStatus: unreviewed`（または `non-independent`）と報告し、`G-RESULT` を通過させない。完了を宣言しない。
+
+```yaml
+mode: E
+risk: {level: critical, floorReasons: [secrets, production-data, irreversible]}
+requiredReview: independent
+approvalGates: [G-PLAN, G-OPERATE, G-RESULT]
+concurrency: {maxChildren: 2, plannedPeak: 2, reviewerCounted: true}
+units:
+  - {unitId: u1, role: implement, executor: {minTier: 4}}
+  - {unitId: r1, role: review, dependsOn: [u1], executor: {minTier: 3}}   # u1 の関与者と別モデル
+enforcement:
+  level: advisory
+  unenforced: [approval-gates-program-block, reviewer-independence-check, scope-at-write-time]
+```
+
+---
+
+## 10. 受入チェックリスト（AO-004）
+
+- [ ] `complexity` と `implementationLoad` を分離して定義し、乖離例を示している（§3.2）
+- [ ] 分析軸 10 項目（`kind` … `estimatedDemand`）が定義され、親の消費を含む（§3.1, §3.3）
+- [ ] 段階的分析（自明なら分析子を起動しない、事前調査、確認は判断を変える場合のみ）を規定（§3.4）
+- [ ] Mode A–E の選択手順・適格条件・Mode D の自動抑止条件（未初期化、未コミット変更、共有 lockfile/契約、余力不足、統合リスク）と降格先を規定（§4）
+- [ ] 再委譲禁止（`delegate: false`）、並列上限（既定 2・最大 3・レビュアー算入）、親の消費を含む計画比較を規定（§4.5–4.6）
+- [ ] 途中のモード遷移（昇格・降格・Mode D 抑止時のフォールバック）を規定（§5）
+- [ ] 修飾子 5 種が安全・課金・品質下限・承認ゲートを緩めないこと、`review` の独立性確認と非独立の報告を規定（§6）
+- [ ] `TaskAnalysis` / `ExecutionModeDecision` / `TaskPacket` を YAML と TypeScript で定義し、ハンドオフ契約を規定（§7）
+- [ ] 通常チャット送信前の自動切替が非対象（明示起動前提）であること、Phase 1 助言と Phase 2 強制の境界を明記（§8）
+- [ ] 5 件以上の受入例（A / B / D / D 抑止 / E）で判定できる（§9）
+
+## 11. 後続・未決事項
+
+- **AO-005**: 拘束プールの決定、最小改善幅・Tier 閾値のスコア化、`modelKey` の選定、使用枠の予約（本書は分析とモード判定までを担当）。
+- **AO-006**: `SKILL.md` に本書の手順・修飾子・出力形式（助言のみの注意書き、決定ログ要約、`$mochiya` 起動）を反映し、5 つの手動受入シナリオで検証。
+- **AO-007**: §7 の Zod 契約化、Mode D 抑止の決定的チェック、決定ログ永続化。
+- 未決: 初期閾値（§7.5）、`complexity`/`implementationLoad` の採点キャリブレーション、Mode E 内の並列分割（Phase 3 で再評価）、独立レビュアーの「別モデル」判定の粒度（同一モデル別 effort の扱い）。いずれも実績で調整する。

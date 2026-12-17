@@ -328,6 +328,10 @@ describe('redactText: トークン形式・鍵・識別子', () => {
       [JSON.stringify('{"a":1,\n"client_secret"\n:\n"MultiNlKeySecret"}'), ['MultiNlKeySecret']],
       ['\\ttoken=EscTabTokenSecret', ['EscTabTokenSecret']],
       ['{"client_secret":\\u000a"UnicodeNlSecret"}', ['UnicodeNlSecret']],
+      ['\\token=R6Leak1', ['R6Leak1']],
+      ['C:\\app\\token=R6Leak2', ['R6Leak2']],
+      ['\\refresh_token=R6Leak3', ['R6Leak3']],
+      ['"\\token": "R6Leak4"', ['R6Leak4']],
     ];
     for (const [sample, forbidden] of probes) {
       const once = redactText(sample);
@@ -336,12 +340,17 @@ describe('redactText: トークン形式・鍵・識別子', () => {
     }
   });
 
-  it('R5-LOW-1 回帰: \\n や \\ の大量連続入力（100,000 文字）でも線形時間（< 500ms）で完了する', () => {
-    for (const payload of ['\\n'.repeat(50_000), '\\'.repeat(100_000)]) {
+  it('R5-LOW-1 / R6-LOW-1 回帰: \\n や \\ の大量連続入力（値中含む・100,000 文字）でも線形時間（< 500ms）で完了する', () => {
+    for (const payload of [
+      '\\n'.repeat(50_000),
+      '\\'.repeat(100_000),
+      `token=${'\\'.repeat(100_000)}x`,
+      `token=a${'\\'.repeat(100_000)}x`,
+      `"token":${'\\'.repeat(100_000)}"x`,
+    ]) {
       const started = performance.now();
-      const out = redactText(payload);
+      redactText(payload);
       const elapsed = performance.now() - started;
-      assert.equal(out, payload);
       assert.ok(elapsed < 500, `expected linear time (<500ms), got ${elapsed.toFixed(1)}ms`);
     }
   });

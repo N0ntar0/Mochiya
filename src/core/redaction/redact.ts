@@ -202,8 +202,22 @@ function readValueEnd(text: string, pos: number): number {
   }
   let i = pos;
   while (i < n) {
-    if (matchEscapedSpace(text, i) !== -1) break;
     const ch = text[i] ?? '';
+    if (ch === '\\') {
+      let bs = i;
+      while (bs < n && text.charCodeAt(bs) === 92) bs += 1;
+      if (bs < n) {
+        const next = text[bs];
+        if (next === 'n' || next === 'r' || next === 't') break;
+        if ((next === 'u' || next === 'U') && bs + 5 <= n) {
+          const hex = text.slice(bs + 1, bs + 5).toLowerCase();
+          if (hex === '0009' || hex === '000a' || hex === '000d' || hex === '0020') break;
+        }
+      }
+      // エスケープ空白でない連続 `\` は一括スキップして線形時間 O(N) を保証する（R6-LOW-1）
+      i = bs;
+      continue;
+    }
     if (
       ch === ' ' ||
       ch === '\t' ||
@@ -240,16 +254,38 @@ function redactKeyValues(text: string): string {
   while (i < n) {
     const ch = text[i] ?? '';
 
-    // 1. バックスラッシュ始まり: エスケープ空白は区切りとして読み飛ばし、エスケープ引用符はキー候補として検査する
+    // 1. バックスラッシュ始まり: `\token=X` / `\refresh_token=X` のように `\` 直後の `t`/`r`/`n` が秘密キー先頭である場合を先に検査し、
+    //    該当しなければエスケープ空白として読み飛ばす（R6-HIGH-1）。エスケープ引用符はキー候補として検査する。
     if (ch === '\\') {
+      let bs = i;
+      while (bs < n && text.charCodeAt(bs) === 92) bs += 1;
       const escSpaceEnd = matchEscapedSpace(text, i);
       if (escSpaceEnd !== -1) {
+        if (bs < n && isIdentStart(text.charCodeAt(bs))) {
+          let keyEnd = bs + 1;
+          while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
+          const maybeKey = text.slice(bs, keyEnd);
+          if (isSensitiveKey(maybeKey)) {
+            const sepPos = skipSpaceOrEscapedSpace(text, keyEnd);
+            if (sepPos < n && (text[sepPos] === ':' || text[sepPos] === '=')) {
+              const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
+              const valueEnd = readValueEnd(text, valueStart);
+              if (valueEnd > valueStart) {
+                const value = text.slice(valueStart, valueEnd);
+                if (!isFullyRedactedValue(value)) {
+                  out += text.slice(cursor, valueStart) + maskValue(value);
+                  cursor = valueEnd;
+                }
+                i = valueEnd;
+                continue;
+              }
+            }
+          }
+        }
         escapedBoundary = escSpaceEnd;
         i = escSpaceEnd;
         continue;
       }
-      let bs = i;
-      while (bs < n && text.charCodeAt(bs) === 92) bs += 1;
       if (bs >= n || (text[bs] !== '"' && text[bs] !== "'")) {
         // 引用符もエスケープ空白も続かない連続 `\` は一括スキップ（O(N) 保証）
         i = bs;
@@ -301,9 +337,10 @@ function redactKeyValues(text: string): string {
       continue;
     }
 
-    // 2. 通常引用符で囲まれたキー（`"client_secret": ...` / `'password': ...`）
+    // 2. 通常引用符で囲まれたキー（`"client_secret": ...` / `"\token": ...` / `'password': ...`）
     if (ch === '"' || ch === "'") {
-      const keyStart = i + 1;
+      let keyStart = i + 1;
+      if (keyStart < n && text[keyStart] === '\\') keyStart += 1;
       if (keyStart >= n || !isIdentStart(text.charCodeAt(keyStart))) {
         i += 1;
         continue;

@@ -56,19 +56,32 @@ function makeSnapshot(poolId: string, used5h: number, used7d: number, plan = "ma
   };
 }
 
-describe("HIGH-6 [FIXED]: Authorization: Bearer and structured field redaction", () => {
-  it("strips Bearer token bodies from free text and structured objects across all SQLite tables", () => {
+describe("HIGH-6 [FIXED]: Authorization: Bearer, compound keys, and 4-table SQLite persistence redaction", () => {
+  it("strips secret bodies from free text, structured objects, and all 4 non-empty SQLite tables", () => {
     const secretBodies = [
       "abc.def.ghi",
       "secret_live_token_99999",
+      "KEY999",
+      "SECRET999",
+      "PROXY999",
+      "API999",
+      "probe999",
+      "cookie_tail_secret",
+      "multiline_token_tail",
       "dXNlcjpwYXNzMTIzNA==",
       "hunter2",
       "sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBB",
+      "alice@example.com",
+      "/home/alice",
     ];
 
     const freeText = redact(
-      "HTTP 401 Authorization: Bearer abc.def.ghi; Authorization=Bearer secret_live_token_99999; " +
-        "Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNA==; password=hunter2; key=sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBB",
+      'HTTP 401 Authorization: Bearer abc.def.ghi; Authorization=Bearer secret_live_token_99999; ' +
+        'Authorization: Bearer "probe999"; Authorization: Basic "probe999"; Authorization: Token "probe999"; ' +
+        "Authorization: Bearer line1\nmultiline_token_tail; " +
+        "Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNA==; Proxy-Authorization: Token PROXY999; " +
+        "client_secret=SECRET999; X-ApiKey: API999; password='probe999'; password=hunter2; " +
+        "key=sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBB\nCookie: sid=one; tok=cookie_tail_secret",
     );
     for (const s of secretBodies) {
       assert.ok(!freeText.includes(s), `redact() leaked secret body "${s}" in: ${freeText}`);
@@ -76,10 +89,14 @@ describe("HIGH-6 [FIXED]: Authorization: Bearer and structured field redaction",
 
     const structured = redactValue({
       Authorization: "Bearer abc.def.ghi",
+      client_secret: "SECRET999",
+      "Proxy-Authorization": "Token PROXY999",
+      "X-ApiKey": "API999",
       nested: {
         authorization: "Bearer secret_live_token_99999",
-        header: "Authorization: Bearer abc.def.ghi",
+        header: 'Authorization: Bearer "probe999"',
         api_key: "sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBB",
+        cookie: "a=1; b=cookie_tail_secret",
       },
     });
     const structuredJson = JSON.stringify(structured);
@@ -88,22 +105,45 @@ describe("HIGH-6 [FIXED]: Authorization: Bearer and structured field redaction",
     }
 
     const { storage, engine } = setupQuotaEngine();
-    engine.ingestSnapshot(makeSnapshot("claudeAgent:subscription", 10, 10, "max"));
+    // Populate pools, reservations, drift, and decisions with real rows carrying synthetic secrets.
+    engine.ingestSnapshot({ ...makeSnapshot("claudeAgent:subscription", 10, 10, "max"), source: "Bearer KEY999" });
+    const res = engine.reserve({
+      idempotencyKey: "Authorization: Bearer KEY999",
+      taskId: "alice@example.com:/home/alice/proj",
+      routeId: "claudeAgent/sonnet",
+      estimate: { "5h": 5, weekly: 2 },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(engine.claimLaunch("Authorization: Bearer KEY999"), true);
+    engine.settle("Authorization: Bearer KEY999", { "5h": 4, weekly: 1 });
+    engine.ingestSnapshot({
+      ...makeSnapshot("claudeAgent:subscription", 22, 12, "max"),
+      observedAt: "2026-12-18T00:05:00.000Z",
+      source: "client_secret=SECRET999",
+    });
     engine.markPlanChanged("claudeAgent:subscription", "pro", "Authorization: Bearer abc.def.ghi");
     storage.appendDecision({
       at: NOW,
       kind: "adapter-error",
       subject: "claude",
       outcome: "failed",
-      reason: "Authorization: Bearer abc.def.ghi",
-      detail: { authorization: "Bearer secret_live_token_99999", password: "hunter2" },
+      reason: 'Authorization: Bearer "probe999" Proxy-Authorization: Token PROXY999',
+      detail: {
+        authorization: "Bearer secret_live_token_99999",
+        client_secret: "SECRET999",
+        "X-ApiKey": "API999",
+        password: "hunter2",
+      },
     });
 
     const tables = ["decisions", "pools", "reservations", "drift"];
-    const dump = tables
-      .flatMap((t) => storage.db.prepare(`SELECT * FROM ${t}`).all() as Array<Record<string, unknown>>)
-      .map((r) => JSON.stringify(r))
-      .join("\n");
+    const rowsDump: string[] = [];
+    for (const t of tables) {
+      const rows = storage.db.prepare(`SELECT * FROM ${t}`).all() as Array<Record<string, unknown>>;
+      assert.ok(rows.length >= 1, `expected non-empty table ${t} in HIGH-6 persistence test`);
+      rowsDump.push(...rows.map((r) => JSON.stringify(r)));
+    }
+    const dump = rowsDump.join("\n");
     for (const s of secretBodies) {
       assert.ok(!dump.includes(s), `SQLite persisted secret body "${s}"`);
     }
@@ -135,7 +175,7 @@ describe("Phase 2 Mandatory Gates (Pinned Counterexamples on Frozen Phase 0 PoCs
     storage.close();
   });
 
-  it("HIGH-2 [PHASE2_GATE / AO-008]: frozen PoC accepts negative and NaN estimates, inflating effective remaining", () => {
+  it("HIGH-2 [PHASE2_GATE / AO-008]: frozen PoC accepts negative, NaN, and Infinity estimates, inflating effective remaining", () => {
     const { storage, engine } = setupQuotaEngine();
     engine.ingestSnapshot(makeSnapshot("claudeAgent:subscription", 85, 85, "max"));
 
@@ -149,9 +189,16 @@ describe("Phase 2 Mandatory Gates (Pinned Counterexamples on Frozen Phase 0 PoCs
       estimate: { "5h": -7, weekly: -7 },
     });
     assert.equal(negRes.ok, true, "counterexample: frozen PoC accepts negative estimate");
+    const afterNeg = engine.assess("claudeAgent/sonnet", { "5h": 0, weekly: 0 });
+    assert.equal(afterNeg.ok, true);
+    if (afterNeg.ok) {
+      assert.equal(afterNeg.windows[0]?.effectiveRemaining, 22, "counterexample: negative reserve inflated effective remaining from 15 to 22");
+    }
 
     const nanAssess = engine.assess("claudeAgent/sonnet", { "5h": Number.NaN, weekly: Number.NaN });
     assert.equal(nanAssess.ok, true, "counterexample: frozen PoC accepts NaN estimate");
+    const negInfAssess = engine.assess("claudeAgent/sonnet", { "5h": Number.NEGATIVE_INFINITY, weekly: 0 });
+    assert.equal(negInfAssess.ok, true, "counterexample: frozen PoC accepts -Infinity estimate");
     storage.close();
   });
 
@@ -169,6 +216,8 @@ describe("Phase 2 Mandatory Gates (Pinned Counterexamples on Frozen Phase 0 PoCs
       "max",
     );
     engine.ingestSnapshot(scopedOnly);
+    const beforeWindows = storage.getPool("claudeAgent:subscription")?.snapshot?.windows.map((w) => w.windowId) ?? [];
+    assert.equal(beforeWindows.includes("weekly:sonnet"), true, "pre-condition: weekly:sonnet present before rate_limit_event");
 
     // Counterexample 3a: Opus matches zero windows in scoped-only report, yet PoC returns ok: true, windows: [].
     // Phase 2 src/ MUST degrade to unknown when required windows are missing.

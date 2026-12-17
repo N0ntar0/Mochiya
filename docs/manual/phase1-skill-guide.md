@@ -78,7 +78,7 @@ node scripts/sync-skills.ts --check
 
 ## 3. 起動構文とプロバイダー互換表
 
-Skill は**明示起動のときだけ**動く設計です（`disable-model-invocation: true` と `agents/openai.yaml` の `allow_implicit_invocation: false` で、モデルによる自動起動を止めています）。
+Skill は**明示起動のときだけ**動く設計です（Claude では `disable-model-invocation: true`、Codex では `agents/openai.yaml` の `allow_implicit_invocation: false` を配置しています。なお、通常プロンプト入力時に暗黙起動しないことの陰性試験は Antigravity を含め Phase 2 前横断検証項目として管理しています）。
 
 | 環境 | 起動方法 | 配置の読み込み元 | メモ |
 |---|---|---|---|

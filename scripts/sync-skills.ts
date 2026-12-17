@@ -36,7 +36,7 @@ const ignoredName = (name: string): boolean => name.endsWith(':Zone.Identifier')
 
 /**
  * ディレクトリ配下の通常ファイルを、`/` 区切りの相対パスで昇順に列挙する。
- * シンボリックリンクは同期対象にせず、見つけたらエラーにする。
+ * シンボリックリンクおよび複数リンク（ハードリンク）は見つけたらエラーにする。
  */
 function listFiles(dir: string): string[] {
   const out: string[] = [];
@@ -48,24 +48,30 @@ function listFiles(dir: string): string[] {
         throw new Error(`シンボリックリンクは同期できません: ${relative(repoRoot, full)}`);
       }
       if (entry.isDirectory()) walk(full);
-      else if (entry.isFile()) out.push(relative(dir, full).split(sep).join('/'));
+      else if (entry.isFile()) {
+        const st = lstatSync(full);
+        if (st.nlink > 1) {
+          throw new Error(`ハードリンクは同期できません (nlink=${st.nlink}): ${relative(repoRoot, full)}`);
+        }
+        out.push(relative(dir, full).split(sep).join('/'));
+      }
     }
   };
   walk(dir);
   return out.sort();
 }
 
-/** 配置先がリポジトリ外・シンボリックリンクでないことを保証する。 */
-function assertSafeTarget(target: string): void {
+/** 経路（正本・配置先）がリポジトリ外・シンボリックリンクでないことを保証する。 */
+function assertSafePath(target: string, label: string): void {
   const rel = relative(repoRoot, target);
   if (rel.startsWith('..') || resolve(repoRoot, rel) !== target) {
-    throw new Error(`配置先がリポジトリ外です: ${target}`);
+    throw new Error(`${label}がリポジトリ外です: ${target}`);
   }
   let current = repoRoot;
   for (const part of rel.split(sep)) {
     current = join(current, part);
     if (existsSync(current) && lstatSync(current).isSymbolicLink()) {
-      throw new Error(`配置先の経路にシンボリックリンクがあります: ${relative(repoRoot, current)}`);
+      throw new Error(`${label}の経路にシンボリックリンクがあります: ${relative(repoRoot, current)}`);
     }
   }
 }
@@ -121,6 +127,7 @@ function main(): number {
   const check = args.includes('--check');
 
   const source = join(repoRoot, ...sourceRel);
+  assertSafePath(source, '正本');
   if (!existsSync(source) || !lstatSync(source).isDirectory()) {
     console.error(`正本ディレクトリが見つかりません: ${sourceRel.join('/')}`);
     return 1;
@@ -131,10 +138,12 @@ function main(): number {
     return 1;
   }
   const targets = targetRels.map((rel) => join(repoRoot, ...rel));
-  for (const target of targets) assertSafeTarget(target);
+  for (const target of targets) assertSafePath(target, '配置先');
+
+  // 事前検証: すべての配置先を先に検査してから書込に入る（片方だけ更新される状態を防止）
+  const drifts = targets.map((t) => compare(source, t, sourceFiles));
 
   if (check) {
-    const drifts = targets.map((t) => compare(source, t, sourceFiles));
     if (drifts.every(isClean)) {
       console.log(`OK: ${sourceRel.join('/')} と ${targetRels.length} 配置先がバイト一致 (${sourceFiles.length} ファイル)`);
       return 0;
@@ -144,12 +153,14 @@ function main(): number {
     return 1;
   }
 
-  for (const target of targets) {
-    const drift = compare(source, target, sourceFiles);
+  for (let i = 0; i < targets.length; i++) {
+    const target = targets[i];
+    const drift = drifts[i];
     for (const file of drift.extra) rmSync(join(target, file));
     for (const file of [...drift.missing, ...drift.differing]) {
       const dest = join(target, file);
       mkdirSync(dirname(dest), { recursive: true });
+      if (existsSync(dest)) rmSync(dest);
       writeFileSync(dest, readFileSync(join(source, file)));
     }
     if (existsSync(target)) pruneEmptyDirs(target, target);

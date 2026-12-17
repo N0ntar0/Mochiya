@@ -82,7 +82,10 @@ profiles:
     capabilities: [ui, browser]
     suitabilityPriors: { ui: 65 }
 
-# ---- 消費の事前見積り（窓ごとの % ポイント。[lower, expected, upper]。例）----
+# ---- 消費の事前見積り（抽象ウィンドウ種別ごとの % ポイント。[lower, expected, upper]。例）----
+# 抽象キーは各プールの requiredWindowIds へ対応付けて使う:
+#   session → 短期 5 時間窓（例: session / primary / five_hour）
+#   weekly  → 長期 週次窓（例: weekly_all / secondary / weekly / モデル固有週次窓）
 # Phase 1 では定性的な小・中・大の相対見積りで代用してよい。値が不明なら「不明」と明示する。
 estimatePriors:
   byImplementationLoad:

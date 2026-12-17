@@ -72,7 +72,7 @@ disable-model-invocation: true
 2. 並列適格 ∧ 抑止条件なし ∧ 純利益あり      → Mode D
 3. 並列適格 ∧ 抑止条件あり ∧ 委譲適格        → Mode C（D から降格）
 4. 委譲適格 ∧ 純利益あり                    → Mode C
-5. complexity ≥ 4                           → Mode B
+5. complexity ≥ 4（`quality` かつ密結合なら ≥ 3）→ Mode B
 6. それ以外                                  → Mode A
 ```
 
@@ -86,8 +86,8 @@ disable-model-invocation: true
 
 - **Mode C 適格**（すべて）: `implementationLoad ≥ 3` かつ `|complexity − load| ≥ 2` ／ `allowedPaths` を限定でき `acceptanceCriteria` が検証可能で `ambiguity ≤ medium` ／ 設計込みで渡した後の単位 complexity ≤ 3 ／ 委譲深さ 1 ／ 純利益あり。
 - **Mode D 適格**（すべて）: `separability` が independent（または切り出し後 2 単位以上に分けられる partial）／ `allowedPaths` が接頭辞込みで互いに素 ／ 共有型・契約・lockfile は並列単位が同時に編集しない ／ 単位 2 以上・各単位が単独テスト可能・統合順序が決定的。
-- **純利益**: 親の消費込みの上側見積りで、拘束プールの消費削減または壁時計短縮が最小改善幅（初期仮説: 消費 15% / 並列の時間 30%、`economy` は消費 25%）を超えるときだけ C/D。利益が不明確なら**直接実行（A/B）**。
-- 見積り所要時間 > 60 分なら、単一の連続実行にせずチェックポイント分割（順次 Mode C）にする。
+- **純利益**: 親の消費込みの上側見積りで、拘束プールの消費削減または壁時計短縮が最小改善幅（初期仮説: 消費 15% / 並列の時間 30%、`economy` は消費 25%）を超え、かつ計画スコアで直接実行を `directPreferenceMargin`（既定 5 点）以上上回るときだけ C/D。利益が不明確なら**直接実行（A/B）**。
+- 見積り所要時間 > 60 分なら、単一の連続実行にせずチェックポイント分割にする（非 E モードは順次 Mode C、Mode E は並列分割せず承認付きフェーズ分割とし、Mode E 優先と承認ゲートを維持する）。
 
 ### 3.1 Mode D 自動抑止（非免除）
 
@@ -121,7 +121,7 @@ disable-model-invocation: true
 | 1 | `requiredCapabilities` | 分析結果 + 最低 Tier + リスク由来の品質下限 |
 | 2 | `modelId` | **`orchestrator_capabilities` のライブカタログ**に存在し認証済みのもののみ |
 | 3 | `providerInstanceId` | 同上（例: `claudeAgent` / `codex` / `antigravity`）。認証・課金・規約・権限を経路ごとに確認 |
-| 4 | `usagePool` | `accountPoolId`（契約共有枠）+ `modelScopedPoolId`（モデル固有枠）。ユーザー設定の `bindings` から解決 |
+| 4 | `usagePool` | `accountPoolId`（契約共有枠）+ `modelScopedPoolIds[]`（0 個以上のモデル固有枠）。ユーザー設定の `bindings` から解決 |
 | 5 | `reasoningEffort` | 抽象値 `low/medium/high/xhigh/max` → プロバイダー別オプション（`claudeAgent`=`effort`、`codex`=`reasoningEffort`、`antigravity`=`thought_level`）。**カタログの `options[]` に存在する値のみ**。固有の追加値は自動選定しない |
 | 6 | `executionMode` | §3 の A–E |
 
@@ -134,7 +134,7 @@ disable-model-invocation: true
 順に評価し、1 つでも不合格のルート/計画は除外する。除外理由コードを控える。
 
 1. **HF-1 カタログ・認証**: ライブカタログに存在し、インスタンスが有効・認証済み。
-2. **HF-2 課金**: 検証済みのサブスク課金のみ。**`allowPaidApi: false` なら `paid-api` と `unknown` の両方を除外**。`unknown` は `allowPaidApi: true` でも常に除外。**モデル名・表示名・プロバイダー名は契約内課金の証拠にならない**。証拠例: `claudeAgent` = `claude auth status --json` がサブスク認証 + 実行時 `init.apiKeySource` が `none`／`codex` = `codex login status` が ChatGPT ログイン + `planType` 取得／`antigravity` = `agy usage --json` が成功。矛盾・取得失敗・古い証拠は `unknown`。
+2. **HF-2 課金**: 検証済みのサブスク課金のみ。**`allowPaidApi: false` なら `paid-api` と `unknown` の両方を除外**。`unknown` は `allowPaidApi: true` でも常に除外。**モデル名・表示名・プロバイダー名は契約内課金の証拠にならない**。証拠例: `claudeAgent` = `claude auth status --json` がサブスク認証 + 実行時 `init.apiKeySource` が `none`／`codex` = `codex login status` が ChatGPT ログイン + `planType` 取得／`antigravity` = `agy usage --json` が成功かつ対象グループ（例: `Gemini Models` / `Claude and GPT models`）が報告されること。矛盾・取得失敗・古い証拠は `unknown`。
 3. **HF-3 起動形態**: ユーザーが明示起動した対話（`interactive`）のみ。未確認の無人実行は不可。
 4. **HF-4 権限**: 親の権限を超えない。再委譲しない（`permissions.delegate: false` / `allowNestedDelegation: false`）。承認が要る操作は承認を取る。
 5. **HF-5 品質下限**: プロファイルあり、Tier ≥ 下限、必要能力を満たす。`high`/`critical` は Tier 3 以上 + 独立レビュー計画。`quality` は下限を**引き上げる**方向のみ。`economy` は下げない。
@@ -145,7 +145,7 @@ disable-model-invocation: true
 
 - 枠を取得できない／null／範囲外／鮮度切れ／必須窓欠落／リセット時刻経過後に未観測／スキーマ不一致は `unknown`。**残量 100% や無制限と決して見なさず、傾向から推測も補間もしない。**リセット時刻を過ぎても自動で 100% に戻さない。
 - 取得は 0 トークン経路（各プロバイダーの公式 CLI の使用量確認）を、最小間隔 60 秒を守って使う。ユーザー設定に取得手順があればそれに従う。認証情報を抽出しない。
-- 出力で「枠: 不明（理由: …）。100% とは扱いません」と**明示開示**し、(a) 検証済みの別プール、(b) ユーザーの手動入力値での**限定実行**（1 タスク・上側見積り・`subscription-verified` のみ。依然 100% 仮定は禁止）、(c) 一時停止（`PAUSED`）のいずれかを提示して確認する。
+- 出力で「枠: 不明（理由: …）。100% とは扱いません」と**明示開示**し、(a) 検証済みの別プール、(b) ユーザーによる**全必須窓の有効な手動残量入力と明示承認の両方**を条件とした限定実行（1 タスク・上側見積り・全窓安全バッファ充足・`subscription-verified` のみ。手動値なしの承認単独や 100% 仮定は禁止）、(c) 一時停止（`PAUSED`）のいずれかを提示して確認する。
 - **プラン縮小**（例: Max → Pro、`planType`/サブスク種別の変化、残量の説明不能な急減）を疑ったら、そのプールへの**新規割当を止め**（`plan-change-pending`）、旧プラン前提の見積りを破棄して**新しい観測を取り直すよう案内**する。新プランの識別が確認できるまで旧上限を流用しない。実行中の作業は中断・破棄しない。
 - 候補が 0 件なら `PAUSED`: 作業の保全状態・除外理由（ルート別/フィルタ別）・再開条件を示す。**`paid-api` や `unknown` 課金への自動退避、残量の推測、作業の破棄はしない。**
 - ユーザーがモデルを明示指定した場合は優先するが、ハードフィルタは適用する。不合格なら黙って置換せず、理由と代替案を示して確認する。安全・課金・品質下限を緩める上書きは受け付けない。

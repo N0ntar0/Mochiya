@@ -12,9 +12,9 @@
 | 検証項目 | コマンド | 結果 | 根拠 |
 |---|---|---|---|
 | 単一正本バイト一致検査 | `node scripts/sync-skills.ts --check` | **PASS (exit 0)** | `skills/mochiya/` と `.agents/skills/mochiya/` / `.claude/skills/mochiya/` の 2 ファイルが完全一致 |
-| Phase 1 自動検証テスト | `node --test tests/phase1/skill-mvp.test.ts` | **28 / 28 PASS** | 空白パス同期・ドリフト検知・frontmatter・必須ガードレール・匿名設定既定値・配布衛生（個人情報/秘密情報/Zone.Identifier/`LOCAL_RUN` 非混入） |
-| Phase 0 PoC ＋ HIGH 7 件回帰ゲート | `node --test poc/...`（4 スイート） | **55 / 55 PASS** | HIGH-6 (`Authorization: Bearer`) 先行修正 PASS、HIGH-1〜5/7 反例ピン留め完了 |
-| **合計** | 全 5 スイート一括実行 | **83 / 83 PASS** | 外部依存ゼロ、実行時間 ~0.9 秒 |
+| Phase 1 自動検証テスト | `node --test tests/phase1/skill-mvp.test.ts` | **29 / 29 PASS**（LF・CRLF 両環境） | 空白パス同期・ドリフト検知・正本親シンボリックリンク/配置先ハードリンク拒否・frontmatter・必須ガードレール・匿名設定既定値・全追跡文書配布衛生 |
+| Phase 0 PoC ＋ HIGH 7 件回帰ゲート | `node --test poc/...`（4 スイート） | **55 / 55 PASS** | HIGH-6 先行修正（4 テーブル非空実データ・複合キー・引用符/複数行 Bearer・Cookie 非残留＋冪等キーハッシュ化）PASS、HIGH-1〜5/7 反例ピン留め完了 |
+| **合計** | 全 5 スイート一括実行 | **84 / 84 PASS** | 外部依存ゼロ、実行時間 ~1.1 秒（別途 CRLF 複製環境 29/29 PASS 確認済み） |
 
 ---
 
@@ -47,4 +47,4 @@
 
 1. **出力テキストからの絶対パス非混入は助言の限界**: シナリオ 2B 実行時、軽量モデルが現状確認の散文中で作業ディレクトリの絶対パスを一度出力した（`SKILL.md` §0.3 で禁止しているにもかかわらず）。プロンプト指示だけでは出力テキストの完全な伏せ字化は保証できないため、**Phase 2 Controller のプログラム伏せ字化（HIGH-6 修正済みロジックの本番組込）が必須**であることを実機で裏付けた。
 2. **プロバイダー単体 CLI と T3 Code Composer の起動構文差**: Antigravity 単体 CLI（`agy`）では `/mochiya` がスキルを展開し `$mochiya` は展開しない一方、T3 Code Composer では `$mochiya` / `:mochiya` / `/` メニューを使う。この差異を利用ガイド §3 へ明記済み。
-3. **未検証環境**: Windows ネイティブおよび macOS 実機での同期スクリプト・各 CLI 起動は未実施（Phase 2 前の 3 OS CI および実機検証項目として管理）。
+3. **未検証環境・陰性試験**: Windows ネイティブおよび macOS 実機での同期スクリプト・各 CLI 起動、ならびに通常プロンプト入力時に暗黙起動しないことの陰性試験（特に Antigravity）は未実施（Phase 2 前の 3 OS CI および横断検証項目として管理）。なお、上記 6 シナリオは安全のためすべて読み取り専用 `plan` 修飾子経由で検証している。

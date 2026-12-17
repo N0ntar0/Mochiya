@@ -2058,5 +2058,28 @@ describe('再レビュー回帰ゲート: HIGH-1..5 / M-1 / M-2 / M-4', () => {
       InvalidStateTransitionError,
     );
     h.storage.close();
+
+    // R5 INFO: 生 SQL の単一 UPDATE で終了＋新規予約（null -> held）を同時実行しても SQLite トリガーが拒否する
+    const dbPath = tempDbPath('r5-trigger-simultaneous');
+    const h2 = harness(dbPath);
+    const a2 = launched(
+      await h2.controller.dispatchTaskAttempt({
+        runId: h2.runId,
+        taskId: h2.taskId,
+        idempotencyKey: 'r5-sim-a',
+        route: ROUTE_A,
+        packet: packet(h2.taskId),
+      }),
+    );
+    h2.storage.close();
+    const raw = new DatabaseSync(dbPath);
+    assert.throws(
+      () =>
+        raw
+          .prepare("UPDATE attempts SET status = 'FAILED', ended_at = ?, reservation_status = 'held' WHERE attempt_id = ?")
+          .run(NOW, a2.attempt.attemptId),
+      /cannot attach a new reservation to a finished attempt/,
+    );
+    raw.close();
   });
 });

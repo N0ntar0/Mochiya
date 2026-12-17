@@ -1,0 +1,678 @@
+/**
+ * 決定的な実行モード判定（AO-004 §4 / §6 / §7）。
+ *
+ * - 純関数: 同じ入力から常に同じ結果を返す（時刻・乱数・I/O を持たない）。判断（AI の分析）と強制（この判定）を分離する。
+ * - 優先順位（§4.2）: 0 明確化 → 1 Mode E → 2 Mode D → 3 Mode D 抑止時の Mode C 降格 → 4 Mode C → 5 Mode B → 6 Mode A。
+ * - 修飾子は Mode E の優先・Mode D の 8 つの抑止・リスク下限・品質下限・並列上限を動かせない。
+ * - 利益が証明できないときは直接実行（A/B）を選ぶ。`planMetrics` がなければ C/D の純利益は未証明として扱う。
+ */
+import { ExecutionModeDecisionSchema, isDirtyBaseRepo, pathsOverlap } from '../contracts/schemas.ts';
+import type {
+  ApprovalGateId,
+  ExecutionEnvironment,
+  ExecutionMode,
+  ExecutionModeDecision,
+  ExecutionUnit,
+  Level5,
+  ModeCandidate,
+  PolicyConfig,
+  RiskLevel,
+  ReviewRequirement,
+  ScoredAxis,
+  SkillModifier,
+  SuppressionCode,
+  TaskAnalysis,
+} from '../contracts/schemas.ts';
+
+// ---------------------------------------------------------------------------
+// リスク下限（AO-004 §3.3）
+// ---------------------------------------------------------------------------
+
+/** 認証・権限・秘密情報・DB スキーマ/移行・本番設定・CI/CD に触れる場合の下限（少なくとも high）。 */
+export const HIGH_RISK_FLOOR_REASONS: readonly string[] = [
+  'auth',
+  'permissions',
+  'secrets',
+  'db-schema',
+  'migration',
+  'production-config',
+  'ci-cd',
+];
+
+/** 本番データ・不可逆操作・破壊的操作・デプロイ・課金/セキュリティ境界に触れる場合の下限（critical）。 */
+export const CRITICAL_RISK_FLOOR_REASONS: readonly string[] = [
+  'production-data',
+  'irreversible',
+  'destructive',
+  'deploy',
+  'billing',
+  'security-boundary',
+];
+
+const RISK_RANK: Readonly<Record<RiskLevel, number>> = { low: 0, normal: 1, high: 2, critical: 3 };
+const RISK_BY_RANK: readonly RiskLevel[] = ['low', 'normal', 'high', 'critical'];
+
+function normalizeFloorReason(reason: string): string {
+  return reason.trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+
+/** 宣言されたリスクと `floorReasons` から実効リスクを求める。下げることはできず、上げるのみ。 */
+export function applyRiskFloor(risk: TaskAnalysis['risk']): { level: RiskLevel; raised: boolean } {
+  let rank = RISK_RANK[risk.level];
+  for (const raw of risk.floorReasons) {
+    const reason = normalizeFloorReason(raw);
+    if (CRITICAL_RISK_FLOOR_REASONS.includes(reason)) rank = Math.max(rank, RISK_RANK.critical);
+    else if (HIGH_RISK_FLOOR_REASONS.includes(reason)) rank = Math.max(rank, RISK_RANK.high);
+  }
+  const level = RISK_BY_RANK[rank] ?? risk.level;
+  return { level, raised: level !== risk.level };
+}
+
+// ---------------------------------------------------------------------------
+// 入出力の型
+// ---------------------------------------------------------------------------
+
+/** 1 つの計画（直接・委譲・並列）の見積り。 */
+export interface PlanCandidateMetrics {
+  /** 拘束力のあるプール（最も枯渇に近い窓）の上側消費（親の消費を含む）。不明は null。 */
+  demandUpper: number | null;
+  /** 壁時計の所要分。不明は null。 */
+  wallClockMinutes: number | null;
+  /** AO-005 §6 の総合スコア（0–100）。指定時は直接実行との差が `directPreferenceMargin` 以上必要。 */
+  score?: number | null;
+}
+
+/** 計画比較の入力。`direct` は基準（Mode A/B の直接実行）。 */
+export interface PlanMetrics {
+  direct: PlanCandidateMetrics;
+  delegation?: PlanCandidateMetrics;
+  parallel?: PlanCandidateMetrics;
+}
+
+/** 並列単位の所有範囲。未指定なら `scope.allowedPaths` の各要素を 1 単位とみなす。 */
+export interface ParallelUnitSpec {
+  unitId?: string;
+  ownedPaths: string[];
+  readOnlyPaths?: string[];
+}
+
+export interface ModePlannerInput {
+  analysis: TaskAnalysis;
+  environment: ExecutionEnvironment;
+  policy: PolicyConfig;
+  modifier: SkillModifier;
+  planMetrics?: PlanMetrics;
+  /** 並列計画の上側消費を全関連ウィンドウに予約できるか。不明は false にする（INSUFFICIENT_HEADROOM）。 */
+  quotaHeadroomOk: boolean;
+  sharedLockfileConflict?: boolean;
+  sharedContractConflict?: boolean;
+  overlappingOwnership?: boolean;
+  integrationRiskHigh?: boolean;
+  units?: ParallelUnitSpec[];
+  /** 判定時刻（UTC ISO）。省略時は `environment.observedAt`（純関数性を保つため現在時刻は読まない）。 */
+  decidedAt?: string;
+  decisionId?: string;
+  /** 強制の水準。省略時は advisory。強制できない項目は常に `unenforced` へ列挙する。 */
+  enforcementLevel?: 'advisory' | 'enforced';
+}
+
+export interface CheckpointPlan {
+  required: boolean;
+  /** 判定に使った所要見積り（分）。不明は null。 */
+  estimatedMinutes: number | null;
+  maxRunMinutes: number;
+  segments: number;
+  strategy: 'none' | 'sequential-delegation' | 'approved-phases' | 'per-unit';
+}
+
+export interface ClarifyResult {
+  action: 'clarify';
+  taskId: string;
+  riskLevel: RiskLevel;
+  /** ユーザーへ確認する質問（最大 3 問）。実行・計画の確定はしない。 */
+  questions: string[];
+  reasons: string[];
+  dryRunOnly: true;
+}
+
+export interface ProceedResult {
+  /** `plan` 修飾子は plan-only、`review` 修飾子は review-only、それ以外は execute。 */
+  action: 'execute' | 'plan-only' | 'review-only';
+  decision: ExecutionModeDecision;
+  /** `plan` 修飾子: 分析と計画のみで一切実行しない。 */
+  dryRunOnly: boolean;
+  /** `plan` / `review` 修飾子: 編集を行わない。 */
+  readOnly: boolean;
+  /** 未コミット変更が `allowedPaths` と重なる（または特定できない）ため、編集前にユーザーのコミット/stash が必要。 */
+  requiresUserGitCleanup: boolean;
+  /** 差分ベースのスコープ検証ができるか。Git 未初期化では子の自己申告のみ。 */
+  scopeVerification: 'diff' | 'reported-only';
+  analysisSubagentAllowed: boolean;
+  checkpoint: CheckpointPlan;
+  /** `plan` 修飾子で実行するなら採るはずの実行単位（decision.units は I8 により編集単位を含まない）。 */
+  draftUnits: ExecutionUnit[];
+  riskFloorRaised: boolean;
+}
+
+export type ModePlanResult = ClarifyResult | ProceedResult;
+
+// ---------------------------------------------------------------------------
+// 内部ヘルパー
+// ---------------------------------------------------------------------------
+
+const EPSILON = 1e-9;
+
+/** 不確実な場合は高い値で判定する（§3.2）。 */
+function axisValue(axis: ScoredAxis): number {
+  return Math.max(axis.score, axis.range?.high ?? axis.score);
+}
+
+/** `(基準 − 計画) / 基準`。いずれかが不明、または基準が 0 以下なら null（利益として数えない）。 */
+function savingRatio(direct: number | null | undefined, plan: number | null | undefined): number | null {
+  if (typeof direct !== 'number' || typeof plan !== 'number') return null;
+  if (!Number.isFinite(direct) || !Number.isFinite(plan) || direct <= 0) return null;
+  return (direct - plan) / direct;
+}
+
+interface BenefitResult {
+  ok: boolean;
+  codes: string[];
+  /** 計画比較の入力が揃っていたか（揃っていて利益なしなら降格でも拒否する）。 */
+  metricsPresent: boolean;
+}
+
+function evaluateBenefit(
+  kind: 'delegation' | 'parallel',
+  metrics: PlanMetrics | undefined,
+  thresholds: { minConsumptionSaving: number; minWallClockSaving: number; directPreferenceMargin: number },
+  modifier: SkillModifier,
+): BenefitResult {
+  const plan = metrics?.[kind];
+  const direct = metrics?.direct;
+  if (!metrics || !direct || !plan) {
+    return { ok: false, codes: ['PLAN_METRICS_MISSING', 'NO_NET_BENEFIT'], metricsPresent: false };
+  }
+  const consumption = savingRatio(direct.demandUpper, plan.demandUpper);
+  const wallClock = savingRatio(direct.wallClockMinutes, plan.wallClockMinutes);
+  const consumptionOk = consumption !== null && consumption + EPSILON >= thresholds.minConsumptionSaving;
+  // economy は消費の最小化が目的のため、壁時計の短縮だけでは並列を採用しない
+  const wallClockOk =
+    kind === 'parallel' && modifier !== 'economy' && wallClock !== null && wallClock + EPSILON >= thresholds.minWallClockSaving;
+
+  const codes: string[] = [];
+  if (!consumptionOk && !wallClockOk) codes.push('NO_NET_BENEFIT');
+
+  if (typeof plan.score === 'number') {
+    const margin = typeof direct.score === 'number' ? plan.score - direct.score : null;
+    if (margin === null || margin + EPSILON < thresholds.directPreferenceMargin) codes.push('BELOW_DIRECT_PREFERENCE_MARGIN');
+  }
+  return { ok: codes.length === 0, codes, metricsPresent: true };
+}
+
+function tierFor(complexity: number, modifier: SkillModifier): 0 | 1 | 2 | 3 | 4 {
+  const base = Math.min(4, Math.max(1, complexity)) + (modifier === 'quality' ? 1 : 0);
+  return Math.min(4, base) as 0 | 1 | 2 | 3 | 4;
+}
+
+interface UnitContext {
+  analysis: TaskAnalysis;
+  modifier: SkillModifier;
+  complexity: number;
+}
+
+function makeUnit(
+  ctx: UnitContext,
+  spec: {
+    unitId: string;
+    role: ExecutionUnit['role'];
+    dependsOn?: string[];
+    ownedPaths: string[];
+    readOnlyPaths?: string[];
+    isolation: ExecutionUnit['isolation'];
+    minTier: 0 | 1 | 2 | 3 | 4;
+    packetRef: string | null;
+  },
+): ExecutionUnit {
+  return {
+    unitId: spec.unitId,
+    role: spec.role,
+    dependsOn: spec.dependsOn ?? [],
+    ownedPaths: spec.ownedPaths,
+    readOnlyPaths: spec.readOnlyPaths ?? ctx.analysis.scope.readOnlyPaths,
+    isolation: spec.isolation,
+    executor: { minTier: spec.minTier, capabilities: ctx.analysis.requiredCapabilities, modelKey: null },
+    packetRef: spec.packetRef,
+  };
+}
+
+function deriveParallelUnits(input: ModePlannerInput): ParallelUnitSpec[] {
+  if (input.units && input.units.length > 0) {
+    return input.units.map((u, i) => ({ ...u, unitId: u.unitId ?? `u${i + 1}` }));
+  }
+  const { allowedPaths } = input.analysis.scope;
+  const names = input.analysis.separability.units;
+  const useNames = names !== undefined && names.length === allowedPaths.length;
+  return allowedPaths.map((p, i) => ({ unitId: useNames ? (names?.[i] ?? `u${i + 1}`) : `u${i + 1}`, ownedPaths: [p] }));
+}
+
+function hasOwnershipOverlap(units: readonly ParallelUnitSpec[]): boolean {
+  for (let i = 0; i < units.length; i += 1) {
+    for (let j = i + 1; j < units.length; j += 1) {
+      const a = units[i];
+      const b = units[j];
+      if (a && b && a.ownedPaths.some((pa) => b.ownedPaths.some((pb) => pathsOverlap(pa, pb)))) return true;
+    }
+  }
+  return false;
+}
+
+function baseReview(mode: ExecutionMode): ReviewRequirement {
+  switch (mode) {
+    case 'A':
+      return 'none';
+    case 'E':
+      return 'independent';
+    default:
+      return 'self';
+  }
+}
+
+/** 取り込んだ修飾子・リスクに応じて必要レビューを決める。リスク由来の独立レビューは下げない。 */
+function requiredReviewFor(mode: ExecutionMode, modifier: SkillModifier, riskLevel: RiskLevel): ReviewRequirement {
+  if (riskLevel === 'high' || riskLevel === 'critical' || modifier === 'review') return 'independent';
+  const base = baseReview(mode);
+  if (modifier === 'quality') return base === 'none' ? 'self' : 'independent';
+  return base;
+}
+
+function approvalGatesFor(riskLevel: RiskLevel, requirePlanGate: boolean): ApprovalGateId[] {
+  if (riskLevel === 'critical') return ['G-PLAN', 'G-OPERATE', 'G-RESULT'];
+  if (riskLevel === 'high') return requirePlanGate ? ['G-PLAN', 'G-RESULT'] : ['G-RESULT'];
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// 判定本体
+// ---------------------------------------------------------------------------
+
+/**
+ * AO-004 §4.2 の優先順位でモードを決め、`ExecutionModeDecision` を返す。
+ * 出力は `ExecutionModeDecisionSchema` で検証済み（不整合は例外にしてフェイルクローズする）。
+ */
+export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
+  const { analysis, environment, policy, modifier } = input;
+  const modePolicy = policy.modePolicy;
+  const reasons: string[] = [];
+
+  const risk = applyRiskFloor(analysis.risk);
+  const highRisk = risk.level === 'high' || risk.level === 'critical';
+  if (risk.raised) {
+    reasons.push(`risk floor applied: ${analysis.risk.level} -> ${risk.level} (floorReasons: ${analysis.risk.floorReasons.join(', ')})`);
+  }
+
+  // 0. 曖昧さが高く計画を左右する場合は、実行せず確認する
+  if (analysis.ambiguity.level === 'high' && analysis.ambiguity.openQuestions.length > 0) {
+    return {
+      action: 'clarify',
+      taskId: analysis.taskId,
+      riskLevel: risk.level,
+      questions: analysis.ambiguity.openQuestions.slice(0, 3),
+      reasons: [...reasons, 'ambiguity is high and open questions remain; clarify before planning (AO-004 §3.3)'],
+      dryRunOnly: true,
+    };
+  }
+
+  const complexity = axisValue(analysis.complexity);
+  const load = axisValue(analysis.implementationLoad);
+  const separability = analysis.separability.level;
+
+  const thresholds = {
+    minConsumptionSaving: modifier === 'economy' ? modePolicy.economy.minConsumptionSaving : modePolicy.minConsumptionSaving,
+    minWallClockSaving: modePolicy.minWallClockSavingForParallel,
+    directPreferenceMargin: policy.routing.directPreferenceMargin,
+  };
+  const specialistMin =
+    modifier === 'quality' && separability === 'none' ? modePolicy.quality.specialistMinComplexity : modePolicy.specialistMinComplexity;
+  const maxChildren = Math.min(environment.maxChildConcurrency, policy.maxChildConcurrency, modePolicy.maxChildConcurrency, 3);
+  const maxRunMinutes = Math.min(policy.maxRunMinutes, modePolicy.maxRunMinutes);
+
+  // --- 委譲適格（構造条件。純利益は別に評価する）---
+  const delegationRejects: string[] = [];
+  if (load < modePolicy.delegationMinLoad) delegationRejects.push('LOAD_BELOW_MIN');
+  if (Math.abs(complexity - load) < modePolicy.delegationMinGap) delegationRejects.push('GAP_BELOW_MIN');
+  if (analysis.ambiguity.level === 'high') delegationRejects.push('AMBIGUITY_HIGH');
+  if (analysis.scope.allowedPaths.length < 1 || analysis.acceptanceCriteria.length < 1) delegationRejects.push('SCOPE_UNBOUNDED');
+  if (maxChildren < 1 || modePolicy.maxDelegationDepth < 1) delegationRejects.push('DELEGATION_DISABLED');
+  const delegationStructural = delegationRejects.length === 0;
+
+  // --- 並列適格 ---
+  const parallelSpecs = deriveParallelUnits(input);
+  const parallelRejects: string[] = [];
+  if (separability === 'none') parallelRejects.push('SEPARABILITY_NONE');
+  if (parallelSpecs.length < 2) parallelRejects.push('UNITS_BELOW_MIN');
+  const parallelEligible = parallelRejects.length === 0;
+
+  // --- Mode D 抑止（8 コード。修飾子・ユーザー指示では免除できない）---
+  const suppressions: { code: SuppressionCode; detail: string }[] = [];
+  if (parallelEligible && !highRisk && modifier !== 'review') {
+    if (!environment.isGitRepo || !environment.hasInitialCommit || environment.baseCommit === null) {
+      suppressions.push({ code: 'GIT_NOT_INITIALIZED', detail: 'not a git repository, no initial commit, or no baseCommit' });
+    }
+    if (isDirtyBaseRepo(environment)) {
+      suppressions.push({
+        code: 'DIRTY_BASE_REPO',
+        detail:
+          environment.inProgressOperation !== null
+            ? `${environment.inProgressOperation} in progress`
+            : 'uncommitted changes in the base repository (git status --porcelain is non-empty)',
+      });
+    }
+    if (input.sharedLockfileConflict === true) {
+      suppressions.push({ code: 'SHARED_LOCKFILE_EDIT', detail: 'multiple units must edit the same lockfile/dependency definition' });
+    }
+    if (input.sharedContractConflict === true) {
+      suppressions.push({ code: 'SHARED_CONTRACT_EDIT', detail: 'multiple units must edit the same contract/shared type' });
+    }
+    if (input.overlappingOwnership === true || hasOwnershipOverlap(parallelSpecs)) {
+      suppressions.push({ code: 'OVERLAPPING_OWNERSHIP', detail: 'unit allowedPaths overlap' });
+    }
+    if (!input.quotaHeadroomOk || environment.freeChildSlots < 2 || maxChildren < 2) {
+      suppressions.push({
+        code: 'INSUFFICIENT_HEADROOM',
+        detail: `free child slots ${environment.freeChildSlots}, max children ${maxChildren}, quota headroom ${input.quotaHeadroomOk ? 'ok' : 'insufficient or unknown'}`,
+      });
+    }
+    if (input.integrationRiskHigh === true) {
+      suppressions.push({ code: 'INTEGRATION_RISK_HIGH', detail: 'semantic dependencies remain or integration cannot be tested' });
+    }
+    if (!environment.worktreeAvailable) {
+      suppressions.push({ code: 'WORKTREE_UNAVAILABLE', detail: 'an isolated worktree cannot be created' });
+    }
+  }
+
+  const benefitD = evaluateBenefit('parallel', input.planMetrics, thresholds, modifier);
+  const benefitC = evaluateBenefit('delegation', input.planMetrics, thresholds, modifier);
+
+  // 抑止で D から降格する C は、同じ単位を順次実行するだけで新たな消費を増やさない。
+  // 委譲側の計画比較が揃っていて利益がないと示された場合のみ拒否する。
+  const downgradeToC = parallelEligible && suppressions.length > 0 && delegationStructural && !(benefitC.metricsPresent && !benefitC.ok);
+  const directToC = delegationStructural && benefitC.ok;
+
+  // --- モード決定（§4.2 の順序で最初に成立したもの）---
+  let mode: ExecutionMode;
+  if (highRisk) {
+    mode = 'E';
+    reasons.push(`step 1: risk ${risk.level} -> Mode E (non-overridable${modifier === 'economy' ? ', even under economy' : ''})`);
+  } else if (modifier === 'review') {
+    mode = 'A';
+    reasons.push('modifier review: single read-only reviewer (Mode A review part)');
+  } else if (parallelEligible && suppressions.length === 0 && benefitD.ok) {
+    mode = 'D';
+    reasons.push('step 2: parallel eligible, no suppression, net benefit proven -> Mode D');
+  } else if (downgradeToC) {
+    mode = 'C';
+    reasons.push(
+      `step 3: Mode D suppressed (${suppressions.map((s) => s.code).join(', ')}); delegation eligible -> Mode C (sequential, no worktree)`,
+    );
+  } else if (directToC) {
+    mode = 'C';
+    reasons.push('step 4: delegation eligible with net benefit -> Mode C');
+  } else if (complexity >= specialistMin) {
+    mode = 'B';
+    reasons.push(`step 5: complexity ${complexity} >= ${specialistMin} and no beneficial split -> Mode B`);
+  } else {
+    mode = 'A';
+    reasons.push('step 6: default -> Mode A');
+  }
+  if (parallelEligible && suppressions.length === 0 && !benefitD.ok && !highRisk && modifier !== 'review') {
+    reasons.push(`Mode D not adopted: ${benefitD.codes.join(', ')}`);
+  }
+
+  // --- チェックポイント（> maxRunMinutes）---
+  const estimateHigh = analysis.estimatedDemand.estimatedWallClockMinutes?.high ?? null;
+  const effectiveMinutes =
+    mode === 'D' ? (input.planMetrics?.parallel?.wallClockMinutes ?? estimateHigh) : estimateHigh;
+  const needsCheckpoint = effectiveMinutes !== null && effectiveMinutes > maxRunMinutes;
+  let segments = needsCheckpoint && effectiveMinutes !== null ? Math.ceil(effectiveMinutes / maxRunMinutes) : 1;
+  let checkpointStrategy: CheckpointPlan['strategy'] = 'none';
+  let sequentialSplit = false;
+  if (needsCheckpoint) {
+    if (mode === 'E') {
+      checkpointStrategy = 'approved-phases';
+      reasons.push(`estimated ${effectiveMinutes} min > ${maxRunMinutes}: Mode E runs as ${segments} approved checkpointed phases (no parallel split)`);
+    } else if (mode === 'D') {
+      checkpointStrategy = 'per-unit';
+      reasons.push(`estimated ${effectiveMinutes} min > ${maxRunMinutes}: checkpoint each parallel unit`);
+    } else if (modifier === 'review') {
+      checkpointStrategy = 'none';
+    } else {
+      checkpointStrategy = 'sequential-delegation';
+      sequentialSplit = true;
+      reasons.push(`estimated ${effectiveMinutes} min > ${maxRunMinutes}: sequential Mode C checkpoints (${segments} segments)`);
+      if (mode !== 'C') mode = 'C';
+    }
+  }
+
+  // --- 実行単位 ---
+  const ctx: UnitContext = { analysis, modifier, complexity };
+  const allowed = analysis.scope.allowedPaths;
+  const implementTier = tierFor(complexity, modifier);
+  const childTier = Math.min(3, implementTier) as 0 | 1 | 2 | 3 | 4;
+
+  const sequentialChain = (count: number, specs: readonly ParallelUnitSpec[] | null, prefix: 'u' | 'c'): ExecutionUnit[] => {
+    const units: ExecutionUnit[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const spec = specs?.[i];
+      const unitId = spec?.unitId ?? `${prefix}${i + 1}`;
+      units.push(
+        makeUnit(ctx, {
+          unitId,
+          role: 'implement',
+          dependsOn: i === 0 ? [] : [units[i - 1]?.unitId ?? ''],
+          ownedPaths: spec?.ownedPaths ?? allowed,
+          readOnlyPaths: spec?.readOnlyPaths,
+          isolation: 'none',
+          minTier: childTier,
+          packetRef: `packet:${unitId}`,
+        }),
+      );
+    }
+    return units;
+  };
+
+  let units: ExecutionUnit[];
+  let integration: ExecutionModeDecision['integration'];
+  switch (mode) {
+    case 'D': {
+      units = parallelSpecs.map((spec, i) =>
+        makeUnit(ctx, {
+          unitId: spec.unitId ?? `u${i + 1}`,
+          role: 'implement',
+          ownedPaths: spec.ownedPaths,
+          readOnlyPaths: spec.readOnlyPaths,
+          isolation: 'worktree',
+          minTier: childTier,
+          packetRef: `packet:${spec.unitId ?? `u${i + 1}`}`,
+        }),
+      );
+      integration = { owner: 'parent', order: units.map((u) => u.unitId) };
+      break;
+    }
+    case 'C': {
+      // D から降格した C は同じ単位を順次実行する。チェックポイント分割が単位数を上回るときは分割単位に作り直す。
+      const chainSpecs = downgradeToC ? parallelSpecs : null;
+      const wanted = sequentialSplit ? Math.max(segments, chainSpecs?.length ?? 1) : (chainSpecs?.length ?? 1);
+      units = sequentialChain(wanted, chainSpecs && chainSpecs.length === wanted ? chainSpecs : null, sequentialSplit ? 'c' : 'u');
+      if (sequentialSplit) segments = units.length;
+      break;
+    }
+    case 'E':
+      units = [
+        makeUnit(ctx, { unitId: 'u1', role: 'implement', ownedPaths: allowed, isolation: 'none', minTier: 4, packetRef: null }),
+      ];
+      break;
+    case 'B':
+      units = [
+        makeUnit(ctx, { unitId: 'u1', role: 'implement', ownedPaths: allowed, isolation: 'none', minTier: 4, packetRef: null }),
+      ];
+      break;
+    default:
+      units = [
+        makeUnit(ctx, { unitId: 'u1', role: 'implement', ownedPaths: allowed, isolation: 'none', minTier: implementTier, packetRef: null }),
+      ];
+      break;
+  }
+
+  const requiredReview = requiredReviewFor(mode, modifier, risk.level);
+  const reviewerNeeded = requiredReview === 'independent';
+  const reviewerUnit = (dependsOn: string[]): ExecutionUnit =>
+    makeUnit(ctx, {
+      unitId: 'r1',
+      role: 'review',
+      dependsOn,
+      ownedPaths: [],
+      readOnlyPaths: [...allowed, ...analysis.scope.readOnlyPaths],
+      isolation: 'none',
+      minTier: 3,
+      packetRef: 'packet:r1',
+    });
+
+  const draftUnits: ExecutionUnit[] = [...units];
+  if (mode === 'E' && modifier !== 'review') draftUnits.push(reviewerUnit(['u1']));
+
+  let decisionUnits: ExecutionUnit[];
+  let integrationOut = integration;
+  if (modifier === 'plan') {
+    decisionUnits = [
+      makeUnit(ctx, { unitId: 'p1', role: 'design', ownedPaths: [], isolation: 'none', minTier: implementTier, packetRef: null }),
+    ];
+    integrationOut = undefined;
+  } else if (modifier === 'review') {
+    decisionUnits = [reviewerUnit([])];
+    integrationOut = undefined;
+  } else {
+    decisionUnits = mode === 'E' ? [...units, reviewerUnit(['u1'])] : units;
+  }
+
+  // --- 同時実行数（独立レビュアーは実装後に起動するため同時には走らない。分析子もここでは起動しない）---
+  let plannedPeak: number;
+  if (modifier === 'plan') plannedPeak = 0;
+  else if (modifier === 'review') plannedPeak = 1;
+  else if (mode === 'A') plannedPeak = reviewerNeeded ? 1 : 0;
+  else if (mode === 'D') plannedPeak = Math.min(units.length, maxChildren, environment.freeChildSlots);
+  else plannedPeak = 1;
+  plannedPeak = Math.min(plannedPeak, maxChildren);
+
+  // --- 承認ゲート ---
+  const requirePlanGate = mode === 'E' && checkpointStrategy === 'approved-phases';
+  const approvalGates = mode === 'E' ? approvalGatesFor(risk.level, requirePlanGate) : [];
+  if (requirePlanGate) reasons.push('checkpointed phases require G-PLAN approval before implementation');
+
+  // --- Git 状態に応じた保護 ---
+  const gitMissing = !environment.isGitRepo || !environment.hasInitialCommit;
+  const dirtySuppressed = suppressions.some((s) => s.code === 'DIRTY_BASE_REPO');
+  let requiresUserGitCleanup = false;
+  if (dirtySuppressed && mode !== 'D' && mode !== 'E') {
+    const unknownPaths = environment.dirtyPaths.length === 0;
+    requiresUserGitCleanup =
+      unknownPaths || environment.dirtyPaths.some((dp) => allowed.some((ap) => pathsOverlap(dp, ap)));
+    reasons.push(
+      requiresUserGitCleanup
+        ? 'uncommitted changes overlap (or cannot be excluded from) allowedPaths: ask the user to commit/stash before any edit'
+        : 'uncommitted changes do not overlap allowedPaths: report them before editing',
+    );
+  }
+  if (gitMissing) reasons.push('git not initialized: scope verification is reported-only; propose git init + initial commit for user approval');
+
+  if (suppressions.length > 0 && mode !== 'D') {
+    reasons.push(`suppressions recorded: ${suppressions.map((s) => s.code).join(', ')} (not waivable by modifier or user instruction)`);
+  }
+  if (modifier === 'plan') reasons.push('modifier plan: analysis and plan only, no execution');
+  if (modifier === 'economy') reasons.push(`modifier economy: delegation/parallel require consumption saving >= ${thresholds.minConsumptionSaving}; no analysis subagent`);
+  if (modifier === 'quality' && separability === 'none') reasons.push(`modifier quality: specialist threshold ${specialistMin} for tightly coupled work`);
+
+  // --- 候補一覧 ---
+  const modeDemand = (key: 'delegation' | 'parallel'): Pick<ModeCandidate, 'planDemandUpper' | 'wallClockMinutes'> => {
+    const m = input.planMetrics?.[key];
+    const out: Pick<ModeCandidate, 'planDemandUpper' | 'wallClockMinutes'> = {};
+    if (m && typeof m.demandUpper === 'number' && Number.isFinite(m.demandUpper)) out.planDemandUpper = { binding: m.demandUpper };
+    if (m && typeof m.wallClockMinutes === 'number' && Number.isFinite(m.wallClockMinutes)) out.wallClockMinutes = m.wallClockMinutes;
+    return out;
+  };
+  const riskGate = highRisk ? ['RISK_GATE'] : [];
+  const reviewGate = modifier === 'review' ? ['MODIFIER_REVIEW'] : [];
+
+  const dRejected = highRisk
+    ? riskGate
+    : modifier === 'review'
+      ? reviewGate
+      : [...parallelRejects, ...suppressions.map((s) => s.code), ...(parallelEligible && suppressions.length === 0 ? benefitD.codes : [])];
+  const cRejected = highRisk
+    ? riskGate
+    : modifier === 'review'
+      ? reviewGate
+      : [...delegationRejects, ...(delegationStructural && !downgradeToC && !directToC ? benefitC.codes : [])];
+  const bRejected = highRisk ? riskGate : modifier === 'review' ? reviewGate : complexity >= specialistMin ? [] : ['COMPLEXITY_BELOW_MIN'];
+
+  const candidates: ModeCandidate[] = [
+    { mode: 'A', eligible: !highRisk, rejectedBy: riskGate },
+    { mode: 'B', eligible: bRejected.length === 0, rejectedBy: bRejected },
+    { mode: 'C', eligible: cRejected.length === 0 || mode === 'C', rejectedBy: mode === 'C' ? [] : cRejected, ...modeDemand('delegation') },
+    { mode: 'D', eligible: dRejected.length === 0, rejectedBy: dRejected, ...modeDemand('parallel') },
+    { mode: 'E', eligible: highRisk, rejectedBy: highRisk ? [] : ['RISK_BELOW_HIGH'] },
+  ];
+
+  const enforcementLevel = input.enforcementLevel ?? 'advisory';
+  const decision: ExecutionModeDecision = {
+    schemaVersion: 1,
+    decisionId: input.decisionId ?? `decision-${analysis.taskId}`,
+    taskId: analysis.taskId,
+    mode,
+    modifier,
+    riskLevel: risk.level,
+    candidates,
+    suppressions: mode === 'D' ? [] : suppressions,
+    units: decisionUnits,
+    ...(integrationOut ? { integration: integrationOut } : {}),
+    concurrency: { maxChildren, plannedPeak, reviewerCounted: true },
+    requiredReview,
+    approvalGates,
+    environment,
+    enforcement:
+      enforcementLevel === 'enforced'
+        ? { level: 'enforced', unenforced: ['scope-at-write-time', 'nested-delegation-block-at-runtime'] }
+        : { level: 'advisory', unenforced: ['budget', 'concurrency', 'scope', 'nested-delegation', 'approval-gates', 'reviewer-independence'] },
+    transitions: [],
+    reasons,
+    policyVersion: policy.policyVersion,
+    decidedAt: input.decidedAt ?? environment.observedAt,
+  };
+
+  const checked = ExecutionModeDecisionSchema.parse(decision);
+
+  return {
+    action: modifier === 'plan' ? 'plan-only' : modifier === 'review' ? 'review-only' : 'execute',
+    decision: checked,
+    dryRunOnly: modifier === 'plan',
+    readOnly: modifier === 'plan' || modifier === 'review',
+    requiresUserGitCleanup,
+    scopeVerification: gitMissing ? 'reported-only' : 'diff',
+    analysisSubagentAllowed:
+      modifier !== 'economy' && analysis.analysis.stage !== 'S0' && modePolicy.maxAnalysisSubagents > 0,
+    checkpoint: {
+      required: needsCheckpoint && checkpointStrategy !== 'none',
+      estimatedMinutes: effectiveMinutes,
+      maxRunMinutes,
+      segments,
+      strategy: checkpointStrategy,
+    },
+    draftUnits,
+    riskFloorRaised: risk.raised,
+  };
+}
+
+/** `Level5` を数値として読む補助（テスト・呼び出し側の型変換用）。 */
+export function level5(value: number): Level5 {
+  if (value === 1 || value === 2 || value === 3 || value === 4 || value === 5) return value;
+  throw new RangeError(`not a Level5 value: ${value}`);
+}

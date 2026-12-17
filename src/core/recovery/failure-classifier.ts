@@ -1,0 +1,262 @@
+/**
+ * 保守的な失敗分類と、永続化された累積リトライ予算の評価（AO-004 §5 / AO-005 §8）。
+ *
+ * 分類の原則:
+ * - 明示的な証拠があるときだけ特定の種別にする。証拠が曖昧なら `unknown` に縮退する。
+ * - `rateLimitResetAt` だけでは使用枠の枯渇とみなさない（Phase 0 MED-3）。リセット時刻は
+ *   通常の応答にも付くため、明示的なエラーコードかメッセージが無ければ `unknown` にする。
+ * - 状態文字列は正規化して比較する（`needs-input` / `needs_input` / `waiting` は同じ扱い）。
+ * - 分類結果の `evidence` には固定ラベルだけを入れ、入力のメッセージ本文は持ち込まない
+ *   （生の stderr を永続化境界へ通さないため）。
+ */
+import type { AttemptRecord, FailureKind, PolicyConfig } from '../contracts/schemas.ts';
+import type { RetryLimitName } from '../state-machine/state-machine.ts';
+
+// ---------------------------------------------------------------------------
+// 分類
+// ---------------------------------------------------------------------------
+
+export interface FailureSignal {
+  exitCode?: number | null;
+  status?: string;
+  errorCode?: string;
+  /** 診断用の自由文。分類にのみ使い、結果にも永続化にも含めない。 */
+  message?: string;
+  rateLimitResetAt?: string | null;
+}
+
+export type RecoveryAction =
+  | 'stop_cancelled'
+  | 'pause_for_user'
+  | 'reroute_other_pool'
+  | 'backoff_retry_same_route'
+  | 'fix_and_retry'
+  | 'replan_or_escalate'
+  | 'inspect_logs_no_quota_assumption';
+
+export interface FailureClassification {
+  kind: FailureKind;
+  action: RecoveryAction;
+  /** 何らかの再試行（同一ルート・別ルート・再計画）の対象になり得るか。予算の判定は別。 */
+  retryable: boolean;
+  /** より上位のモデルへ切り替える根拠があるか。インフラ起因では常に false。 */
+  escalateModel: boolean;
+  /** 使用枠の枯渇とみなすか。明示的な証拠があるときだけ true。 */
+  assumeQuotaExhausted: boolean;
+  /** 明示的な証拠に基づくリセット時刻。証拠が無ければ null。 */
+  retryAfter: string | null;
+  /** 判定根拠の固定ラベル（入力の自由文は含めない）。 */
+  evidence: string[];
+}
+
+/** 英数字以外を除いた小文字。`needs-input` と `needs_input` を同一視する。 */
+function normalizeToken(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+const CANCELLED_STATUSES: ReadonlySet<string> = new Set(['cancelled', 'canceled', 'interrupted', 'aborted']);
+const CANCELLED_CODES: ReadonlySet<string> = new Set(['cancelled', 'canceled']);
+
+const INPUT_STATUSES: ReadonlySet<string> = new Set([
+  'needsinput',
+  'waiting',
+  'waitingforinput',
+  'awaitinginput',
+  'needsapproval',
+  'approvalrequired',
+  'awaitingapproval',
+  'permissionrequired',
+]);
+const INPUT_CODES: ReadonlySet<string> = new Set(['permissiondenied', 'approvalrequired', 'needsinput', 'inputrequired']);
+const INPUT_MESSAGE =
+  /\b(?:permission denied|permission required|approval required|requires? (?:user )?approval|needs? (?:user )?input|input required|waiting for (?:user )?input|awaiting (?:user )?(?:input|approval))\b/i;
+
+const QUOTA_CODES: ReadonlySet<string> = new Set(['ratelimitexceeded', 'usagelimitexceeded', 'http429', 'quotaexceeded']);
+const QUOTA_MESSAGE =
+  /\b(?:rate[ _-]?limit(?:ed| exceeded| reached)?|usage[ _-]?limit(?: exceeded| reached)?|quota[ _-]?exceeded|exceeded (?:your )?(?:current )?quota|too many requests|(?:http|status|code|error)[ :_-]*429)\b/i;
+
+const TRANSIENT_CODES: ReadonlySet<string> = new Set([
+  'timeout',
+  'etimedout',
+  'econnreset',
+  'econnrefused',
+  'enotfound',
+  'eaiagain',
+  'epipe',
+  'networkerror',
+  'http502',
+  'http503',
+  'http504',
+]);
+const TRANSIENT_MESSAGE =
+  /\b(?:timed? ?out|etimedout|econnreset|econnrefused|enotfound|eai_again|socket hang up|network error|connection (?:reset|refused)|bad gateway|service unavailable|gateway timeout|(?:http|status|code|error)[ :_-]*50[234])\b/i;
+
+const CODE_TEST_CODES: ReadonlySet<string> = new Set([
+  'testfailure',
+  'testsfailed',
+  'typecheckfailure',
+  'typecheckfailed',
+  'lintfailure',
+  'lintfailed',
+  'buildfailure',
+  'buildfailed',
+]);
+const CODE_TEST_MESSAGE =
+  /\b(?:tests? failed|test failures?|failing tests?|typecheck(?:ing)? failed|type ?check error|type errors?|lint(?:ing)? (?:failed|errors?)|build failed|compilation failed)\b/i;
+
+const DESIGN_CODES: ReadonlySet<string> = new Set([
+  'qualitygaterejected',
+  'qualitygatefailed',
+  'architecturemismatch',
+  'specviolation',
+  'reviewrejected',
+]);
+const DESIGN_MESSAGE =
+  /\b(?:quality gate (?:rejected|failed)|architecture mismatch|spec(?:ification)? violation|design rejected|review rejected)\b/i;
+
+function result(kind: FailureKind, evidence: string[], retryAfter: string | null = null): FailureClassification {
+  switch (kind) {
+    case 'cancelled':
+      return { kind, action: 'stop_cancelled', retryable: false, escalateModel: false, assumeQuotaExhausted: false, retryAfter, evidence };
+    case 'permission_or_input_required':
+      return { kind, action: 'pause_for_user', retryable: false, escalateModel: false, assumeQuotaExhausted: false, retryAfter, evidence };
+    case 'quota_rate_limit':
+      return { kind, action: 'reroute_other_pool', retryable: true, escalateModel: false, assumeQuotaExhausted: true, retryAfter, evidence };
+    case 'transient_infra':
+      return { kind, action: 'backoff_retry_same_route', retryable: true, escalateModel: false, assumeQuotaExhausted: false, retryAfter, evidence };
+    case 'code_test_failure':
+      return { kind, action: 'fix_and_retry', retryable: true, escalateModel: false, assumeQuotaExhausted: false, retryAfter, evidence };
+    case 'design_quality_failure':
+      return { kind, action: 'replan_or_escalate', retryable: true, escalateModel: true, assumeQuotaExhausted: false, retryAfter, evidence };
+    case 'unknown':
+      return {
+        kind,
+        action: 'inspect_logs_no_quota_assumption',
+        retryable: false,
+        escalateModel: false,
+        assumeQuotaExhausted: false,
+        retryAfter,
+        evidence,
+      };
+  }
+}
+
+/**
+ * 失敗シグナルを保守的に分類する。優先順位は
+ * cancelled > permission_or_input_required > quota_rate_limit > transient_infra > code_test_failure
+ * > design_quality_failure > unknown。
+ */
+export function classifyFailure(signal: FailureSignal): FailureClassification {
+  const status = typeof signal.status === 'string' ? normalizeToken(signal.status) : '';
+  const code = typeof signal.errorCode === 'string' ? normalizeToken(signal.errorCode) : '';
+  const message = typeof signal.message === 'string' ? signal.message : '';
+  const hasResetAt = typeof signal.rateLimitResetAt === 'string' && signal.rateLimitResetAt !== '';
+
+  if (CANCELLED_STATUSES.has(status)) return result('cancelled', ['status:cancelled']);
+  if (CANCELLED_CODES.has(code)) return result('cancelled', ['errorCode:cancelled']);
+
+  if (signal.exitCode === 2) return result('permission_or_input_required', ['exitCode:2']);
+  if (INPUT_STATUSES.has(status)) return result('permission_or_input_required', ['status:needs-input']);
+  if (INPUT_CODES.has(code)) return result('permission_or_input_required', ['errorCode:permission']);
+  if (INPUT_MESSAGE.test(message)) return result('permission_or_input_required', ['message:permission-or-input']);
+
+  const quotaEvidence: string[] = [];
+  if (QUOTA_CODES.has(code)) quotaEvidence.push('errorCode:quota');
+  if (QUOTA_MESSAGE.test(message)) quotaEvidence.push('message:quota');
+  if (quotaEvidence.length > 0) {
+    if (hasResetAt) quotaEvidence.push('rateLimitResetAt');
+    return result('quota_rate_limit', quotaEvidence, hasResetAt ? (signal.rateLimitResetAt ?? null) : null);
+  }
+
+  if (TRANSIENT_CODES.has(code)) return result('transient_infra', ['errorCode:transient']);
+  if (TRANSIENT_MESSAGE.test(message)) return result('transient_infra', ['message:transient']);
+
+  if (CODE_TEST_CODES.has(code)) return result('code_test_failure', ['errorCode:code-test']);
+  if (CODE_TEST_MESSAGE.test(message)) return result('code_test_failure', ['message:code-test']);
+
+  if (DESIGN_CODES.has(code)) return result('design_quality_failure', ['errorCode:design-quality']);
+  if (DESIGN_MESSAGE.test(message)) return result('design_quality_failure', ['message:design-quality']);
+
+  // リセット時刻だけでは枯渇とみなさない（MED-3）
+  return result('unknown', hasResetAt ? ['rateLimitResetAt-without-quota-evidence'] : []);
+}
+
+// ---------------------------------------------------------------------------
+// 累積リトライ予算
+// ---------------------------------------------------------------------------
+
+export type RetryBudgetPolicy = Pick<PolicyConfig, 'maxAttemptsPerTask' | 'maxModelSwitches' | 'maxSameFailureRetries'>;
+
+export interface RetryBudgetCounts {
+  /** 次の attempt を含めた累積の実効試行回数（各 attempt の内部リトライを含む）。 */
+  effectiveAttempts: number;
+  /** 次の attempt を含めた累積のルート切替回数。 */
+  modelSwitches: number;
+  /** 次の attempt を含めた、直近の失敗種別に対する累積リトライ回数。 */
+  sameFailureRetries: number;
+}
+
+export interface RetryBudgetEvaluation {
+  allowed: boolean;
+  exceededLimit: RetryLimitName | null;
+  counts: RetryBudgetCounts;
+  reason: string;
+}
+
+/**
+ * 次の attempt を起動してよいかを、永続化済みの attempt 履歴から累積で評価する。
+ *
+ * - effectiveAttempts = Σ(1 + 各 attempt の internalRetryCount) + 1 + next.internalRetryCount
+ * - modelSwitches = attempt 順（ordinal 昇順）に並べたルート列 + next.routeId の隣接差分の数
+ * - sameFailureRetries = 直近に失敗した種別と同じ failureKind を持つ過去 attempt の数（連続でなくても累積）
+ *
+ * 各値が上限以下なら許可する。判定順は maxAttemptsPerTask → maxModelSwitches → maxSameFailureRetries。
+ */
+export function evaluateRetryBudget(
+  attempts: readonly AttemptRecord[],
+  next: { routeId: string; internalRetryCount?: number },
+  policy: RetryBudgetPolicy,
+): RetryBudgetEvaluation {
+  const ordered = [...attempts].sort((a, b) => a.ordinal - b.ordinal);
+
+  const nextInternal = Math.max(0, Math.trunc(next.internalRetryCount ?? 0));
+  const effectiveAttempts =
+    ordered.reduce((sum, a) => sum + 1 + Math.max(0, a.internalRetryCount ?? 0), 0) + 1 + nextInternal;
+
+  const routes = [...ordered.map((a) => a.routeId).filter((r): r is string => r !== null), next.routeId];
+  let modelSwitches = 0;
+  for (let i = 1; i < routes.length; i += 1) {
+    if (routes[i] !== routes[i - 1]) modelSwitches += 1;
+  }
+
+  const lastFailure = [...ordered].reverse().find((a) => a.failureKind !== null)?.failureKind ?? null;
+  const sameFailureRetries = lastFailure === null ? 0 : ordered.filter((a) => a.failureKind === lastFailure).length;
+
+  const counts: RetryBudgetCounts = { effectiveAttempts, modelSwitches, sameFailureRetries };
+
+  if (effectiveAttempts > policy.maxAttemptsPerTask) {
+    return {
+      allowed: false,
+      exceededLimit: 'maxAttemptsPerTask',
+      counts,
+      reason: `effective attempts ${effectiveAttempts} would exceed maxAttemptsPerTask ${policy.maxAttemptsPerTask}`,
+    };
+  }
+  if (modelSwitches > policy.maxModelSwitches) {
+    return {
+      allowed: false,
+      exceededLimit: 'maxModelSwitches',
+      counts,
+      reason: `route switches ${modelSwitches} would exceed maxModelSwitches ${policy.maxModelSwitches}`,
+    };
+  }
+  if (sameFailureRetries > policy.maxSameFailureRetries) {
+    return {
+      allowed: false,
+      exceededLimit: 'maxSameFailureRetries',
+      counts,
+      reason: `retries after ${lastFailure ?? 'failure'} ${sameFailureRetries} would exceed maxSameFailureRetries ${policy.maxSameFailureRetries}`,
+    };
+  }
+  return { allowed: true, exceededLimit: null, counts, reason: 'within retry budget' };
+}

@@ -980,6 +980,8 @@ export const AttemptRecordSchema = z
     status: AttemptStatusSchema,
     reservationStatus: ReservationStatusSchema.nullable(),
     failureKind: FailureKindSchema.nullable(),
+    /** 実行基盤側の内部リトライ回数。`maxAttemptsPerTask` の累積に含める（省略時 0）。 */
+    internalRetryCount: z.number().int().min(0).optional(),
     startedAt: IsoTimestamp.nullable(),
     endedAt: IsoTimestamp.nullable(),
   })

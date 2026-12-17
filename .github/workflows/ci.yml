@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_os_matrix:
+        description: "Run full Linux / Windows / macOS compatibility matrix"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # CI never performs live LLM calls, provider auth, or paid API usage.
+  MOCHIYA_CI_MOCK_ONLY: "1"
+
+jobs:
+  verify-linux:
+    name: Verify (Linux / Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Skill SSOT parity check
+        run: npm run check:skills
+
+      - name: Config YAML & Zod schema validation
+        run: npm run check:config
+
+      - name: Unit tests & Phase 1 checks
+        run: npm run test:unit
+
+      - name: Integration & secret-redaction tests
+        run: npm run test:integration
+
+      - name: Phase 0/2 regression gates
+        run: npm run test:poc-gates
+
+  compat-windows:
+    name: Compatibility (Windows / Node 24)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    needs: [verify-linux]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Skill SSOT parity check
+        run: npm run check:skills
+
+      - name: Config YAML & Zod schema validation
+        run: npm run check:config
+
+      - name: Unit tests & Phase 1 checks (Windows native)
+        run: npm run test:unit
+
+      - name: Integration & secret-redaction tests (Windows native)
+        run: npm run test:integration
+
+  compat-macos:
+    name: Compatibility (macOS / Node 24)
+    # Conserve GitHub Actions free-tier minutes (macOS = 10x multiplier):
+    # run on pushes to main or explicit manual workflow_dispatch.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_os_matrix)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    needs: [verify-linux]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Skill SSOT parity check
+        run: npm run check:skills
+
+      - name: Config YAML & Zod schema validation
+        run: npm run check:config
+
+      - name: Unit tests & Phase 1 checks (macOS)
+        run: npm run test:unit
+
+      - name: Integration & secret-redaction tests (macOS)
+        run: npm run test:integration

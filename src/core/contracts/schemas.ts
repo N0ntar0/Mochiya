@@ -1,0 +1,1151 @@
+/**
+ * Mochiya コア契約スキーマ（AO-004 §7 / AO-005 §2–7・§12）
+ *
+ * - すべて Zod の strict スキーマ + `z.infer` による型を公開する（Wave 2 以降はここから型を導出する）。
+ * - バックエンド中立: T3 固有の型・契約名・モデル ID・個人の優先順位はこのファイルに含めない。
+ * - 不変条件 I1–I10（AO-004 §7.2）のうち、スキーマで検証できるものは `superRefine` で強制する。
+ *   I10（秘密値の非含有）は永続化境界の `redact.ts` が担う。
+ */
+import { posix } from 'node:path';
+import { z } from 'zod';
+
+// ---------------------------------------------------------------------------
+// 共通部品
+// ---------------------------------------------------------------------------
+
+const NonEmptyString = z.string().min(1);
+
+/** UTC ISO 8601 文字列。 */
+const IsoTimestamp = z.string().datetime({ offset: true });
+
+/** 有限の非負数。NaN / Infinity / 負値を拒否する。 */
+const FiniteNonNegative = z.number().finite().min(0);
+
+/** 0–100 の有限数（パーセントポイント）。 */
+const Percent = z.number().finite().min(0).max(100);
+
+// ---------------------------------------------------------------------------
+// AO-004 §7.1 — Task Analysis
+// ---------------------------------------------------------------------------
+
+export const TaskKindSchema = z.enum([
+  'research',
+  'documentation',
+  'ui',
+  'feature',
+  'bugfix',
+  'refactor',
+  'migration',
+  'review',
+  'ops',
+]);
+export type TaskKind = z.infer<typeof TaskKindSchema>;
+
+export const Level5Schema = z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)]);
+export type Level5 = z.infer<typeof Level5Schema>;
+
+export const RiskLevelSchema = z.enum(['low', 'normal', 'high', 'critical']);
+export type RiskLevel = z.infer<typeof RiskLevelSchema>;
+
+export const SeparabilitySchema = z.enum(['none', 'partial', 'independent']);
+export type Separability = z.infer<typeof SeparabilitySchema>;
+
+export const AmbiguitySchema = z.enum(['low', 'medium', 'high']);
+export type Ambiguity = z.infer<typeof AmbiguitySchema>;
+
+export const ExecutionModeSchema = z.enum(['A', 'B', 'C', 'D', 'E']);
+export type ExecutionMode = z.infer<typeof ExecutionModeSchema>;
+
+export const SkillModifierSchema = z.enum(['default', 'plan', 'review', 'economy', 'quality']);
+export type SkillModifier = z.infer<typeof SkillModifierSchema>;
+
+/** Mode D の自動抑止コード（AO-004 §4.4）。修飾子・ユーザー指示・設定で免除できない。 */
+export const SuppressionCodeSchema = z.enum([
+  'GIT_NOT_INITIALIZED',
+  'DIRTY_BASE_REPO',
+  'SHARED_LOCKFILE_EDIT',
+  'SHARED_CONTRACT_EDIT',
+  'OVERLAPPING_OWNERSHIP',
+  'INSUFFICIENT_HEADROOM',
+  'INTEGRATION_RISK_HIGH',
+  'WORKTREE_UNAVAILABLE',
+]);
+export type SuppressionCode = z.infer<typeof SuppressionCodeSchema>;
+
+export const ApprovalGateIdSchema = z.enum(['G-PLAN', 'G-OPERATE', 'G-RESULT']);
+export type ApprovalGateId = z.infer<typeof ApprovalGateIdSchema>;
+
+const ConfidenceSchema = z.enum(['low', 'medium', 'high']);
+
+export const ScoredAxisSchema = z
+  .object({
+    score: Level5Schema,
+    /** 判定根拠（1 行） */
+    rationale: z.string(),
+    confidence: ConfidenceSchema,
+    /** 不確実な場合の区間。判定には high 側を使う */
+    range: z.object({ low: Level5Schema, high: Level5Schema }).strict().optional(),
+  })
+  .strict()
+  .superRefine((axis, ctx) => {
+    if (axis.range && axis.range.low > axis.range.high) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['range'], message: 'range.low must be <= range.high' });
+    }
+  });
+export type ScoredAxis = z.infer<typeof ScoredAxisSchema>;
+
+export const TaskScopeSchema = z
+  .object({
+    /** 論理名または識別子。実機の絶対パスは記録しない */
+    repo: NonEmptyString,
+    allowedPaths: z.array(NonEmptyString),
+    readOnlyPaths: z.array(NonEmptyString),
+    excludedPaths: z.array(NonEmptyString),
+    dependencies: z.array(z.string()),
+    outOfScope: z.array(z.string()),
+  })
+  .strict();
+export type TaskScope = z.infer<typeof TaskScopeSchema>;
+
+export const DemandRoleSchema = z.enum([
+  'parent-analysis',
+  'parent-packet',
+  'child-execution',
+  'review',
+  'integration',
+  'retry-margin',
+]);
+export type DemandRole = z.infer<typeof DemandRoleSchema>;
+
+/** I6: 見積りに必ず含めるべき親側の消費ロール。`child-execution` / `retry-margin` だけの見積りは無効。 */
+export const PARENT_DEMAND_ROLES: readonly DemandRole[] = ['parent-analysis', 'parent-packet', 'review', 'integration'];
+
+export const DemandEntrySchema = z
+  .object({
+    poolId: NonEmptyString,
+    windowId: NonEmptyString.optional(),
+    modelKey: NonEmptyString.optional(),
+    role: DemandRoleSchema,
+    unit: z.enum(['window-percent', 'unknown']),
+    low: FiniteNonNegative.optional(),
+    high: FiniteNonNegative.optional(),
+    uncertainty: ConfidenceSchema,
+    basis: z.enum(['measured', 'heuristic', 'unknown']),
+  })
+  .strict()
+  .superRefine((entry, ctx) => {
+    if (entry.unit === 'window-percent') {
+      if (entry.low === undefined || entry.high === undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'window-percent entries require low and high' });
+      } else if (entry.low > entry.high || entry.high > 100) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'require 0 <= low <= high <= 100' });
+      }
+    } else if (entry.low !== undefined || entry.high !== undefined) {
+      // 不明な使用量を数値で埋めて「残量あり」と見せかけることを防ぐ（AO-001 MUST-2）。
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'unknown entries must omit low/high' });
+    }
+  });
+export type DemandEntry = z.infer<typeof DemandEntrySchema>;
+
+export const EstimatedDemandSchema = z
+  .object({
+    entries: z.array(DemandEntrySchema),
+    /** 親の分析・レビュー・統合を含めた合計の上側見積り（プール別、不明は null） */
+    totalUpperByPool: z.record(z.number().finite().min(0).nullable()),
+    estimatedWallClockMinutes: z
+      .object({ low: FiniteNonNegative, high: FiniteNonNegative })
+      .strict()
+      .refine((v) => v.low <= v.high, { message: 'low must be <= high' })
+      .optional(),
+  })
+  .strict()
+  .superRefine((demand, ctx) => {
+    // I6: 親の消費を必ず含める
+    if (!demand.entries.some((e) => PARENT_DEMAND_ROLES.includes(e.role))) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['entries'],
+        message: `I6: estimatedDemand must include a parent consumption entry (${PARENT_DEMAND_ROLES.join(' | ')})`,
+      });
+    }
+  });
+export type EstimatedDemand = z.infer<typeof EstimatedDemandSchema>;
+
+export const TaskAnalysisSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    taskId: NonEmptyString,
+    objective: NonEmptyString,
+    specRef: z.string().optional(),
+    specRevision: z.string().optional(),
+    kind: TaskKindSchema,
+    complexity: ScoredAxisSchema,
+    implementationLoad: ScoredAxisSchema,
+    risk: z.object({ level: RiskLevelSchema, floorReasons: z.array(z.string()) }).strict(),
+    scope: TaskScopeSchema,
+    separability: z
+      .object({
+        level: SeparabilitySchema,
+        units: z.array(NonEmptyString).optional(),
+        sharedParts: z.array(NonEmptyString).optional(),
+      })
+      .strict(),
+    ambiguity: z.object({ level: AmbiguitySchema, openQuestions: z.array(z.string()) }).strict(),
+    requiredCapabilities: z.array(z.string()),
+    acceptanceCriteria: z.array(NonEmptyString).min(1, 'I7: acceptanceCriteria must have at least one entry'),
+    estimatedDemand: EstimatedDemandSchema,
+    assumptions: z.array(z.string()),
+    analysis: z
+      .object({
+        method: z.enum(['deterministic', 'parent-ai', 'analysis-subagent']),
+        stage: z.enum(['S0', 'S1', 'S2', 'S2prime']),
+        analyzedAt: IsoTimestamp,
+      })
+      .strict(),
+  })
+  .strict()
+  .superRefine((analysis, ctx) => {
+    // HIGH-6: 親スコープ内の allowedPaths / readOnlyPaths / excludedPaths もすべてリポジトリ相対パスでなければならない
+    for (const [field, paths] of [
+      ['allowedPaths', analysis.scope.allowedPaths],
+      ['readOnlyPaths', analysis.scope.readOnlyPaths],
+      ['excludedPaths', analysis.scope.excludedPaths],
+    ] as const) {
+      for (let i = 0; i < paths.length; i += 1) {
+        const p = paths[i];
+        if (p !== undefined && normalizeRepoRelPath(p) === null) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['scope', field, i],
+            message: `scope.${field} contains invalid or repo-escaping path`,
+          });
+        }
+      }
+    }
+  });
+export type TaskAnalysis = z.infer<typeof TaskAnalysisSchema>;
+
+// ---------------------------------------------------------------------------
+// AO-004 §7.1 — Execution Mode Decision
+// ---------------------------------------------------------------------------
+
+const ChildConcurrency = z.number().int().min(1).max(3);
+
+export const ExecutionEnvironmentSchema = z
+  .object({
+    isGitRepo: z.boolean(),
+    hasInitialCommit: z.boolean(),
+    baseCommit: z.string().min(1).nullable(),
+    dirty: z.boolean(),
+    dirtyPaths: z.array(z.string()),
+    inProgressOperation: z.enum(['merge', 'rebase', 'cherry-pick']).nullable(),
+    worktreeAvailable: z.boolean(),
+    freeChildSlots: z.number().int().min(0).max(3),
+    maxChildConcurrency: ChildConcurrency,
+    observedAt: IsoTimestamp,
+  })
+  .strict();
+export type ExecutionEnvironment = z.infer<typeof ExecutionEnvironmentSchema>;
+
+/** ベース repo が「汚れている」か（未コミット変更・変更パスの検出・merge/rebase/cherry-pick 進行中）。 */
+export function isDirtyBaseRepo(env: ExecutionEnvironment): boolean {
+  return env.dirty || env.dirtyPaths.length > 0 || env.inProgressOperation !== null;
+}
+
+export const UnitRoleSchema = z.enum(['analyze', 'design', 'implement', 'review', 'integrate']);
+export type UnitRole = z.infer<typeof UnitRoleSchema>;
+
+/** 編集（書込）を伴う単位ロール。I8 の判定に使う。 */
+export const WRITE_UNIT_ROLES: readonly UnitRole[] = ['implement', 'integrate'];
+
+export const ExecutionUnitSchema = z
+  .object({
+    unitId: NonEmptyString,
+    role: UnitRoleSchema,
+    dependsOn: z.array(NonEmptyString),
+    ownedPaths: z.array(NonEmptyString),
+    readOnlyPaths: z.array(NonEmptyString),
+    isolation: z.enum(['worktree', 'none']),
+    /** モデルは AO-005 が決める。ここでは下限と能力のみ指定する */
+    executor: z
+      .object({
+        minTier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+        capabilities: z.array(z.string()),
+        modelKey: z.string().nullable(),
+      })
+      .strict(),
+    /** 直接実行（Mode A）では null 可 */
+    packetRef: z.string().nullable(),
+  })
+  .strict();
+export type ExecutionUnit = z.infer<typeof ExecutionUnitSchema>;
+
+export const ModeCandidateSchema = z
+  .object({
+    mode: ExecutionModeSchema,
+    eligible: z.boolean(),
+    /** 理由コード（例: RISK_GATE, NO_NET_BENEFIT, 抑止コード） */
+    rejectedBy: z.array(z.string()),
+    planDemandUpper: z.record(z.number().finite().min(0).nullable()).optional(),
+    wallClockMinutes: FiniteNonNegative.optional(),
+  })
+  .strict();
+export type ModeCandidate = z.infer<typeof ModeCandidateSchema>;
+
+const ReviewRequirementSchema = z.enum(['none', 'self', 'independent']);
+export type ReviewRequirement = z.infer<typeof ReviewRequirementSchema>;
+
+/**
+ * リポジトリ相対パスを正規化する（`..` の解決・`\`→`/`）。
+ * 空・NUL 文字・絶対パス・ドライブレター付き・POSIX/Windows 間で解釈が割れる `\` と `..` の混在・
+ * セグメント末尾の `.`/空白や `:`（Windows ADS / 末尾文字正規化）・リポジトリ外逸脱（`..` で始まる）は `null` を返す（H8 / HIGH-5 / R4-MED-1）。
+ */
+export function normalizeRepoRelPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed.includes('\0')) return null;
+  if (trimmed.includes('\\') && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) return null;
+  const replaced = trimmed.replace(/\\/g, '/');
+  if (replaced.startsWith('/') || /^[A-Za-z]:/.test(replaced)) return null;
+  const normalized = posix.normalize(replaced).replace(/\/+$/, '');
+  if (normalized === '' || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
+  for (const seg of normalized.split('/')) {
+    if (seg === '' || seg.endsWith('.') || seg.endsWith(' ') || seg.includes(':')) return null;
+  }
+  return normalized;
+}
+
+/** `child` が `parent` と同一またはその配下に収まるか（許可方向の判定のため大文字小文字を厳密区別、不正パスは常に false: R5-MED-1）。 */
+export function isPathWithin(child: string, parent: string): boolean {
+  const nc = normalizeRepoRelPath(child);
+  const np = normalizeRepoRelPath(parent);
+  if (nc === null || np === null) return false;
+  return nc === np || nc.startsWith(`${np}/`);
+}
+
+/** 禁止・矛盾判定用の大文字小文字不問・Unicode NFC 正規化済み包含判定（Windows/macOS で除外範囲のすり抜けを防ぐ: R4-MED-1 / R5-MED-1）。 */
+export function isPathWithinInsensitive(child: string, parent: string): boolean {
+  const nc = normalizeRepoRelPath(child)?.normalize('NFC').toLowerCase() ?? null;
+  const np = normalizeRepoRelPath(parent)?.normalize('NFC').toLowerCase() ?? null;
+  if (nc === null || np === null) return false;
+  return nc === np || nc.startsWith(`${np}/`);
+}
+
+/** 2 つのパスが正規化後に接頭辞関係（同一または一方が他方の配下）にあるか（禁止・重複判定のため大文字小文字不問＋NFC、不正パスは安全側に倒す: R4-MED-1 / R5-MED-1）。 */
+export function pathsOverlap(a: string, b: string): boolean {
+  const na = normalizeRepoRelPath(a)?.normalize('NFC').toLowerCase() ?? null;
+  const nb = normalizeRepoRelPath(b)?.normalize('NFC').toLowerCase() ?? null;
+  if (na === null || nb === null) return true;
+  return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+}
+
+export const ExecutionModeDecisionSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    decisionId: NonEmptyString,
+    taskId: NonEmptyString,
+    mode: ExecutionModeSchema,
+    modifier: SkillModifierSchema,
+    /**
+     * 判定に使った実効リスク（リスク下限適用後）。AO-004 §7.1 の型に対する Mochiya の追加フィールドで、
+     * I1 / I9 をスキーマ単体で検証可能にするために持つ。
+     */
+    riskLevel: RiskLevelSchema,
+    candidates: z.array(ModeCandidateSchema),
+    suppressions: z.array(z.object({ code: SuppressionCodeSchema, detail: z.string() }).strict()),
+    units: z.array(ExecutionUnitSchema).min(1),
+    integration: z.object({ owner: z.literal('parent'), order: z.array(NonEmptyString) }).strict().optional(),
+    concurrency: z
+      .object({
+        maxChildren: ChildConcurrency,
+        plannedPeak: z.number().int().min(0),
+        reviewerCounted: z.literal(true),
+      })
+      .strict(),
+    requiredReview: ReviewRequirementSchema,
+    approvalGates: z.array(ApprovalGateIdSchema),
+    environment: ExecutionEnvironmentSchema,
+    enforcement: z
+      .object({ level: z.enum(['advisory', 'enforced']), unenforced: z.array(z.string()) })
+      .strict(),
+    transitions: z.array(
+      z
+        .object({ from: ExecutionModeSchema, to: ExecutionModeSchema, reason: z.string(), at: IsoTimestamp })
+        .strict(),
+    ),
+    reasons: z.array(z.string()),
+    policyVersion: z.number().int().min(1),
+    decidedAt: IsoTimestamp,
+  })
+  .strict()
+  .superRefine((d, ctx) => {
+    const issue = (message: string, path: (string | number)[] = []): void => {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+    };
+    const highRisk = d.riskLevel === 'high' || d.riskLevel === 'critical';
+    const writeUnits = d.units.filter((u) => WRITE_UNIT_ROLES.includes(u.role));
+    const implementUnits = d.units.filter((u) => u.role === 'implement');
+    const readOnlyModifier = d.modifier === 'plan' || d.modifier === 'review';
+
+    // I1
+    if (highRisk && d.mode !== 'E') issue(`I1: risk ${d.riskLevel} requires mode E (got ${d.mode})`, ['mode']);
+
+    // I8
+    if (readOnlyModifier && writeUnits.length > 0) {
+      issue(`I8: modifier ${d.modifier} must not include units that edit files`, ['units']);
+    }
+
+    // I2（plan / review は I8 により実装単位を持たないため対象外）
+    if (!readOnlyModifier) {
+      if (d.mode === 'A' || d.mode === 'B' || d.mode === 'E') {
+        if (implementUnits.length !== 1) {
+          issue(`I2: mode ${d.mode} requires exactly 1 implementation unit (got ${implementUnits.length})`, ['units']);
+        }
+      }
+      if (d.mode === 'D') {
+        if (implementUnits.length < 2) {
+          issue(`I2: mode D requires at least 2 implementation units (got ${implementUnits.length})`, ['units']);
+        }
+        for (let i = 0; i < implementUnits.length; i += 1) {
+          for (let j = i + 1; j < implementUnits.length; j += 1) {
+            const a = implementUnits[i];
+            const b = implementUnits[j];
+            if (a && b && a.ownedPaths.some((pa) => b.ownedPaths.some((pb) => pathsOverlap(pa, pb)))) {
+              issue(`I2: units ${a.unitId} and ${b.unitId} have overlapping ownedPaths`, ['units']);
+            }
+          }
+        }
+      }
+    }
+
+    // I3
+    if (d.mode === 'D') {
+      if (d.suppressions.length > 0) issue('I3: mode D requires empty suppressions', ['suppressions']);
+      const env = d.environment;
+      if (!env.isGitRepo || !env.hasInitialCommit) issue('I3: mode D requires an initialized git repo with a commit', ['environment']);
+      if (isDirtyBaseRepo(env)) issue('I3: mode D requires a clean base repo and no in-progress operation', ['environment']);
+      if (!env.worktreeAvailable) issue('I3: mode D requires worktreeAvailable', ['environment']);
+      if (env.baseCommit === null) issue('I3: mode D requires a common baseCommit', ['environment', 'baseCommit']);
+      for (const u of implementUnits) {
+        if (u.isolation !== 'worktree') issue(`I3: unit ${u.unitId} must use isolation 'worktree' in mode D`, ['units']);
+      }
+    }
+
+    // I5
+    if (d.concurrency.plannedPeak > d.concurrency.maxChildren) {
+      issue(
+        `I5: plannedPeak ${d.concurrency.plannedPeak} exceeds maxChildren ${d.concurrency.maxChildren}`,
+        ['concurrency', 'plannedPeak'],
+      );
+    }
+
+    // I9
+    if (highRisk) {
+      if (d.requiredReview !== 'independent') issue('I9: high/critical risk requires requiredReview independent', ['requiredReview']);
+      if (!d.approvalGates.includes('G-RESULT')) issue('I9: high/critical risk requires gate G-RESULT', ['approvalGates']);
+      if (d.riskLevel === 'critical' && !d.approvalGates.includes('G-PLAN')) {
+        issue('I9: critical risk requires gate G-PLAN', ['approvalGates']);
+      }
+    }
+  });
+export type ExecutionModeDecision = z.infer<typeof ExecutionModeDecisionSchema>;
+
+// ---------------------------------------------------------------------------
+// AO-004 §7.1 — Task Packet（I4 / I7）
+// ---------------------------------------------------------------------------
+
+const HandoffSchema = z
+  .object({
+    decisions: z.array(z.string()),
+    changedFiles: z.array(z.string()),
+    testResults: z.array(
+      z
+        .object({ command: NonEmptyString, result: z.enum(['pass', 'fail', 'not-run']), evidence: z.string().optional() })
+        .strict(),
+    ),
+    unresolved: z.array(z.string()),
+    /** 子の自己申告（事後監査と照合する） */
+    report: z
+      .object({
+        status: z.enum(['succeeded', 'failed', 'blocked', 'needs-input']),
+        scopeDeviation: z.array(z.string()),
+        delegationAttempted: z.boolean(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type Handoff = z.infer<typeof HandoffSchema>;
+
+/** I4: 子の権限は常に false（再委譲・デプロイ・push 禁止）。 */
+const PacketPermissionsSchema = z
+  .object({ delegate: z.literal(false), deploy: z.literal(false), push: z.literal(false) })
+  .strict();
+
+const PacketMetaSchema = z
+  .object({
+    mode: ExecutionModeSchema,
+    unitId: NonEmptyString,
+    role: UnitRoleSchema,
+    modifier: SkillModifierSchema,
+    /** 元資料へのパス・Issue 参照（全文を貼らない） */
+    references: z.array(z.string()).optional(),
+    maxRunMinutes: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+export const TaskPacketSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    taskId: NonEmptyString,
+    objective: NonEmptyString,
+    specRef: z.string().optional(),
+    specRevision: z.string().optional(),
+    /** Git 未初期化など取得不能なら null（Mode D では不可） */
+    baseCommit: z.string().min(1).nullable(),
+    allowedPaths: z.array(NonEmptyString),
+    readOnlyPaths: z.array(NonEmptyString),
+    excludedPaths: z.array(NonEmptyString),
+    constraints: z.array(z.string()),
+    assumptions: z.array(z.string()).optional(),
+    acceptanceCriteria: z.array(NonEmptyString).min(1, 'I7: acceptanceCriteria must have at least one entry'),
+    requiredChecks: z.array(z.string()),
+    dependencies: z.array(z.string()),
+    permissions: PacketPermissionsSchema,
+    handoff: HandoffSchema,
+    meta: PacketMetaSchema.optional(),
+  })
+  .strict()
+  .superRefine((packet, ctx) => {
+    const readOnlyModifier = packet.meta?.modifier === 'plan' || packet.meta?.modifier === 'review';
+    const writes = packet.meta === undefined || WRITE_UNIT_ROLES.includes(packet.meta.role);
+    // I8: plan / review 修飾子は書込ロールおよび書込許可パスを禁止する
+    if (readOnlyModifier && packet.meta !== undefined && WRITE_UNIT_ROLES.includes(packet.meta.role)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['meta', 'role'],
+        message: `I8: modifier ${packet.meta.modifier} must not use write role ${packet.meta.role}`,
+      });
+    }
+    if ((readOnlyModifier || !writes) && packet.allowedPaths.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['allowedPaths'],
+        message: 'I8: read-only modifier or role must have empty allowedPaths',
+      });
+    }
+    // I7: 書込ロール（またはロール不明）のパケットは allowedPaths が空であってはならない
+    if (!readOnlyModifier && writes && packet.allowedPaths.length < 1) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['allowedPaths'],
+        message: 'I7: allowedPaths must be non-empty for write roles',
+      });
+    }
+    // すべてのスコープパスはリポジトリ内の相対パスでなければならない（../escape・絶対パス・`\`+`..` 混在を拒否）
+    for (const [field, paths] of [
+      ['allowedPaths', packet.allowedPaths],
+      ['readOnlyPaths', packet.readOnlyPaths],
+      ['excludedPaths', packet.excludedPaths],
+    ] as const) {
+      for (let i = 0; i < paths.length; i += 1) {
+        const p = paths[i];
+        if (p !== undefined && normalizeRepoRelPath(p) === null) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [field, i],
+            message: `${field} contains invalid or repo-escaping path`,
+          });
+        }
+      }
+    }
+    // HIGH-5 / R4-MED-1 / R5-MED-1: 矛盾・禁止判定は大文字小文字不問＋NFC でフェイルクローズ
+    for (let i = 0; i < packet.allowedPaths.length; i += 1) {
+      const ap = packet.allowedPaths[i];
+      if (ap === undefined || normalizeRepoRelPath(ap) === null) continue;
+      if (packet.excludedPaths.some((ex) => isPathWithinInsensitive(ap, ex))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['allowedPaths', i],
+          message: 'allowedPaths contradicts excludedPaths',
+        });
+      }
+      if (packet.readOnlyPaths.some((ro) => isPathWithinInsensitive(ap, ro))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['allowedPaths', i],
+          message: 'allowedPaths contradicts readOnlyPaths',
+        });
+      }
+    }
+    for (let i = 0; i < packet.readOnlyPaths.length; i += 1) {
+      const ro = packet.readOnlyPaths[i];
+      if (ro === undefined || normalizeRepoRelPath(ro) === null) continue;
+      // R4-MED-2: allowedPaths と対称に、`readOnlyPaths` 自体が `excludedPaths` の内側にある矛盾を拒否（親ディレクトリ + 配下カーブアウトは許可）
+      if (packet.excludedPaths.some((ex) => isPathWithinInsensitive(ro, ex))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['readOnlyPaths', i],
+          message: 'readOnlyPaths contradicts excludedPaths',
+        });
+      }
+    }
+    if (packet.meta?.mode === 'D' && packet.baseCommit === null) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseCommit'], message: 'mode D requires baseCommit' });
+    }
+  });
+export type TaskPacket = z.infer<typeof TaskPacketSchema>;
+
+/** テンプレート用のプレースホルダー（例: `<task-id>` / `<A|B|C|D|E>`）。 */
+const PlaceholderSchema = z.string().regex(/^<[^<>\r\n]+>$/, 'must be a <placeholder>');
+const orPlaceholder = <T extends z.ZodTypeAny>(schema: T) => z.union([schema, PlaceholderSchema]);
+
+/**
+ * `config/task-packet.template.yaml` 用スキーマ。`<...>` プレースホルダーを許可するが、
+ * `permissions` の false 固定・必須構造・acceptanceCriteria 1 件以上は本番スキーマと同じく強制する。
+ */
+export const TaskPacketTemplateSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    taskId: orPlaceholder(NonEmptyString),
+    objective: orPlaceholder(NonEmptyString),
+    specRef: z.string().optional(),
+    specRevision: z.string().optional(),
+    baseCommit: orPlaceholder(NonEmptyString).nullable(),
+    allowedPaths: z.array(NonEmptyString).min(1, 'I7: allowedPaths must be non-empty'),
+    readOnlyPaths: z.array(NonEmptyString),
+    excludedPaths: z.array(NonEmptyString),
+    constraints: z.array(z.string()),
+    assumptions: z.array(z.string()).optional(),
+    acceptanceCriteria: z.array(NonEmptyString).min(1, 'I7: acceptanceCriteria must have at least one entry'),
+    requiredChecks: z.array(z.string()),
+    dependencies: z.array(z.string()),
+    permissions: PacketPermissionsSchema,
+    handoff: HandoffSchema,
+    meta: z
+      .object({
+        mode: orPlaceholder(ExecutionModeSchema),
+        unitId: NonEmptyString,
+        role: orPlaceholder(UnitRoleSchema),
+        modifier: orPlaceholder(SkillModifierSchema),
+        references: z.array(z.string()).optional(),
+        maxRunMinutes: z.number().int().min(1).optional(),
+      })
+      .strict(),
+  })
+  .strict();
+export type TaskPacketTemplate = z.infer<typeof TaskPacketTemplateSchema>;
+
+// ---------------------------------------------------------------------------
+// AO-005 §2.2 / §4.1 / §6.6 / §7.2 — ルーティング・使用枠
+// ---------------------------------------------------------------------------
+
+export const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
+export const BillingClassSchema = z.enum(['subscription-verified', 'paid-api', 'unknown']);
+export type BillingClass = z.infer<typeof BillingClassSchema>;
+
+export const InvocationKindSchema = z.enum(['interactive', 'unattended']);
+export type InvocationKind = z.infer<typeof InvocationKindSchema>;
+
+export const RouteKeySchema = z
+  .object({
+    providerInstanceId: NonEmptyString,
+    modelId: NonEmptyString,
+    reasoningEffort: ReasoningEffortSchema,
+  })
+  .strict();
+export type RouteKey = z.infer<typeof RouteKeySchema>;
+
+/** 残量 % は null（不明）または有限の 0–100。範囲外・NaN・Infinity は拒否する（U-4）。 */
+export const QuotaWindowSchema = z
+  .object({
+    poolId: NonEmptyString,
+    windowId: NonEmptyString,
+    kind: z.enum(['session', 'weekly', 'monthly', 'other']),
+    scope: z.enum(['account', 'model']),
+    remainingPercent: z
+      .number()
+      .nullable()
+      .refine((v) => v === null || (Number.isFinite(v) && v >= 0 && v <= 100), {
+        message: 'remainingPercent must be null or a finite number within 0..100',
+      }),
+    resetsAt: IsoTimestamp.nullable(),
+    durationMinutes: z.number().finite().positive().optional(),
+    observedAt: IsoTimestamp,
+    source: NonEmptyString,
+    confidence: z.enum(['verified', 'estimated', 'unknown']),
+    appliesToModels: z.array(NonEmptyString).optional(),
+    required: z.boolean(),
+    planEpoch: z.number().int().min(0),
+  })
+  .strict();
+export type QuotaWindow = z.infer<typeof QuotaWindowSchema>;
+
+export const PoolSnapshotSchema = z
+  .object({
+    snapshotId: NonEmptyString,
+    poolId: NonEmptyString,
+    planEpoch: z.number().int().min(0),
+    observedPlanIdentity: z.string().nullable(),
+    observedAt: IsoTimestamp,
+    source: NonEmptyString,
+    completeness: z.enum(['full', 'partial']),
+    schemaStatus: z.enum(['ok', 'invalid']),
+    windows: z.array(QuotaWindowSchema),
+    errors: z.array(z.string()),
+  })
+  .strict()
+  .superRefine((snap, ctx) => {
+    if (snap.schemaStatus === 'invalid' && snap.windows.length > 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['windows'], message: 'invalid snapshots must have no windows' });
+    }
+  });
+export type PoolSnapshot = z.infer<typeof PoolSnapshotSchema>;
+
+/** AO-005 §7.2: 全値が有限で 0 <= lower <= expected <= upper <= 100。 */
+export const WindowEstimateSchema = z
+  .object({
+    poolId: NonEmptyString,
+    windowId: NonEmptyString,
+    appliesToModels: z.array(NonEmptyString).optional(),
+    lowerPercent: Percent,
+    expectedPercent: Percent,
+    upperPercent: Percent,
+  })
+  .strict()
+  .refine((w) => w.lowerPercent <= w.expectedPercent && w.expectedPercent <= w.upperPercent, {
+    message: 'require lowerPercent <= expectedPercent <= upperPercent',
+  });
+export type WindowEstimate = z.infer<typeof WindowEstimateSchema>;
+
+export const ConsumptionEstimateSchema = z
+  .object({
+    routeId: NonEmptyString,
+    perWindow: z.array(WindowEstimateSchema),
+    basis: z.enum(['history', 'prior', 'manual']),
+    sampleSize: z.number().int().min(0),
+  })
+  .strict();
+export type ConsumptionEstimate = z.infer<typeof ConsumptionEstimateSchema>;
+
+/**
+ * 決定ログ（AO-005 §6.6）。「希望（requested）」「選定（selected）」「実際の実行先（executed）」
+ * 「課金経路（billingPath）」を区別して持つ。
+ */
+export const DecisionRecordSchema = z
+  .object({
+    decisionId: NonEmptyString,
+    runId: NonEmptyString,
+    taskId: NonEmptyString,
+    attemptId: z.string().nullable(),
+    decidedAt: IsoTimestamp,
+    policyVersion: z.number().int().min(1),
+    catalogVersion: z.string(),
+    weightPreset: NonEmptyString,
+    snapshotIds: z.array(z.string()),
+    planEpochs: z.record(z.number().int().min(0)),
+    requested: z.object({ routeId: z.string().nullable(), source: z.enum(['user', 'router']) }).strict(),
+    selected: z
+      .object({ planId: NonEmptyString, routeIds: z.array(NonEmptyString), score: z.number().finite() })
+      .strict()
+      .nullable(),
+    executed: z.union([
+      z.object({ routeId: NonEmptyString, observedVia: NonEmptyString }).strict(),
+      z.literal('unobserved'),
+      z.literal('pending'),
+    ]),
+    billingPath: z
+      .object({
+        class: BillingClassSchema,
+        verification: z.enum(['verified', 'unverified']),
+        evidence: z.array(z.string()),
+      })
+      .strict(),
+    candidates: z.array(
+      z
+        .object({
+          planId: NonEmptyString,
+          score: z.number().finite().nullable(),
+          components: z.record(z.number().finite()).optional(),
+        })
+        .strict(),
+    ),
+    exclusions: z.array(
+      z
+        .object({
+          routeId: NonEmptyString,
+          filter: z.enum(['HF-1', 'HF-2', 'HF-3', 'HF-4', 'HF-5', 'HF-6', 'HF-7']),
+          reason: z.string(),
+        })
+        .strict(),
+    ),
+    outcome: z.enum(['selected', 'paused', 'needs-approval']),
+    summary: z.string(),
+  })
+  .strict()
+  .superRefine((d, ctx) => {
+    // 課金区分が確認できていない経路を verified と記録しない
+    if (d.billingPath.verification === 'verified' && d.billingPath.class === 'unknown') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['billingPath'],
+        message: "billingPath class 'unknown' cannot be 'verified'",
+      });
+    }
+  });
+export type DecisionRecord = z.infer<typeof DecisionRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// 設定スキーマ — policies.yaml（AO-004 §7.5 / AO-005 §12）
+// ---------------------------------------------------------------------------
+
+const WeightSetSchema = z
+  .object({
+    suitability: FiniteNonNegative,
+    quotaOpportunity: FiniteNonNegative,
+    consumptionEfficiency: FiniteNonNegative,
+    latencyScore: FiniteNonNegative,
+    contextContinuity: FiniteNonNegative,
+  })
+  .strict();
+
+/** 重みの合計が 1.0（許容 1e-6）であること。 */
+export function weightsSumToOne(w: z.infer<typeof WeightSetSchema>): boolean {
+  const sum = w.suitability + w.quotaOpportunity + w.consumptionEfficiency + w.latencyScore + w.contextContinuity;
+  return Math.abs(sum - 1) <= 1e-6;
+}
+
+/**
+ * 構造のみ（相互制約なし）の policies スキーマ。`deepPartial()` で階層上書き用スキーマを作るために分離している。
+ * 相互制約は `PolicyConfigSchema` の superRefine で検証する。
+ */
+export const PolicyConfigBaseSchema = z
+  .object({
+    policyVersion: z.number().int().min(1),
+    strategy: z.literal('utilization-aware'),
+    allowPaidApi: z.boolean(),
+    maxChildConcurrency: z.number().int().min(1).max(3),
+    maxAttemptsPerTask: z.number().int().min(1),
+    maxModelSwitches: z.number().int().min(0),
+    maxSameFailureRetries: z.number().int().min(0),
+    maxRunMinutes: z.number().int().min(1),
+    allowNestedDelegation: z.literal(false),
+    quota: z
+      .object({
+        maxAgeSeconds: z.number().int().min(1),
+        minRefetchIntervalSeconds: z.number().int().min(0),
+        refetchFailureBackoffSeconds: z.array(z.number().int().min(1)).min(1),
+        reflectionLagSeconds: z.number().int().min(0),
+        safetyBufferPercent: z.number().finite().min(10).max(100),
+        pressureBands: z
+          .object({
+            normal: z.number().finite().max(100),
+            conserve: z.number().finite(),
+            preserve: z.number().finite().min(10),
+          })
+          .strict(),
+        unknownAction: z.enum(['pause_or_manual', 'pause']),
+      })
+      .strict(),
+    modePolicy: z
+      .object({
+        version: z.number().int().min(1),
+        specialistMinComplexity: z.number().int().min(1).max(5),
+        delegationMinLoad: z.number().int().min(1).max(5),
+        delegationMinGap: z.number().int().min(1).max(4),
+        maxChildConcurrency: z.number().int().min(1).max(3),
+        maxAnalysisSubagents: z.number().int().min(0).max(1),
+        maxDelegationDepth: z.literal(1),
+        minConsumptionSaving: z.number().finite().min(0).max(1),
+        minWallClockSavingForParallel: z.number().finite().min(0).max(1),
+        modeSwitchCooldownTurns: z.number().int().min(0),
+        maxRunMinutes: z.number().int().min(1),
+        economy: z.object({ minConsumptionSaving: z.number().finite().min(0).max(1) }).strict(),
+        quality: z.object({ specialistMinComplexity: z.number().int().min(1).max(5) }).strict(),
+      })
+      .strict(),
+    routing: z
+      .object({
+        weightPreset: NonEmptyString,
+        weightPresets: z.record(WeightSetSchema),
+        directPreferenceMargin: z.number().finite().min(0),
+        preferenceBonus: z.number().finite().min(0),
+        tieEpsilon: z.number().finite().min(0),
+        switching: z
+          .object({ minImprovementMargin: z.number().finite().min(0), cooldownSeconds: z.number().int().min(0) })
+          .strict(),
+        autoEffortLevels: z.array(ReasoningEffortSchema).min(1),
+      })
+      .strict(),
+    review: z.object({ independentFor: z.array(RiskLevelSchema) }).strict(),
+    permissions: z
+      .object({ allowPush: z.boolean(), allowDeploy: z.boolean(), allowDestructive: z.boolean() })
+      .strict(),
+  })
+  .strict();
+
+export const PolicyConfigSchema = PolicyConfigBaseSchema.superRefine((p, ctx) => {
+  const issue = (message: string, path: (string | number)[]): void => {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+  };
+  const bands = p.quota.pressureBands;
+  if (!(bands.normal > bands.conserve && bands.conserve > bands.preserve && bands.preserve >= 10)) {
+    issue('pressureBands must satisfy normal > conserve > preserve >= 10', ['quota', 'pressureBands']);
+  }
+  for (const [name, weights] of Object.entries(p.routing.weightPresets)) {
+    if (!weightsSumToOne(weights)) issue(`weightPresets.${name} must sum to 1.0 (±1e-6)`, ['routing', 'weightPresets', name]);
+  }
+  if (!(p.routing.weightPreset in p.routing.weightPresets)) {
+    issue(`weightPreset '${p.routing.weightPreset}' is not defined in weightPresets`, ['routing', 'weightPreset']);
+  }
+  // economy は閾値を引き上げる方向のみ、quality は Mode B 下限を下げる方向のみ許す
+  if (p.modePolicy.economy.minConsumptionSaving < p.modePolicy.minConsumptionSaving) {
+    issue('economy.minConsumptionSaving must be >= minConsumptionSaving', ['modePolicy', 'economy', 'minConsumptionSaving']);
+  }
+  if (p.modePolicy.quality.specialistMinComplexity > p.modePolicy.specialistMinComplexity) {
+    issue('quality.specialistMinComplexity must be <= specialistMinComplexity', ['modePolicy', 'quality', 'specialistMinComplexity']);
+  }
+});
+export type PolicyConfig = z.infer<typeof PolicyConfigSchema>;
+
+// ---------------------------------------------------------------------------
+// 設定スキーマ — models.example.yaml（AO-005 §3 / §12）
+// ---------------------------------------------------------------------------
+
+const EstimateTriple = z
+  .tuple([Percent, Percent, Percent])
+  .refine(([lower, expected, upper]) => lower <= expected && expected <= upper, {
+    message: 'require [lower, expected, upper] with lower <= expected <= upper',
+  });
+
+export const ModelsConfigSchema = z
+  .object({
+    pools: z
+      .array(
+        z
+          .object({
+            id: NonEmptyString,
+            example: z.boolean().optional(),
+            requiredWindowIds: z.array(NonEmptyString).min(1),
+          })
+          .strict(),
+      )
+      .min(1),
+    bindings: z.array(
+      z
+        .object({
+          match: z.object({ providerInstanceId: NonEmptyString, quotaGroup: NonEmptyString.optional() }).strict(),
+          accountPoolId: NonEmptyString,
+        })
+        .strict(),
+    ),
+    scopeAliases: z.array(
+      z
+        .object({
+          providerInstanceId: NonEmptyString,
+          scopeDisplayName: NonEmptyString,
+          modelIds: z.array(NonEmptyString).min(1),
+        })
+        .strict(),
+    ),
+    routes: z
+      .object({
+        defaults: z.object({ allowedInvocations: z.array(InvocationKindSchema).min(1) }).strict(),
+      })
+      .strict(),
+    profiles: z.array(
+      z
+        .object({
+          providerInstanceId: NonEmptyString,
+          modelId: NonEmptyString,
+          modelFamilyKey: NonEmptyString.optional(),
+          tier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+          capabilities: z.array(NonEmptyString),
+          suitabilityPriors: z.record(Percent),
+        })
+        .strict(),
+    ),
+    estimatePriors: z
+      .object({
+        byImplementationLoad: z.record(
+          z.string().regex(/^[1-5]$/, 'implementationLoad key must be 1..5'),
+          z.object({ session: EstimateTriple, weekly: EstimateTriple }).strict(),
+        ),
+      })
+      .strict(),
+    preferences: z.object({ prefer: z.array(NonEmptyString) }).strict(),
+  })
+  .strict()
+  .superRefine((m, ctx) => {
+    const poolIds = new Set(m.pools.map((p) => p.id));
+    if (poolIds.size !== m.pools.length) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pools'], message: 'pool ids must be unique' });
+    }
+    m.bindings.forEach((b, i) => {
+      if (!poolIds.has(b.accountPoolId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['bindings', i, 'accountPoolId'],
+          message: `unknown accountPoolId '${b.accountPoolId}'`,
+        });
+      }
+    });
+    const seen = new Set<string>();
+    m.profiles.forEach((p, i) => {
+      const key = `${p.providerInstanceId}\u0000${p.modelId}`;
+      if (seen.has(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['profiles', i],
+          message: 'profiles must be unique per (providerInstanceId, modelId)',
+        });
+      }
+      seen.add(key);
+    });
+  });
+export type ModelsConfig = z.infer<typeof ModelsConfigSchema>;
+
+// ---------------------------------------------------------------------------
+// 状態機械・復旧の型（Wave 2 の永続化・Controller がこれに対して実装する）
+// ---------------------------------------------------------------------------
+
+export const RunStatusSchema = z.enum([
+  'RECEIVED',
+  'ANALYZED',
+  'PLANNED',
+  'RESERVED',
+  'RUNNING',
+  'VERIFYING',
+  'SUCCEEDED',
+  'REPLAN',
+  'PAUSED',
+  'CANCELLED',
+  'FAILED',
+]);
+export type RunStatus = z.infer<typeof RunStatusSchema>;
+
+/** 予約の状態（AO-005 §7.1）。`settled` と `released` は終端で、再オープンしない。 */
+export const ReservationStatusSchema = z.enum(['held', 'claimed', 'active', 'unknown_outcome', 'settled', 'released']);
+export type ReservationStatus = z.infer<typeof ReservationStatusSchema>;
+
+export const DispatchIntentStatusSchema = z.enum([
+  'INTENT_RECORDED',
+  'DISPATCHED',
+  'UNKNOWN_OUTCOME',
+  'RECONCILED_COMPLETED',
+  'RECONCILED_FAILED',
+  'CANCELLED',
+]);
+export type DispatchIntentStatus = z.infer<typeof DispatchIntentStatusSchema>;
+
+export const FailureKindSchema = z.enum([
+  'quota_rate_limit',
+  'transient_infra',
+  'code_test_failure',
+  'design_quality_failure',
+  'permission_or_input_required',
+  'cancelled',
+  'unknown',
+]);
+export type FailureKind = z.infer<typeof FailureKindSchema>;
+
+export const TaskStatusSchema = z.enum(['PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'PAUSED']);
+export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+
+export const AttemptStatusSchema = z.enum(['PLANNED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'UNKNOWN_OUTCOME']);
+export type AttemptStatus = z.infer<typeof AttemptStatusSchema>;
+
+/** 呼び出し元入力の識別子は不可逆ハッシュ（`idk_<32 hex>`）としてのみ永続化する。 */
+export const IdempotencyKeyHashSchema = z.string().regex(/^idk_[0-9a-f]{32}$/, 'must be idk_<32 hex>');
+
+export const RunRecordSchema = z
+  .object({
+    runId: NonEmptyString,
+    status: RunStatusSchema,
+    modifier: SkillModifierSchema,
+    mode: ExecutionModeSchema.nullable(),
+    policyVersion: z.number().int().min(1),
+    catalogVersion: z.string().nullable(),
+    replanCount: z.number().int().min(0),
+    summary: z.string().nullable(),
+    createdAt: IsoTimestamp,
+    updatedAt: IsoTimestamp,
+  })
+  .strict();
+export type RunRecord = z.infer<typeof RunRecordSchema>;
+
+export const TaskRecordSchema = z
+  .object({
+    taskId: NonEmptyString,
+    runId: NonEmptyString,
+    unitId: z.string().nullable(),
+    objective: z.string(),
+    status: TaskStatusSchema,
+    createdAt: IsoTimestamp,
+    updatedAt: IsoTimestamp,
+  })
+  .strict();
+export type TaskRecord = z.infer<typeof TaskRecordSchema>;
+
+export const AttemptRecordSchema = z
+  .object({
+    attemptId: NonEmptyString,
+    runId: NonEmptyString,
+    taskId: NonEmptyString,
+    ordinal: z.number().int().min(1),
+    routeId: z.string().nullable(),
+    status: AttemptStatusSchema,
+    reservationStatus: ReservationStatusSchema.nullable(),
+    failureKind: FailureKindSchema.nullable(),
+    /** 実行基盤側の内部リトライ回数。`maxAttemptsPerTask` の累積に含める（省略時 0）。 */
+    internalRetryCount: z.number().int().min(0).optional(),
+    startedAt: IsoTimestamp.nullable(),
+    endedAt: IsoTimestamp.nullable(),
+  })
+  .strict();
+export type AttemptRecord = z.infer<typeof AttemptRecordSchema>;
+
+export const DispatchIntentRecordSchema = z
+  .object({
+    intentId: NonEmptyString,
+    /** 呼び出し元の生の冪等キーではなく、不可逆ハッシュのみを保存する。 */
+    idempotencyKeyHash: IdempotencyKeyHashSchema,
+    runId: NonEmptyString,
+    taskId: NonEmptyString,
+    attemptId: NonEmptyString,
+    routeId: NonEmptyString,
+    status: DispatchIntentStatusSchema,
+    externalRunId: z.string().nullable(),
+    createdAt: IsoTimestamp,
+    updatedAt: IsoTimestamp,
+  })
+  .strict();
+export type DispatchIntentRecord = z.infer<typeof DispatchIntentRecordSchema>;
+
+export const CheckpointRecordSchema = z
+  .object({
+    checkpointId: NonEmptyString,
+    runId: NonEmptyString,
+    taskId: z.string().nullable(),
+    reason: NonEmptyString,
+    fromMode: ExecutionModeSchema.nullable(),
+    toMode: ExecutionModeSchema.nullable(),
+    summary: z.string(),
+    createdAt: IsoTimestamp,
+  })
+  .strict();
+export type CheckpointRecord = z.infer<typeof CheckpointRecordSchema>;
+
+export const ApprovalRecordSchema = z
+  .object({
+    approvalId: NonEmptyString,
+    runId: NonEmptyString,
+    gate: ApprovalGateIdSchema,
+    status: z.enum(['pending', 'approved', 'rejected']),
+    requestedAt: IsoTimestamp,
+    decidedAt: IsoTimestamp.nullable(),
+    note: z.string().nullable(),
+  })
+  .strict();
+export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;

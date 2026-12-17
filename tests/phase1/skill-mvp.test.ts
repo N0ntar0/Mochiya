@@ -61,7 +61,7 @@ function runSync(root: string, ...args: string[]) {
 /** `---` で囲まれた frontmatter を取り出す。 */
 function frontmatter(text: string): string {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
-  assert.ok(match, 'frontmatter (--- ... ---) が先頭にあること');
+  assert.ok(match && match[1] !== undefined, 'frontmatter (--- ... ---) が先頭にあること');
   return match[1];
 }
 
@@ -313,7 +313,7 @@ describe('4. 設定テンプレートの安全な既定値', () => {
   it('weightPresets の重みが合計 1.0', () => {
     for (const preset of ['default', 'economy', 'quality']) {
       const line = new RegExp(`^ {4}${preset}: \\{(.+)\\}$`, 'm').exec(policies);
-      assert.ok(line, `${preset} の行`);
+      assert.ok(line && line[1] !== undefined, `${preset} の行`);
       const total = [...line[1].matchAll(/:\s*([0-9.]+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
       assert.ok(Math.abs(total - 1) < 1e-9, `${preset} の合計 ${total}`);
     }
@@ -335,7 +335,9 @@ describe('4. 設定テンプレートの安全な既定値', () => {
     assert.match(models, /modelId: "<model-id-a-3p>"/);
     assert.match(models, /modelFamilyKey: "<family-a>"/);
     // プロファイルのモデル ID はすべて匿名のプレースホルダー
-    const modelIds = [...models.matchAll(/^\s+modelId: (.+)$/gm)].map((m) => m[1]);
+    const modelIds = [...models.matchAll(/^\s+modelId: (.+)$/gm)]
+      .map((m) => m[1])
+      .filter((v): v is string => v !== undefined);
     assert.ok(modelIds.length >= 2);
     for (const id of modelIds) assert.match(id, /^"<[a-z0-9-]+>"$/, `匿名プレースホルダーであること: ${id}`);
     // 契約優先順位をハードコードしない
@@ -449,6 +451,9 @@ describe('5. マニュアルと配布衛生', () => {
       ['Zone.Identifier', /:Zone\.Identifier/],
     ];
     const username = userInfo().username;
+    const genericUsernames = new Set(['runner', 'runneradmin', 'root', 'user', 'admin', 'administrator', 'ubuntu', 'node', 'docker']);
+    const escapedUser = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const userPathOrBoundaryRe = new RegExp(`(?:^|[/\\\\:@\\s"'\`])${escapedUser}(?:$|[/\\\\:\\s"'\`])`, 'i');
     for (const { name, text } of distributed()) {
       for (const [label, pattern] of patterns) {
         // `:Zone.Identifier` という文字自体は、同期除外ルールやバックログ/仕様の衛生方針記載として登場し得る
@@ -464,8 +469,8 @@ describe('5. マニュアルと配布衛生', () => {
         }
         assert.ok(!pattern.test(text), `${name} に ${label} が含まれる`);
       }
-      if (username.length >= 4) {
-        assert.ok(!text.toLowerCase().includes(username.toLowerCase()), `${name} に実行ユーザー名が含まれる`);
+      if (username.length >= 4 && !genericUsernames.has(username.toLowerCase())) {
+        assert.ok(!userPathOrBoundaryRe.test(text), `${name} に実行ユーザー名が含まれる`);
       }
     }
   });

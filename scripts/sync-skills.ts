@@ -140,22 +140,19 @@ function main(): number {
   const targets = targetRels.map((rel) => join(repoRoot, ...rel));
   for (const target of targets) assertSafePath(target, '配置先');
 
-  // 事前検証: すべての配置先を先に検査してから書込に入る（片方だけ更新される状態を防止）
-  const drifts = targets.map((t) => compare(source, t, sourceFiles));
+  const targetPlans = targets.map((target) => ({ target, drift: compare(source, target, sourceFiles) }));
 
   if (check) {
-    if (drifts.every(isClean)) {
+    if (targetPlans.every(({ drift }) => isClean(drift))) {
       console.log(`OK: ${sourceRel.join('/')} と ${targetRels.length} 配置先がバイト一致 (${sourceFiles.length} ファイル)`);
       return 0;
     }
-    report(drifts);
+    report(targetPlans.map(({ drift }) => drift));
     console.error('修正方法: node scripts/sync-skills.ts を実行してください（正本 skills/mochiya/ が常に優先されます）。');
     return 1;
   }
 
-  for (let i = 0; i < targets.length; i++) {
-    const target = targets[i];
-    const drift = drifts[i];
+  for (const { target, drift } of targetPlans) {
     for (const file of drift.extra) rmSync(join(target, file));
     for (const file of [...drift.missing, ...drift.differing]) {
       const dest = join(target, file);

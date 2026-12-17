@@ -1,0 +1,29 @@
+{
+  "name": "mochiya",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "description": "Adaptive AI agent orchestration for intelligent model routing, quota management, and task delegation.",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "check:skills": "node scripts/sync-skills.ts --check",
+    "sync:skills": "node scripts/sync-skills.ts",
+    "check:config": "node scripts/validate-config.ts",
+    "test:phase1": "node --test tests/phase1/skill-mvp.test.ts",
+    "test:unit": "node --test tests/phase1/skill-mvp.test.ts tests/unit/*.test.ts",
+    "test:integration": "node --test tests/integration/*.test.ts",
+    "test:poc-gates": "node --test poc/t3-thread-cli/t3-cli-adapter.test.ts poc/quota-and-budget/quota-engine.test.ts poc/worktree-and-recovery/worktree-and-recovery.test.ts poc/phase2-regression-gates/high-findings.test.ts",
+    "test": "npm run typecheck && npm run check:skills && npm run check:config && npm run test:unit && npm run test:integration && npm run test:poc-gates"
+  },
+  "dependencies": {
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

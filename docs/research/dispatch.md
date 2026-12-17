@@ -75,3 +75,53 @@
 | **LOW (L1-L2)** | ① 配布衛生テストの走査範囲が `README.md`・仕様書・研究記録・バックログ未包含、② `README.md` と `AO-004`/`AO-005` ステータス表記の差異・Antigravity 暗黙起動陰性試験の未実測明記 | **採用・即時修正**。衛生テスト対象を全仕様・研究・バックログ・README へ拡大（合成 fixture・ポリシー文言の明示例外管理）、`README.md`・利用ガイド・検証記録の表記を厳密化 |
 
 - **修正後再検証結果**: `node scripts/sync-skills.ts --check` exit 0、全 5 テストスイート **84 / 84 PASS（LF）**、CRLF 模擬複製で **29 / 29 PASS**。条件付き承認の解除条件（H1〜H3）および M1〜M7・L1〜L2 をすべて解消済み。
+
+---
+
+## Phase 2A（AO-007 / Issue #7 / PR #16）委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠の確認可否 | 判定と制約 |
+|---|---|---|---|---|
+| 親（基盤整備・Wave 統合・レビュー修正・CI/PR 管理） | 通常の Gemini 4 Neon High（`antigravity` / `gemini-4-neon`, `thought_level: high`） | `orchestrator_capabilities` 確認済み。事前 0 トークン残量確認（Antigravity Gemini 5h 残 70% / 7d 残 93%） | `agy usage --json`（0 トークン） | **PASS**。PR #16 作成、Round 1 親側修正（H1/H2/H8/M1/M2/M7–M9/L1–L3）、Round 2 修正（HIGH-1〜6・M-1〜5）、Round 3 根本修正（HIGH-1〜6・MEDIUM-1〜2）を実施 |
+| AO-007 Wave 1（Contracts / Redaction / Config / Mode Planner） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task` 完了後、許可パス内 10 ファイル新規作成・`poc/` 非参照・208/208 テスト PASS を親が再検証 | Claude Max サブスク共有枠（事前 5h 残 92% / 7d 残 88%） | **PASS**。再委譲なし・コミット `5cf7309` |
+| AO-007 Wave 2（State Machine / Failure Classifier / SQLite Storage / Controller Core） | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | `delegate_task` 完了後、`node:sqlite` の `src/storage/` 隔離・`poc/` 非参照・336/336 テスト PASS を親が再検証 | 同上（Claude Max サブスク共有枠） | **PASS**。再委譲なし・コミット `a1cc3ec` |
+| Phase 2A 独立レビュー Round 1（`a1cc3ec`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（`git status` 0 行）で `git archive` 複製上検証＋独自反例再現を実施 | ChatGPT Plus サブスク共有枠（事前 5h 残 38% / 7d 残 88%） | **No-go（HIGH 8 件 / MEDIUM 9 件 / LOW 3 件検出）**。未関与モデルによる独立レビュー（`reviewIndependence: independent`） |
+| AO-007 Wave 3（Round 1 指摘 H2–H7・M3–M6 修正） | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | 許可パス内修正・380/380 テスト PASS を親が通常・空白パス・CRLF で再検証 | Claude Max サブスク共有枠 | **PASS**。親側修正と統合しコミット `ff7ae6d` |
+| Phase 2A 独立再レビュー Round 2（`ff7ae6d`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（0 行）・通常/空白/CRLF 検証＋独自境界再現を実施 | ChatGPT Plus サブスク共有枠 | **No-go（前回 20 件中 12 解消・8 部分解消／残存・新規 HIGH 6 件・MEDIUM 5 件・LOW 0 件）** |
+| Phase 2A 独立再レビュー Round 3（`b5c0ab1`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（0 行）・全 3 環境 392/392 PASS 確認＋追加境界再現を実施 | ChatGPT Plus サブスク共有枠 | **No-go（前回 11 件中 4 解消・7 部分解消／残存・新規 HIGH 6 件・MEDIUM 2 件・LOW 0 件）** |
+| Phase 2A 独立再レビュー Round 4（`586330c`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | 起動時に ChatGPT Plus 5h 使用量上限到達（次回リセット 08:43 JST）で実行不可 | ChatGPT Plus 5h 枠枯渇を検知・有料切替や無断プロバイダー変更を禁止し停止 | **BLOCKED（枠枯渇のため `not-run`）**。回復（08:43 JST）後に再レビュー予定 |
+| Phase 2A 代替再レビュー Round 4（`1ddc7d1`・読み取り専用） | `claudeAgent` / `claude-opus-5-5` (`effort: high`、ユーザー明示承認の代替モデル) | 事前 `claude -p "/usage"` で Claude Max 枠（5h 残 85% / 7d 残 87%）を確認後、リポジトリ無変更（0 行）・全 3 環境 399/399 PASS・独自プローブ 22 ベクタ・ReDoS 計測（12.5ms 以下）を実施 | Claude Max サブスク共有枠（サブスク確認済み） | **Conditional Go（R4-HIGH-1 1 件・R4-MED-1〜2 2 件・R4-LOW-1〜3 3 件検出）**。※差分 `b5c0ab1..1ddc7d1` は親モデル実装のため差分単位では別モデル検証、PR 全体は Wave 2/3 同系担当のため `non-independent` 注記付き |
+| Phase 2A 代替再レビュー Round 5（`0007659`・読み取り専用） | `claudeAgent` / `claude-opus-5-5` (`effort: high`、ユーザー明示承認の代替モデル) | リポジトリ無変更（0 行）・`npm test` 401/401 PASS・R4 全 6 件の解消を確認した上で追加境界プローブと処理時間計測を実施 | 同上（Claude Max サブスク共有枠） | **Conditional Go（R5-HIGH-1 1 件・R5-MED-1 1 件・R5-LOW-1〜2 2 件検出）**。すべて線形スキャナ化・許可/禁止の対称分離・v5 トリガーで根本修正 |
+| Phase 2A 代替最終確認 Round 6（`d89bbdd`・読み取り専用） | `claudeAgent` / `claude-opus-5-5` (`effort: high`、ユーザー明示承認の代替モデル) | リポジトリ無変更（0 行）・`npm test` 402/402 PASS・R5 全項目の解消を確認した上で R6-HIGH-1（`\token=` 系）と R6-LOW-1（値中 `\` 連続）の 2 件を検出 | 同上（Claude Max サブスク共有枠） | **Conditional Go（R6-HIGH-1 1 件・R6-LOW-1 1 件の修正＋テスト追加で Go）**。2 件とも即時修正・20 万文字ベンチマークおよび全 3 環境通しテスト PASS で条件充足 |
+
+### Phase 2A 独立レビュー指摘事項と親の裁定（Rounds 1〜3 全件）
+
+- **実施モデル・独立性**: Rounds 1〜3 は `codex` / `gpt-6.3-astra` (`reasoningEffort: high`、`reviewIndependence: independent`、未関与モデル)。Round 4 は Codex 5h 枠枯渇（08:43 JST リセット）に伴いユーザー承認のうえで代替モデル `claudeAgent` / `claude-opus-5-5` (`effort: high`) による読み取り専用再レビューを実施（差分 `b5c0ab1..1ddc7d1` 単位では別モデル検証、PR 全体としては `non-independent` 注記付き。Codex 回復後は既定の `gpt-6.3-astra` へ戻す運用）。
+- **最終状態**: Rounds 1〜3 の全指摘と Round 4（Conditional Go 条件 R4-HIGH-1 および R4-MED-1〜2・R4-LOW-1〜3）をすべて修正・回帰テスト固定済み。なお v3→v4 移行（R4-LOW-3）は Phase 2A 未リリース段階の変更であり、旧 `b5c0ab1` 開発 DB に未精算予約と未終了 attempt の共存行が残る場合は精算・終了後に開く必要がある。
+
+| ラウンド | 重大度・ID | 指摘内容と根拠 | 親の裁定・根本対応と固定コミット |
+|---|---|---|---|
+| **Round 1** (`a1cc3ec`) | **H1** | 複数行引用 Bearer・行中 Cookie・三重 JSON エスケープ `client_secret` が全 7 テーブル・WAL へ残留 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`AUTH_HEADER` / `HEADER_VALUE_AT` / `INLINE_COOKIE` / `KEY_SEP` 統合と `isFullyRedactedValue` 導入 |
+| Round 1 | **H2** | `idk_<32hex>` 偽装生キーが再ハッシュされずバイパス可能 | **採用・修正**（`ff7ae6d`）。`hashIdempotencyKey` を常時 SHA-256 化、Storage はハッシュ済み契約のみ受領（Round 2 で **Resolved**） |
+| Round 1 | **H3** | 外側ロールバック時の Outbox 消失・非同期 `transaction()` 継続起動 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`isInTransaction()`＋`AsyncLocalStorage` による拒否済み非同期継続の接続横断遮断・カスタム thenable 非呼出し |
+| Round 1 | **H4** | 終了未確認の失敗分類でタスク排他が早期解放 | **採用・修正**（`ff7ae6d`）。`externalTerminationConfirmed: true` かつ `DISPATCHED` のみ終端化（Round 2 で **Resolved**） |
+| Round 1 | **H5** | Task/Attempt 終端保護・PAUSED 拒否・`replanCount` 加算 | **採用・修正**（`ff7ae6d` → `b5c0ab1`）。schema v2 トリガー・非 dispatchable 拒否・`replanCount` 累積算入（Round 3 で M-2 **Resolved**） |
+| Round 1 | **H6** | 内部リトライ減少・任意 `routeId` 偽装・`failureKind` 欠落による上限迂回 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`canonicalRouteId` の不可逆 SHA-256 指紋 `rt_<32hex>` 化・schema v3 `route_id` 不変トリガー・単調非減少強制 |
+| Round 1 | **H7** | dispatch 前の `TaskPacket` 未検証・読取専用制約迂回 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`TaskPacketSchema` 実行時検証・I8 読取専用強制・矛盾スコープ拒否・正規化パス引渡し |
+| Round 1 | **H8** | Mode D パス正規化漏れ・親範囲外・`readOnlyPaths` 衝突・降格後の範囲外残存 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`TaskAnalysisSchema` 親パス検証・`excludedPaths` の読取重複禁止・降格先 `effectiveAllowed` / `effectiveParentReadOnly` 適用 |
+| Round 1 | **M1–M9 / L1–L3** | `independentFor` 反映、非有限/省略スコア、`errorCode` 優先、数値マップ秘密キー削除、WAL 走査、`DISPATCHED` 復旧、CI ユーザー名誤検知、空白パス/CRLF、Actions SHA 固定、文書同期 | **全件採用・修正**（`ff7ae6d` → `b5c0ab1`）。M1/M3/M4/M5/M7/M8/M9/L1–L3 は Round 2 で **Resolved**、M-1/M-2/M-3/M-4 は Round 3 で **Resolved** |
+| **Round 2** (`ff7ae6d`) | **HIGH-1〜6 / M-1〜5** | 大文字 `COOKIE`/改行 JSON/小文字 `basic` 残留、未精算予約と次 attempt 共存、拒否 async 継続起動、`::` 経路衝突・履歴改変、I8 読取専用/逸脱パス、親制約継承、40 桁 SHA 誤拒否、再計画上限、両スコア省略、復旧競合中断、`TaskAnalysis` 未検証 | **全件採用・修正**（`b5c0ab1`）。M-1〜M-4 は Round 3 で **Resolved**、残る境界条件 8 件を Round 3 にて根本修正 |
+| **Round 3** (`b5c0ab1`) | **HIGH-1** | 複数空行 JSON・`[REDACTED]; pref=...` 部分伏せ字・折り返し Cookie・引用内改行 Cookie が 7 テーブル/WAL/TaskPacket へ残留 | **採用・根本修正**（`586330c`）。`KEY_SEP` `\s*` 化、`isFullyRedactedValue` 厳密一致、引用内改行＋折り返し継続行の統一パーサ導入。全 7 テーブル・WAL・DB・TaskPacket 回帰テスト固定 |
+| Round 3 | **HIGH-2** | 独立した 2 個の部分 UNIQUE により未精算予約（4 状態）と未終了 attempt が共存可能／終了済み attempt へ新規予約後付け可能 | **採用・根本修正**（`586330c`）。schema v4 で単一部分 UNIQUE `attempts_one_active_or_unsettled_per_task` へ統合＋`attempts_no_new_reservation_after_end` トリガー・API 拒否追加 |
+| Round 3 | **HIGH-3** | カスタム thenable の `.then()` 呼出しによる副作用起動、および同一 DB 別 `SqliteStorage` 接続からの遅延起動 | **採用・根本修正**（`586330c` → Round 4 補強）。未改変ネイティブ Promise のみ `Promise.prototype.then.call` で未処理拒否を抑制し、仮に getter 等が走っても中断済み非同期コンテキスト内で全ストレージ接続の書込み・起動を遮断 |
+| Round 3 | **HIGH-4** | 異なる 40 桁 hex モデル ID が保存時伏せ字化で同一 `[REDACTED:HEX]` に潰れて切替上限を迂回 | **採用・根本修正**（`586330c`）。`canonicalRouteId` を不可逆 SHA-256 指紋 `rt_<32hex>` に分離（`redactText` 非干渉・衝突不能） |
+| Round 3 | **HIGH-5** | `src\child/../../outside` の POSIX/Windows パス解釈差および `allowedPaths`/`excludedPaths` 矛盾スコープ | **採用・根本修正**（`586330c`）。`\` と `..` 混在・NUL 文字を `normalizeRepoRelPath` で拒否、矛盾スコープ拒否、`validateDispatchPacket` で正規化済み POSIX パスを Runner へ受渡し |
+| Round 3 | **HIGH-6** | 親 `excludedPaths` を子 `readOnlyPaths` に指定可能／不正親 `readOnlyPaths` の継承 | **採用・根本修正**（`586330c`）。`TaskAnalysisSchema` で親スコープ全パス検証、子 `readOnlyPaths` と親 `excludedPaths` 重複拒否、`effectiveParentReadOnly` から除外 |
+| Round 3 | **MEDIUM-1 / MEDIUM-2** | 型迂回した抑止フラグ（`"false"`/`"true"`）通過、`directPreferenceMargin: 0` 時の劣後スコア採用 | **採用・根本修正**（`586330c`）。`ModePlannerInputRuntimeSchema`（`.strict()`）による全入力実行時検証、`margin === 0` でもスコア存在時は `margin >= 0` を要求 |
+| **Round 4** (`1ddc7d1`, Claude 代替) | **R4-HIGH-1** | `JSON.stringify('{"client_secret":\n\n "X"}')` のエスケープ空白および `{"client_secret"\n: "X"}`（コロン前改行）が DB/WAL/TaskPacket に残留 | **採用・即時修正**。`KEY_SEP` で区切り前後の `\s` およびエスケープ空白（`\\+[nrt]`）を許可し、全 7 テーブル・WAL・DB・TaskPacket 回帰テストへ追加 |
+| Round 4 | **R4-MED-1 / R4-MED-2** | 大文字小文字差・末尾ドット/空白・ADS（`::$DATA`）によるパス比較迂回、およびカーブアウト付き Mode E review 単位と `TaskPacketSchema` の非対称不整合 | **採用・即時修正**。`normalizeRepoRelPath` で末尾 `.`/空白・`:` を拒否、`isPathWithin`/`pathsOverlap` を大文字小文字不問化、`readOnlyPaths` vs `excludedPaths` を `isPathWithin` に統一してカーブアウト整合 |
+| Round 4 | **R4-LOW-1〜3** | ① Promise インスタンス上書き `then`/getter の厳密記述、② `attempts.update` 同時終了＋`held` 付与、③ v3→v4 既存開発 DB 移行注記 | **全件採用・即時対応**（`0007659`）。`Promise.prototype.then.call`＋getter 事前汚染化、`attempts.update` 同時終了＋新規予約拒否、v3→v4 移行注記を本記録へ明記 |
+| **Round 5** (`0007659`, Claude 代替) | **R5-HIGH-1 / R5-LOW-1 / R5-LOW-2** | キー直前の `\n`/`\t` エスケープによる `client_secret`/`token` 漏れ、`\n`/`\` 大量連続入力での 2 乗時間、`\u000a` 直後の値漏れ | **採用・根本修正**。`redactKeyValues` を正規表現から線形時間 O(N) 文字スキャナへ置換し、キー前後および区切り前後の `\n`/`\r`/`\t`/`\u0009`/`\u000a`/`\u000d`/`\u0020` と多重エスケープ引用符をバックトラックなしで処理。全 7 テーブル・WAL・DB 回帰テストおよび 10 万文字線形時間テストを固定 |
+| Round 5 | **R5-MED-1** | 大文字小文字不問化により親 `allowedPaths: ['src']` に対して子 `['SRC/a']` が許可される退行 | **採用・即時修正**。許可判定（`isPathWithin`）を大文字小文字厳密区別に戻し、禁止・重複判定（`isPathWithinInsensitive` / `pathsOverlap`）のみ大文字小文字不問＋Unicode NFC 正規化へ分離（双方フェイルクローズ） |
+| Round 5 | **INFO** | 生 SQL の単一 UPDATE で終了と新規予約を同時実行した場合のトリガー補強 | **採用・即時対応**（`d89bbdd`）。schema v5 で `attempts_no_new_reservation_after_end` が `OLD.*` と `NEW.*` の双方を検査するよう拡張し、生 SQL 回帰テストを追加 |
+| **Round 6** (`d89bbdd`, Claude 代替) | **R6-HIGH-1 / R6-LOW-1** | `\` 直後の `t`/`r`/`n` 始まり秘密キー（`\token=` / `C:\app\token=` / `\refresh_token=` / `"\token":`）の取りこぼし、および秘密キー値中の大量連続 `\` での 2 乗時間 | **採用・即時修正**。`redactKeyValues` でエスケープ空白スキップ前に `\` 直後の秘密キーを優先検査し、`readValueEnd` 内の連続 `\` を一括スキップ（O(N) 保証）。全 7 テーブル・WAL・DB 回帰テストおよび 20 万文字値中 `\` ベンチマーク（< 10ms）で条件充足 |

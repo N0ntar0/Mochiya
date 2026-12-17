@@ -6,6 +6,7 @@
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import {
   CLAUDE_SUBSCRIPTION_POOL,
@@ -182,7 +183,7 @@ describe("2. concurrent reservations on one shared pool", () => {
 
   async function race(round: number) {
     mkdirSync(TMP, { recursive: true });
-    const dbPath = new URL(`race-${round}.sqlite`, TMP).pathname;
+    const dbPath = fileURLToPath(new URL(`race-${round}.sqlite`, TMP));
     const seed = setup({ path: dbPath });
     seed.engine.ingestSnapshot(snapshot("codex:codex", 90, 10, { plan: "plus" }));
     seed.storage.close();

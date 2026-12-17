@@ -11,11 +11,13 @@ import { spawnSync } from 'node:child_process';
 import {
   cpSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
@@ -24,7 +26,8 @@ import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const read = (...parts: string[]): string => readFileSync(join(repoRoot, ...parts), 'utf8');
+/** 内容検査用に改行を LF へ正規化して読む（Windows CRLF 環境でも一致させる。バイト一致検査は別途 readFileSync で行う）。 */
+const read = (...parts: string[]): string => readFileSync(join(repoRoot, ...parts), 'utf8').replace(/\r\n/g, '\n');
 
 const SKILL_PATH = ['skills', 'mochiya', 'SKILL.md'];
 const OPENAI_PATH = ['skills', 'mochiya', 'agents', 'openai.yaml'];
@@ -132,6 +135,38 @@ describe('1. 同期スクリプト', () => {
     assert.ok(!/symlinkSync|linkSync/.test(code), 'シンボリックリンクを作らないこと');
     assert.ok(!/from '(?!node:)/.test(code), 'node: 組み込み以外を import しないこと');
   });
+
+  it('正本の親シンボリックリンクおよび配置先のハードリンクを拒否する (M6)', () => {
+    const outer = mkdtempSync(join(tmpdir(), 'mochiya-link-guard-'));
+    tempRoots.push(outer);
+    const outsideSkills = join(outer, 'outside-skills');
+    cpSync(join(repoRoot, 'skills'), outsideSkills, { recursive: true });
+
+    // ケース A: 正本親ディレクトリ skills/ が外部へのシンボリックリンク
+    const rootSym = join(outer, 'repo-sym');
+    mkdirSync(join(rootSym, 'scripts'), { recursive: true });
+    cpSync(join(repoRoot, 'scripts', 'sync-skills.ts'), join(rootSym, 'scripts', 'sync-skills.ts'));
+    symlinkSync(outsideSkills, join(rootSym, 'skills'));
+    const symCheck = runSync(rootSym, '--check');
+    assert.equal(symCheck.status, 1, '正本親シンボリックリンクは拒否されるべき');
+    assert.match(symCheck.stderr, /シンボリックリンク/);
+
+    // ケース B: 配置先ファイルがリポジトリ外ファイルへのハードリンク
+    const rootHard = join(outer, 'repo-hard');
+    mkdirSync(join(rootHard, 'scripts'), { recursive: true });
+    cpSync(join(repoRoot, 'scripts', 'sync-skills.ts'), join(rootHard, 'scripts', 'sync-skills.ts'));
+    cpSync(join(repoRoot, 'skills'), join(rootHard, 'skills'), { recursive: true });
+    assert.equal(runSync(rootHard).status, 0);
+    const outsideFile = join(outer, 'outside-target.md');
+    writeFileSync(outsideFile, 'outside content\n');
+    const targetSkill = join(rootHard, '.claude', 'skills', 'mochiya', 'SKILL.md');
+    rmSync(targetSkill);
+    linkSync(outsideFile, targetSkill);
+    const hardRes = runSync(rootHard);
+    assert.equal(hardRes.status, 1, 'ハードリンク配置先は拒否されるべき');
+    assert.match(hardRes.stderr, /ハードリンク/);
+    assert.equal(readFileSync(outsideFile, 'utf8'), 'outside content\n', '外部ファイルが上書きされていないこと');
+  });
 });
 
 describe('2. SKILL.md / openai.yaml と配置先の同一性', () => {
@@ -214,7 +249,7 @@ describe('3. SKILL.md の必須ガードレール', () => {
     for (const axis of ['requiredCapabilities', 'modelId', 'providerInstanceId', 'usagePool', 'reasoningEffort', 'executionMode']) {
       has(axis);
     }
-    has('accountPoolId', 'modelScopedPoolId', 'orchestrator_capabilities', 'ハードコード禁止');
+    has('accountPoolId', 'modelScopedPoolIds[]', 'orchestrator_capabilities', 'ハードコード禁止');
     has('`effort`', '`reasoningEffort`', '`thought_level`', 'claudeAgent', 'antigravity');
     has('完全に独立');
   });
@@ -373,9 +408,9 @@ describe('5. マニュアルと配布衛生', () => {
     }
   });
 
-  /** 配布対象（このテスト自身は検出用の正規表現を含むため対象外）。 */
+  /** 全配布・仕様文書（合成 fixture/テスト用ダミー値を含む poc/ テスト自身は別管理）。 */
   const distributed = (): { name: string; text: string }[] => {
-    const files = [
+    const fixedFiles = [
       SKILL_PATH,
       OPENAI_PATH,
       ['scripts', 'sync-skills.ts'],
@@ -383,9 +418,22 @@ describe('5. マニュアルと配布衛生', () => {
       ['config', 'models.example.yaml'],
       ['config', 'task-packet.template.yaml'],
       ['docs', 'manual', 'phase1-skill-guide.md'],
+      ['README.md'],
+      ['ISSUE_BACKLOG.md'],
       ...MIRRORS.flatMap((m) => [[...m, 'SKILL.md'], [...m, 'agents', 'openai.yaml']]),
     ];
-    return files.map((parts) => ({ name: parts.join('/'), text: read(...parts) }));
+    const docDirs = [
+      ['docs', 'specs'],
+      ['docs', 'adr'],
+      ['docs', 'research'],
+    ];
+    const extraFiles: string[][] = [];
+    for (const d of docDirs) {
+      const full = join(repoRoot, ...d);
+      if (!existsSync(full)) continue;
+      for (const f of listFiles(full)) extraFiles.push([...d, ...f.split('/')]);
+    }
+    return [...fixedFiles, ...extraFiles].map((parts) => ({ name: parts.join('/'), text: read(...parts) }));
   };
 
   it('個人情報・秘密情報・実機の絶対パスを含まない', () => {
@@ -394,7 +442,7 @@ describe('5. マニュアルと配布衛生', () => {
       ['UUID', /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i],
       ['Unix ホームの絶対パス', /\/(home|Users)\/[A-Za-z0-9._-]+/],
       ['Windows ユーザーの絶対パス', /[A-Za-z]:\\Users\\/],
-      ['WSL マウントパス', /\/mnt\/[a-z]\//],
+      ['WSL マウントパス', /\/mnt\/[a-z]\/(?!\.\.\.)/],
       ['Bearer トークン', /Bearer\s+[A-Za-z0-9._-]{8,}/],
       ['API キー形式', /\b(sk|pk|ghp|gho|xox[bap])[-_][A-Za-z0-9_-]{16,}/],
       ['秘密鍵', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
@@ -403,8 +451,17 @@ describe('5. マニュアルと配布衛生', () => {
     const username = userInfo().username;
     for (const { name, text } of distributed()) {
       for (const [label, pattern] of patterns) {
-        // Zone.Identifier は同期スクリプトの除外ルールとして記述される
-        if (label === 'Zone.Identifier' && name === 'scripts/sync-skills.ts') continue;
+        // `:Zone.Identifier` という文字自体は、同期除外ルールやバックログ/仕様の衛生方針記載として登場し得る
+        // （実ファイル非存在は直後のテストで全ディレクトリに対して検証する）
+        if (
+          label === 'Zone.Identifier' &&
+          (name === 'scripts/sync-skills.ts' ||
+            name === 'ISSUE_BACKLOG.md' ||
+            name.startsWith('docs/specs/') ||
+            name.startsWith('docs/research/'))
+        ) {
+          continue;
+        }
         assert.ok(!pattern.test(text), `${name} に ${label} が含まれる`);
       }
       if (username.length >= 4) {
@@ -413,8 +470,10 @@ describe('5. マニュアルと配布衛生', () => {
     }
   });
 
-  it('LOCAL_RUN.md を参照・転載していない', () => {
+  it('LOCAL_RUN.md を製品配布物（skills / config / scripts / manual）で参照・転載していない', () => {
+    const productPrefixes = ['skills/', '.agents/', '.claude/', 'scripts/', 'config/', 'docs/manual/'];
     for (const { name, text } of distributed()) {
+      if (!productPrefixes.some((p) => name.startsWith(p))) continue;
       assert.ok(!text.includes('LOCAL_RUN'), `${name} が LOCAL_RUN を参照している`);
     }
   });

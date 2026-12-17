@@ -6,15 +6,15 @@
 
 ## 状態一覧
 
-| ID | 概要 | 現在の状態 | 対象 Issue | Phase 2 必須受入条件（`src/` での期待挙動） |
-|---|---|---|---|---|
-| **HIGH-1** | `plan-change-pending` 中の `claimLaunch()` 迂回 | 反例固定済み（未修正 PoC） | AO-008 | 起動直前にプール状態・`planEpoch`・鮮度・課金・残量を原子再検証し、`plan-change-pending` 中の起動を確実に拒否すること |
-| **HIGH-2** | 負値・非有限の消費予測値受理による残量増加 | 反例固定済み（未修正 PoC） | AO-008 | 有限非負値以外（負値・`NaN`・`Infinity`）を拒否し、全該当ウィンドウ網羅＋安全バッファを強制すること |
-| **HIGH-3** | Claude 部分報告（scoped のみ）で空ウィンドウ通過・`weekly_scoped` 消失 | 反例固定済み（未修正 PoC） | AO-008 | 必須ウィンドウ（`5h` / `weekly` 等）の欠落を `unknown` 縮退し、ウィンドウ単位マージで既存 scoped 枠を消さないこと |
-| **HIGH-4** | 精算済み予約の `not-started` 再開・未解決 attempt 存在下での別キー並行起動 | 反例固定済み（未修正 PoC） | AO-007 / AO-009 | 単調状態遷移（`settled`/`released` からの巻き戻し禁止）とタスク単位排他（未解決 attempt 存在下の二重起動拒否）を強制すること |
-| **HIGH-5** | `T3ThreadAdapter` で `billing: "api"`・モデル未指定 `start`・未検証 `send` が通過 | 反例固定済み（未修正 PoC） | AO-009 | 全経路（`start`/`configure`/`send`）で明示許可ルート・課金種別・モデル slug 検証・スレッド直列化・厳格アイドル確認を強制すること |
-| **HIGH-6** | `Authorization: Bearer` トークン本体の伏せ字漏れ | **先行修正済み（回帰テスト PASS）** | AO-007 | シリアライズ前の構造化フィールド伏せ字化＋全永続テーブルでの個別秘密値非存在を継続保証すること |
-| **HIGH-7** | `worktree-integrator.ts` で `readOnlyPaths` からの rename がスコープ検査を迂回し `main` へ統合 | 反例固定済み（未修正 PoC） | AO-010 | `git diff --name-status -z` で rename/copy 両端パスを検査し、保護ブランチ（`main` 等）への直接統合を禁止すること |
+| ID | 概要 | 現在の状態 | 対象 Issue | PoC 側反例でピン留め済み | Phase 2 本番 `src/` で追加検証する必須項目（AO-007〜010 受入条件） |
+|---|---|---|---|---|---|
+| **HIGH-1** | `plan-change-pending` 中の `claimLaunch()` 迂回 | 反例固定済み（未修正 PoC） | AO-008 | `plan-change-pending` 中の `claimLaunch()` 通過 | 起動直前の鮮度切れ・課金証拠喪失・他予約による残量不足・`planEpoch` 不一致の原子再検証拒否 |
+| **HIGH-2** | 負値・非有限の消費予測値受理による残量増加 | 反例固定済み（未修正 PoC） | AO-008 | 負値（`-7` による残量 15→22 増加）・`NaN`・`-Infinity` 通過 | `+Infinity`・単位異常・全適用ウィンドウ未網羅・安全バッファ超過の拒否 |
+| **HIGH-3** | Claude 部分報告（scoped のみ）で空ウィンドウ通過・`weekly_scoped` 消失 | 反例固定済み（未修正 PoC） | AO-008 | 更新前 `weekly:sonnet` 存在確認→Opus 空窓通過＋`rate_limit_event` で消失 | 必須ウィンドウ欠落時の `unknown` 縮退、ウィンドウ単位マージ、スキーマ変化耐性 |
+| **HIGH-4** | 精算済み予約の `not-started` 再開・未解決 attempt 存在下での別キー並行起動 | 反例固定済み（未修正 PoC） | AO-007 / AO-009 | `settled` 予約の再開＋`UNKNOWN_OUTCOME` 存在下の別キー並行起動 | `released` 終端からの巻き戻し拒否、中断された `INTENT_RECORDED` 状態の復旧 |
+| **HIGH-5** | `T3ThreadAdapter` で `billing: "api"`・モデル未指定 `start`・未検証 `send` が通過 | 反例固定済み（未修正 PoC） | AO-009 | `billing: "api"`・モデル未指定 `start`・未検証 `send` 通過 | `configure` 検証、UI 並行操作に対するスレッド直列化・厳格アイドル確認、`runtimeMode` 権限照合、切替後反映検証 |
+| **HIGH-6** | `Authorization: Bearer` 等秘密値の伏せ字漏れ・永続テーブル残留 | **先行修正済み（4 テーブル実データ回帰 PASS）** | AO-007 | 自由文（引用符・複数行・Cookie・複合キー）・構造化オブジェクト・非空 4 テーブル（`decisions`/`pools`/`reservations`/`drift`）全件非残留＋冪等キー不可逆ハッシュ化 | 本番 `src/` 永続化境界でのホワイトリスト保存（生 stderr / 未許可エラーオブジェクト非保存）＋全永続テーブル実データ個別非残留 |
+| **HIGH-7** | `worktree-integrator.ts` で `readOnlyPaths` からの rename がスコープ検査を迂回し `main` へ統合 | 反例固定済み（未修正 PoC） | AO-010 | `readOnlyPaths` → `allowedPaths` への rename 迂回と `main` 直接マージ | `git diff --name-status -z` での rename / **copy** 両端検査、レビュー済みコミット SHA 固定、保護ブランチ直接統合禁止、dirty worktree 非破壊保全 |
 
 ## 実行方法
 

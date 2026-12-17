@@ -512,7 +512,7 @@ describe("8. unknown dispatch state and duplicate idempotency keys", () => {
   });
 });
 
-describe("9. secrets never reach the decision log", () => {
+describe("9. secrets never reach any persisted SQLite table", () => {
   const secrets = [
     "alice@example.com",
     "/home/alice",
@@ -525,25 +525,47 @@ describe("9. secrets never reach the decision log", () => {
     "Bearer abc.def.ghi",
     "abc.def.ghi",
     "tok-body-987654",
+    "KEY999",
+    "SECRET999",
+    "PROXY999",
+    "API999",
+    "probe999",
+    "cookie_val_two",
+    "split_second_half",
     "dXNlcjpwYXNzMTIzNA==",
     "123e4567-e89b-12d3-a456-426614174000",
     "hunter2",
   ];
 
-  it("redact() strips tokens (including Bearer token bodies), emails, home paths and account ids", () => {
+  it("redact() strips Bearer/Basic/Token (quoted, unquoted, multiline), Cookie, compound keys, emails, paths and ids", () => {
     const text = redact(
       `user alice@example.com at /home/alice/.claude and /Users/alice/x and C:\\Users\\alice\\AppData and /mnt/c/Users/alice/x ` +
         `key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA gh ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAA jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl ` +
-        `Authorization: Bearer abc.def.ghi Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNA== Authorization=Bearer tok-body-987654 ` +
-        `org 123e4567-e89b-12d3-a456-426614174000 password=hunter2`,
+        `Authorization: Bearer abc.def.ghi Authorization: Bearer "probe999" Authorization: Basic "probe999" Authorization: Token "probe999" ` +
+        `Authorization: Bearer first_half\nsplit_second_half Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNA== ` +
+        `Authorization=Bearer tok-body-987654 client_secret=SECRET999 Proxy-Authorization: Token PROXY999 X-ApiKey: API999 ` +
+        `password='probe999' password=hunter2 org 123e4567-e89b-12d3-a456-426614174000\n` +
+        `Cookie: sid=first; other=cookie_val_two`,
     );
     for (const s of secrets) assert.ok(!text.includes(s), `left ${s} in: ${text}`);
     assert.match(text, /~\/\.claude/);
   });
 
-  it("decision rows and all persisted tables never store raw secret values", () => {
+  it("all four persisted SQLite tables (populated with real rows) never store raw secret values", () => {
     const { engine, storage } = setup();
-    engine.reserve({ idempotencyKey: "alice@example.com:/home/alice/proj", taskId: "/home/alice/proj", routeId: "unknown/mystery", estimate: { "5h": 1 } });
+    // Populate pools + drift via two snapshots at different timestamps
+    engine.ingestSnapshot(snapshot("claudeAgent:subscription", 10, 10, { plan: "max", observedAt: NOW, source: "Bearer KEY999" }));
+    const reserved = engine.reserve({
+      idempotencyKey: "Authorization: Bearer KEY999",
+      taskId: "alice@example.com:/home/alice/proj",
+      routeId: "claudeAgent/sonnet",
+      estimate: { "5h": 5, weekly: 2 },
+    });
+    assert.equal(reserved.ok, true);
+    assert.equal(engine.claimLaunch("Authorization: Bearer KEY999"), true);
+    engine.settle("Authorization: Bearer KEY999", { "5h": 4, weekly: 1 });
+    engine.ingestSnapshot(snapshot("claudeAgent:subscription", 22, 12, { plan: "max", observedAt: "2026-12-18T00:05:00.000Z", source: "client_secret=SECRET999" }));
+
     storage.appendDecision({
       at: NOW,
       kind: "adapter-error",
@@ -552,7 +574,10 @@ describe("9. secrets never reach the decision log", () => {
       reason: "stderr: Authorization: Bearer abc.def.ghi for alice@example.com",
       detail: {
         authorization: "Bearer tok-body-987654",
-        nested: { access_token: "hunter2", basic: "Basic dXNlcjpwYXNzMTIzNA==" },
+        client_secret: "SECRET999",
+        "Proxy-Authorization": "Token PROXY999",
+        "X-ApiKey": "API999",
+        nested: { access_token: "hunter2", basic: 'Basic "probe999"', cookie: "a=1; b=cookie_val_two" },
         cwd: "C:\\Users\\alice\\proj",
         wsl: "/mnt/c/Users/alice/proj",
         mac: "/Users/alice/proj",
@@ -562,12 +587,15 @@ describe("9. secrets never reach the decision log", () => {
         orgId: "123e4567-e89b-12d3-a456-426614174000",
       },
     });
+
     const tables = ["decisions", "pools", "reservations", "drift"];
-    const raw = tables
-      .flatMap((t) => storage.db.prepare(`SELECT * FROM ${t}`).all() as Array<Record<string, unknown>>)
-      .map((r) => JSON.stringify(r))
-      .join("\n");
+    const allRows: string[] = [];
+    for (const t of tables) {
+      const rows = storage.db.prepare(`SELECT * FROM ${t}`).all() as Array<Record<string, unknown>>;
+      assert.ok(rows.length >= 1, `table ${t} must be non-empty during redaction test`);
+      allRows.push(...rows.map((r) => JSON.stringify(r)));
+    }
+    const raw = allRows.join("\n");
     for (const s of secrets) assert.ok(!raw.includes(s.replace(/\\/g, "\\\\")) && !raw.includes(s), `persisted tables leaked ${s}`);
-    assert.equal(storage.listDecisions().length, 2);
   });
 });

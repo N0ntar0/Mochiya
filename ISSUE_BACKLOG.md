@@ -2,12 +2,12 @@
 
 仕様正本はGitHub Issues。以下の番号は論理IDであり、GitHubの実際の採番を仮定しない。作成時に相互参照を実際の番号へ置換する。リポジトリは独立、初期はprivateを推奨。公開・リモート作成・pushはユーザーの承認を得る。
 
-> **Phase 0 反映済み（2026-12-18）**: T3 Code `v0.1.16` 実機検証・PoC（48/48 PASS）・[ADR-001](docs/adr/001-t3-integration.md) の結果を踏まえ、各 Issue の範囲・受入条件・依存関係を更新した。
+> **Phase 1 反映済み（2026-12-18）**: ローカル Git 初期化、Phase 0 HIGH-6 先行修正＋HIGH 7 件回帰ゲート固定、AO-001 確定、AO-004・AO-005 仕様策定、AO-006 Skill MVP 実装・3 プロバイダー実機検証、および GPT-6.3 Astra High による Phase 1 独立レビューと全指摘（H1〜H3, M1〜M7, L1〜L2）の修正を完了した。Phase 2（AO-007〜009）は引き続き未着手（No-go）。
 
 ラベル: `phase:0`〜`phase:5`, `type:spec`, `type:research`, `type:implementation`, `type:test`, `priority:critical`, `blocked`。Issue本文は目的、要件、受入基準、依存、範囲外を持ち、関連するREQUIREMENTS.mdの内容を取り込む。
 
 ## AO-001 全体仕様・設計原則
-- Phase: 0 / type:spec / 状態: **Phase 0 調査完了・最終確定待ち**
+- Phase: 0 / type:spec / 状態: **確定（[AO-001-design-principles.md](docs/specs/AO-001-design-principles.md)）**
 - 目的: プロジェクトの設計思想・クロスプラットフォーム OSS 方針・非目標を確定。
 - 内容: REQUIREMENTS §1–3, §13–16、利用枠の有効活用、追加課金禁止、独立リポジトリ、T3非改造、WSL 非必須のクロスプラットフォーム抽象化（Linux / Windows ネイティブ / macOS）。
 - 受入: MUST/SHOULD と `verified / proposed / unsupported / blocked` が区別され、仕様正本の運用・規約境界（技術的可否と無人実行許可の分離）を記載。
@@ -26,31 +26,31 @@
 - 依存: AO-001, AO-002の環境インベントリ。
 
 ## AO-004 タスク分析・実行モード仕様
-- Phase: 1 / type:spec
-- 内容: REQUIREMENTS §4–5。複雑さ・規模・リスク・独立性を分離し、A〜Eの選択条件を定義。Git 未初期化・未コミット変更があるワークスペースでは並列 Mode D を自動抑止する条件を含める。
-- 受入: 低リスクの文言修正、密結合の難題、独立した大規模変更の例で判定でき、通常チャット送信前自動切替は非対象（明示起動前提）と明記。
+- Phase: 1 / type:spec / 状態: **Phase 1 完了（[AO-004-task-analysis-and-modes.md](docs/specs/AO-004-task-analysis-and-modes.md)・独立レビュー反映済み）**
+- 内容: REQUIREMENTS §4–5。複雑さ・規模・リスク・独立性を分離し、A〜Eの選択条件・Skill 修飾子 5 種・TaskPacket スキーマを定義。Git 未初期化・未コミット変更があるワークスペースでは並列 Mode D を自動抑止する条件を含める。
+- 受入: 低リスクの文言修正、密結合の難題、独立した大規模変更、抑止・降格、高リスク移行の 5 例で判定でき、通常チャット送信前自動切替は非対象（明示起動前提）と明記。
 - 依存: AO-001, AO-002。
 
 ## AO-005 ルーティング・使用枠管理仕様
-- Phase: 1 / type:spec
-- 内容: REQUIREMENTS §6–7, §16。ハード制約、**`accountPoolId`（契約共有枠）と `modelId`（モデル固有枠）の明示的分離**、スコア、SQLite 原子予約、未知値、切替コスト、キャッシュ TTL（300s / 最小間隔 60s）、プラン縮小時の再評価。
-- 受入: 低品質候補・課金候補・課金不明候補・期限切れ/null/必須ウィンドウ欠落枠の拒否、枠リセット直前/直後の判定例、プラン縮小（Max→Pro）・古い残量・未精算予約保持のモック仕様を含む。
+- Phase: 1 / type:spec / 状態: **Phase 1 完了（[AO-005-routing-and-quota.md](docs/specs/AO-005-routing-and-quota.md)・独立レビュー反映済み）**
+- 内容: REQUIREMENTS §6–7, §16。6 軸の独立モデル選定、ハード制約、**`accountPoolId`（契約共有枠）と `modelScopedPoolIds[]`（モデル固有枠）の明示的分離**、匿名 4 プール例、スコア、SQLite 原子予約、未知値、切替コスト、キャッシュ TTL（300s / 最小間隔 60s）、プラン縮小時の再評価、保守的反映判定（過早解放防止）。
+- 受入: 低品質候補・課金候補・課金不明候補・期限切れ/null/必須ウィンドウ欠落枠の拒否、枠リセット直前/直後の判定例、プラン縮小（Max→Pro）・古い残量・未精算予約保持、同一モデル別経路独立評価、`/usage` JSON 破損時の縮退モック仕様を含む。
 - 依存: AO-003, AO-004。
 
 ## AO-006 Skill MVP
-- Phase: 1 / type:implementation
-- 内容: `skills/mochiya/SKILL.md`（`.agents/skills/` および `.claude/skills/` 配置ガイド付き）、モデル設定テンプレート（個人契約情報を含まない匿名版）、タスクパケット、既存 T3 `delegate_task` を利用する判断方針。
-- 受入: `$mochiya` 等で明示起動でき、以下 5 項目の手動運用シナリオを受入テストできること：① 簡単な作業の直接実行 vs 委譲の手動選定補助、② 課金不明・未許可経路の拒否、③ プラン縮小・残量不明時の一時停止と再取得案内、④ 高リスク変更時の承認ゲート提示、⑤ **予算・並列・再委譲禁止のプログラム強制は未実装で助言に留まること**と親モデル切替のデッドロック回避手順の明記。
+- Phase: 1 / type:implementation / 状態: **Phase 1 完了（[SKILL.md](skills/mochiya/SKILL.md)・[利用ガイド](docs/manual/phase1-skill-guide.md)・[実機検証記録](docs/research/phase1-skill-verification.md)・独立レビュー反映済み）**
+- 内容: 単一正本 `skills/mochiya/SKILL.md` ＋ `agents/openai.yaml`、クロスプラットフォーム同期スクリプト `scripts/sync-skills.ts`（`.agents/skills/mochiya/`・`.claude/skills/mochiya/` バイト一致・リンク境界検査）、匿名設定テンプレート（`config/policies.yaml`, `config/models.example.yaml`, `config/task-packet.template.yaml`）、日本語利用ガイド、自動検証テスト（29/29 PASS・LF/CRLF 両対応）。
+- 受入: Claude (`/mochiya`) / Codex (`$mochiya`) / Antigravity (`/mochiya`) で実機明示起動を確認し、全 6 受入シナリオ（軽微 Mode A、密結合 Mode B、大規模範囲設定＋抑止、課金不明/API 拒否、使用量不明/プラン縮小停止、高リスク承認ゲート＋親モデル切替デッドロック回避＋助言非強制明示）を検証完了。
 - 依存: AO-002〜005。
 
 ## AO-007 Controller core・設定・状態管理
 - Phase: 2 / type:implementation
 - 内容: Zod 契約、単調な state machine、YAML 設定、バックエンド中立の `Storage` / `AgentRunner` / `QuotaSource` 契約、決定ログ、SQLite（Node LTS 対応版固定）、`dispatch_intents` 冪等性、Dry run、正規化済み保守的失敗分類器。
-- 受入（**Phase 0 独立レビュー必須回帰ゲート含む**）:
-  - シリアライズ前の構造化フィールド伏せ字化＋**全永続テーブルに対する個別秘密値（Bearer トークン本体含む）非存在アサーション**。
-  - 単調状態遷移（精算済み予約を `not-started` で再開不可）、タスク単位排他（未解決 attempt 存在下での別 attempt 起動拒否）、中断 `INTENT_RECORDED` 状態の復旧。
+- 受入（**Phase 0・Phase 1 独立レビュー必須回帰ゲート含む**）:
+  - 永続化境界でのホワイトリスト保存（生 stderr・未許可エラーオブジェクト非保存）、冪等キーの不可逆変換による一意性維持＋シリアライズ前の構造化フィールド伏せ字化＋**全永続テーブル（各 1 行以上存在確認済み）に対する個別秘密値（引用符付き/複数行 Bearer・Basic・Token・Cookie・複合キー含む）非存在アサーション**。
+  - 単調状態遷移（`settled` / `released` 予約を `not-started` で再開不可）、タスク単位排他（未解決 attempt 存在下での別 attempt 起動拒否）、中断 `INTENT_RECORDED` 状態の復旧。
   - 失敗分類の正規化（`needs-input` / `needs_input` 一貫分類、reset 時刻単独でのクォータ誤認禁止、`maxSameFailureRetries` / `maxModelSwitches` の永続累積カウント強制）。
-  - 空白を含むチェックアウトパスでも動作（`fileURLToPath()` + OS 一時ディレクトリ）。T3 非依存で単体テスト可能。
+  - 空白を含むチェックアウトパス・Windows CRLF 環境でも動作（`fileURLToPath()` + OS 一時ディレクトリ）。T3 非依存で単体テスト可能。YAML 設定の構文解析検証および境界値モード判定試験を含む。
 - 依存: AO-004, AO-005。
 
 ## AO-008 Quota Manager・Router・予約
@@ -60,8 +60,8 @@
   - `plan-change-pending` 中の起動要求を原子再検証（プール状態・epoch・鮮度・課金・残量）で確実に拒否。
   - 負値・NaN・無限大など不正な消費予測値を拒否し、全該当ウィンドウ網羅＋安全バッファを強制。
   - scoped のみ報告や部分更新で必須ウィンドウが欠落・消失した場合に `ok: true, windows: []` とせず `unknown` 縮退。
-  - 無変化スナップショットで精算済み消費を「反映済み」と誤認せず、ウィンドウ単位の観測根拠と不確実性を保持。
-  - 完了まで保持される永続同時実行スロットで同時最大子数（既定 2）を強制。
+  - 無変化スナップショットで精算済み消費を「反映済み」と誤認せず、部分変化時も観測差分で裏付けられた分のみ減算して未反映残差を保守的に保持（過早解放を禁止）。
+  - 完了まで保持される永続同時実行スロットで同時最大子数（既定 2）を強制。競合予約ゲートは安全バッファ整合条件（残 20・バッファ 10 に 7+7 → 1 件承認）で検証。
 - 依存: AO-003, AO-005, AO-007。
 
 ## AO-009 MCP・CLI・T3 Adapter

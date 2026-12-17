@@ -9,7 +9,7 @@
  * here converts tokens or API prices into contract remaining.
  */
 import { DatabaseSync } from "node:sqlite";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 // ---------------------------------------------------------------------------------------------
 // Types
@@ -178,14 +178,35 @@ const IN_FLIGHT: ReservationState[] = ["reserved", "launching", "started", "unkn
 // Redaction
 // ---------------------------------------------------------------------------------------------
 
-const SENSITIVE_KEY_RE = /^(?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|secret|cookie|session_?key|bearer_?token)$/i;
+const SENSITIVE_KEY_TOKENS = [
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "apikey",
+  "authorization",
+  "password",
+  "passwd",
+  "secret",
+  "cookie",
+  "sessionkey",
+  "sessionid",
+  "privatekey",
+  "credential",
+  "bearertoken",
+  "authtoken",
+];
+
+function isSensitiveKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return SENSITIVE_KEY_TOKENS.some((tok) => normalized.includes(tok));
+}
 
 const REDACTIONS: Array<[RegExp, string]> = [
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <token>"],
-  [/\bBasic\s+[A-Za-z0-9+/=]{8,}/gi, "Basic <token>"],
+  [/\b(Bearer|Basic|Token)\s+(?:"[^"]*"|'[^']*'|[A-Za-z0-9._~+/=-]+(?:\r?\n[A-Za-z0-9._~+/=-]+)*)/gi, "$1 <token>"],
+  [/(\b(?:set-)?cookie\s*[:=]\s*)([^\r\n]+)/gi, '$1"<redacted>"'],
   [/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "<jwt>"],
   [/\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,})/g, "<token>"],
-  [/("?(?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|secret|cookie|session_?key)"?\s*[:=]\s*)("[^"]*"|(?:Bearer|Basic|Token)\s+[^\s,}"']+|[^\s,}"']+)/gi, '$1"<redacted>"'],
+  [/("?[A-Za-z0-9_.-]*(?:access_?token|refresh_?token|id_?token|api_?key|authorization|password|passwd|secret|session_?key|session_?id|private_?key|credential)[A-Za-z0-9_.-]*"?\s*[:=]\s*)("[^"]*"|'[^']*'|(?:Bearer|Basic|Token)\s+[^\s,}"']+|[^\s,}"']+)/gi, '$1"<redacted>"'],
   [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<email>"],
   [/\/mnt\/[a-z]\/Users\/[^/\s"'\\]+/gi, "~"],
   [/[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)[^\\/\s"']+/gi, "~"],
@@ -208,11 +229,17 @@ export function redactValue(value: unknown): unknown {
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = SENSITIVE_KEY_RE.test(k) ? "<redacted>" : redactValue(v);
+      out[k] = isSensitiveKey(k) ? "<redacted>" : redactValue(v);
     }
     return out;
   }
   return value;
+}
+
+/** Deterministic irreversible key for persistence so raw caller idempotencyKey text never lands in SQLite. */
+export function hashIdempotencyKey(key: string): string {
+  if (key.startsWith("idk_") && /^[a-f0-9]{32}$/.test(key.slice(4))) return key;
+  return `idk_${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -302,7 +329,7 @@ export class SqliteStorage implements Storage {
   }
 
   getPool(poolId: string): PoolRow | null {
-    const row = this.db.prepare("SELECT * FROM pools WHERE pool_id = ?").get(poolId) as SqlRow | undefined;
+    const row = this.db.prepare("SELECT * FROM pools WHERE pool_id = ?").get(redact(poolId)) as SqlRow | undefined;
     if (!row) return null;
     return {
       poolId: String(row.pool_id),
@@ -327,10 +354,10 @@ export class SqliteStorage implements Storage {
            status = excluded.status, snapshot_json = excluded.snapshot_json, invalidated_reason = excluded.invalidated_reason`,
       )
       .run(
-        row.poolId,
+        redact(row.poolId),
         row.provider,
-        row.plan,
-        row.expectedPlan,
+        row.plan ? redact(row.plan) : null,
+        row.expectedPlan ? redact(row.expectedPlan) : null,
         row.planEpoch,
         row.priority,
         row.status,
@@ -340,13 +367,13 @@ export class SqliteStorage implements Storage {
   }
 
   listReservations(poolId: string, states?: ReservationState[]): ReservationRow[] {
-    const rows = this.db.prepare("SELECT * FROM reservations WHERE pool_id = ? ORDER BY created_at, reservation_id").all(poolId) as SqlRow[];
+    const rows = this.db.prepare("SELECT * FROM reservations WHERE pool_id = ? ORDER BY created_at, reservation_id").all(redact(poolId)) as SqlRow[];
     const mapped = rows.map(toReservation);
     return states ? mapped.filter((r) => states.includes(r.state)) : mapped;
   }
 
   getReservationByKey(idempotencyKey: string): ReservationRow | null {
-    const row = this.db.prepare("SELECT * FROM reservations WHERE idempotency_key = ?").get(idempotencyKey) as SqlRow | undefined;
+    const row = this.db.prepare("SELECT * FROM reservations WHERE idempotency_key = ?").get(hashIdempotencyKey(idempotencyKey)) as SqlRow | undefined;
     return row ? toReservation(row) : null;
   }
 
@@ -359,10 +386,10 @@ export class SqliteStorage implements Storage {
       )
       .run(
         r.reservationId,
-        r.idempotencyKey,
-        r.poolId,
-        r.routeId,
-        r.taskId,
+        hashIdempotencyKey(r.idempotencyKey),
+        redact(r.poolId),
+        redact(r.routeId),
+        redact(r.taskId),
         JSON.stringify(r.estimate),
         r.actual ? JSON.stringify(r.actual) : null,
         r.state,
@@ -423,12 +450,12 @@ export class SqliteStorage implements Storage {
         `INSERT INTO drift (at, pool_id, window_id, from_observed_at, to_observed_at, observed_delta, attributed, unattributed)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(d.at, d.poolId, d.windowId, d.fromObservedAt, d.toObservedAt, d.observedDelta, d.attributed, d.unattributed);
+      .run(d.at, redact(d.poolId), redact(d.windowId), d.fromObservedAt, d.toObservedAt, d.observedDelta, d.attributed, d.unattributed);
   }
 
   listDrift(poolId?: string): DriftRecord[] {
     const rows = (poolId
-      ? this.db.prepare("SELECT * FROM drift WHERE pool_id = ? ORDER BY seq").all(poolId)
+      ? this.db.prepare("SELECT * FROM drift WHERE pool_id = ? ORDER BY seq").all(redact(poolId))
       : this.db.prepare("SELECT * FROM drift ORDER BY seq").all()) as SqlRow[];
     return rows.map((row) => ({
       at: String(row.at),

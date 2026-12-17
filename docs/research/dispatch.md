@@ -41,4 +41,37 @@
 | **MEDIUM (1-7)** | ① 並列スロット強制の過大表記（`p0-poc.ts` は入口ステップのみ・インメモリ DB）、② 変化なしスナップショットでの消費反映誤認、③ `needs-input` 誤分類・reset 時刻単独でのクォータ誤認・再試行上限未使用、④ プロバイダー規約の一次 URL 不足、⑤ 空白含むパスでの SQLite 失敗・Windows `.cmd` 未対応・Node 24 `node:sqlite` RC 位置づけ、⑥ コア分離は未完了（`proposed`）、⑦ `ISSUE_BACKLOG.md` の AO-011 必須依存および Phase 1 受入不足 | **全件採用**。`REPORT.md`（P0-04/05/06/08/09 を `PARTIAL` 化）、`providers.md`（OpenAI/Anthropic 公式一次 URL 追記）、`ADR-001`（検証済み範囲の厳密化と `node:sqlite` RC 注記）、`ISSUE_BACKLOG.md`（Phase 1 受入追加・AO-011 依存解除・`accountPoolId` 分離）へ即時反映済み |
 | **LOW (1-2)** | ① `.gitignore` に `*:Zone.Identifier` 未記載、② `providers.md` の 48 テスト帰属が 2 スイート（35 件）のみ記載 | **全件採用・即時修正済み**（`.gitignore` 更新、`providers.md` へ 3 スイート計 48 件を明記） |
 
-> **残課題**: Phase 0 の PoC コード自体は「検証時スナップショット＋再現反例」として保全しており、上記 7 件の HIGH 欠陥修正は Phase 1 承認後の Phase 2 実装（AO-007〜010）における**必須回帰テスト・マージゲート**として管理する。
+> **残課題**: Phase 0 の PoC コード自体は「検証時スナップショット＋再現反例」として保全しており、上記 7 件の HIGH 欠陥のうち HIGH-6 は Phase 1 着手前に先行修正済み、残り 6 件（HIGH-1〜5・7）は `poc/phase2-regression-gates/` で反例を固定し Phase 2 実装（AO-007〜010）における**必須回帰テスト・マージゲート**として管理する。
+
+---
+
+## Phase 1 委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠の確認可否 | 判定と制約 |
+|---|---|---|---|---|
+| 親（事前対応・AO-001 確定・実機検証・レビュー修正） | 通常の Gemini 4 Neon High（`antigravity` / `gemini-4-neon`, `thought_level: high`） | `orchestrator_capabilities` 確認済み。事前 0 トークン残量（Antigravity Gemini 5h 残 89%/7d 97%、3P 100%/100%）を確認 | `agy usage --json`（0 トークン） | **PASS**。ローカル Git 初期化、HIGH-6 先行修正・HIGH 7 件反例固定、AO-001 確定、3 プロバイダー実機起動・6 シナリオ検証、独立レビュー指摘全件修正を実施 |
+| AO-004 タスク分析・実行モード仕様 | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `t3 thread show <childThreadId> --json` にて `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-5"`, `status: "completed"` を独立確認 | 事前 `claude -p "/usage"` にて 5h 残 95% / 7d 残 89%（サブスク共有枠）を確認 | **PASS**。単一ファイル（`docs/specs/AO-004-task-analysis-and-modes.md`）のみ作成、再委譲なし |
+| AO-005 ルーティング・使用枠管理仕様 | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | `t3 thread show <childThreadId> --json` にて `providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-5"`, `status: "completed"` を独立確認 | 同上（Claude Max サブスク共有枠）。AO-004 と同時 2 子並列（最大 2 子厳守） | **PASS**。単一ファイル（`docs/specs/AO-005-routing-and-quota.md`）のみ作成、再委譲なし |
+| AO-006 Skill MVP・同期スクリプト・テンプレート・マニュアル・テスト | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `t3 thread show <childThreadId> --json` にて `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-5"`, `status: "completed"` を独立確認 | 同上（Claude Max サブスク共有枠）。AO-004/005 完了後に単独起動 | **PASS**。許可パス内 12 ファイルのみ作成、グローバル設定無変更、28/28 テスト PASS |
+| Phase 1 独立レビュー（読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | `t3 thread show <childThreadId> --json` にて `providerInstanceId: "codex"`, `model: "gpt-6.3-astra"`, `status: "completed"` を独立確認。リポジトリ無変更（`git status` 空）を確認 | 事前 `codex app-server` `account/rateLimits/read` にて ChatGPT Plus 枠（5h 残 52% / 7d 残 91%, `credits.balance: "0"`）を確認 | **PASS（Conditional Go・HIGH 3 件 / MEDIUM 7 件 / LOW 2 件を検出）**。未関与モデルによる独立性を確認済み |
+
+### Phase 1 独立レビュー指摘事項と親の裁定
+
+- **実施モデル・独立性**: `codex` / `gpt-6.3-astra` (`reasoningEffort: high`)。Phase 1 の全仕様・Skill・スクリプト・テスト・HIGH-6 修正に一切関与していない未関与モデルによる読み取り専用レビュー（`reviewIndependence: independent`）。
+- **レビュー時点判定**: **Conditional Go**（Phase 1 助言 Skill は実用開始可能だが、HIGH-6 修正の残存漏えい・退行 H1〜H3 の解消を Phase 1 完了承認の条件とする。Phase 2 は引き続き **No-go**）。
+
+| 重大度 | 指摘内容と根拠 | 親の裁定・対応 |
+|---|---|---|
+| **HIGH (H1)** | `reserve()` 成功時に `idempotency_key`・`task_id`・`pool_id` 等の秘密値が SQLite の 4 テーブルへ未伏せ字のまま保存される（`quota-engine.ts:329-338, 360-367, 426`） | **採用・即時修正**。`SqliteStorage` の永続化境界で `idempotency_key` を不可逆 SHA-256 ハッシュ化（`hashIdempotencyKey`）し、全 4 テーブルの文字列・JSON 列へ `redact()` / `redactValue()` を適用 |
+| **HIGH (H2)** | `redactValue()` の完全一致キー判定により `client_secret` / `Proxy-Authorization` / `X-ApiKey` が退行し、自由文でも引用符付き `Bearer`/`Basic`/`Token`・単引用符 `password`・複数 `Cookie`・改行分割トークンが残留 | **採用・即時修正**。キー名を正規化＋部分一致トークン群で検査し、自由文正規表現で引用符付き・複数行・`Cookie` 行全体・複合キーをすべて伏せ字化 |
+| **HIGH (H3)** | `quota-engine.test.ts` と `high-findings.test.ts` が空テーブル（`reservations` / `drift` が 0 行）を走査して合格していた | **採用・即時修正**。正常予約→起動→精算→別時刻 2 回観測で全 4 テーブルに実データを生成し、`rows.length >= 1` を事前アサートした上で個別秘密値の非残留を検証 |
+| **MEDIUM (M1)** | `AO-005` の競合ゲート `RG-CONC` が「残 10 に 7+7 → 1 件承認」で `stop ≤ 10`・バッファ 10 と矛盾 | **採用・即時修正**。`AO-005` §7.3・§11 を「残 20・バッファ 10 に 7+7 → 1 件目 13 承認・2 件目 6 拒否」へ修正 |
+| **MEDIUM (M2)** | `AO-005` §9.2 で精算済み予約（例: 20）が `observedDelta = 1` で全量反映済み扱いとなり過早解放される | **採用・即時修正**。観測差分で裏付けられた分のみ FIFO 減算し、未裏付け残差を保守的に保持するよう §9.2 とシナリオ C を修正 |
+| **MEDIUM (M3)** | `AO-004` の `complexity 4/load 4`→Mode C 例・例 3 の Mode C 削減率 10% (<15%)、`SKILL.md` の `quality` 下限 3・60 分超分割と Mode E 衝突・直接優先 5 点差の欠落 | **採用・即時修正**。`AO-004` および `skills/mochiya/SKILL.md` を整合修正し、`sync-skills.ts` で再同期 |
+| **MEDIUM (M4)** | `SKILL.md` の `modelScopedPoolId` 単数表記・Antigravity 課金証拠の対象グループ条件不足、`AO-005:447` の手動値なし承認単独許可、`models.example.yaml` 事前見積り窓対応規則不足 | **採用・即時修正**。`modelScopedPoolIds[]` 統一、Antigravity 対象グループ明記、使用量不明限定実行は「全必須窓の有効手動入力＋明示承認の両方」必須化、`models.example.yaml` へ抽象キー対応規則を追記 |
+| **MEDIUM (M5)** | `poc/phase2-regression-gates/` に Phase 0 原指摘の一部サブ項目が未収録 | **採用・即時修正**。`high-findings.test.ts` に HIGH-2 (`-Infinity`/残量 15→22 確認)・HIGH-3 事前存在確認・HIGH-6 4 テーブル非空検証を追加し、`README.md` へ全サブ項目の対応表を整備 |
+| **MEDIUM (M6)** | `scripts/sync-skills.ts` が正本親シンボリックリンク（`skills/`）とハードリンク配置先を拒否しない | **採用・即時修正**。正本・配置先双方の親経路シンボリックリンク検証、ハードリンク（`nlink > 1`）拒否、全配置先事前検証、上書き前 `rmSync` を実装し回帰テストを追加 |
+| **MEDIUM (M7)** | Windows の CRLF 環境で `tests/phase1/skill-mvp.test.ts` が 25/28（3 件失敗） | **採用・即時修正**。`.gitattributes` を追加し、内容検査テストの改行を正規化（バイト一致検査は独立維持）。一時 CRLF 複製環境で **29/29 PASS** を実測確認 |
+| **LOW (L1-L2)** | ① 配布衛生テストの走査範囲が `README.md`・仕様書・研究記録・バックログ未包含、② `README.md` と `AO-004`/`AO-005` ステータス表記の差異・Antigravity 暗黙起動陰性試験の未実測明記 | **採用・即時修正**。衛生テスト対象を全仕様・研究・バックログ・README へ拡大（合成 fixture・ポリシー文言の明示例外管理）、`README.md`・利用ガイド・検証記録の表記を厳密化 |
+
+- **修正後再検証結果**: `node scripts/sync-skills.ts --check` exit 0、全 5 テストスイート **84 / 84 PASS（LF）**、CRLF 模擬複製で **29 / 29 PASS**。条件付き承認の解除条件（H1〜H3）および M1〜M7・L1〜L2 をすべて解消済み。

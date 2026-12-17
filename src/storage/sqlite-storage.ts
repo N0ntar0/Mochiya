@@ -660,14 +660,30 @@ export class SqliteStorage implements Storage {
 
   static #ensureSync<T>(value: T, ctx: TransactionAsyncContext): T {
     if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
-      const then: unknown = (value as { then?: unknown }).then;
-      if (typeof then === 'function') {
+      // R4-LOW-1: then getter が副作用を起こす場合でも中断済みコンテキスト扱いにできるよう、判定前に非同期候補を安全に扱う
+      const isPlainNativePromise =
+        value instanceof Promise &&
+        Object.getPrototypeOf(value) === Promise.prototype &&
+        !Object.prototype.hasOwnProperty.call(value, 'then') &&
+        !Object.prototype.hasOwnProperty.call(value, 'constructor');
+      let hasThen = isPlainNativePromise;
+      if (!hasThen) {
+        // getter が呼ばれてもストレージへ到達できないよう、先にコンテキストを汚染して安全に判定し、非 thenable なら戻す
+        ctx.abortedAsync = true;
+        try {
+          hasThen = typeof (value as { then?: unknown }).then === 'function';
+        } finally {
+          if (!hasThen) ctx.abortedAsync = false;
+        }
+      }
+      if (hasThen) {
         // await 後の継続が別接続を含めてストレージや外部起動へ到達するのを防ぐため、非同期コンテキストを汚染済みとしてマークする（HIGH-3）
         ctx.abortedAsync = true;
-        // ネイティブ Promise の場合のみ未処理拒否を抑制する。任意のカスタム thenable の `.then()` は副作用を誘発するため絶対に呼ばない（HIGH-3）
-        if (value instanceof Promise) {
+        // 未改変のネイティブ Promise のみ Promise.prototype.then で未処理拒否を抑制する（カスタム then / サブクラス / constructor getter は呼ばない: R4-LOW-1）
+        if (isPlainNativePromise) {
           txAsyncContext.run(ctx, () => {
-            value.then(
+            Promise.prototype.then.call(
+              value,
               () => {},
               () => {},
             );
@@ -931,10 +947,15 @@ export class SqliteStorage implements Storage {
           if (patch.reservationStatus !== undefined && patch.reservationStatus !== current.reservationStatus) {
             const next = validate(ReservationStatusSchema.nullable(), patch.reservationStatus, 'reservation status');
             if (next === null) throw new InvalidStateTransitionError('reservation', current.reservationStatus, '(none)');
-            // HIGH-2: 終了済み・終端の attempt へ新規予約（null -> held）を後付けできない
+            // HIGH-2 / R4-LOW-2: 終了済み・終端の attempt（同一パッチでの同時終了を含む）へ新規予約（null -> held）を付与できない
+            const effectiveStatus = patch.status ?? current.status;
+            const effectiveEndedAt = patch.endedAt !== undefined ? patch.endedAt : current.endedAt;
             if (
               current.reservationStatus === null &&
-              (current.endedAt !== null || current.status === 'SUCCEEDED' || current.status === 'FAILED' || current.status === 'CANCELLED')
+              (effectiveEndedAt !== null ||
+                effectiveStatus === 'SUCCEEDED' ||
+                effectiveStatus === 'FAILED' ||
+                effectiveStatus === 'CANCELLED')
             ) {
               throw new InvalidStateTransitionError('reservation', null, next);
             }

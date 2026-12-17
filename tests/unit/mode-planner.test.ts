@@ -1301,4 +1301,31 @@ describe('横断的な性質', () => {
     });
     assert.equal(equal.decision.mode, 'D');
   });
+
+  it('R4-MED-1 / R4-MED-2 回帰: 大文字小文字差での excludedPaths 迂回を抑止し、カーブアウト付きの Mode E review 単位と TaskPacket が整合する', () => {
+    // 大文字小文字差: 親 excludedPaths=['private']、子 readOnlyPaths=['Private'] は Mode D 抑止
+    const caseEx = adapterAnalysis({ allowedPaths: ['src'] });
+    caseEx.scope.excludedPaths = ['private'];
+    const resCase = plan({
+      analysis: caseEx,
+      planMetrics: EXAMPLE_METRICS,
+      units: [
+        { unitId: 'u1', ownedPaths: ['src/a'], readOnlyPaths: ['Private'] },
+        { unitId: 'u2', ownedPaths: ['src/b'] },
+      ],
+    });
+    assert.notEqual(resCase.decision.mode, 'D');
+    assert.ok(resCase.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+
+    // カーブアウト: allowedPaths=['src'], excludedPaths=['src/secret'] の Mode E review 単位は readOnlyPaths=['src'] を保持し、
+    // 親 readOnlyPaths=['contracts'] + excludedPaths=['contracts/private'] も維持される
+    const carveOut = analysis({ complexity: 2, load: 2, risk: 'high', allowedPaths: ['src'], readOnlyPaths: ['contracts'] });
+    carveOut.scope.excludedPaths = ['src/secret', 'contracts/private'];
+    const modeE = plan({ analysis: carveOut });
+    assert.equal(modeE.decision.mode, 'E');
+    const reviewUnit = modeE.decision.units.find((u) => u.role === 'review');
+    assert.ok(reviewUnit);
+    assert.ok(reviewUnit.readOnlyPaths.includes('src'));
+    assert.ok(reviewUnit.readOnlyPaths.includes('contracts'));
+  });
 });

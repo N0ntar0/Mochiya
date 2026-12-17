@@ -89,12 +89,13 @@
 | AO-007 Wave 3（Round 1 指摘 H2–H7・M3–M6 修正） | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | 許可パス内修正・380/380 テスト PASS を親が通常・空白パス・CRLF で再検証 | Claude Max サブスク共有枠 | **PASS**。親側修正と統合しコミット `ff7ae6d` |
 | Phase 2A 独立再レビュー Round 2（`ff7ae6d`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（0 行）・通常/空白/CRLF 検証＋独自境界再現を実施 | ChatGPT Plus サブスク共有枠 | **No-go（前回 20 件中 12 解消・8 部分解消／残存・新規 HIGH 6 件・MEDIUM 5 件・LOW 0 件）** |
 | Phase 2A 独立再レビュー Round 3（`b5c0ab1`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（0 行）・全 3 環境 392/392 PASS 確認＋追加境界再現を実施 | ChatGPT Plus サブスク共有枠 | **No-go（前回 11 件中 4 解消・7 部分解消／残存・新規 HIGH 6 件・MEDIUM 2 件・LOW 0 件）** |
-| Phase 2A 独立再レビュー Round 4（`586330c`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | 起動時に ChatGPT Plus 5h 使用量上限到達（次回リセット 08:43 JST）で実行不可 | ChatGPT Plus 5h 枠枯渇を検知・有料切替や無断プロバイダー変更を禁止し停止 | **BLOCKED（枠枯渇のため `not-run`）**。`586330c` での最終独立 Go 判定は 08:43 JST 以降の再レビュー待ち |
+| Phase 2A 独立再レビュー Round 4（`586330c`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | 起動時に ChatGPT Plus 5h 使用量上限到達（次回リセット 08:43 JST）で実行不可 | ChatGPT Plus 5h 枠枯渇を検知・有料切替や無断プロバイダー変更を禁止し停止 | **BLOCKED（枠枯渇のため `not-run`）**。回復（08:43 JST）後に再レビュー予定 |
+| Phase 2A 代替再レビュー Round 4（`1ddc7d1`・読み取り専用） | `claudeAgent` / `claude-opus-5-5` (`effort: high`、ユーザー明示承認の代替モデル) | 事前 `claude -p "/usage"` で Claude Max 枠（5h 残 85% / 7d 残 87%）を確認後、リポジトリ無変更（0 行）・全 3 環境 399/399 PASS・独自プローブ 22 ベクタ・ReDoS 計測（12.5ms 以下）を実施 | Claude Max サブスク共有枠（サブスク確認済み） | **Conditional Go（R4-HIGH-1 1 件・R4-MED-1〜2 2 件・R4-LOW-1〜3 3 件検出）**。※差分 `b5c0ab1..1ddc7d1` は親モデル実装のため差分単位では別モデル検証、PR 全体は Wave 2/3 同系担当のため `non-independent` 注記付き |
 
 ### Phase 2A 独立レビュー指摘事項と親の裁定（Rounds 1〜3 全件）
 
-- **実施モデル・独立性**: `codex` / `gpt-6.3-astra` (`reasoningEffort: high`)。AO-007 実装に一切関与していない別モデルによる厳密読み取り専用レビュー（`reviewIndependence: independent`）。
-- **最終状態**: Rounds 1〜3 で検出されたすべての HIGH / MEDIUM / LOW 指摘を `ff7ae6d` → `b5c0ab1` → `586330c` にて根本修正し、すべての再現入力を自動回帰テストへ固定済み（通常パス・空白入りパス・CRLF の全 3 環境で **399 / 399 PASS**）。ただし `586330c` に対する Round 4 独立再レビューは ChatGPT Plus 5h 枠枯渇（08:43 JST リセット）により未実行のため、`G-RESULT`（マージ最終承認）は保留としている。
+- **実施モデル・独立性**: Rounds 1〜3 は `codex` / `gpt-6.3-astra` (`reasoningEffort: high`、`reviewIndependence: independent`、未関与モデル)。Round 4 は Codex 5h 枠枯渇（08:43 JST リセット）に伴いユーザー承認のうえで代替モデル `claudeAgent` / `claude-opus-5-5` (`effort: high`) による読み取り専用再レビューを実施（差分 `b5c0ab1..1ddc7d1` 単位では別モデル検証、PR 全体としては `non-independent` 注記付き。Codex 回復後は既定の `gpt-6.3-astra` へ戻す運用）。
+- **最終状態**: Rounds 1〜3 の全指摘と Round 4（Conditional Go 条件 R4-HIGH-1 および R4-MED-1〜2・R4-LOW-1〜3）をすべて修正・回帰テスト固定済み。なお v3→v4 移行（R4-LOW-3）は Phase 2A 未リリース段階の変更であり、旧 `b5c0ab1` 開発 DB に未精算予約と未終了 attempt の共存行が残る場合は精算・終了後に開く必要がある。
 
 | ラウンド | 重大度・ID | 指摘内容と根拠 | 親の裁定・根本対応と固定コミット |
 |---|---|---|---|
@@ -110,8 +111,11 @@
 | **Round 2** (`ff7ae6d`) | **HIGH-1〜6 / M-1〜5** | 大文字 `COOKIE`/改行 JSON/小文字 `basic` 残留、未精算予約と次 attempt 共存、拒否 async 継続起動、`::` 経路衝突・履歴改変、I8 読取専用/逸脱パス、親制約継承、40 桁 SHA 誤拒否、再計画上限、両スコア省略、復旧競合中断、`TaskAnalysis` 未検証 | **全件採用・修正**（`b5c0ab1`）。M-1〜M-4 は Round 3 で **Resolved**、残る境界条件 8 件を Round 3 にて根本修正 |
 | **Round 3** (`b5c0ab1`) | **HIGH-1** | 複数空行 JSON・`[REDACTED]; pref=...` 部分伏せ字・折り返し Cookie・引用内改行 Cookie が 7 テーブル/WAL/TaskPacket へ残留 | **採用・根本修正**（`586330c`）。`KEY_SEP` `\s*` 化、`isFullyRedactedValue` 厳密一致、引用内改行＋折り返し継続行の統一パーサ導入。全 7 テーブル・WAL・DB・TaskPacket 回帰テスト固定 |
 | Round 3 | **HIGH-2** | 独立した 2 個の部分 UNIQUE により未精算予約（4 状態）と未終了 attempt が共存可能／終了済み attempt へ新規予約後付け可能 | **採用・根本修正**（`586330c`）。schema v4 で単一部分 UNIQUE `attempts_one_active_or_unsettled_per_task` へ統合＋`attempts_no_new_reservation_after_end` トリガー・API 拒否追加 |
-| Round 3 | **HIGH-3** | カスタム thenable の `.then()` 呼出しによる副作用起動、および同一 DB 別 `SqliteStorage` 接続からの遅延起動 | **採用・根本修正**（`586330c`）。`value instanceof Promise` のみ拒否抑制しカスタム thenable は非呼出し、拒否済み非同期コンテキストは接続を横断して遮断 |
+| Round 3 | **HIGH-3** | カスタム thenable の `.then()` 呼出しによる副作用起動、および同一 DB 別 `SqliteStorage` 接続からの遅延起動 | **採用・根本修正**（`586330c` → Round 4 補強）。未改変ネイティブ Promise のみ `Promise.prototype.then.call` で未処理拒否を抑制し、仮に getter 等が走っても中断済み非同期コンテキスト内で全ストレージ接続の書込み・起動を遮断 |
 | Round 3 | **HIGH-4** | 異なる 40 桁 hex モデル ID が保存時伏せ字化で同一 `[REDACTED:HEX]` に潰れて切替上限を迂回 | **採用・根本修正**（`586330c`）。`canonicalRouteId` を不可逆 SHA-256 指紋 `rt_<32hex>` に分離（`redactText` 非干渉・衝突不能） |
 | Round 3 | **HIGH-5** | `src\child/../../outside` の POSIX/Windows パス解釈差および `allowedPaths`/`excludedPaths` 矛盾スコープ | **採用・根本修正**（`586330c`）。`\` と `..` 混在・NUL 文字を `normalizeRepoRelPath` で拒否、矛盾スコープ拒否、`validateDispatchPacket` で正規化済み POSIX パスを Runner へ受渡し |
 | Round 3 | **HIGH-6** | 親 `excludedPaths` を子 `readOnlyPaths` に指定可能／不正親 `readOnlyPaths` の継承 | **採用・根本修正**（`586330c`）。`TaskAnalysisSchema` で親スコープ全パス検証、子 `readOnlyPaths` と親 `excludedPaths` 重複拒否、`effectiveParentReadOnly` から除外 |
 | Round 3 | **MEDIUM-1 / MEDIUM-2** | 型迂回した抑止フラグ（`"false"`/`"true"`）通過、`directPreferenceMargin: 0` 時の劣後スコア採用 | **採用・根本修正**（`586330c`）。`ModePlannerInputRuntimeSchema`（`.strict()`）による全入力実行時検証、`margin === 0` でもスコア存在時は `margin >= 0` を要求 |
+| **Round 4** (`1ddc7d1`, Claude 代替) | **R4-HIGH-1** | `JSON.stringify('{"client_secret":\n\n "X"}')` のエスケープ空白および `{"client_secret"\n: "X"}`（コロン前改行）が DB/WAL/TaskPacket に残留 | **採用・即時修正**。`KEY_SEP` で区切り前後の `\s` およびエスケープ空白（`\\+[nrt]`）を許可し、全 7 テーブル・WAL・DB・TaskPacket 回帰テストへ追加 |
+| Round 4 | **R4-MED-1 / R4-MED-2** | 大文字小文字差・末尾ドット/空白・ADS（`::$DATA`）によるパス比較迂回、およびカーブアウト付き Mode E review 単位と `TaskPacketSchema` の非対称不整合 | **採用・即時修正**。`normalizeRepoRelPath` で末尾 `.`/空白・`:` を拒否、`isPathWithin`/`pathsOverlap` を大文字小文字不問化、`readOnlyPaths` vs `excludedPaths` を `isPathWithin` に統一してカーブアウト整合 |
+| Round 4 | **R4-LOW-1〜3** | ① Promise インスタンス上書き `then`/getter の厳密記述、② `attempts.update` 同時終了＋`held` 付与、③ v3→v4 既存開発 DB 移行注記 | **全件採用・即時対応**。`Promise.prototype.then.call`＋getter 事前汚染化、`attempts.update` 同時終了＋新規予約拒否、v3→v4 移行注記を本記録へ明記 |

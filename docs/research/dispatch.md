@@ -75,3 +75,43 @@
 | **LOW (L1-L2)** | ① 配布衛生テストの走査範囲が `README.md`・仕様書・研究記録・バックログ未包含、② `README.md` と `AO-004`/`AO-005` ステータス表記の差異・Antigravity 暗黙起動陰性試験の未実測明記 | **採用・即時修正**。衛生テスト対象を全仕様・研究・バックログ・README へ拡大（合成 fixture・ポリシー文言の明示例外管理）、`README.md`・利用ガイド・検証記録の表記を厳密化 |
 
 - **修正後再検証結果**: `node scripts/sync-skills.ts --check` exit 0、全 5 テストスイート **84 / 84 PASS（LF）**、CRLF 模擬複製で **29 / 29 PASS**。条件付き承認の解除条件（H1〜H3）および M1〜M7・L1〜L2 をすべて解消済み。
+
+---
+
+## Phase 2A（AO-007 / Issue #7 / PR #16）委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠の確認可否 | 判定と制約 |
+|---|---|---|---|---|
+| 親（基盤整備・Wave 統合・レビュー修正・CI/PR 管理） | 通常の Gemini 4 Neon High（`antigravity` / `gemini-4-neon`, `thought_level: high`） | `orchestrator_capabilities` 確認済み。事前 0 トークン残量確認（Antigravity Gemini 5h 残 70% / 7d 残 93%） | `agy usage --json`（0 トークン） | **PASS**。PR #16 作成、Round 1 親側修正（H1/H2/H8/M1/M2/M7–M9/L1–L3）、Round 2 修正（HIGH-1〜6・M-1〜5）、Round 3 根本修正（HIGH-1〜6・MEDIUM-1〜2）を実施 |
+| AO-007 Wave 1（Contracts / Redaction / Config / Mode Planner） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task` 完了後、許可パス内 10 ファイル新規作成・`poc/` 非参照・208/208 テスト PASS を親が再検証 | Claude Max サブスク共有枠（事前 5h 残 92% / 7d 残 88%） | **PASS**。再委譲なし・コミット `5cf7309` |
+| AO-007 Wave 2（State Machine / Failure Classifier / SQLite Storage / Controller Core） | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | `delegate_task` 完了後、`node:sqlite` の `src/storage/` 隔離・`poc/` 非参照・336/336 テスト PASS を親が再検証 | 同上（Claude Max サブスク共有枠） | **PASS**。再委譲なし・コミット `a1cc3ec` |
+| Phase 2A 独立レビュー Round 1（`a1cc3ec`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（`git status` 0 行）で `git archive` 複製上検証＋独自反例再現を実施 | ChatGPT Plus サブスク共有枠（事前 5h 残 38% / 7d 残 88%） | **No-go（HIGH 8 件 / MEDIUM 9 件 / LOW 3 件検出）**。未関与モデルによる独立レビュー（`reviewIndependence: independent`） |
+| AO-007 Wave 3（Round 1 指摘 H2–H7・M3–M6 修正） | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | 許可パス内修正・380/380 テスト PASS を親が通常・空白パス・CRLF で再検証 | Claude Max サブスク共有枠 | **PASS**。親側修正と統合しコミット `ff7ae6d` |
+| Phase 2A 独立再レビュー Round 2（`ff7ae6d`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（0 行）・通常/空白/CRLF 検証＋独自境界再現を実施 | ChatGPT Plus サブスク共有枠 | **No-go（前回 20 件中 12 解消・8 部分解消／残存・新規 HIGH 6 件・MEDIUM 5 件・LOW 0 件）** |
+| Phase 2A 独立再レビュー Round 3（`b5c0ab1`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（0 行）・全 3 環境 392/392 PASS 確認＋追加境界再現を実施 | ChatGPT Plus サブスク共有枠 | **No-go（前回 11 件中 4 解消・7 部分解消／残存・新規 HIGH 6 件・MEDIUM 2 件・LOW 0 件）** |
+| Phase 2A 独立再レビュー Round 4（`586330c`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | 起動時に ChatGPT Plus 5h 使用量上限到達（次回リセット 08:43 JST）で実行不可 | ChatGPT Plus 5h 枠枯渇を検知・有料切替や無断プロバイダー変更を禁止し停止 | **BLOCKED（枠枯渇のため `not-run`）**。`586330c` での最終独立 Go 判定は 08:43 JST 以降の再レビュー待ち |
+
+### Phase 2A 独立レビュー指摘事項と親の裁定（Rounds 1〜3 全件）
+
+- **実施モデル・独立性**: `codex` / `gpt-6.3-astra` (`reasoningEffort: high`)。AO-007 実装に一切関与していない別モデルによる厳密読み取り専用レビュー（`reviewIndependence: independent`）。
+- **最終状態**: Rounds 1〜3 で検出されたすべての HIGH / MEDIUM / LOW 指摘を `ff7ae6d` → `b5c0ab1` → `586330c` にて根本修正し、すべての再現入力を自動回帰テストへ固定済み（通常パス・空白入りパス・CRLF の全 3 環境で **399 / 399 PASS**）。ただし `586330c` に対する Round 4 独立再レビューは ChatGPT Plus 5h 枠枯渇（08:43 JST リセット）により未実行のため、`G-RESULT`（マージ最終承認）は保留としている。
+
+| ラウンド | 重大度・ID | 指摘内容と根拠 | 親の裁定・根本対応と固定コミット |
+|---|---|---|---|
+| **Round 1** (`a1cc3ec`) | **H1** | 複数行引用 Bearer・行中 Cookie・三重 JSON エスケープ `client_secret` が全 7 テーブル・WAL へ残留 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`AUTH_HEADER` / `HEADER_VALUE_AT` / `INLINE_COOKIE` / `KEY_SEP` 統合と `isFullyRedactedValue` 導入 |
+| Round 1 | **H2** | `idk_<32hex>` 偽装生キーが再ハッシュされずバイパス可能 | **採用・修正**（`ff7ae6d`）。`hashIdempotencyKey` を常時 SHA-256 化、Storage はハッシュ済み契約のみ受領（Round 2 で **Resolved**） |
+| Round 1 | **H3** | 外側ロールバック時の Outbox 消失・非同期 `transaction()` 継続起動 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`isInTransaction()`＋`AsyncLocalStorage` による拒否済み非同期継続の接続横断遮断・カスタム thenable 非呼出し |
+| Round 1 | **H4** | 終了未確認の失敗分類でタスク排他が早期解放 | **採用・修正**（`ff7ae6d`）。`externalTerminationConfirmed: true` かつ `DISPATCHED` のみ終端化（Round 2 で **Resolved**） |
+| Round 1 | **H5** | Task/Attempt 終端保護・PAUSED 拒否・`replanCount` 加算 | **採用・修正**（`ff7ae6d` → `b5c0ab1`）。schema v2 トリガー・非 dispatchable 拒否・`replanCount` 累積算入（Round 3 で M-2 **Resolved**） |
+| Round 1 | **H6** | 内部リトライ減少・任意 `routeId` 偽装・`failureKind` 欠落による上限迂回 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`canonicalRouteId` の不可逆 SHA-256 指紋 `rt_<32hex>` 化・schema v3 `route_id` 不変トリガー・単調非減少強制 |
+| Round 1 | **H7** | dispatch 前の `TaskPacket` 未検証・読取専用制約迂回 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`TaskPacketSchema` 実行時検証・I8 読取専用強制・矛盾スコープ拒否・正規化パス引渡し |
+| Round 1 | **H8** | Mode D パス正規化漏れ・親範囲外・`readOnlyPaths` 衝突・降格後の範囲外残存 | **採用・修正**（`ff7ae6d` → `b5c0ab1` → `586330c`）。`TaskAnalysisSchema` 親パス検証・`excludedPaths` の読取重複禁止・降格先 `effectiveAllowed` / `effectiveParentReadOnly` 適用 |
+| Round 1 | **M1–M9 / L1–L3** | `independentFor` 反映、非有限/省略スコア、`errorCode` 優先、数値マップ秘密キー削除、WAL 走査、`DISPATCHED` 復旧、CI ユーザー名誤検知、空白パス/CRLF、Actions SHA 固定、文書同期 | **全件採用・修正**（`ff7ae6d` → `b5c0ab1`）。M1/M3/M4/M5/M7/M8/M9/L1–L3 は Round 2 で **Resolved**、M-1/M-2/M-3/M-4 は Round 3 で **Resolved** |
+| **Round 2** (`ff7ae6d`) | **HIGH-1〜6 / M-1〜5** | 大文字 `COOKIE`/改行 JSON/小文字 `basic` 残留、未精算予約と次 attempt 共存、拒否 async 継続起動、`::` 経路衝突・履歴改変、I8 読取専用/逸脱パス、親制約継承、40 桁 SHA 誤拒否、再計画上限、両スコア省略、復旧競合中断、`TaskAnalysis` 未検証 | **全件採用・修正**（`b5c0ab1`）。M-1〜M-4 は Round 3 で **Resolved**、残る境界条件 8 件を Round 3 にて根本修正 |
+| **Round 3** (`b5c0ab1`) | **HIGH-1** | 複数空行 JSON・`[REDACTED]; pref=...` 部分伏せ字・折り返し Cookie・引用内改行 Cookie が 7 テーブル/WAL/TaskPacket へ残留 | **採用・根本修正**（`586330c`）。`KEY_SEP` `\s*` 化、`isFullyRedactedValue` 厳密一致、引用内改行＋折り返し継続行の統一パーサ導入。全 7 テーブル・WAL・DB・TaskPacket 回帰テスト固定 |
+| Round 3 | **HIGH-2** | 独立した 2 個の部分 UNIQUE により未精算予約（4 状態）と未終了 attempt が共存可能／終了済み attempt へ新規予約後付け可能 | **採用・根本修正**（`586330c`）。schema v4 で単一部分 UNIQUE `attempts_one_active_or_unsettled_per_task` へ統合＋`attempts_no_new_reservation_after_end` トリガー・API 拒否追加 |
+| Round 3 | **HIGH-3** | カスタム thenable の `.then()` 呼出しによる副作用起動、および同一 DB 別 `SqliteStorage` 接続からの遅延起動 | **採用・根本修正**（`586330c`）。`value instanceof Promise` のみ拒否抑制しカスタム thenable は非呼出し、拒否済み非同期コンテキストは接続を横断して遮断 |
+| Round 3 | **HIGH-4** | 異なる 40 桁 hex モデル ID が保存時伏せ字化で同一 `[REDACTED:HEX]` に潰れて切替上限を迂回 | **採用・根本修正**（`586330c`）。`canonicalRouteId` を不可逆 SHA-256 指紋 `rt_<32hex>` に分離（`redactText` 非干渉・衝突不能） |
+| Round 3 | **HIGH-5** | `src\child/../../outside` の POSIX/Windows パス解釈差および `allowedPaths`/`excludedPaths` 矛盾スコープ | **採用・根本修正**（`586330c`）。`\` と `..` 混在・NUL 文字を `normalizeRepoRelPath` で拒否、矛盾スコープ拒否、`validateDispatchPacket` で正規化済み POSIX パスを Runner へ受渡し |
+| Round 3 | **HIGH-6** | 親 `excludedPaths` を子 `readOnlyPaths` に指定可能／不正親 `readOnlyPaths` の継承 | **採用・根本修正**（`586330c`）。`TaskAnalysisSchema` で親スコープ全パス検証、子 `readOnlyPaths` と親 `excludedPaths` 重複拒否、`effectiveParentReadOnly` から除外 |
+| Round 3 | **MEDIUM-1 / MEDIUM-2** | 型迂回した抑止フラグ（`"false"`/`"true"`）通過、`directPreferenceMargin: 0` 時の劣後スコア採用 | **採用・根本修正**（`586330c`）。`ModePlannerInputRuntimeSchema`（`.strict()`）による全入力実行時検証、`margin === 0` でもスコア存在時は `margin >= 0` を要求 |

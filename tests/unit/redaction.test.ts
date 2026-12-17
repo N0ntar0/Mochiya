@@ -321,6 +321,8 @@ describe('redactText: トークン形式・鍵・識別子', () => {
       ['Cookie: [REDACTED]; pref=CookieProbe', ['CookieProbe']],
       ['log COOKIE: sid=first;\n pref=FoldedProbe', ['first', 'FoldedProbe']],
       ['Cookie: sid="abc\nQuotedProbe"; pref=More', ['abc', 'QuotedProbe', 'More']],
+      [JSON.stringify('{"client_secret":\n\n "StringifiedDoubleNl"}'), ['StringifiedDoubleNl']],
+      ['{"client_secret"\n: "PreColonNl"}', ['PreColonNl']],
     ];
     for (const [sample, forbidden] of probes) {
       const once = redactText(sample);

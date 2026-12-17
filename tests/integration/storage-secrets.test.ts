@@ -142,6 +142,8 @@ function h1Vectors(tag: string): string {
     foldedCookiePref: `SYNTHFoldedProbe${tag}`,
     quotedCookieTail: `SYNTHQuotedProbe${tag}`,
     quotedCookieMore: `SYNTHQuotedMore${tag}`,
+    stringifiedDoubleNl: `SYNTHStringifiedDoubleNl${tag}`,
+    preColonNl: `SYNTHPreColonNl${tag}`,
     basicFirst: `SYNTHBasicFirst${tag}`,
     basicTail: `SYNTHLeakBasic${tag}`,
   };
@@ -153,6 +155,8 @@ function h1Vectors(tag: string): string {
     `log COOKIE: sid=${s.upperCookieFirst}; pref=${s.upperCookiePref}`,
     `{"client_secret":\n "${s.multilineJson}"}`,
     `{"client_secret":\n\n "${s.doubleNlJson}"}`,
+    JSON.stringify(`{"client_secret":\n\n "${s.stringifiedDoubleNl}"}`),
+    `{"client_secret"\n: "${s.preColonNl}"}`,
     `Cookie: [REDACTED]; pref=${s.partialRedactedCookie}`,
     `log COOKIE: sid=${s.foldedCookieFirst};\n pref=${s.foldedCookiePref}`,
     `Cookie: sid="abc\n${s.quotedCookieTail}"; pref=${s.quotedCookieMore}`,

@@ -349,9 +349,9 @@ function validateParallelUnitsAgainstParent(
       if (normalizeRepoRelPath(ro) === null) {
         return `unit ${unit.unitId ?? '?'} has invalid or escaping readOnlyPath: ${ro}`;
       }
-      // AO-004 §3: excludedPaths は参照（readOnlyPaths）も含む禁止範囲（HIGH-6）
-      if (scope.excludedPaths.some((ex) => pathsOverlap(ro, ex))) {
-        return `unit ${unit.unitId ?? '?'} readOnlyPath "${ro}" overlaps parent excludedPaths`;
+      // AO-004 §3: excludedPaths は参照（readOnlyPaths）も含む禁止範囲（HIGH-6 / R4-MED-2）
+      if (scope.excludedPaths.some((ex) => isPathWithin(ro, ex))) {
+        return `unit ${unit.unitId ?? '?'} readOnlyPath "${ro}" contradicts parent excludedPaths`;
       }
     }
   }
@@ -473,7 +473,7 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
     );
   const effectiveParentReadOnly = analysis.scope.readOnlyPaths
     .map((p) => normalizeRepoRelPath(p))
-    .filter((p): p is string => p !== null && !analysis.scope.excludedPaths.some((ex) => pathsOverlap(p, ex)));
+    .filter((p): p is string => p !== null && !analysis.scope.excludedPaths.some((ex) => isPathWithin(p, ex)));
 
   // --- 委譲適格（構造条件。純利益は別に評価する）---
   const delegationRejects: string[] = [];

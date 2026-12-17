@@ -298,7 +298,7 @@ export type ReviewRequirement = z.infer<typeof ReviewRequirementSchema>;
 /**
  * リポジトリ相対パスを正規化する（`..` の解決・`\`→`/`）。
  * 空・NUL 文字・絶対パス・ドライブレター付き・POSIX/Windows 間で解釈が割れる `\` と `..` の混在・
- * リポジトリ外逸脱（`..` で始まる）は `null` を返す（H8 / HIGH-5）。
+ * セグメント末尾の `.`/空白や `:`（Windows ADS / 末尾文字正規化）・リポジトリ外逸脱（`..` で始まる）は `null` を返す（H8 / HIGH-5 / R4-MED-1）。
  */
 export function normalizeRepoRelPath(raw: string): string | null {
   const trimmed = raw.trim();
@@ -308,21 +308,24 @@ export function normalizeRepoRelPath(raw: string): string | null {
   if (replaced.startsWith('/') || /^[A-Za-z]:/.test(replaced)) return null;
   const normalized = posix.normalize(replaced).replace(/\/+$/, '');
   if (normalized === '' || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
+  for (const seg of normalized.split('/')) {
+    if (seg === '' || seg.endsWith('.') || seg.endsWith(' ') || seg.includes(':')) return null;
+  }
   return normalized;
 }
 
-/** `child` が `parent` と同一またはその配下に収まるか（不正パスは常に false）。 */
+/** `child` が `parent` と同一またはその配下に収まるか（Windows/macOS 互換のため大文字小文字不問、不正パスは常に false: R4-MED-1）。 */
 export function isPathWithin(child: string, parent: string): boolean {
-  const nc = normalizeRepoRelPath(child);
-  const np = normalizeRepoRelPath(parent);
+  const nc = normalizeRepoRelPath(child)?.toLowerCase() ?? null;
+  const np = normalizeRepoRelPath(parent)?.toLowerCase() ?? null;
   if (nc === null || np === null) return false;
   return nc === np || nc.startsWith(`${np}/`);
 }
 
-/** 2 つのパスが正規化後に接頭辞関係（同一または一方が他方の配下）にあるか。不正パスは安全側（重複扱い）に倒す。 */
+/** 2 つのパスが正規化後に接頭辞関係（同一または一方が他方の配下）にあるか（大文字小文字不問、不正パスは安全側に倒す: R4-MED-1）。 */
 export function pathsOverlap(a: string, b: string): boolean {
-  const na = normalizeRepoRelPath(a);
-  const nb = normalizeRepoRelPath(b);
+  const na = normalizeRepoRelPath(a)?.toLowerCase() ?? null;
+  const nb = normalizeRepoRelPath(b)?.toLowerCase() ?? null;
   if (na === null || nb === null) return true;
   return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
 }
@@ -569,11 +572,12 @@ export const TaskPacketSchema = z
     for (let i = 0; i < packet.readOnlyPaths.length; i += 1) {
       const ro = packet.readOnlyPaths[i];
       if (ro === undefined || normalizeRepoRelPath(ro) === null) continue;
-      if (packet.excludedPaths.some((ex) => pathsOverlap(ro, ex))) {
+      // R4-MED-2: allowedPaths と対称に、`readOnlyPaths` 自体が `excludedPaths` の内側にある矛盾を拒否（親ディレクトリ + 配下カーブアウトは許可）
+      if (packet.excludedPaths.some((ex) => isPathWithin(ro, ex))) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['readOnlyPaths', i],
-          message: 'readOnlyPaths overlaps excludedPaths',
+          message: 'readOnlyPaths contradicts excludedPaths',
         });
       }
     }

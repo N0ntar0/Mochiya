@@ -1966,4 +1966,97 @@ describe('再レビュー回帰ゲート: HIGH-1..5 / M-1 / M-2 / M-4', () => {
     assert.deepEqual(h.runner.launches[0]?.packet.readOnlyPaths, ['docs/spec']);
     h.storage.close();
   });
+
+  it('R4-HIGH-1 / R4-MED-1 / R4-MED-2 / R4-LOW-1 / R4-LOW-2 回帰ゲート', async () => {
+    const h = harness();
+    // R4-HIGH-1: JSON 文字列化ダブル改行・コロン前改行を TaskPacket で拒否
+    for (const [i, objective] of [JSON.stringify('{"client_secret":\n\n "R4Str"}'), '{"client_secret"\n: "R4Pre"}'].entries()) {
+      await assert.rejects(
+        () =>
+          h.controller.dispatchTaskAttempt({
+            runId: h.runId,
+            taskId: h.taskId,
+            idempotencyKey: `r4-h1-${i}`,
+            route: ROUTE_A,
+            packet: { ...packet(h.taskId), objective },
+          }),
+        InvalidTaskPacketError,
+      );
+    }
+
+    // R4-MED-1: 大文字小文字差・末尾ドット/空白・ADS 表記をすべて拒否
+    const med1Cases: Partial<TaskPacket>[] = [
+      { allowedPaths: ['Src/A'], excludedPaths: ['src/a'] },
+      { allowedPaths: ['src/a./x'], excludedPaths: ['src/a'] },
+      { allowedPaths: ['src/a /x'], excludedPaths: ['src/a'] },
+      { allowedPaths: ['src/a::$DATA'], excludedPaths: ['src/a'] },
+      { allowedPaths: ['src/b'], readOnlyPaths: ['Docs'], excludedPaths: ['docs'] },
+    ];
+    for (const [i, over] of med1Cases.entries()) {
+      await assert.rejects(
+        () =>
+          h.controller.dispatchTaskAttempt({
+            runId: h.runId,
+            taskId: h.taskId,
+            idempotencyKey: `r4-m1-${i}`,
+            route: ROUTE_A,
+            packet: { ...packet(h.taskId), ...over },
+          }),
+        InvalidTaskPacketError,
+      );
+    }
+
+    // R4-MED-2: カーブアウト付き review パケット（readOnlyPaths=['src'], excludedPaths=['src/secret']）が受理される
+    const revRun = h.controller.createRun({ modifier: 'review' });
+    h.controller.transitionRun(revRun.runId, 'ANALYZED');
+    h.controller.transitionRun(revRun.runId, 'PLANNED');
+    const revTask = h.controller.createTask({ runId: revRun.runId, objective: 'review carve-out' });
+    const revOk = await h.controller.dispatchTaskAttempt({
+      runId: revRun.runId,
+      taskId: revTask.taskId,
+      idempotencyKey: 'r4-m2-rev',
+      route: ROUTE_A,
+      packet: {
+        ...packet(revTask.taskId),
+        allowedPaths: [],
+        readOnlyPaths: ['src'],
+        excludedPaths: ['src/secret'],
+        meta: { mode: 'E', unitId: 'r1', role: 'review', modifier: 'review' },
+      },
+    });
+    assert.equal(revOk.launched, true);
+
+    // R4-LOW-1: Promise インスタンスの独自 then 上書きを呼ばない
+    let overriddenThenCalled = false;
+    assert.throws(
+      () =>
+        h.storage.transaction(() => {
+          const p = Promise.resolve();
+          Object.defineProperty(p, 'then', {
+            value() {
+              overriddenThenCalled = true;
+            },
+          });
+          return p;
+        }),
+      /Async callbacks are not allowed/,
+    );
+    assert.equal(overriddenThenCalled, false);
+
+    // R4-LOW-2: 終了と新規予約（null -> held）を同一パッチで同時更新する経路を拒否
+    const a = launched(
+      await h.controller.dispatchTaskAttempt({
+        runId: h.runId,
+        taskId: h.taskId,
+        idempotencyKey: 'r4-l2-a',
+        route: ROUTE_A,
+        packet: packet(h.taskId),
+      }),
+    );
+    assert.throws(
+      () => h.storage.attempts.update(a.attempt.attemptId, { status: 'FAILED', endedAt: NOW, reservationStatus: 'held' }),
+      InvalidStateTransitionError,
+    );
+    h.storage.close();
+  });
 });

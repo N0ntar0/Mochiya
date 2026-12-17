@@ -2,6 +2,7 @@
   "name": "mochiya",
   "version": "0.1.0-alpha.0",
   "private": true,
+  "license": "MIT",
   "description": "Adaptive AI agent orchestration for intelligent model routing, quota management, and task delegation.",
   "type": "module",
   "engines": {

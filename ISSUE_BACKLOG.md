@@ -25,7 +25,7 @@
 | **AO-004** | [#4 タスク分析・実行モード仕様](https://github.com/N0ntar0/Mochiya/issues/4) | Phase 1 - Skill MVP（Closed） | Closed | #1, #2 | [AO-004-task-analysis-and-modes.md](docs/specs/AO-004-task-analysis-and-modes.md) |
 | **AO-005** | [#5 ルーティング・使用枠管理仕様](https://github.com/N0ntar0/Mochiya/issues/5) | Phase 1 - Skill MVP（Closed） | Closed | #3, #4 | [AO-005-routing-and-quota.md](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-006** | [#6 Skill MVP](https://github.com/N0ntar0/Mochiya/issues/6) | Phase 1 - Skill MVP（Closed） | Closed | #2, #3, #4, #5 | [SKILL.md](skills/mochiya/SKILL.md), [利用ガイド](docs/manual/phase1-skill-guide.md), [実機検証](docs/research/phase1-skill-verification.md) |
-| **AO-007** | [#7 Controller Core・永続化・状態管理](https://github.com/N0ntar0/Mochiya/issues/7) | Phase 2A - Controller Core | Open（進行中） | #4, #5 | [AO-004](docs/specs/AO-004-task-analysis-and-modes.md), [AO-005](docs/specs/AO-005-routing-and-quota.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
+| **AO-007** | [#7 Controller Core・永続化・状態管理](https://github.com/N0ntar0/Mochiya/issues/7) | Phase 2A - Controller Core（Closed） | Closed | #4, #5 | [AO-004](docs/specs/AO-004-task-analysis-and-modes.md), [AO-005](docs/specs/AO-005-routing-and-quota.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
 | **AO-008** | [#8 Quota Manager・Model Router](https://github.com/N0ntar0/Mochiya/issues/8) | Phase 2B - Quota and Routing | Open | #3, #5, #7 | [AO-005](docs/specs/AO-005-routing-and-quota.md), [quota-access.md](docs/research/quota-access.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
 | **AO-009** | [#9 MCP・CLI・T3 Adapter](https://github.com/N0ntar0/Mochiya/issues/9) | Phase 2C - MCP and T3 Integration | Open | #2, #7, #8 | [ADR-001](docs/adr/001-t3-integration.md), [thread-control.md](docs/research/thread-control.md), [enforcement.md](docs/research/enforcement.md) |
 | **AO-010** | [#10 自律実行・品質ゲート・フェイルオーバー](https://github.com/N0ntar0/Mochiya/issues/10) | Phase 3 - Autonomous Execution | Open | #9 | [delegation.md](docs/research/delegation.md), [recovery.md](docs/research/recovery.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
@@ -33,15 +33,15 @@
 | **AO-012** | [#12 実績収集・統計・評価](https://github.com/N0ntar0/Mochiya/issues/12) | Phase 4 - Analytics and Optimization | Open | #10（#11 は任意連携） | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-013** | [#13 自動最適化（オプション）](https://github.com/N0ntar0/Mochiya/issues/13) | Phase 4 - Analytics and Optimization | Open（保留可） | #12 | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-014** | [#14 インストール・汎用化](https://github.com/N0ntar0/Mochiya/issues/14) | Phase 5 - Distribution | Open | #10, #12（#11 は任意連携） | [AO-001](docs/specs/AO-001-design-principles.md), [providers.md](docs/research/providers.md) |
-| **AO-015** | [#15 Public化準備・プライバシー保護・OSS配布整備](https://github.com/N0ntar0/Mochiya/issues/15) | Phase 5 - Distribution | Open（承認待ち） | #7, #14（Phase 2A 完了後に先行判断可） | [AO-001](docs/specs/AO-001-design-principles.md), [providers.md](docs/research/providers.md) |
+| **AO-015** | [#15 Public化準備・プライバシー保護・OSS配布整備](https://github.com/N0ntar0/Mochiya/issues/15) | Phase 5 - Distribution | Open（進行中） | #7, #14（Phase 2A 完了後に先行実施） | [公開前最終チェックリスト](docs/release/public-readiness-checklist.md), [LICENSE](LICENSE), [AO-001](docs/specs/AO-001-design-principles.md) |
 
 ---
 
 ## 公開方針・ライセンス方針（AO-015 連携）
 
 - 個人利用を主目的としつつ、友人への配布および将来的な利用者拡大を見据えた OSS として開発する。
-- Phase 2A 完了後に Public 化を検討する。ライセンスは **MIT** を第一候補とする（正式追加・履歴書き換え・`force push`・Public 化は別途ユーザー承認）。
-- 詳細な公開前監査・履歴書き換え計画・最終チェックリストは [#15](https://github.com/N0ntar0/Mochiya/issues/15) で管理する。
+- ライセンスは **MIT License**（[LICENSE](LICENSE)）を正式採用済み（全依存パッケージの MIT 互換を確認済み）。
+- `main` の既存メール履歴書き換え・SHA 参照整合・公開向け `README.md` 整備・最終監査は [#15](https://github.com/N0ntar0/Mochiya/issues/15) および [公開前最終チェックリスト](docs/release/public-readiness-checklist.md) で管理する。
 
 ---
 
@@ -50,7 +50,7 @@
 ```text
 Phase 0 (Closed): #1 [AO-001] → #2 [AO-002] / #3 [AO-003]
 Phase 1 (Closed): #4 [AO-004] / #5 [AO-005] → #6 [AO-006] (Skill MVP 実用開始)
-Phase 2A (進行中): #7 [AO-007] (Controller Core・永続化・状態管理 + CI / AGENTS.md)
+Phase 2A (Closed): #7 [AO-007] (Controller Core・永続化・状態管理 + CI / AGENTS.md)
 Phase 2B:         #8 [AO-008] (Quota Manager・Model Router・原子予約)
 Phase 2C:         #9 [AO-009] (MCP・CLI・T3 Adapter)
 Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート) → #11 [AO-011] (任意 Workflows)

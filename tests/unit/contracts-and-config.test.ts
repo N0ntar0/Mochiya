@@ -759,7 +759,7 @@ describe('scripts/validate-config.ts', () => {
 
     const policyPath = join(root, 'config', 'policies.yaml');
     assert.ok(existsSync(policyPath));
-    writeFileSync(policyPath, readFileSync(policyPath, 'utf8').replace('maxChildConcurrency: 2\n', 'maxChildConcurrency: 4\n'));
+    writeFileSync(policyPath, readFileSync(policyPath, 'utf8').replace(/maxChildConcurrency: 2(\r?\n)/, 'maxChildConcurrency: 4$1'));
     const result = run(root);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /FAIL config\/policies\.yaml/);

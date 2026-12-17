@@ -9,7 +9,7 @@
  * - 分類結果の `evidence` には固定ラベルだけを入れ、入力のメッセージ本文は持ち込まない
  *   （生の stderr を永続化境界へ通さないため）。
  */
-import type { AttemptRecord, FailureKind, PolicyConfig } from '../contracts/schemas.ts';
+import type { AttemptRecord, FailureKind, PolicyConfig, RouteKey } from '../contracts/schemas.ts';
 import type { RetryLimitName } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -92,6 +92,7 @@ const TRANSIENT_MESSAGE =
   /\b(?:timed? ?out|etimedout|econnreset|econnrefused|enotfound|eai_again|socket hang up|network error|connection (?:reset|refused)|bad gateway|service unavailable|gateway timeout|(?:http|status|code|error)[ :_-]*50[234])\b/i;
 
 const CODE_TEST_CODES: ReadonlySet<string> = new Set([
+  'testfailed',
   'testfailure',
   'testsfailed',
   'typecheckfailure',
@@ -141,40 +142,53 @@ function result(kind: FailureKind, evidence: string[], retryAfter: string | null
   }
 }
 
+/** 構造化されたエラーコード → 種別。自由文より常に優先する（M3）。 */
+function kindForCode(code: string): { kind: FailureKind; evidence: string } | null {
+  if (CANCELLED_CODES.has(code)) return { kind: 'cancelled', evidence: 'errorCode:cancelled' };
+  if (INPUT_CODES.has(code)) return { kind: 'permission_or_input_required', evidence: 'errorCode:permission' };
+  if (QUOTA_CODES.has(code)) return { kind: 'quota_rate_limit', evidence: 'errorCode:quota' };
+  if (TRANSIENT_CODES.has(code)) return { kind: 'transient_infra', evidence: 'errorCode:transient' };
+  if (CODE_TEST_CODES.has(code)) return { kind: 'code_test_failure', evidence: 'errorCode:code-test' };
+  if (DESIGN_CODES.has(code)) return { kind: 'design_quality_failure', evidence: 'errorCode:design-quality' };
+  return null;
+}
+
 /**
  * 失敗シグナルを保守的に分類する。優先順位は
- * cancelled > permission_or_input_required > quota_rate_limit > transient_infra > code_test_failure
- * > design_quality_failure > unknown。
+ * 1. 構造化シグナル: 取消状態 > 既知の `errorCode`（M3: 自由文より優先）> 入力待ち状態 > exitCode 2
+ * 2. 自由文のヒューリスティック: permission_or_input_required > quota_rate_limit > transient_infra
+ *    > code_test_failure > design_quality_failure
+ * 3. どれにも当たらなければ unknown。
+ *
+ * 例: `{ errorCode: 'test_failure', message: 'rate limit tests failed' }` は code_test_failure になり、
+ * 本文中の "rate limit" で使用枠の枯渇を仮定しない。
  */
 export function classifyFailure(signal: FailureSignal): FailureClassification {
   const status = typeof signal.status === 'string' ? normalizeToken(signal.status) : '';
   const code = typeof signal.errorCode === 'string' ? normalizeToken(signal.errorCode) : '';
   const message = typeof signal.message === 'string' ? signal.message : '';
   const hasResetAt = typeof signal.rateLimitResetAt === 'string' && signal.rateLimitResetAt !== '';
+  const resetAt = hasResetAt ? (signal.rateLimitResetAt ?? null) : null;
 
   if (CANCELLED_STATUSES.has(status)) return result('cancelled', ['status:cancelled']);
-  if (CANCELLED_CODES.has(code)) return result('cancelled', ['errorCode:cancelled']);
 
-  if (signal.exitCode === 2) return result('permission_or_input_required', ['exitCode:2']);
-  if (INPUT_STATUSES.has(status)) return result('permission_or_input_required', ['status:needs-input']);
-  if (INPUT_CODES.has(code)) return result('permission_or_input_required', ['errorCode:permission']);
-  if (INPUT_MESSAGE.test(message)) return result('permission_or_input_required', ['message:permission-or-input']);
-
-  const quotaEvidence: string[] = [];
-  if (QUOTA_CODES.has(code)) quotaEvidence.push('errorCode:quota');
-  if (QUOTA_MESSAGE.test(message)) quotaEvidence.push('message:quota');
-  if (quotaEvidence.length > 0) {
-    if (hasResetAt) quotaEvidence.push('rateLimitResetAt');
-    return result('quota_rate_limit', quotaEvidence, hasResetAt ? (signal.rateLimitResetAt ?? null) : null);
+  const byCode = kindForCode(code);
+  if (byCode !== null) {
+    if (byCode.kind === 'quota_rate_limit') {
+      return result('quota_rate_limit', hasResetAt ? [byCode.evidence, 'rateLimitResetAt'] : [byCode.evidence], resetAt);
+    }
+    return result(byCode.kind, [byCode.evidence]);
   }
 
-  if (TRANSIENT_CODES.has(code)) return result('transient_infra', ['errorCode:transient']);
+  if (INPUT_STATUSES.has(status)) return result('permission_or_input_required', ['status:needs-input']);
+  if (signal.exitCode === 2) return result('permission_or_input_required', ['exitCode:2']);
+
+  if (INPUT_MESSAGE.test(message)) return result('permission_or_input_required', ['message:permission-or-input']);
+  if (QUOTA_MESSAGE.test(message)) {
+    return result('quota_rate_limit', hasResetAt ? ['message:quota', 'rateLimitResetAt'] : ['message:quota'], resetAt);
+  }
   if (TRANSIENT_MESSAGE.test(message)) return result('transient_infra', ['message:transient']);
-
-  if (CODE_TEST_CODES.has(code)) return result('code_test_failure', ['errorCode:code-test']);
   if (CODE_TEST_MESSAGE.test(message)) return result('code_test_failure', ['message:code-test']);
-
-  if (DESIGN_CODES.has(code)) return result('design_quality_failure', ['errorCode:design-quality']);
   if (DESIGN_MESSAGE.test(message)) return result('design_quality_failure', ['message:design-quality']);
 
   // リセット時刻だけでは枯渇とみなさない（MED-3）
@@ -204,26 +218,37 @@ export interface RetryBudgetEvaluation {
 }
 
 /**
+ * ルートの正規識別子（`providerInstanceId::modelId::reasoningEffort`）。累積の切替回数はこの値で数えるため、
+ * 呼び出し元が任意の文字列を渡して複数モデルを 1 つのルートに見せかけることはできない（H6）。
+ */
+export function canonicalRouteId(route: RouteKey): string {
+  return `${route.providerInstanceId}::${route.modelId}::${route.reasoningEffort}`;
+}
+
+/**
  * 次の attempt を起動してよいかを、永続化済みの attempt 履歴から累積で評価する。
  *
  * - effectiveAttempts = Σ(1 + 各 attempt の internalRetryCount) + 1 + next.internalRetryCount
- * - modelSwitches = attempt 順（ordinal 昇順）に並べたルート列 + next.routeId の隣接差分の数
+ * - modelSwitches = attempt 順（ordinal 昇順）に並べたルート列 + 次のルートの隣接差分の数。次のルートは
+ *   `RouteKey` から `canonicalRouteId` で導出する（`null` は直近の attempt と同じルートで続行する意味）
  * - sameFailureRetries = 直近に失敗した種別と同じ failureKind を持つ過去 attempt の数（連続でなくても累積）
  *
  * 各値が上限以下なら許可する。判定順は maxAttemptsPerTask → maxModelSwitches → maxSameFailureRetries。
  */
 export function evaluateRetryBudget(
   attempts: readonly AttemptRecord[],
-  next: { routeId: string; internalRetryCount?: number },
+  next: { route: RouteKey | null; internalRetryCount?: number },
   policy: RetryBudgetPolicy,
 ): RetryBudgetEvaluation {
   const ordered = [...attempts].sort((a, b) => a.ordinal - b.ordinal);
+  const history = ordered.map((a) => a.routeId).filter((r): r is string => r !== null);
+  const nextRouteId = next.route === null ? (history.at(-1) ?? null) : canonicalRouteId(next.route);
 
   const nextInternal = Math.max(0, Math.trunc(next.internalRetryCount ?? 0));
   const effectiveAttempts =
     ordered.reduce((sum, a) => sum + 1 + Math.max(0, a.internalRetryCount ?? 0), 0) + 1 + nextInternal;
 
-  const routes = [...ordered.map((a) => a.routeId).filter((r): r is string => r !== null), next.routeId];
+  const routes = nextRouteId === null ? history : [...history, nextRouteId];
   let modelSwitches = 0;
   for (let i = 1; i < routes.length; i += 1) {
     if (routes[i] !== routes[i - 1]) modelSwitches += 1;

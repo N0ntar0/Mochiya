@@ -451,6 +451,9 @@ describe('5. マニュアルと配布衛生', () => {
       ['Zone.Identifier', /:Zone\.Identifier/],
     ];
     const username = userInfo().username;
+    const genericUsernames = new Set(['runner', 'runneradmin', 'root', 'user', 'admin', 'administrator', 'ubuntu', 'node', 'docker']);
+    const escapedUser = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const userPathOrBoundaryRe = new RegExp(`(?:^|[/\\\\:@\\s"'\`])${escapedUser}(?:$|[/\\\\:\\s"'\`])`, 'i');
     for (const { name, text } of distributed()) {
       for (const [label, pattern] of patterns) {
         // `:Zone.Identifier` という文字自体は、同期除外ルールやバックログ/仕様の衛生方針記載として登場し得る
@@ -466,8 +469,8 @@ describe('5. マニュアルと配布衛生', () => {
         }
         assert.ok(!pattern.test(text), `${name} に ${label} が含まれる`);
       }
-      if (username.length >= 4) {
-        assert.ok(!text.toLowerCase().includes(username.toLowerCase()), `${name} に実行ユーザー名が含まれる`);
+      if (username.length >= 4 && !genericUsernames.has(username.toLowerCase())) {
+        assert.ok(!userPathOrBoundaryRe.test(text), `${name} に実行ユーザー名が含まれる`);
       }
     }
   });

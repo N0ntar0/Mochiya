@@ -120,6 +120,8 @@ export interface RunRepository {
   insert(record: RunRecord): void;
   get(runId: string): RunRecord | null;
   updateStatus(runId: string, status: RunStatus, updatedAt: string): void;
+  /** `replanCount` を 1 増やし、増やした後の値を返す（`REPLAN` 遷移と同じトランザクション内で呼ぶ）。 */
+  incrementReplanCount(runId: string, updatedAt: string): number;
   list(filter?: { status?: RunStatus }): RunRecord[];
 }
 
@@ -137,6 +139,7 @@ export interface AttemptRepository {
   update(attemptId: string, patch: Partial<Omit<AttemptRecord, 'attemptId' | 'runId' | 'taskId'>>): void;
 }
 
+/** 冪等キーは呼び出し側（Controller 境界）でハッシュ済みの `idk_<32 hex>` だけを受け付ける。生キーは拒否する。 */
 export interface DispatchIntentRepository {
   insert(record: DispatchIntentRecord): void;
   getByIdempotencyKeyHash(idempotencyKeyHash: string): DispatchIntentRecord | null;
@@ -163,8 +166,13 @@ export interface ApprovalRepository {
 }
 
 export interface Storage {
-  /** `fn` を単一トランザクションで実行する。例外ならロールバックして再送出する。 */
+  /**
+   * `fn` を単一トランザクションで実行する。例外ならロールバックして再送出する。
+   * `fn` は同期関数に限る（Promise / thenable を返したらロールバックして拒否する）。
+   */
   transaction<T>(fn: () => T): T;
+  /** トランザクション（入れ子を含む）の内側で呼ばれているか。外部起動の前に outbox を確定させる検査に使う。 */
+  isInTransaction(): boolean;
   readonly runs: RunRepository;
   readonly tasks: TaskRepository;
   readonly attempts: AttemptRepository;

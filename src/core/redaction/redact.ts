@@ -59,26 +59,29 @@ const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi;
 /** 行頭のヘッダー風 `Name: value`（折り返し継続行を含む）。名前が秘密キーなら値を伏せる。 */
 const HEADER_LINE = /^([ \t]*)([A-Za-z][A-Za-z0-9_-]*)([ \t]*:[ \t]*)([^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*)/gm;
 
-/** 行頭以外（`curl -H 'Cookie: …'` 等）に現れる Cookie ヘッダー。セミコロン区切りの複数 Cookie を含めて伏せる。 */
-const INLINE_COOKIE = /(?<![A-Za-z0-9_-])((?:[Ss]et-)?[Cc]ookie)([ \t]*:[ \t]*)([^\r\n"'`]+)/g;
+/** 引用符で囲まれた Cookie ヘッダー（`curl -H 'Cookie: a=1; b=2' https://...` 等）。閉じ引用符までを伏せて後続の URL 等を保つ。 */
+const QUOTED_INLINE_COOKIE = /(["'`])((?:[Ss]et-)?[Cc]ookie)([ \t]*:[ \t]*)([^\r\n]*?)\1/g;
+
+/** 行頭以外（`log Cookie: sid="a"; pref=b` 等）の未引用 Cookie ヘッダー。行末まで複数 Cookie（引用符付き含む）をすべて伏せる。 */
+const INLINE_COOKIE = /(?<![A-Za-z0-9_-])((?:[Ss]et-)?[Cc]ookie)([ \t]*:[ \t]*)([^\r\n]+)/g;
 
 /**
- * `Bearer` / `Basic` / `Token` スキーム。引用符付き（複数行を含む）・単独の値・改行で折り返された継続トークンを伏せる。
+ * `Bearer` / `Basic` / `Token` スキーム。引用符付き（複数行・多重エスケープを含む）・単独の値・改行で折り返された継続トークンを伏せる。
  * `Token` / `Basic` は英文中の語との衝突を減らすため、先頭大文字または全大文字のみを対象にする（小文字はヘッダー規則が担う）。
  */
 const AUTH_SCHEME =
-  /\b([Bb][Ee][Aa][Rr][Ee][Rr]|Basic|BASIC|Token|TOKEN)([ \t]+)(\\"[\s\S]*?\\"|\\'[\s\S]*?\\'|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;()<>]{3,}(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*)/g;
+  /\b([Bb][Ee][Aa][Rr][Ee][Rr]|Basic|BASIC|Token|TOKEN)([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;()<>]{3,}(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*)/g;
 
 /** `--password abc` / `-token abc` 形式のコマンドライン引数。 */
 const CLI_FLAG = /(^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']+)/gm;
 
 /**
- * `key=value` / `key: value` / `"key": "value"`（JSON 文字列化されたエスケープ付き引用符 `\"key\":\"value\"` を含む）。
+ * `key=value` / `key: value` / `"key": "value"`（任意深度の JSON 文字列化エスケープ `\"` / `\\\"` / `\\\\\\\"` を含む）。
  * キーと区切りだけを先に見つけ、秘密キーのときに限って値を読む。値まで一括で消費すると、
  * `failed: client_secret=…` のように無関係なラベルが直前にあるだけで内側の秘密キーを見落とすため。
  */
 const KEY_SEP = /(?<![A-Za-z0-9_])(\\*["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*[:=][ \t]*)/g;
-const VALUE_AT = /\\"[\s\S]*?\\"|\\'[\s\S]*?\\'|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;&}]+/y;
+const VALUE_AT = /(\\+["'])[\s\S]*?\1|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;&}]+/y;
 
 const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
 
@@ -137,13 +140,18 @@ export function redactText(text: string): string {
   out = out.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
   out = out.replace(URL_USERINFO, `$1${REDACTED}@`);
 
+  // 引用符付き複数行 Bearer/Basic/Token を先に処理し、行頭ヘッダー規則が途中改行で切り落とすのを防ぐ（H1）
+  out = out.replace(AUTH_SCHEME, (_m, scheme: string, space: string, value: string) => `${scheme}${space}${maskValue(value)}`);
+
   out = out.replace(HEADER_LINE, (match, indent: string, name: string, sep: string, value: string) => {
     if (!isSensitiveKey(name) || value.trim() === '') return match;
     return `${indent}${name}${sep}${REDACTED}`;
   });
-  out = out.replace(INLINE_COOKIE, (_m, name: string, sep: string) => `${name}${sep}${REDACTED}`);
-
-  out = out.replace(AUTH_SCHEME, (_m, scheme: string, space: string, value: string) => `${scheme}${space}${maskValue(value)}`);
+  out = out.replace(QUOTED_INLINE_COOKIE, (_m, quote: string, name: string, sep: string) => `${quote}${name}${sep}${REDACTED}${quote}`);
+  out = out.replace(INLINE_COOKIE, (match, name: string, sep: string, value: string) => {
+    if (value.startsWith(REDACTED)) return match;
+    return `${name}${sep}${REDACTED}`;
+  });
 
   out = out.replace(CLI_FLAG, (match, pre: string, flag: string, space: string, value: string) => {
     if (!isSensitiveKey(flag)) return match;
@@ -239,12 +247,24 @@ export function summarizeError(error: unknown): { name: string; message: string 
 
 const IDEMPOTENCY_HASH = /^idk_[0-9a-f]{32}$/;
 
+/** 文字列が内部ハッシュ形式（`idk_<32 hex>`）であるか判定する。 */
+export function isIdempotencyKeyHash(value: string): boolean {
+  return IDEMPOTENCY_HASH.test(value);
+}
+
+/** 内部レイヤーが受け取るハッシュ形式を検証する（生キーの混入を拒否）。 */
+export function assertIdempotencyKeyHash(value: string): string {
+  if (!IDEMPOTENCY_HASH.test(value)) {
+    throw new Error('Invalid idempotencyKeyHash format (expected idk_<32 lowercase hex>)');
+  }
+  return value;
+}
+
 /**
- * 呼び出し元の冪等キーを不可逆・決定的なハッシュ（`idk_<32 hex>`）にする。
- * 生の文字列は永続化に入れず、一意性だけを保つ。既にハッシュ形式なら再ハッシュしない（冪等）。
+ * 呼び出し元の生の冪等キーを常に不可逆・決定的なハッシュ（`idk_<32 hex>`）にする。
+ * 生の文字列が `idk_<32 hex>` の形を装っていても例外なくハッシュ化し、生キーの永続化と衝突を防ぐ（H2）。
  */
 export function hashIdempotencyKey(rawKey: string): string {
-  if (IDEMPOTENCY_HASH.test(rawKey)) return rawKey;
   const digest = createHash('sha256').update(rawKey, 'utf8').digest('hex');
   return `idk_${digest.slice(0, 32)}`;
 }

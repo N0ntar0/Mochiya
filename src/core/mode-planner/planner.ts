@@ -6,6 +6,7 @@
  * - 修飾子は Mode E の優先・Mode D の 8 つの抑止・リスク下限・品質下限・並列上限を動かせない。
  * - 利益が証明できないときは直接実行（A/B）を選ぶ。`planMetrics` がなければ C/D の純利益は未証明として扱う。
  */
+import { z } from 'zod';
 import {
   ExecutionEnvironmentSchema,
   ExecutionModeDecisionSchema,
@@ -172,6 +173,50 @@ export type ModePlanResult = ClarifyResult | ProceedResult;
 
 const EPSILON = 1e-9;
 
+const PlanMetricEntrySchema = z
+  .object({
+    demandUpper: z.union([z.number(), z.nan(), z.null()]),
+    wallClockMinutes: z.union([z.number(), z.nan(), z.null()]),
+    score: z.union([z.number(), z.nan(), z.null()]).optional(),
+  })
+  .strict();
+
+const PlanMetricsSchema = z
+  .object({
+    direct: PlanMetricEntrySchema.optional(),
+    delegation: PlanMetricEntrySchema.optional(),
+    parallel: PlanMetricEntrySchema.optional(),
+  })
+  .strict();
+
+const ParallelUnitSpecSchema = z
+  .object({
+    unitId: z.string().min(1).optional(),
+    ownedPaths: z.array(z.string().min(1)),
+    readOnlyPaths: z.array(z.string().min(1)).optional(),
+  })
+  .strict();
+
+/** MEDIUM-1: ModePlannerInput の抑止フラグ・数値・単位定義を実行時にも厳密検証する（型迂回の `"false"` / `"true"` を拒否）。 */
+const ModePlannerInputRuntimeSchema = z
+  .object({
+    analysis: TaskAnalysisSchema,
+    environment: ExecutionEnvironmentSchema,
+    policy: PolicyConfigSchema,
+    modifier: SkillModifierSchema,
+    quotaHeadroomOk: z.boolean(),
+    planMetrics: PlanMetricsSchema.optional(),
+    units: z.array(ParallelUnitSpecSchema).optional(),
+    sharedLockfileConflict: z.boolean().optional(),
+    sharedContractConflict: z.boolean().optional(),
+    overlappingOwnership: z.boolean().optional(),
+    integrationRiskHigh: z.boolean().optional(),
+    enforcementLevel: z.enum(['advisory', 'enforced']).optional(),
+    decisionId: z.string().min(1).optional(),
+    decidedAt: z.string().min(1).optional(),
+  })
+  .strict();
+
 /** 不確実な場合は高い値で判定する（§3.2）。 */
 function axisValue(axis: ScoredAxis): number {
   return Math.max(axis.score, axis.range?.high ?? axis.score);
@@ -212,8 +257,10 @@ function evaluateBenefit(
   const codes: string[] = [];
   if (!consumptionOk && !wallClockOk) codes.push('NO_NET_BENEFIT');
 
-  // AO-005 §6: directPreferenceMargin > 0 のときは双方の有限スコアで優位幅を証明する必要がある（M-3）
-  if (thresholds.directPreferenceMargin > 0) {
+  // AO-005 §6: directPreferenceMargin > 0 のときは双方の有限スコアが必須。
+  // margin === 0 でもスコアが与えられていれば劣後（margin < 0）や非有限スコアを拒否する（M-3 / MEDIUM-2）。
+  const hasAnyScore = plan.score !== undefined || direct.score !== undefined;
+  if (thresholds.directPreferenceMargin > 0 || hasAnyScore) {
     const planScoreValid = typeof plan.score === 'number' && Number.isFinite(plan.score);
     const directScoreValid = typeof direct.score === 'number' && Number.isFinite(direct.score);
     const margin = planScoreValid && directScoreValid ? (plan.score as number) - (direct.score as number) : null;
@@ -233,6 +280,7 @@ interface UnitContext {
   analysis: TaskAnalysis;
   modifier: SkillModifier;
   complexity: number;
+  effectiveParentReadOnly: readonly string[];
 }
 
 function makeUnit(
@@ -248,12 +296,13 @@ function makeUnit(
     packetRef: string | null;
   },
 ): ExecutionUnit {
+  const rawReadOnly = spec.readOnlyPaths ?? [...ctx.effectiveParentReadOnly];
   return {
     unitId: spec.unitId,
     role: spec.role,
     dependsOn: spec.dependsOn ?? [],
-    ownedPaths: spec.ownedPaths,
-    readOnlyPaths: spec.readOnlyPaths ?? ctx.analysis.scope.readOnlyPaths,
+    ownedPaths: spec.ownedPaths.map((p) => normalizeRepoRelPath(p) ?? p),
+    readOnlyPaths: rawReadOnly.map((p) => normalizeRepoRelPath(p) ?? p),
     isolation: spec.isolation,
     executor: { minTier: spec.minTier, capabilities: ctx.analysis.requiredCapabilities, modelKey: null },
     packetRef: spec.packetRef,
@@ -299,6 +348,10 @@ function validateParallelUnitsAgainstParent(
     for (const ro of unit.readOnlyPaths ?? []) {
       if (normalizeRepoRelPath(ro) === null) {
         return `unit ${unit.unitId ?? '?'} has invalid or escaping readOnlyPath: ${ro}`;
+      }
+      // AO-004 §3: excludedPaths は参照（readOnlyPaths）も含む禁止範囲（HIGH-6）
+      if (scope.excludedPaths.some((ex) => pathsOverlap(ro, ex))) {
+        return `unit ${unit.unitId ?? '?'} readOnlyPath "${ro}" overlaps parent excludedPaths`;
       }
     }
   }
@@ -371,11 +424,9 @@ function approvalGatesFor(riskLevel: RiskLevel, requirePlanGate: boolean): Appro
  * 出力は `ExecutionModeDecisionSchema` で検証済み（不整合は例外にしてフェイルクローズする）。
  */
 export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
-  // M-5: 直接呼び出しでも I6 を含む入力契約をフェイルクローズで検証する
-  const analysis = TaskAnalysisSchema.parse(input.analysis);
-  const environment = ExecutionEnvironmentSchema.parse(input.environment);
-  const policy = PolicyConfigSchema.parse(input.policy);
-  const modifier = SkillModifierSchema.parse(input.modifier);
+  // M-5 / MEDIUM-1: 入力全体（TaskAnalysis / Environment / Policy / Modifier / 抑止フラグ）を実行時検証しフェイルクローズする
+  const parsed = ModePlannerInputRuntimeSchema.parse(input);
+  const { analysis, environment, policy, modifier } = parsed;
   const modePolicy = policy.modePolicy;
   const reasons: string[] = [];
 
@@ -411,13 +462,18 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
   const maxChildren = Math.min(environment.maxChildConcurrency, policy.maxChildConcurrency, modePolicy.maxChildConcurrency, 3);
   const maxRunMinutes = Math.min(policy.maxRunMinutes, modePolicy.maxRunMinutes);
 
-  // 親スコープから実効的に書込み可能なパスを導出する（逸脱パス・excludedPaths / readOnlyPaths で覆われたパスを除外: HIGH-6）
-  const effectiveAllowed = analysis.scope.allowedPaths.filter(
-    (p) =>
-      normalizeRepoRelPath(p) !== null &&
-      !analysis.scope.excludedPaths.some((ex) => isPathWithin(p, ex)) &&
-      !analysis.scope.readOnlyPaths.some((ro) => isPathWithin(p, ro)),
-  );
+  // 親スコープから実効的な書込み・読取りパスを導出する（逸脱パス・excludedPaths 重複を除去: HIGH-6）
+  const effectiveAllowed = analysis.scope.allowedPaths
+    .map((p) => normalizeRepoRelPath(p))
+    .filter(
+      (p): p is string =>
+        p !== null &&
+        !analysis.scope.excludedPaths.some((ex) => isPathWithin(p, ex)) &&
+        !analysis.scope.readOnlyPaths.some((ro) => isPathWithin(p, ro)),
+    );
+  const effectiveParentReadOnly = analysis.scope.readOnlyPaths
+    .map((p) => normalizeRepoRelPath(p))
+    .filter((p): p is string => p !== null && !analysis.scope.excludedPaths.some((ex) => pathsOverlap(p, ex)));
 
   // --- 委譲適格（構造条件。純利益は別に評価する）---
   const delegationRejects: string[] = [];
@@ -539,7 +595,7 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
   }
 
   // --- 実行単位 ---
-  const ctx: UnitContext = { analysis, modifier, complexity };
+  const ctx: UnitContext = { analysis, modifier, complexity, effectiveParentReadOnly };
   const allowed = effectiveAllowed;
   const implementTier = tierFor(complexity, modifier);
   const childTier = Math.min(3, implementTier) as 0 | 1 | 2 | 3 | 4;
@@ -617,7 +673,7 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
       role: 'review',
       dependsOn,
       ownedPaths: [],
-      readOnlyPaths: [...allowed, ...analysis.scope.readOnlyPaths],
+      readOnlyPaths: [...allowed, ...effectiveParentReadOnly],
       isolation: 'none',
       minTier: 3,
       packetRef: 'packet:r1',

@@ -38,6 +38,7 @@ import type {
 import { ControllerCore } from '../../src/core/controller.ts';
 import type { DispatchTaskAttemptInput } from '../../src/core/controller.ts';
 import { level5 } from '../../src/core/mode-planner/planner.ts';
+import { canonicalRouteId } from '../../src/core/recovery/failure-classifier.ts';
 import { hashIdempotencyKey } from '../../src/core/redaction/redact.ts';
 import { DOMAIN_TABLES, SqliteStorage, StorageValidationError } from '../../src/storage/index.ts';
 
@@ -135,6 +136,12 @@ function h1Vectors(tag: string): string {
     upperCookieFirst: `SYNTHUpperCookieFirst${tag}`,
     upperCookiePref: `SYNTHLeakCookie${tag}`,
     multilineJson: `SYNTHLeakJson${tag}`,
+    doubleNlJson: `SYNTHDoubleNlProbe${tag}`,
+    partialRedactedCookie: `SYNTHCookieProbe${tag}`,
+    foldedCookieFirst: `SYNTHFoldFirst${tag}`,
+    foldedCookiePref: `SYNTHFoldedProbe${tag}`,
+    quotedCookieTail: `SYNTHQuotedProbe${tag}`,
+    quotedCookieMore: `SYNTHQuotedMore${tag}`,
     basicFirst: `SYNTHBasicFirst${tag}`,
     basicTail: `SYNTHLeakBasic${tag}`,
   };
@@ -145,6 +152,10 @@ function h1Vectors(tag: string): string {
     `log Cookie: sid="${s.sid}"; pref=${s.pref}`,
     `log COOKIE: sid=${s.upperCookieFirst}; pref=${s.upperCookiePref}`,
     `{"client_secret":\n "${s.multilineJson}"}`,
+    `{"client_secret":\n\n "${s.doubleNlJson}"}`,
+    `Cookie: [REDACTED]; pref=${s.partialRedactedCookie}`,
+    `log COOKIE: sid=${s.foldedCookieFirst};\n pref=${s.foldedCookiePref}`,
+    `Cookie: sid="abc\n${s.quotedCookieTail}"; pref=${s.quotedCookieMore}`,
     `Proxy-Authorization: basic "${s.basicFirst}\n${s.basicTail}"`,
     `payload ${tripleEscaped}`,
   ].join('\n');
@@ -488,7 +499,8 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     // ルート ID は混入させた任意文字列ではなく RouteKey から導出される
     assert.equal(first.launched, true);
     if (!first.launched) throw new Error('unexpected');
-    assert.equal(first.attempt.routeId, JSON.stringify(['provider-a', 'model-a', 'high']));
+    assert.equal(first.attempt.routeId, canonicalRouteId(ROUTE));
+    assert.match(first.attempt.routeId ?? '', /^rt_[0-9a-f]{32}$/);
     const replay = await controller.dispatchTaskAttempt({
       runId: run.runId,
       taskId: task.taskId,

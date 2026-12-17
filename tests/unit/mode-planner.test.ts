@@ -1239,5 +1239,66 @@ describe('横断的な性質', () => {
       );
       assert.deepEqual(res.decision.units[0]?.ownedPaths, ['src'], badPath);
     }
+
+    // 5. 親 excludedPaths=['private'] に対して子が readOnlyPaths=['private'] を要求しても D 抑止かつ降格 C に残さない
+    const exRoAnalysis = adapterAnalysis({ allowedPaths: ['src'] });
+    exRoAnalysis.scope.excludedPaths = ['private'];
+    for (const environment of [env(), env({ dirty: true })]) {
+      const res = plan({
+        analysis: exRoAnalysis,
+        environment,
+        planMetrics: EXAMPLE_METRICS,
+        units: [
+          { unitId: 'u1', ownedPaths: ['src/a'], readOnlyPaths: ['private'] },
+          { unitId: 'u2', ownedPaths: ['src/b'] },
+        ],
+      });
+      assert.notEqual(res.decision.mode, 'D');
+      assert.ok(res.decision.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+      assert.ok(res.decision.units.every((u) => !u.readOnlyPaths.includes('private')));
+    }
+
+    // 6. 親 readOnlyPaths=['../outside'] は TaskAnalysisSchema で即拒否され、降格先にも継承されない
+    const badParentRo = adapterAnalysis({ allowedPaths: ['src'], readOnlyPaths: ['../outside'] });
+    assert.throws(() => planExecutionMode(input({ analysis: badParentRo, environment: env({ dirty: true }), planMetrics: EXAMPLE_METRICS })));
+  });
+
+  it('MEDIUM-1 回帰: 型迂回した抑止入力（quotaHeadroomOk="false"/"unknown", sharedLockfileConflict="true"）を実行時に拒否する', () => {
+    for (const badOverride of [
+      { quotaHeadroomOk: 'false' },
+      { quotaHeadroomOk: 'unknown' },
+      { sharedLockfileConflict: 'true' },
+    ]) {
+      assert.throws(() =>
+        planExecutionMode({
+          ...input({ analysis: adapterAnalysis(), planMetrics: EXAMPLE_METRICS }),
+          ...(badOverride as object),
+        } as ModePlannerInput),
+      );
+    }
+  });
+
+  it('MEDIUM-2 回帰: directPreferenceMargin=0 でも劣後スコア（Direct 90 vs Parallel 10）は不採用、同点以上は採用', () => {
+    const zeroMarginPolicy = mergePolicies(policy, { routing: { directPreferenceMargin: 0 } });
+    const inferior = plan({
+      analysis: adapterAnalysis(),
+      policy: zeroMarginPolicy,
+      planMetrics: {
+        direct: { demandUpper: 100, wallClockMinutes: 100, score: 90 },
+        parallel: { demandUpper: 50, wallClockMinutes: 50, score: 10 },
+      },
+    });
+    assert.notEqual(inferior.decision.mode, 'D');
+    assert.ok(candidate(inferior, 'D').rejectedBy.includes('BELOW_DIRECT_PREFERENCE_MARGIN'));
+
+    const equal = plan({
+      analysis: adapterAnalysis(),
+      policy: zeroMarginPolicy,
+      planMetrics: {
+        direct: { demandUpper: 100, wallClockMinutes: 100, score: 70 },
+        parallel: { demandUpper: 50, wallClockMinutes: 50, score: 70 },
+      },
+    });
+    assert.equal(equal.decision.mode, 'D');
   });
 });

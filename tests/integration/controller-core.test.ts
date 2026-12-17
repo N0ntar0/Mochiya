@@ -1282,8 +1282,8 @@ describe('H6: 累積上限を迂回させない（内部リトライの単調性
       } as DispatchTaskAttemptInput),
     );
     assert.equal(first.attempt.routeId, canonicalRouteId(ROUTE_A));
-    assert.equal(first.attempt.routeId, JSON.stringify(['provider-a', 'model-a', 'high']));
-    assert.equal(first.intent.routeId, JSON.stringify(['provider-a', 'model-a', 'high']));
+    assert.match(first.attempt.routeId ?? '', /^rt_[0-9a-f]{32}$/);
+    assert.equal(first.intent.routeId, canonicalRouteId(ROUTE_A));
     h.controller.reconcileIntent('h6-route-0', { state: 'failed', failureKind: 'transient_infra' });
     let last: DispatchResult | undefined;
     for (const [i, modelId] of ['model-b', 'model-c', 'model-d'].entries()) {
@@ -1533,22 +1533,22 @@ describe('再レビュー回帰ゲート: HIGH-1..5 / M-1 / M-2 / M-4', () => {
     assert.equal(blocked.reason, 'TASK_HAS_UNRESOLVED_ATTEMPT');
     assert.equal(h.runner.launches.length, 1);
 
-    // Storage 層でも同一タスクへ 2 件目の未精算予約を設定できない（SQLite UNIQUE インデックス）
-    h.storage.attempts.insert({
-      attemptId: 'attempt-manual-b',
-      runId: h.runId,
-      taskId: h.taskId,
-      ordinal: 2,
-      routeId: canonicalRouteId(ROUTE_A),
-      status: 'PLANNED',
-      reservationStatus: null,
-      failureKind: null,
-      internalRetryCount: 0,
-      startedAt: null,
-      endedAt: NOW,
-    });
+    // Storage 層でも同一タスクへ 2 件目の未精算予約を持つ attempt を挿入できない（SQLite 単一 UNIQUE インデックス）
     assert.throws(
-      () => h.storage.attempts.update('attempt-manual-b', { reservationStatus: 'held' }),
+      () =>
+        h.storage.attempts.insert({
+          attemptId: 'attempt-manual-b',
+          runId: h.runId,
+          taskId: h.taskId,
+          ordinal: 2,
+          routeId: canonicalRouteId(ROUTE_A),
+          status: 'PLANNED',
+          reservationStatus: 'held',
+          failureKind: null,
+          internalRetryCount: 0,
+          startedAt: null,
+          endedAt: NOW,
+        }),
       TaskConcurrencyConflictError,
     );
 
@@ -1557,7 +1557,7 @@ describe('再レビュー回帰ゲート: HIGH-1..5 / M-1 / M-2 / M-4', () => {
     const next = launched(
       await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'rr-h2-c', route: ROUTE_A, packet: packet(h.taskId) }),
     );
-    assert.equal(next.attempt.ordinal, 3);
+    assert.equal(next.attempt.ordinal, 2);
     h.storage.close();
   });
 
@@ -1763,6 +1763,207 @@ describe('再レビュー回帰ゲート: HIGH-1..5 / M-1 / M-2 / M-4', () => {
     assert.equal(lookups.length, 2);
     assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hash1)?.status, 'RECONCILED_COMPLETED');
     assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(hash2)?.status, 'RECONCILED_COMPLETED');
+    h.storage.close();
+  });
+
+  it('第3ラウンド HIGH-1 (TaskPacket): 空行入り JSON と部分伏せ字 Cookie を TaskPacket の objective で拒否する', async () => {
+    const h = harness();
+    for (const [i, objective] of ['{"client_secret":\n\n "DoubleNlProbe"}', 'Cookie: [REDACTED]; pref=CookieProbe'].entries()) {
+      await assert.rejects(
+        () =>
+          h.controller.dispatchTaskAttempt({
+            runId: h.runId,
+            taskId: h.taskId,
+            idempotencyKey: `r3-h1-${i}`,
+            route: ROUTE_A,
+            packet: { ...packet(h.taskId), objective },
+          }),
+        InvalidTaskPacketError,
+      );
+    }
+    assert.equal(h.runner.launches.length, 0);
+    h.storage.close();
+  });
+
+  it('第3ラウンド HIGH-2: 未精算予約（4状態）と未終了 attempt の共存、および終了済み attempt への新規予約後付けを拒否する', async () => {
+    // 1. 終了済み A に 4 種の未精算予約がある間、Storage 層でも未終了・予約なし B を挿入できない
+    for (const resStatus of ['held', 'claimed', 'active', 'unknown_outcome'] as const) {
+      const h = harness();
+      h.storage.attempts.insert({
+        attemptId: `a-${resStatus}`,
+        runId: h.runId,
+        taskId: h.taskId,
+        ordinal: 1,
+        routeId: canonicalRouteId(ROUTE_A),
+        status: 'FAILED',
+        reservationStatus: resStatus,
+        failureKind: 'transient_infra',
+        internalRetryCount: 0,
+        startedAt: NOW,
+        endedAt: NOW,
+      });
+      assert.throws(
+        () =>
+          h.storage.attempts.insert({
+            attemptId: `b-${resStatus}`,
+            runId: h.runId,
+            taskId: h.taskId,
+            ordinal: 2,
+            routeId: canonicalRouteId(ROUTE_A),
+            status: 'RUNNING',
+            reservationStatus: null,
+            failureKind: null,
+            internalRetryCount: 0,
+            startedAt: NOW,
+            endedAt: null,
+          }),
+        TaskConcurrencyConflictError,
+        resStatus,
+      );
+      h.storage.close();
+    }
+
+    // 2. Controller 公開 API: A 終了 → B 起動 → A に held 後付けを拒否
+    const h = harness();
+    const a = launched(
+      await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'r3-h2-a', route: ROUTE_A, packet: packet(h.taskId) }),
+    );
+    h.controller.reconcileIntent('r3-h2-a', { state: 'failed', failureKind: 'transient_infra' });
+    const b = launched(
+      await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: h.taskId, idempotencyKey: 'r3-h2-b', route: ROUTE_A, packet: packet(h.taskId) }),
+    );
+    assert.equal(b.attempt.status, 'RUNNING');
+    assert.throws(() => h.controller.transitionReservation(a.attempt.attemptId, 'held'), InvalidStateTransitionError);
+    h.storage.close();
+  });
+
+  it('第3ラウンド HIGH-3: カスタム thenable の副作用実行と、別 SqliteStorage 接続経由の遅延起動をともに遮断する', async () => {
+    const dbPath = tempDbPath('r3-high3-thenable');
+    const h = harness(dbPath);
+    const runner2 = new MockRunner();
+    const storage2 = new SqliteStorage({ dbPath });
+    const controller2 = new ControllerCore({ storage: storage2, policy, runner: runner2, now: () => new Date(NOW) });
+
+    // 1. カスタム thenable の `.then()` は呼ばれない
+    let thenInvoked = false;
+    assert.throws(
+      () =>
+        h.storage.transaction(() => ({
+          then(resolve: () => void) {
+            thenInvoked = true;
+            Promise.resolve()
+              .then(() =>
+                h.controller.dispatchTaskAttempt({
+                  runId: h.runId,
+                  taskId: h.taskId,
+                  idempotencyKey: 'r3-h3-thenable',
+                  route: ROUTE_A,
+                  packet: packet(h.taskId),
+                }),
+              )
+              .then(resolve);
+          },
+        })),
+      /Async callbacks are not allowed/,
+    );
+
+    // 2. 同一 DB への別接続 controller2 を使う遅延継続も遮断される
+    assert.throws(
+      () =>
+        h.storage.transaction(async () => {
+          await Promise.resolve();
+          await controller2.dispatchTaskAttempt({
+            runId: h.runId,
+            taskId: h.taskId,
+            idempotencyKey: 'r3-h3-conn2',
+            route: ROUTE_A,
+            packet: packet(h.taskId),
+          });
+        }),
+      /Async callbacks are not allowed/,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(thenInvoked, false);
+    assert.equal(h.runner.launches.length, 0);
+    assert.equal(runner2.launches.length, 0);
+    assert.equal(h.storage.attempts.listByTask(h.taskId).length, 0);
+    storage2.close();
+    h.storage.close();
+  });
+
+  it('第3ラウンド HIGH-4: 異なる 40 桁 hex モデル ID が保存時の伏せ字化で同一経路に潰れず切替上限が効く', async () => {
+    const h = harness();
+    const routeHexA: RouteKey = { providerInstanceId: 'p', modelId: 'a'.repeat(40), reasoningEffort: 'high' };
+    const routeHexB: RouteKey = { providerInstanceId: 'p', modelId: 'b'.repeat(40), reasoningEffort: 'high' };
+    assert.notEqual(canonicalRouteId(routeHexA), canonicalRouteId(routeHexB));
+
+    const kinds = ['transient_infra', 'code_test_failure', 'design_quality_failure'] as const;
+    const seq = [routeHexA, routeHexB, routeHexA, routeHexB];
+    let last: DispatchResult | undefined;
+    for (let i = 0; i < seq.length; i += 1) {
+      const route = seq[i];
+      if (!route) throw new Error('unreachable');
+      last = await h.controller.dispatchTaskAttempt({
+        runId: h.runId,
+        taskId: h.taskId,
+        idempotencyKey: `r3-h4-hex-${i}`,
+        route,
+        packet: packet(h.taskId),
+      });
+      if (last.launched) {
+        const fk = kinds[i];
+        h.controller.reconcileIntent(`r3-h4-hex-${i}`, { state: 'failed', ...(fk ? { failureKind: fk } : {}) });
+      }
+    }
+    assert.ok(last);
+    assert.equal(last.launched, false);
+    if (last.launched) throw new Error('unexpected');
+    assert.equal(last.reason, 'RETRY_LIMIT_EXCEEDED');
+    assert.equal(last.budget?.exceededLimit, 'maxModelSwitches');
+    assert.equal(last.budget?.counts.modelSwitches, 3);
+    h.storage.close();
+  });
+
+  it('第3ラウンド HIGH-5: `\\`+`..` 混在パスと矛盾スコープを拒否し、Runner へは正規化済みパスを渡す', async () => {
+    const h = harness();
+    // 1. OS 間で解釈が割れる `src\child/../../outside` は拒否
+    await assert.rejects(
+      () =>
+        h.controller.dispatchTaskAttempt({
+          runId: h.runId,
+          taskId: h.taskId,
+          idempotencyKey: 'r3-h5-bs',
+          route: ROUTE_A,
+          packet: { ...packet(h.taskId), allowedPaths: ['src\\child/../../outside'] },
+        }),
+      InvalidTaskPacketError,
+    );
+    // 2. allowedPaths と excludedPaths の矛盾は拒否
+    await assert.rejects(
+      () =>
+        h.controller.dispatchTaskAttempt({
+          runId: h.runId,
+          taskId: h.taskId,
+          idempotencyKey: 'r3-h5-contra',
+          route: ROUTE_A,
+          packet: { ...packet(h.taskId), allowedPaths: ['src/a'], excludedPaths: ['src/a'] },
+        }),
+      InvalidTaskPacketError,
+    );
+    assert.equal(h.runner.launches.length, 0);
+
+    // 3. 正当な相対パス（`src/b/../a` 等）は正規化後の `src/a` として Runner へ渡される
+    const ok = await h.controller.dispatchTaskAttempt({
+      runId: h.runId,
+      taskId: h.taskId,
+      idempotencyKey: 'r3-h5-norm',
+      route: ROUTE_A,
+      packet: { ...packet(h.taskId), allowedPaths: ['src/b/../a'], readOnlyPaths: ['docs\\spec'] },
+    });
+    assert.equal(ok.launched, true);
+    assert.deepEqual(h.runner.launches[0]?.packet.allowedPaths, ['src/a']);
+    assert.deepEqual(h.runner.launches[0]?.packet.readOnlyPaths, ['docs/spec']);
     h.storage.close();
   });
 });

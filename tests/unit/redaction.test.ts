@@ -311,18 +311,22 @@ describe('redactText: トークン形式・鍵・識別子', () => {
     }
   });
 
-  it('HIGH-1 回帰: 大文字 COOKIE・改行挟み JSON 秘密値・小文字 basic 複数行ヘッダーをすべて伏せる', () => {
-    const cookieOut = redactText('log COOKIE: sid=First; pref=LeakCookie');
-    assertNoLeak(cookieOut, 'First', 'LeakCookie');
-
-    const jsonOut = redactText('{"client_secret":\n "LeakJson"}');
-    assertNoLeak(jsonOut, 'LeakJson');
-
-    const basicOut = redactText('Proxy-Authorization: basic "first\nLeakBasic"');
-    assertNoLeak(basicOut, 'first', 'LeakBasic');
-
-    const inlineBasicOut = redactText('req Proxy-Authorization: basic "first\nLeakBasicInline"');
-    assertNoLeak(inlineBasicOut, 'first', 'LeakBasicInline');
+  it('HIGH-1 回帰: 大文字 COOKIE・改行挟み JSON・空行入り JSON・部分伏せ字 Cookie・折り返し Cookie・引用内改行 Cookie・小文字 basic をすべて伏せる', () => {
+    const probes: [string, string[]][] = [
+      ['log COOKIE: sid=First; pref=LeakCookie', ['First', 'LeakCookie']],
+      ['{"client_secret":\n "LeakJson"}', ['LeakJson']],
+      ['{"client_secret":\n\n "DoubleNlProbe"}', ['DoubleNlProbe']],
+      ['Proxy-Authorization: basic "first\nLeakBasic"', ['first', 'LeakBasic']],
+      ['req Proxy-Authorization: basic "first\nLeakBasicInline"', ['first', 'LeakBasicInline']],
+      ['Cookie: [REDACTED]; pref=CookieProbe', ['CookieProbe']],
+      ['log COOKIE: sid=first;\n pref=FoldedProbe', ['first', 'FoldedProbe']],
+      ['Cookie: sid="abc\nQuotedProbe"; pref=More', ['abc', 'QuotedProbe', 'More']],
+    ];
+    for (const [sample, forbidden] of probes) {
+      const once = redactText(sample);
+      assertNoLeak(once, ...forbidden);
+      assert.equal(redactText(once), once, `idempotent: ${sample}`);
+    }
   });
 
   it('秘密を含まない文章は変更しない', () => {

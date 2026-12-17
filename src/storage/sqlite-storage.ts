@@ -277,10 +277,29 @@ WHEN NEW.route_id IS NOT OLD.route_id
 BEGIN SELECT RAISE(ABORT, 'dispatch intent route_id is immutable'); END;
 `;
 
+/** v4（HIGH-2）: 未終了 attempt と未精算予約の同一タスク排他を単一部分 UNIQUE へ統合し、終了済み attempt への新規予約付与を禁止する。 */
+const SCHEMA_V4 = `
+DROP INDEX IF EXISTS attempts_one_unresolved_per_task;
+DROP INDEX IF EXISTS attempts_one_unresolved_reservation_per_task;
+
+CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_active_or_unsettled_per_task
+  ON attempts(task_id)
+  WHERE ended_at IS NULL
+     OR (reservation_status IS NOT NULL AND reservation_status NOT IN ('settled', 'released'));
+
+CREATE TRIGGER IF NOT EXISTS attempts_no_new_reservation_after_end
+BEFORE UPDATE OF reservation_status ON attempts
+WHEN (OLD.ended_at IS NOT NULL OR OLD.status IN (${TERMINAL_ATTEMPTS}))
+  AND OLD.reservation_status IS NULL
+  AND NEW.reservation_status IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'cannot attach a new reservation to a finished attempt'); END;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
   { version: 3, sql: SCHEMA_V3 },
+  { version: 4, sql: SCHEMA_V4 },
 ];
 
 interface TransactionAsyncContext {
@@ -611,8 +630,9 @@ export class SqliteStorage implements Storage {
   }
 
   #isInAbortedAsyncContext(): boolean {
+    // HIGH-3: 拒否された非同期 transaction の継続は、同一 DB の別 SqliteStorage 接続を含め一切の書込み・起動を遮断する
     for (let ctx = txAsyncContext.getStore(); ctx !== undefined; ctx = ctx.parent) {
-      if (ctx.storage === this && ctx.abortedAsync) return true;
+      if (ctx.abortedAsync) return true;
     }
     return false;
   }
@@ -642,13 +662,16 @@ export class SqliteStorage implements Storage {
     if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
       const then: unknown = (value as { then?: unknown }).then;
       if (typeof then === 'function') {
-        // await 後の継続がストレージや外部起動へ到達するのを防ぐため、非同期コンテキストを汚染済みとしてマークする（HIGH-3）
+        // await 後の継続が別接続を含めてストレージや外部起動へ到達するのを防ぐため、非同期コンテキストを汚染済みとしてマークする（HIGH-3）
         ctx.abortedAsync = true;
-        // 拒否された Promise が未処理例外にならないよう握りつぶす（呼び出し元へは下の例外で知らせる）
-        try {
-          (then as (onFulfilled: () => void, onRejected: () => void) => unknown).call(value, () => {}, () => {});
-        } catch {
-          // thenable の then 自体が例外を投げても、ロールバックと拒否は変わらない
+        // ネイティブ Promise の場合のみ未処理拒否を抑制する。任意のカスタム thenable の `.then()` は副作用を誘発するため絶対に呼ばない（HIGH-3）
+        if (value instanceof Promise) {
+          txAsyncContext.run(ctx, () => {
+            value.then(
+              () => {},
+              () => {},
+            );
+          });
         }
         throw new TypeError('Async callbacks are not allowed inside synchronous SQLite transaction');
       }
@@ -908,6 +931,13 @@ export class SqliteStorage implements Storage {
           if (patch.reservationStatus !== undefined && patch.reservationStatus !== current.reservationStatus) {
             const next = validate(ReservationStatusSchema.nullable(), patch.reservationStatus, 'reservation status');
             if (next === null) throw new InvalidStateTransitionError('reservation', current.reservationStatus, '(none)');
+            // HIGH-2: 終了済み・終端の attempt へ新規予約（null -> held）を後付けできない
+            if (
+              current.reservationStatus === null &&
+              (current.endedAt !== null || current.status === 'SUCCEEDED' || current.status === 'FAILED' || current.status === 'CANCELLED')
+            ) {
+              throw new InvalidStateTransitionError('reservation', null, next);
+            }
             assertReservationTransition(current.reservationStatus, next);
             sets.push('reservation_status = ?');
             params.push(next);

@@ -14,7 +14,13 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { AgentLaunchResult, AgentLookupResult, AgentRunner, Storage } from './contracts/ports.ts';
-import { DispatchIntentStatusSchema, RouteKeySchema, TaskPacketSchema, WRITE_UNIT_ROLES } from './contracts/schemas.ts';
+import {
+  DispatchIntentStatusSchema,
+  RouteKeySchema,
+  TaskPacketSchema,
+  WRITE_UNIT_ROLES,
+  normalizeRepoRelPath,
+} from './contracts/schemas.ts';
 import type {
   ApprovalGateId,
   ApprovalRecord,
@@ -292,7 +298,13 @@ function validateDispatchPacket(packet: unknown, taskId: string): TaskPacket {
   if (JSON.stringify(redactValue(candidateForRedaction)) !== JSON.stringify(candidateForRedaction)) {
     throw new InvalidTaskPacketError('task packet contains secret-like values; refusing to dispatch');
   }
-  return parsed.data;
+  // HIGH-5: 検証済みの正規化済み POSIX パスを Runner へ引き渡し、OS 間のパス解釈差を防ぐ
+  return {
+    ...parsed.data,
+    allowedPaths: parsed.data.allowedPaths.map((p) => normalizeRepoRelPath(p) ?? p),
+    readOnlyPaths: parsed.data.readOnlyPaths.map((p) => normalizeRepoRelPath(p) ?? p),
+    excludedPaths: parsed.data.excludedPaths.map((p) => normalizeRepoRelPath(p) ?? p),
+  };
 }
 
 /** 読取専用の Run 修飾子（`plan` / `review`）に対し、書込可能な TaskPacket の起動を拒否する（AO-004 I8 / HIGH-5）。 */
@@ -658,10 +670,13 @@ export class ControllerCore {
     });
   }
 
-  /** 予約状態を遷移する。終端（`settled` / `released`）からは `not-started` 照合でも再オープンしない。 */
+  /** 予約状態を遷移する。終端（`settled` / `released`）からの再オープンおよび終了済み attempt への新規予約付与を拒否する。 */
   transitionReservation(attemptId: string, next: ReservationStatus): AttemptRecord {
     return this.#storage.transaction(() => {
       const attempt = this.#requireAttempt(attemptId);
+      if (attempt.reservationStatus === null && (attempt.endedAt !== null || isTerminalAttemptStatus(attempt.status))) {
+        throw new InvalidStateTransitionError('reservation', null, next);
+      }
       assertReservationTransition(attempt.reservationStatus, next);
       this.#storage.attempts.update(attemptId, { reservationStatus: next });
       return this.#requireAttempt(attemptId);

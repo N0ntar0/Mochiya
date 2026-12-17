@@ -58,19 +58,23 @@ const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi;
 
 /** 行頭のヘッダー風 `Name:` 接頭辞。名前が秘密キーのときだけ値を読む（非秘密行の未閉引用符で後続行を飛ばさない）。 */
 const HEADER_PREFIX = /^([ \t]*)([A-Za-z][A-Za-z0-9_-]*)([ \t]*:[ \t]*)/gm;
+/**
+ * ヘッダー値本体: 引用符付き複数行（行中埋め込み含む）・多重エスケープ引用符・折り返し継続行（RFC 7230 obs-fold）を一括で消費する。
+ * 引用符が閉じていない場合は `[^\r\n]` へフォールバックして行末まで安全に消費する（HIGH-1）。
+ */
 const HEADER_VALUE_AT =
-  /(?:[A-Za-z0-9_-]+[ \t]+)?(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')|[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/y;
+  /(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])+(?:\r?\n[ \t]+(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])*)*/y;
 
-/** 行頭・行中を問わない `Authorization:` / `Proxy-Authorization:` ヘッダー（大文字小文字不問・複数行引用値含む）。 */
+/** 行頭・行中を問わない `Authorization:` / `Proxy-Authorization:` ヘッダー（大文字小文字不問・複数行引用値・折り返し継続行含む）。 */
 const AUTH_HEADER =
-  /(?<![A-Za-z0-9_-])((?:proxy-)?authorization)([ \t]*:[ \t]*(?:\r?\n[ \t]+)?)((?:[a-z0-9_-]+[ \t]+)?(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n]+(?:\r?\n[ \t]+[^\r\n]*)*))/gi;
+  /(?<![A-Za-z0-9_-])((?:proxy-)?authorization)([ \t]*:[ \t]*(?:\r?\n[ \t]+)?)((?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])+(?:\r?\n[ \t]+(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])*)*)/gi;
 
 /** 引用符で囲まれた Cookie / Set-Cookie ヘッダー（大文字小文字不問）。閉じ引用符までを伏せて後続の URL 等を保つ。 */
 const QUOTED_INLINE_COOKIE = /(["'`])((?:set-)?cookie)([ \t]*:[ \t]*)([^\r\n]*?)\1/gi;
 
-/** 行頭以外（`log COOKIE: sid=First; pref=LeakCookie` 等）の未引用 Cookie ヘッダー。行末（引用内改行含む）まで伏せる。 */
+/** 行頭以外（`log COOKIE: sid=first;\n pref=FoldedProbe` 等）の未引用 Cookie ヘッダー。引用内改行および折り返し継続行を含む。 */
 const INLINE_COOKIE =
-  /(?<![A-Za-z0-9_-])((?:set-)?cookie)([ \t]*:[ \t]*)((?:[^\r\n"']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')+)/gi;
+  /(?<![A-Za-z0-9_-])((?:set-)?cookie)([ \t]*:[ \t]*)((?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])+(?:\r?\n[ \t]+(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])*)*)/gi;
 
 /**
  * `Bearer` / `Basic` / `Token` スキーム。引用符付き（複数行・多重エスケープ・小文字スキーム含む）・単独の値・
@@ -83,10 +87,10 @@ const AUTH_SCHEME =
 const CLI_FLAG = /(^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']+)/gm;
 
 /**
- * `key=value` / `key: value` / `"key":\n "value"`（区切り直後の改行・任意深度の JSON 文字列化エスケープを含む）。
+ * `key=value` / `key: value` / `"key":\n\n "value"`（複数空行を含む任意の JSON/YAML 空白・任意深度の JSON 文字列化エスケープを含む）。
  * キーと区切りだけを先に見つけ、秘密キーのときに限って値を読む。
  */
-const KEY_SEP = /(?<![A-Za-z0-9_])(\\*["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*[:=][ \t]*(?:\r?\n[ \t]*)?)/g;
+const KEY_SEP = /(?<![A-Za-z0-9_])(\\*["']?)([A-Za-z_][A-Za-z0-9_.-]*)\1([ \t]*[:=]\s*)/g;
 const VALUE_AT = /(\\+["'])[\s\S]*?\1|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;&}]+/y;
 
 const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
@@ -122,6 +126,12 @@ function maskValue(value: string): string {
   return REDACTED;
 }
 
+/** 値全体がすでに `[REDACTED]`（または引用符付き `"[REDACTED]"`）だけであるか判定する。部分的な `[REDACTED]; pref=...` はスキップしない（HIGH-1）。 */
+function isFullyRedactedValue(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed === REDACTED || trimmed === `"${REDACTED}"` || trimmed === `'${REDACTED}'`;
+}
+
 /** `KEY_SEP` に一致した秘密キーの値を伏せる。 */
 function redactKeyValues(text: string): string {
   let out = '';
@@ -132,14 +142,14 @@ function redactKeyValues(text: string): string {
     if (match.index < cursor || !isSensitiveKey(key)) continue;
     VALUE_AT.lastIndex = valueStart;
     const value = VALUE_AT.exec(text)?.[0];
-    if (value === undefined || value.startsWith(REDACTED) || value.slice(1).startsWith(REDACTED)) continue;
+    if (value === undefined || isFullyRedactedValue(value)) continue;
     out += text.slice(cursor, valueStart) + maskValue(value);
     cursor = valueStart + value.length;
   }
   return out + text.slice(cursor);
 }
 
-/** `HEADER_PREFIX` に一致した秘密ヘッダーの値を伏せる（複数行引用値・折り返し継続行を含む）。 */
+/** `HEADER_PREFIX` に一致した秘密ヘッダーの値を伏せる（複数行引用値・折り返し継続行・部分伏せ字の再検査を含む）。 */
 function redactHeaderLines(text: string): string {
   let out = '';
   let cursor = 0;
@@ -149,7 +159,7 @@ function redactHeaderLines(text: string): string {
     if (match.index < cursor || !isSensitiveKey(name)) continue;
     HEADER_VALUE_AT.lastIndex = valueStart;
     const value = HEADER_VALUE_AT.exec(text)?.[0];
-    if (value === undefined || value.trim() === '' || value.trimStart().startsWith(REDACTED)) continue;
+    if (value === undefined || value.trim() === '' || isFullyRedactedValue(value)) continue;
     out += text.slice(cursor, valueStart) + REDACTED;
     cursor = valueStart + value.length;
   }
@@ -165,7 +175,7 @@ export function redactText(text: string): string {
 
   // 引用符付き複数行 Bearer/Basic/Token（小文字スキーム含む）および Authorization ヘッダーを先に処理する（H1）
   out = out.replace(AUTH_HEADER, (match, name: string, sep: string, value: string) => {
-    if (value.trimStart().startsWith(REDACTED)) return match;
+    if (isFullyRedactedValue(value)) return match;
     return `${name}${sep}${REDACTED}`;
   });
   out = out.replace(
@@ -180,8 +190,10 @@ export function redactText(text: string): string {
 
   out = redactHeaderLines(out);
   out = out.replace(QUOTED_INLINE_COOKIE, (_m, quote: string, name: string, sep: string) => `${quote}${name}${sep}${REDACTED}${quote}`);
-  out = out.replace(INLINE_COOKIE, (match, name: string, sep: string, value: string) => {
-    if (value.startsWith(REDACTED)) return match;
+  out = out.replace(INLINE_COOKIE, (match, name: string, sep: string, value: string, offset: number, full: string) => {
+    if (isFullyRedactedValue(value)) return match;
+    const prev = offset > 0 ? full[offset - 1] : '';
+    if ((prev === "'" || prev === '"' || prev === '`') && value.startsWith(`${REDACTED}${prev}`)) return match;
     return `${name}${sep}${REDACTED}`;
   });
 

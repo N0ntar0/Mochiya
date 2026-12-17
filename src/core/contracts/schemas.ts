@@ -203,7 +203,26 @@ export const TaskAnalysisSchema = z
       })
       .strict(),
   })
-  .strict();
+  .strict()
+  .superRefine((analysis, ctx) => {
+    // HIGH-6: 親スコープ内の allowedPaths / readOnlyPaths / excludedPaths もすべてリポジトリ相対パスでなければならない
+    for (const [field, paths] of [
+      ['allowedPaths', analysis.scope.allowedPaths],
+      ['readOnlyPaths', analysis.scope.readOnlyPaths],
+      ['excludedPaths', analysis.scope.excludedPaths],
+    ] as const) {
+      for (let i = 0; i < paths.length; i += 1) {
+        const p = paths[i];
+        if (p !== undefined && normalizeRepoRelPath(p) === null) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['scope', field, i],
+            message: `scope.${field} contains invalid or repo-escaping path`,
+          });
+        }
+      }
+    }
+  });
 export type TaskAnalysis = z.infer<typeof TaskAnalysisSchema>;
 
 // ---------------------------------------------------------------------------
@@ -278,11 +297,15 @@ export type ReviewRequirement = z.infer<typeof ReviewRequirementSchema>;
 
 /**
  * リポジトリ相対パスを正規化する（`..` の解決・`\`→`/`）。
- * 空・絶対パス・ドライブレター付き・リポジトリ外逸脱（`..` で始まる）は `null` を返す（H8）。
+ * 空・NUL 文字・絶対パス・ドライブレター付き・POSIX/Windows 間で解釈が割れる `\` と `..` の混在・
+ * リポジトリ外逸脱（`..` で始まる）は `null` を返す（H8 / HIGH-5）。
  */
 export function normalizeRepoRelPath(raw: string): string | null {
-  const replaced = raw.trim().replace(/\\/g, '/');
-  if (replaced === '' || replaced.startsWith('/') || /^[A-Za-z]:/.test(replaced)) return null;
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed.includes('\0')) return null;
+  if (trimmed.includes('\\') && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) return null;
+  const replaced = trimmed.replace(/\\/g, '/');
+  if (replaced.startsWith('/') || /^[A-Za-z]:/.test(replaced)) return null;
   const normalized = posix.normalize(replaced).replace(/\/+$/, '');
   if (normalized === '' || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
   return normalized;
@@ -507,7 +530,7 @@ export const TaskPacketSchema = z
         message: 'I7: allowedPaths must be non-empty for write roles',
       });
     }
-    // すべてのスコープパスはリポジトリ内の相対パスでなければならない（../escape や絶対パスを拒否）
+    // すべてのスコープパスはリポジトリ内の相対パスでなければならない（../escape・絶対パス・`\`+`..` 混在を拒否）
     for (const [field, paths] of [
       ['allowedPaths', packet.allowedPaths],
       ['readOnlyPaths', packet.readOnlyPaths],
@@ -522,6 +545,36 @@ export const TaskPacketSchema = z
             message: `${field} contains invalid or repo-escaping path`,
           });
         }
+      }
+    }
+    // HIGH-5: 矛盾するスコープ（allowedPaths が excludedPaths / readOnlyPaths に含まれる、readOnlyPaths が excludedPaths と重複）を拒否
+    for (let i = 0; i < packet.allowedPaths.length; i += 1) {
+      const ap = packet.allowedPaths[i];
+      if (ap === undefined || normalizeRepoRelPath(ap) === null) continue;
+      if (packet.excludedPaths.some((ex) => isPathWithin(ap, ex))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['allowedPaths', i],
+          message: 'allowedPaths contradicts excludedPaths',
+        });
+      }
+      if (packet.readOnlyPaths.some((ro) => isPathWithin(ap, ro))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['allowedPaths', i],
+          message: 'allowedPaths contradicts readOnlyPaths',
+        });
+      }
+    }
+    for (let i = 0; i < packet.readOnlyPaths.length; i += 1) {
+      const ro = packet.readOnlyPaths[i];
+      if (ro === undefined || normalizeRepoRelPath(ro) === null) continue;
+      if (packet.excludedPaths.some((ex) => pathsOverlap(ro, ex))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['readOnlyPaths', i],
+          message: 'readOnlyPaths overlaps excludedPaths',
+        });
       }
     }
     if (packet.meta?.mode === 'D' && packet.baseCommit === null) {

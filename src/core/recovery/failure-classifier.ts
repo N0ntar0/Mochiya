@@ -9,6 +9,7 @@
  * - 分類結果の `evidence` には固定ラベルだけを入れ、入力のメッセージ本文は持ち込まない
  *   （生の stderr を永続化境界へ通さないため）。
  */
+import { createHash } from 'node:crypto';
 import type { AttemptRecord, FailureKind, PolicyConfig, RouteKey } from '../contracts/schemas.ts';
 import type { RetryLimitName } from '../state-machine/state-machine.ts';
 
@@ -218,12 +219,16 @@ export interface RetryBudgetEvaluation {
 }
 
 /**
- * ルートの衝突しない正規識別子（JSON タプル `[providerInstanceId, modelId, reasoningEffort]`）。
- * 区切り文字 `::` を含む ID 同士（例: `prov` + `sub::b` vs `prov::sub` + `b`）でも衝突せず、
- * 呼び出し元が複数モデルを 1 つのルートに見せかけることはできない（H6 / HIGH-4）。
+ * ルートの衝突不能かつ伏せ字化で崩れない正規識別子（`rt_<32 hex>`）。
+ * `[providerInstanceId, modelId, reasoningEffort]` の JSON タプルを SHA-256 で不可逆ハッシュ化するため、
+ * - 区切り文字 `::` を含む ID 同士が衝突しない
+ * - 40 桁 hex 等のモデル ID が保存時の伏せ字化で同一 `[REDACTED:HEX]` に潰れて切替上限を迂回できない（HIGH-4）
+ * - `_` が単語文字のため `redactText` の `LONG_HEX` 境界に掛からず永続化前後で同一性を保つ
  */
 export function canonicalRouteId(route: RouteKey): string {
-  return JSON.stringify([route.providerInstanceId, route.modelId, route.reasoningEffort]);
+  const payload = JSON.stringify([route.providerInstanceId, route.modelId, route.reasoningEffort]);
+  const digest = createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 32);
+  return `rt_${digest}`;
 }
 
 /**

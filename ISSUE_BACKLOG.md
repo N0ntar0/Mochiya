@@ -33,16 +33,15 @@
 | **AO-012** | [#12 実績収集・統計・評価](https://github.com/N0ntar0/Mochiya/issues/12) | Phase 4 - Analytics and Optimization | Open | #10（#11 は任意連携） | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-013** | [#13 自動最適化（オプション）](https://github.com/N0ntar0/Mochiya/issues/13) | Phase 4 - Analytics and Optimization | Open（保留可） | #12 | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-014** | [#14 インストール・汎用化](https://github.com/N0ntar0/Mochiya/issues/14) | Phase 5 - Distribution | Open | #10, #12（#11 は任意連携） | [AO-001](docs/specs/AO-001-design-principles.md), [providers.md](docs/research/providers.md) |
+| **AO-015** | [#15 Public化準備・プライバシー保護・OSS配布整備](https://github.com/N0ntar0/Mochiya/issues/15) | Phase 5 - Distribution | Open（承認待ち） | #7, #14（Phase 2A 完了後に先行判断可） | [AO-001](docs/specs/AO-001-design-principles.md), [providers.md](docs/research/providers.md) |
 
 ---
 
-## 初回 OSS 公開前チェック項目（AO-015 保留事項）
+## 公開方針・ライセンス方針（AO-015 連携）
 
-GitHub Issue は `AO-001`〜`AO-014` を登録済み。初回公開（Public 化・npm 公開）の前に、[#14](https://github.com/N0ntar0/Mochiya/issues/14) と連携して別途ユーザー承認の上で以下を確認する（現段階では未承認・未実施）:
-- 配布名（`mochiya` / `@mochiya-ai/cli`）・商標・npm スコープ所有権の確認
-- ライセンス確定（Apache-2.0 第一候補 / MIT 次点）、`LICENSE` / `NOTICE` / `SECURITY.md` / `CONTRIBUTING.md` 整備
-- 新規環境でのローカル導入・削除、および `LOCAL_RUN.md` / `:Zone.Identifier` / 実機絶対パス / 秘密情報 / 私的ログの非混入検査
-- 未確認の無人自動実行経路が既定無効であることの確認
+- 個人利用を主目的としつつ、友人への配布および将来的な利用者拡大を見据えた OSS として開発する。
+- Phase 2A 完了後に Public 化を検討する。ライセンスは **MIT** を第一候補とする（正式追加・履歴書き換え・`force push`・Public 化は別途ユーザー承認）。
+- 詳細な公開前監査・履歴書き換え計画・最終チェックリストは [#15](https://github.com/N0ntar0/Mochiya/issues/15) で管理する。
 
 ---
 
@@ -56,5 +55,5 @@ Phase 2B:         #8 [AO-008] (Quota Manager・Model Router・原子予約)
 Phase 2C:         #9 [AO-009] (MCP・CLI・T3 Adapter)
 Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート) → #11 [AO-011] (任意 Workflows)
 Phase 4:          #12 [AO-012] (実績統計) → #13 [AO-013] (任意自動最適化)
-Phase 5:          #14 [AO-014] (インストール・汎用化) → AO-015（初回公開前・別途承認）
+Phase 5:          #14 [AO-014] (インストール・汎用化) → #15 [AO-015]（Public化準備・別途承認）
 ```

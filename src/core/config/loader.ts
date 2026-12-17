@@ -1,0 +1,183 @@
+/**
+ * 設定ローダーと階層マージ（global → project → run）。
+ *
+ * 下位層（project / run）は上位層より「厳しくする」方向にしか上書きできない。
+ * 緩和（課金の許可・再委譲・並列上限・安全バッファ・圧力バンド・権限の許可・独立レビュー対象の削減）は
+ * `PolicyViolationError` で拒否する（AO-001 MUST-1/2/4/6、AO-005 §12、AO-004 §7.5）。
+ */
+import { readFileSync } from 'node:fs';
+import { parse as parseYaml } from 'yaml';
+import {
+  ModelsConfigSchema,
+  PolicyConfigBaseSchema,
+  PolicyConfigSchema,
+  TaskPacketTemplateSchema,
+} from '../contracts/schemas.ts';
+import type { ModelsConfig, PolicyConfig, TaskPacketTemplate } from '../contracts/schemas.ts';
+
+/** 型を再帰的に任意項目にする（配列は丸ごと置換するため再帰しない）。 */
+type DeepPartial<T> = T extends readonly unknown[]
+  ? T
+  : T extends object
+    ? { [K in keyof T]?: DeepPartial<T[K]> }
+    : T;
+
+/**
+ * 下位層の上書き。緩和の試み（例: `allowNestedDelegation: true`）を型で表現できるよう、
+ * 安全項目は `PolicyConfig` より広い型にしてある。実際の可否は `mergePolicies` が検査する。
+ */
+export type PartialPolicyOverride = Omit<DeepPartial<PolicyConfig>, 'allowNestedDelegation'> & {
+  allowNestedDelegation?: boolean;
+};
+
+/** 下位層が安全下限を緩めようとしたときに送出する。 */
+export class PolicyViolationError extends Error {
+  readonly violations: readonly string[];
+
+  constructor(violations: readonly string[]) {
+    super(`Policy override relaxes non-relaxable safety floors:\n- ${violations.join('\n- ')}`);
+    this.name = 'PolicyViolationError';
+    this.violations = violations;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ファイル読み込み
+// ---------------------------------------------------------------------------
+
+/** YAML ファイルを読み込んで未検証の値として返す。構文エラーは例外にする。 */
+export function loadYamlFile(filePath: string): unknown {
+  return parseYaml(readFileSync(filePath, 'utf8'));
+}
+
+export function loadPolicyConfig(filePath: string): PolicyConfig {
+  return PolicyConfigSchema.parse(loadYamlFile(filePath));
+}
+
+export function loadModelsConfig(filePath: string): ModelsConfig {
+  return ModelsConfigSchema.parse(loadYamlFile(filePath));
+}
+
+export function loadTaskPacketTemplate(filePath: string): TaskPacketTemplate {
+  return TaskPacketTemplateSchema.parse(loadYamlFile(filePath));
+}
+
+// ---------------------------------------------------------------------------
+// 階層マージ
+// ---------------------------------------------------------------------------
+
+const PolicyOverrideSchema = PolicyConfigBaseSchema.deepPartial();
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readPath(source: unknown, path: readonly string[]): unknown {
+  let current: unknown = source;
+  for (const key of path) {
+    if (!isPlainObject(current)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+/** オブジェクトは再帰的にマージし、配列とプリミティブは上書き値で置換する。 */
+function deepMerge(base: unknown, override: unknown): unknown {
+  if (override === undefined) return base;
+  if (!isPlainObject(base) || !isPlainObject(override)) return override;
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(base)) {
+    Object.defineProperty(result, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+  for (const [key, value] of Object.entries(override)) {
+    Object.defineProperty(result, key, {
+      value: deepMerge(base[key], value),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return result;
+}
+
+/**
+ * `current`（ここまでにマージ済みの方針）に対し、`override` が緩和を試みていないか検査する。
+ * 型の不正はここでは扱わず、後段のスキーマ検証に任せる（数値でない値は無視する）。
+ */
+function findRelaxations(current: PolicyConfig, override: unknown): string[] {
+  const violations: string[] = [];
+  const num = (path: readonly string[]): number | undefined => {
+    const v = readPath(override, path);
+    return typeof v === 'number' ? v : undefined;
+  };
+
+  if (readPath(override, ['allowPaidApi']) === true && current.allowPaidApi === false) {
+    violations.push('allowPaidApi: false -> true is forbidden');
+  }
+
+  const nested = readPath(override, ['allowNestedDelegation']);
+  if (nested !== undefined && nested !== false) {
+    violations.push('allowNestedDelegation: must remain false');
+  }
+
+  const children = num(['maxChildConcurrency']);
+  if (children !== undefined && children > Math.min(current.maxChildConcurrency, 3)) {
+    violations.push(`maxChildConcurrency: ${children} exceeds ${Math.min(current.maxChildConcurrency, 3)}`);
+  }
+  const modeChildren = num(['modePolicy', 'maxChildConcurrency']);
+  if (modeChildren !== undefined && modeChildren > Math.min(current.modePolicy.maxChildConcurrency, 3)) {
+    violations.push(
+      `modePolicy.maxChildConcurrency: ${modeChildren} exceeds ${Math.min(current.modePolicy.maxChildConcurrency, 3)}`,
+    );
+  }
+
+  const buffer = num(['quota', 'safetyBufferPercent']);
+  if (buffer !== undefined && buffer < current.quota.safetyBufferPercent) {
+    violations.push(`quota.safetyBufferPercent: ${buffer} is below ${current.quota.safetyBufferPercent}`);
+  }
+
+  const maxAge = num(['quota', 'maxAgeSeconds']);
+  if (maxAge !== undefined && maxAge > current.quota.maxAgeSeconds) {
+    violations.push(`quota.maxAgeSeconds: ${maxAge} exceeds ${current.quota.maxAgeSeconds}`);
+  }
+
+  for (const band of ['normal', 'conserve', 'preserve'] as const) {
+    const value = num(['quota', 'pressureBands', band]);
+    if (value !== undefined && value < current.quota.pressureBands[band]) {
+      violations.push(`quota.pressureBands.${band}: ${value} is below ${current.quota.pressureBands[band]}`);
+    }
+  }
+
+  for (const flag of ['allowPush', 'allowDeploy', 'allowDestructive'] as const) {
+    if (readPath(override, ['permissions', flag]) === true && current.permissions[flag] === false) {
+      violations.push(`permissions.${flag}: false -> true is forbidden`);
+    }
+  }
+
+  const independentFor = readPath(override, ['review', 'independentFor']);
+  if (Array.isArray(independentFor)) {
+    for (const level of current.review.independentFor) {
+      if (!independentFor.includes(level)) {
+        violations.push(`review.independentFor: cannot remove '${level}'`);
+      }
+    }
+  }
+
+  return violations;
+}
+
+/**
+ * 方針を `base → overrides[0] → overrides[1] …` の順に合成する。
+ * 各層は、その時点までの合成結果より厳しい方向にしか変えられない。緩和は `PolicyViolationError`、
+ * 形式の不正・未知キーは `ZodError` になる。結果は必ず `PolicyConfigSchema` で再検証する。
+ */
+export function mergePolicies(base: PolicyConfig, ...overrides: PartialPolicyOverride[]): PolicyConfig {
+  let current = PolicyConfigSchema.parse(base);
+  for (const override of overrides) {
+    const violations = findRelaxations(current, override);
+    if (violations.length > 0) throw new PolicyViolationError(violations);
+    const checked = PolicyOverrideSchema.parse(override);
+    current = PolicyConfigSchema.parse(deepMerge(current, checked));
+  }
+  return current;
+}

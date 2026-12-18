@@ -435,6 +435,29 @@ describe('実績記録: 確定した試行ごとに 1 件（確定経路ごと�
     assert.equal(recordOf(h, done)?.qualityGate, 'passed');
   });
 
+  it('記録は確定と同じトランザクション: 記録の追記が失敗すると確定（意図・試行・予約の精算）ごと巻き戻り、半端な状態を残さない', async () => {
+    const h = harness();
+    const s = await start(h);
+    const original = h.storage.analytics.insertExecutionRecord;
+    h.storage.analytics.insertExecutionRecord = () => {
+      throw new Error('synthetic record failure');
+    };
+    h.clock.t = minutes(6);
+    const failed = await h.service.callTool('report_result', reportArgs(s, { evidence: PASSING }));
+    h.storage.analytics.insertExecutionRecord = original;
+    assert.equal(failed.ok, false);
+    const status = await h.service.callTool('get_run_status', { runId: s.runId });
+    const attempt = (status.attempts as Array<{ status: string; endedAt: string | null }>)[0];
+    assert.equal(attempt?.endedAt, null);
+    assert.notEqual(attempt?.status, 'SUCCEEDED', '確定が巻き戻っている');
+    assert.deepEqual((status.dispatchIntents as Array<{ status: string }>).map((i) => i.status), ['DISPATCHED']);
+    assert.equal(recordCount(h), 0);
+    // 失敗の後で再報告すれば、普通に確定して 1 件だけ記録される
+    h.clock.t = minutes(7);
+    assert.equal((await h.service.callTool('report_result', reportArgs(s, { evidence: PASSING }))).finalized, true);
+    assert.equal(recordCount(h), 1);
+  });
+
   it('確定とサービスの記録の間で止まった試行は、次の起動時の照合の前に補われる（起動クレームでプロファイルを固定した試行だけ）', async () => {
     const h = harness();
     const s = await start(h);

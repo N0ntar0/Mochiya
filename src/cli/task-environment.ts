@@ -18,7 +18,9 @@ import type { ExecutionEnvironment } from '../core/contracts/schemas.ts';
 
 const GIT_TIMEOUT_MS = 15_000;
 const GIT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
-const FULL_COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** 基準コミットの短縮 ID の桁数。Git が曖昧さを避けて自動で延ばすため、これ以上になり得る。 */
+const BASE_COMMIT_ABBREV = 12;
+const COMMIT_ID = /^[0-9a-f]{7,40}$/;
 
 /** `ExecutionEnvironment` のうち、Git から読み取る部分。 */
 export type GitEnvironment = Pick<
@@ -90,9 +92,11 @@ export async function readGitEnvironment(runner: ProcessRunner, repoRoot: string
     return { isGitRepo: false, hasInitialCommit: false, baseCommit: null, dirty: false, dirtyPaths: [], inProgressOperation: null, worktreeAvailable: false };
   }
 
-  const head = await git(runner, repoRoot, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+  // 完全な SHA（40 桁以上の 16 進）は CLI の出力で長い 16 進として伏せ字にされ、`task show` の出力を再利用できなくなるため、
+  // 一意な短縮 ID を使う（`plan_task` / `dispatch_task` / worktree 作成のどれも 7–40 桁の 16 進を受け付け、Git で完全な SHA に解決する）
+  const head = await git(runner, repoRoot, ['rev-parse', '--verify', '--quiet', `--short=${BASE_COMMIT_ABBREV}`, 'HEAD^{commit}']);
   const sha = head.stdout.trim();
-  const baseCommit = head.ok && FULL_COMMIT_SHA.test(sha) ? sha : null;
+  const baseCommit = head.ok && COMMIT_ID.test(sha) ? sha : null;
 
   const status = await git(runner, repoRoot, ['status', '--porcelain=v1', '-z']);
   const dirtyPaths = status.ok ? parsePorcelainPaths(status.stdout) : [];

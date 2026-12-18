@@ -7,18 +7,20 @@
  * 実行: node --test tests/unit/worktree-and-quality-gate.test.ts
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { SafeProcessRunner } from '../../src/adapters/platform/process-runner.ts';
+import type { ProcessRunner } from '../../src/core/contracts/ports.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
 import type { ApprovalRecord } from '../../src/core/contracts/schemas.ts';
 import { ControllerCore } from '../../src/core/controller.ts';
 import { auditChildDelegation, assessReviewIndependence, evaluateQualityGate, selectLatestApproval } from '../../src/core/quality-gate/gate.ts';
 import type { ModelIdentity, QualityCheckResult, QualityGateInput } from '../../src/core/quality-gate/gate.ts';
 import {
+  canonicalizePath,
   checkWorktreeEligibility,
   classifyGitPath,
   cleanupWorktree,
@@ -27,6 +29,7 @@ import {
   inspectWorktreeDiff,
   integrateSequentially,
   isSafeRefName,
+  isSameOrInsidePath,
   DEFAULT_PROTECTED_BRANCHES,
   matchesProtectedBranch,
   NameStatusParseError,
@@ -195,6 +198,14 @@ describe('parseNameStatusZ / 安全性ヘルパー', () => {
     assert.deepEqual(copy('ok/a', 'outside/copy').violations.map((v) => `${v.code}:${v.path}`), ['OUTSIDE_ALLOWED_PATHS:outside/copy']);
   });
 
+  it('R2-4: allowedPaths は大文字小文字を厳密に区別する（APP/new.ts は allowedPaths: [app] 外。全 OS で動く純粋関数テスト）', () => {
+    const scope: DiffScope = { allowedPaths: ['app'], readOnlyPaths: [], excludedPaths: [] };
+    const upper = evaluateDiffEntries([{ status: 'A', score: null, oldPath: null, newPath: 'APP/new.ts' }], scope);
+    assert.deepEqual(upper.violations.map((v) => `${v.code}:${v.path}`), ['OUTSIDE_ALLOWED_PATHS:APP/new.ts']);
+    const lower = evaluateDiffEntries([{ status: 'A', score: null, oldPath: null, newPath: 'app/new.ts' }], scope);
+    assert.deepEqual(lower.violations, []);
+  });
+
   it('R1-3: 既定の保護ブランチに production を含む', () => {
     assert.equal(matchesProtectedBranch('production', DEFAULT_PROTECTED_BRANCHES), true);
   });
@@ -351,6 +362,56 @@ describe('createIsolatedWorktree', () => {
     assert.equal(existsSync(join(fx.dir, 'wt x')), false);
   });
 
+  it('R2-3: 既存パスと未作成パスを同じ実パス基準で比較する（canonicalizePath / isSameOrInsidePath）', async () => {
+    const fx = await makeRepo();
+    // 未作成の子パスでも、存在する最も近い祖先の実パスに未作成セグメントを連結する
+    const real = realpathSync.native(fx.repo);
+    assert.equal(canonicalizePath(join(fx.repo, 'not', 'yet', 'here')), join(real, 'not', 'yet', 'here'));
+    assert.equal(canonicalizePath(fx.repo), real);
+
+    assert.equal(isSameOrInsidePath(fx.repo, fx.repo), true);
+    assert.equal(isSameOrInsidePath(fx.repo, join(fx.repo, 'nested', 'deeper')), true);
+    assert.equal(isSameOrInsidePath(fx.repo, join(fx.dir, 'base repo sibling')), false, '接頭辞が同じだけの兄弟ディレクトリは配下ではない');
+    assert.equal(isSameOrInsidePath(fx.repo, join(fx.dir, 'elsewhere')), false);
+  });
+
+  it('R2-3: ベースリポジトリ配下（サブディレクトリを repoDir にした場合を含む）への worktree 作成を、全 OS で INVALID_PATH として拒否する', async () => {
+    const fx = await makeRepo();
+    const make = (repoDir: string, worktreeDir: string) =>
+      createIsolatedWorktree({ ...ctx, repoDir, worktreeDir, branch: 'task/inside', baseCommit: fx.base });
+
+    const inside = await make(fx.repo, join(fx.repo, 'nested'));
+    assert.equal(inside.ok === false && inside.code, 'INVALID_PATH');
+    assert.equal(existsSync(join(fx.repo, 'nested')), false);
+
+    // repoDir がサブディレクトリでも、確定したリポジトリルート配下（兄弟サブディレクトリ）への作成は拒否する
+    const viaSubdir = await make(join(fx.repo, 'app'), join(fx.repo, 'other', 'nested'));
+    assert.equal(viaSubdir.ok === false && viaSubdir.code, 'INVALID_PATH');
+    assert.equal(existsSync(join(fx.repo, 'other')), false);
+  });
+
+  it('R2-3: ベースリポジトリを指す symlink 経由の worktreeDir も INVALID_PATH で拒否し、ディレクトリを作らない（POSIX）', async (t) => {
+    const fx = await makeRepo();
+    const link = join(fx.dir, 'repo-link');
+    try {
+      symlinkSync(fx.repo, link, 'dir');
+    } catch {
+      t.skip('symlink を作成できない環境');
+      return;
+    }
+    const res = await createIsolatedWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: join(link, 'nested'), branch: 'task/via-link', baseCommit: fx.base });
+    assert.equal(res.ok === false && res.code, 'INVALID_PATH');
+    assert.equal(existsSync(join(fx.repo, 'nested')), false);
+    assert.equal(await g(fx.repo, 'branch', '--list', 'task/via-link'), '', 'ブランチも作られない');
+    assert.equal(isSameOrInsidePath(fx.repo, join(link, 'nested')), true);
+    assert.equal(isSameOrInsidePath(link, join(fx.repo, 'nested')), true);
+
+    // repoDir 側が symlink でも、実パス上の配下は拒否される
+    const viaLinkRepo = await createIsolatedWorktree({ ...ctx, repoDir: link, worktreeDir: join(fx.repo, 'nested'), branch: 'task/via-link2', baseCommit: fx.base });
+    assert.equal(viaLinkRepo.ok === false && viaLinkRepo.code, 'INVALID_PATH');
+    assert.equal(existsSync(join(fx.repo, 'nested')), false);
+  });
+
   it('未初期化ディレクトリは GIT_NOT_INITIALIZED', async () => {
     const empty = join(root, 'empty for worktree');
     mkdirSync(empty, { recursive: true });
@@ -391,7 +452,7 @@ describe('RG-HIGH-7 差分検証', () => {
     assert.equal(report.ok, false);
   });
 
-  it('R1-1: 許可範囲内のコピー元（app → app）は許可し、allowedPaths 外からのコピー（docs → app）と範囲外への新規書込みは拒否する（大文字小文字は厳密）', async () => {
+  it('R1-1: 許可範囲内のコピー元（app → app）は許可し、allowedPaths 外からのコピー（docs → app）と範囲外への新規書込みは拒否する', async () => {
     const fx = await makeRepo();
     const wt = await makeWorktree(fx, 'scope');
     writeFileSync(join(wt.dir, 'app/copy.ts'), readFileSync(join(fx.repo, 'app/index.ts')));
@@ -410,14 +471,12 @@ describe('RG-HIGH-7 差分検証', () => {
     assert.equal(outside.ok, false);
     assert.deepEqual(outside.violations.map((x) => `${x.code}:${x.path}`), ['OUTSIDE_ALLOWED_PATHS:docs/readme.md']);
 
-    write(wt.dir, 'APP/new.ts', body('upper'));
+    // 大文字小文字を区別しない FS（macOS / Windows）では `APP/new.ts` が `app/new.ts` になるため、実 Git では `other/` だけを検証する
+    // （`APP/new.ts` の厳密判定は上の純粋関数テストで全 OS 検証する）。
     write(wt.dir, 'other/new.ts', body('other'));
     const badSha = await commitAll(wt.dir, 'outside');
     const bad = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: outsideSha, reviewedCommitSha: badSha, scope: SCOPE });
-    assert.deepEqual(
-      bad.violations.map((x) => `${x.code}:${x.path}`).sort(),
-      ['OUTSIDE_ALLOWED_PATHS:APP/new.ts', 'OUTSIDE_ALLOWED_PATHS:other/new.ts'],
-    );
+    assert.deepEqual(bad.violations.map((x) => `${x.code}:${x.path}`), ['OUTSIDE_ALLOWED_PATHS:other/new.ts']);
   });
 
   it('R1-1: integrateSequentially も allowedPaths 外からのコピー（outside → ok/copy）を SCOPE_VIOLATION で拒否する', async () => {
@@ -434,28 +493,29 @@ describe('RG-HIGH-7 差分検証', () => {
     assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
   });
 
-  it(
-    'R1-4: POSIX の実ファイル名 `app\\outside.ts`（バックスラッシュ入り）は allowedPaths: [app] をすり抜けず拒否する',
-    { skip: process.platform === 'win32' ? 'Windows ではファイル名に `\\` を作れない（純粋関数テストで代替）' : false },
-    async () => {
-      const fx = await makeRepo();
-      const wt = await makeWorktree(fx, 'backslash');
-      write(wt.dir, 'app\\outside.ts', body('backslash'));
-      const sha = await commitAll(wt.dir, 'backslash file');
-      const scope: DiffScope = { allowedPaths: ['app'], readOnlyPaths: [], excludedPaths: [] };
-      const report = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope });
-      assert.equal(report.ok, false);
-      assert.deepEqual(report.violations.map((x) => x.code), ['AMBIGUOUS_PATH']);
-      assert.equal(report.entries[0]?.newPath, 'app\\outside.ts');
+  it('R1-4: POSIX の実ファイル名 `app\\outside.ts`（バックスラッシュ入り）は allowedPaths: [app] をすり抜けず拒否する', async () => {
+    const scope: DiffScope = { allowedPaths: ['app'], readOnlyPaths: [], excludedPaths: [] };
+    // 全 OS: Git が報告するパスとして与えたときの拒否（Windows ではファイル名に `\` を作れないため純粋関数で検証する）
+    const pure = evaluateDiffEntries([{ status: 'A', score: null, oldPath: null, newPath: 'app\\outside.ts' }], scope);
+    assert.deepEqual(pure.violations.map((x) => x.code), ['AMBIGUOUS_PATH']);
+    if (process.platform === 'win32') return;
 
-      await integrationBranch(fx);
-      const head = await g(fx.repo, 'rev-parse', 'HEAD');
-      const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base, { scope })] });
-      assert.equal(res.ok, false);
-      assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
-      assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
-    },
-  );
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'backslash');
+    write(wt.dir, 'app\\outside.ts', body('backslash'));
+    const sha = await commitAll(wt.dir, 'backslash file');
+    const report = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope });
+    assert.equal(report.ok, false);
+    assert.deepEqual(report.violations.map((x) => x.code), ['AMBIGUOUS_PATH']);
+    assert.equal(report.entries[0]?.newPath, 'app\\outside.ts');
+
+    await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base, { scope })] });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+  });
 
   it('readOnly / excluded の削除・変更も拒否し、共有 lockfile の変更を抽出する', async () => {
     const fx = await makeRepo();
@@ -689,7 +749,8 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     await integrationBranch(fx);
     await g(fx.repo, 'mv', 'app/index.ts', 'contracts/moved.ts');
     const head = await commitAll(fx.repo, 'integration moves index into contracts');
-    const movedContent = readFileSync(join(fx.repo, 'contracts/moved.ts'), 'utf8');
+    // Windows（core.autocrlf=true）では CRLF になり得るため、文字列ではなく実ファイルのバイト列で無傷を検証する
+    const movedBytes = readFileSync(join(fx.repo, 'contracts/moved.ts'));
 
     // 子の base..reviewed 差分だけを見れば app/index.ts の変更に過ぎず、スコープ内に見える
     const childOnly = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
@@ -702,9 +763,112 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.deepEqual(res.integrated, []);
     assert.equal(res.headAfter, head);
     assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, '統合先 HEAD は元のまま');
-    assert.equal(readFileSync(join(fx.repo, 'contracts/moved.ts'), 'utf8'), movedContent, 'contracts/moved.ts は無傷');
+    assert.deepEqual(readFileSync(join(fx.repo, 'contracts/moved.ts')), movedBytes, 'contracts/moved.ts は無傷');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '', '作業ツリー・インデックスはクリーン');
     assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
+  });
+
+  it('R2-1: diff.relative=true + サブディレクトリ repoDir でも、ディレクトリ外・readOnly の変更を inspectWorktreeDiff / integrateSequentially が検知して拒否する', async () => {
+    const fx = await makeRepo();
+    await g(fx.repo, 'config', 'diff.relative', 'true');
+    const wt = await makeWorktree(fx, 'relative');
+    write(wt.dir, 'other/outside.ts', body('outside'));
+    write(wt.dir, 'contracts/api.ts', 'tampered contract\n');
+    const sha = await commitAll(wt.dir, 'outside and contract');
+    const sub = join(fx.repo, 'app');
+
+    // 前提: 回帰の再現条件。サブディレクトリ実行 + diff.relative=true では素の git diff から範囲外の変更が消える
+    const naive = await g(sub, 'diff', '--name-only', `${fx.base}..${sha}`, '--');
+    assert.equal(naive, '', 'diff.relative により app/ 外の変更が見えなくなる（これが迂回経路）');
+
+    const report = await inspectWorktreeDiff({ ...ctx, repoDir: sub, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
+    assert.equal(report.error, null);
+    assert.equal(report.ok, false);
+    assert.deepEqual(
+      report.violations.map((v) => `${v.code}:${v.path}`).sort(),
+      ['MODIFIED_READ_ONLY_PATH:contracts/api.ts', 'OUTSIDE_ALLOWED_PATHS:contracts/api.ts', 'OUTSIDE_ALLOWED_PATHS:other/outside.ts'],
+    );
+    assert.ok(report.touchedPaths.includes('other/outside.ts'));
+    assert.ok(!JSON.stringify(report).includes(root), '絶対パスを返さない');
+
+    await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+    const res = await integrateSequentially({ ...ctx, repoDir: sub, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
+    assert.deepEqual(res.integrated, []);
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, 'コミットされない');
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
+    assert.ok(!JSON.stringify(res).includes(root), '絶対パスを返さない');
+  });
+
+  it('R2-1: サブディレクトリ repoDir でもスコープ内の変更は統合でき、マージ結果検査（--cached）もルートで実行される', async () => {
+    const fx = await makeRepo();
+    await g(fx.repo, 'config', 'diff.relative', 'true');
+    const wt = await makeWorktree(fx, 'relative-ok');
+    write(wt.dir, 'app/ok.ts', body('ok'));
+    const sha = await commitAll(wt.dir, 'ok');
+    await integrationBranch(fx);
+    const res = await integrateSequentially({ ...ctx, repoDir: join(fx.repo, 'app'), units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, true, JSON.stringify(res.rejections));
+    assert.deepEqual(res.integrated, ['a']);
+    assert.ok(existsSync(join(fx.repo, 'app/ok.ts')));
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
+
+    const cleaned = await cleanupWorktree({ ...ctx, repoDir: join(fx.repo, 'app'), worktreeDir: wt.dir });
+    assert.equal(cleaned.removed, true, JSON.stringify(cleaned));
+  });
+
+  it('R2-2: merge 直後の状態取得（rev-parse --absolute-git-dir）が失敗しても「既統合」とみなさず GIT_COMMAND_FAILED で失敗し、マージ状態を残さない', async () => {
+    for (const mode of ['once', 'always'] as const) {
+      const fx = await makeRepo();
+      const wt = await makeWorktree(fx, `statefail-${mode}`);
+      write(wt.dir, 'app/new-file.ts', body('new'));
+      const sha = await commitAll(wt.dir, 'new');
+      await integrationBranch(fx);
+      const head = await g(fx.repo, 'rev-parse', 'HEAD');
+
+      let merged = false;
+      let failures = 0;
+      const flaky: ProcessRunner = {
+        async run(command, args, options) {
+          const result = await runner.run(command, args, options);
+          if (args[0] === 'merge' && args.includes('--no-commit')) {
+            merged = true;
+            return result;
+          }
+          const isStateProbe = args[0] === 'rev-parse' && (args.includes('--absolute-git-dir') || args.includes('--git-dir'));
+          if (merged && isStateProbe && (mode === 'always' || failures === 0)) {
+            failures += 1;
+            return { ...result, exitCode: 128, stdout: '' };
+          }
+          return result;
+        },
+      };
+
+      const res = await integrateSequentially({ runner: flaky, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+      assert.ok(failures >= 1, mode);
+      assert.equal(res.ok, false, mode);
+      assert.equal(res.rejections[0]?.code, 'GIT_COMMAND_FAILED', mode);
+      assert.deepEqual(res.integrated, [], mode);
+      assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, `${mode}: コミットされない`);
+      assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false, `${mode}: MERGE_HEAD が残らない`);
+      assert.equal(await g(fx.repo, 'status', '--porcelain'), '', `${mode}: ステージ済み変更が残らない`);
+      assert.equal(existsSync(join(fx.repo, 'app/new-file.ts')), false, mode);
+      assert.ok(!JSON.stringify(res).includes(root), mode);
+    }
+  });
+
+  it('R2-2: 統合先がレビュー済み SHA を既に含む（Already up to date）場合は、祖先確認とステージ差分空の確認を経て取り込み済みとして扱う', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'already');
+    write(wt.dir, 'app/already.ts', body('already'));
+    const sha = await commitAll(wt.dir, 'already');
+    await g(fx.repo, 'checkout', '-q', '-b', 'integration/already', sha);
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, true, JSON.stringify(res.rejections));
+    assert.deepEqual(res.integrated, ['a']);
+    assert.equal(res.headAfter, sha, '新たなコミットは作らない');
   });
 
   it('R1-13: グローバル Git 設定の無い空の HOME でも integrateSequentially（内部の git commit）が成功する', async () => {

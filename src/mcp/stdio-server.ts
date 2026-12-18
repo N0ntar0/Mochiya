@@ -27,8 +27,18 @@ export interface McpToolService {
   callTool(name: string, args: unknown): Promise<MochiyaToolResult>;
 }
 
+/**
+ * `submit_catalog_snapshot` の受け口（`--live` 起動時だけ注入される）。検証・保持は実装側が行い、
+ * 戻り値は入力値を含まない構造化結果（`ok` / `reason` 等）でなければならない。
+ */
+export interface CatalogSubmissionPort {
+  submit(args: unknown): Record<string, unknown> | Promise<Record<string, unknown>>;
+}
+
 export interface MochiyaStdioMcpServerOptions {
   service: McpToolService;
+  /** 指定時（`--live`）だけ `submit_catalog_snapshot` を公開する。未指定なら構造化された拒否を返す。 */
+  catalogSubmission?: CatalogSubmissionPort | null;
   input?: Readable;
   output?: Writable;
   /** 診断ログの出力先（既定 `process.stderr`）。伏せ字化した 1 行だけを書く。 */
@@ -84,8 +94,11 @@ const routeKey = {
   },
 } as const;
 
+/** `--live` 起動時だけ有効なツール。`MOCHIYA_TOOL_NAMES`（既定の 9 ツール）には含めない。 */
+export const SUBMIT_CATALOG_SNAPSHOT_TOOL_NAME = 'submit_catalog_snapshot';
+
 export interface McpToolDefinition {
-  name: MochiyaToolName;
+  name: MochiyaToolName | typeof SUBMIT_CATALOG_SNAPSHOT_TOOL_NAME;
   description: string;
   inputSchema: Record<string, unknown>;
 }
@@ -236,6 +249,26 @@ export const MOCHIYA_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
 ];
 
+/** `--live` 起動時だけ `tools/list` に含める。T3 の `orchestrator_capabilities` の出力を渡す唯一の経路。 */
+export const SUBMIT_CATALOG_SNAPSHOT_TOOL_DEFINITION: McpToolDefinition = {
+  name: SUBMIT_CATALOG_SNAPSHOT_TOOL_NAME,
+  description:
+    'T3 の orchestrator_capabilities の出力（providers[] を含むオブジェクト）をライブカタログとして Mochiya へ渡す（--live 起動時のみ有効）。' +
+    '厳格に検証し、未知のフィールドは捨て、メモリ上にだけ保持する（永続化しない）。capturedAt（取得時刻・省略時は受信時刻）から' +
+    '鮮度（ポリシーの quota.maxAgeSeconds、既定 300 秒）を超えると catalog-missing として扱うため、plan_task / dispatch_task の直前に渡し直す。' +
+    '拒否時は固定の reason コードだけを返し、入力値を含めない。' +
+    OUTSIDE,
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['capabilities'],
+    properties: {
+      capabilities: { type: 'object', description: 'orchestrator_capabilities の生の出力（providers[] 等）' },
+      capturedAt: { type: 'string', format: 'date-time', description: '取得時刻（UTC ISO）。省略時は受信時刻' },
+    },
+  },
+};
+
 // ---------------------------------------------------------------------------
 // サーバー
 // ---------------------------------------------------------------------------
@@ -246,6 +279,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export class MochiyaStdioMcpServer {
   readonly #service: McpToolService;
+  readonly #catalogSubmission: CatalogSubmissionPort | null;
   readonly #input: Readable;
   readonly #output: Writable;
   readonly #log: { write(chunk: string): unknown } | null;
@@ -261,6 +295,7 @@ export class MochiyaStdioMcpServer {
 
   constructor(options: MochiyaStdioMcpServerOptions) {
     this.#service = options.service;
+    this.#catalogSubmission = options.catalogSubmission ?? null;
     this.#input = options.input ?? process.stdin;
     this.#output = options.output ?? process.stdout;
     this.#log = options.log === undefined ? process.stderr : options.log;
@@ -513,7 +548,7 @@ export class MochiyaStdioMcpServer {
         return;
       case 'tools/list':
         if (!this.#initialized) return fail({ code: ERR.notInitialized, message: 'server not initialized' });
-        reply({ tools: MOCHIYA_TOOL_DEFINITIONS });
+        reply({ tools: this.#catalogSubmission === null ? MOCHIYA_TOOL_DEFINITIONS : [...MOCHIYA_TOOL_DEFINITIONS, SUBMIT_CATALOG_SNAPSHOT_TOOL_DEFINITION] });
         return;
       case 'tools/call':
         if (!this.#initialized) return fail({ code: ERR.notInitialized, message: 'server not initialized' });
@@ -524,12 +559,33 @@ export class MochiyaStdioMcpServer {
     }
   }
 
+  /** `--live` 以外では構造化された拒否を返す（未知ツールにはしない）。応答に入力値を含めない。 */
+  async #submitCatalogSnapshot(args: unknown, reply: (result: unknown) => void): Promise<void> {
+    let body: Record<string, unknown>;
+    if (this.#catalogSubmission === null) {
+      body = { ok: false, reason: 'live-mode-required' };
+    } else {
+      try {
+        body = await this.#catalogSubmission.submit(args);
+      } catch (error) {
+        this.#diag(`tool ${SUBMIT_CATALOG_SNAPSHOT_TOOL_NAME} failed: ${summarizeError(error).name}`);
+        body = { ok: false, reason: 'internal-error' };
+      }
+    }
+    const payload = redactValue({ ...body, tool: SUBMIT_CATALOG_SNAPSHOT_TOOL_NAME, enforcementNotice: ENFORCEMENT_NOTICE }) as Record<string, unknown>;
+    reply({ content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload, isError: payload.ok !== true });
+  }
+
   async #callTool(params: unknown, reply: (result: unknown) => void, fail: (error: JsonRpcError) => void): Promise<void> {
     if (!isRecord(params) || typeof params.name !== 'string') {
       fail({ code: ERR.invalidParams, message: 'tools/call requires params.name' });
       return;
     }
     const name = params.name;
+    if (name === SUBMIT_CATALOG_SNAPSHOT_TOOL_NAME) {
+      await this.#submitCatalogSnapshot(params.arguments === undefined ? {} : params.arguments, reply);
+      return;
+    }
     if (!(MOCHIYA_TOOL_NAMES as readonly string[]).includes(name)) {
       fail({ code: ERR.invalidParams, message: 'unknown tool' });
       return;

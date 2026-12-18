@@ -317,9 +317,15 @@ export class MochiyaStdioMcpServer {
 
       const b0 = this.#buffer[0] ?? 0;
       const isAsciiLetter = (b0 >= 0x41 && b0 <= 0x5a) || (b0 >= 0x61 && b0 <= 0x7a);
-      if (isAsciiLetter) {
+      if (b0 === 0x7b || b0 === 0x5b) {
+        if (!this.#readLine(eof)) return;
+      } else if (isAsciiLetter) {
         if (!this.#readContentLength(eof)) return;
-      } else if (!this.#readLine(eof)) {
+      } else {
+        // R2-2: JSON-RPC 開始文字（{ / [）でもヘッダー開始文字（ASCII 英字）でもない入力は
+        // フレーム境界を信頼できないため、以降の本文を NDJSON 等へ再解釈せず即座に遮断する。
+        this.#send('ndjson', { jsonrpc: '2.0', id: null, error: { code: ERR.invalidRequest, message: 'invalid frame' } });
+        this.#abortFraming();
         return;
       }
     }

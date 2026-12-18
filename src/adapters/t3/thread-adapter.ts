@@ -55,11 +55,14 @@ export type { RuntimeMode };
 // エラー
 // ---------------------------------------------------------------------------
 
-/** ゲート違反による拒否。`reason` は固定コード（入力値を含まない）。`preLaunchRejected` が true なら `t3` は起動されていない。 */
+/**
+ * ゲート違反による拒否。`reason` は固定コード（入力値を含まない）。
+ * `preLaunchRejected` の既定は `false`（fail-closed / R2-3）。外部起動より前の確定拒否でのみ明示的に `true` を渡す。
+ */
 export class T3AdapterRejectedError extends Error {
   readonly reason: string;
   readonly preLaunchRejected: boolean;
-  constructor(reason: string, preLaunchRejected = true) {
+  constructor(reason: string, preLaunchRejected = false) {
     super(`t3 adapter rejected: ${reason}`);
     this.name = 'T3AdapterRejectedError';
     this.reason = reason;
@@ -822,6 +825,7 @@ export class T3AgentRunner implements AgentRunner {
     return {
       externalRunId: started.threadId,
       observedRoute: started.observedRoute,
+      observedModel: started.observed === null ? null : { providerInstanceId: started.observed.providerInstanceId, modelId: started.observed.model },
       routeCheck: started.routeCheck,
       observedRuntimeMode: started.observedRuntimeMode,
       startedAt: started.startedAt,
@@ -834,7 +838,7 @@ export class T3AgentRunner implements AgentRunner {
     const [match, ...rest] = matches;
     if (match === undefined) return { found: false, externalRunId: null, state: 'unknown', observedRoute: null };
     // 同じタグのスレッドが複数ある = 二重起動の疑い。自動で 1 つを選ばず、呼び出し側に確定を委ねる。
-    if (rest.length > 0) return reject('lookup-ambiguous');
+    if (rest.length > 0) return reject('lookup-ambiguous', false);
     try {
       const { state, observation } = await this.adapter.inspect(match.threadId);
       return {
@@ -842,7 +846,8 @@ export class T3AgentRunner implements AgentRunner {
         externalRunId: match.threadId,
         state: toRunState(state),
         observedRoute: observation.observedRoute,
-        routeCheck: observation.routeCheck,
+        observedModel: observation.observed === null ? null : { providerInstanceId: observation.observed.providerInstanceId, modelId: observation.observed.model },
+        ...(observation.routeCheck === 'mismatched' ? { routeCheck: 'mismatched' as const } : {}),
         observedRuntimeMode: observation.observedRuntimeMode,
       };
     } catch {
@@ -853,7 +858,7 @@ export class T3AgentRunner implements AgentRunner {
   async cancel(externalRunId: string): Promise<void> {
     const threadId = assertSafeThreadId(externalRunId);
     if (this.interrupt === undefined || !this.interrupt.isApproved()) {
-      return reject('cancel-unsupported-by-cli');
+      return reject('cancel-unsupported-by-cli', false);
     }
     await this.interrupt.interruptThread(threadId);
   }

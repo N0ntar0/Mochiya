@@ -1711,4 +1711,173 @@ describe('Round 1 独立レビュー回帰（R1-1〜R1-11 結合テスト）', (
     assert.equal(h.service.quotaManager.activeSlotCount(), 0);
     h.storage.close();
   });
+
+  it('R2-1 & R2-4: 応答喪失後の復旧・取消で configure 失敗時の別モデル観測（R2-1）を停止し、正常復旧時は DecisionRecord.executed を記録する（R2-4）', async () => {
+    const liveCatalog: LiveCatalog = {
+      providers: [
+        {
+          providerInstanceId: 'provider-a',
+          enabled: true,
+          authStatus: 'authenticated',
+          options: [{ id: 'effort', type: 'enum', values: ['low', 'medium', 'high'] }],
+          models: [{ id: 'model-a' }, { id: 'model-b' }],
+        },
+      ],
+    };
+
+    const makePartialStack = (opts: { mismatchModel?: string; failConfigure?: boolean; threadState: string }) => {
+      const dir = tempDir('r2-1-4');
+      const storage = new SqliteStorage({ dbPath: join(dir, 'r214.sqlite') });
+      const threads = new Map<string, { threadId: string; title: string | null; status: string; model: string }>();
+      const procRunner: ProcessRunner = {
+        async run(_cmd, args) {
+          const sub = args[1];
+          if (sub === 'start') {
+            const titleIdx = args.indexOf('--title');
+            const title = titleIdx >= 0 ? (args[titleIdx + 1] ?? null) : null;
+            threads.set('mcp:r21', { threadId: 'mcp:r21', title, status: opts.threadState, model: opts.mismatchModel ?? 'model-a' });
+            return { exitCode: null, signal: 'SIGKILL', stdout: '', stderr: 'timed out', timedOut: true, truncated: false, durationMs: 10 };
+          }
+          if (sub === 'list') {
+            return {
+              exitCode: 0,
+              signal: null,
+              stdout: JSON.stringify([...threads.values()].map((t) => ({ threadId: t.threadId, title: t.title }))),
+              stderr: '',
+              timedOut: false,
+              truncated: false,
+              durationMs: 1,
+            };
+          }
+          if (sub === 'show') {
+            const t = threads.get(args.at(-1) ?? '');
+            return {
+              exitCode: t ? 0 : 1,
+              signal: null,
+              stdout: t
+                ? JSON.stringify({
+                    thread: {
+                      threadId: t.threadId,
+                      title: t.title,
+                      status: t.status,
+                      activeRunId: t.status === 'running' ? 'run-1' : null,
+                      providerInstanceId: 'provider-a',
+                      model: t.model,
+                      runtimeMode: 'workspace-write',
+                      pendingRequestCount: 0,
+                    },
+                  })
+                : '',
+              stderr: '',
+              timedOut: false,
+              truncated: false,
+              durationMs: 1,
+            };
+          }
+          if (opts.failConfigure) {
+            return { exitCode: 1, signal: null, stdout: '', stderr: 'configure unavailable', timedOut: false, truncated: false, durationMs: 1 };
+          }
+          const t = threads.get(args.at(-1) ?? '');
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: JSON.stringify({ instanceId: 'provider-a', model: t?.model ?? 'model-a', options: [{ id: 'effort', value: 'high' }] }),
+            stderr: '',
+            timedOut: false,
+            truncated: false,
+            durationMs: 1,
+          };
+        },
+      };
+      const adapter = new T3ThreadAdapter({
+        runner: procRunner,
+        resolver: { resolve: () => '/opt/t3' },
+        catalogSource: () => liveCatalog,
+        policy: { allowPaidApi: false, quota: { maxAgeSeconds: 300 } },
+        now: () => new Date(T0),
+      });
+      const runner = new T3AgentRunner({
+        adapter,
+        project: 'proj',
+        billingProvider: () => ({ class: 'subscription-verified', verifiedAt: T0, evidence: ['auth-status:subscription'] }),
+        now: () => new Date(T0),
+      });
+      const service = new MochiyaOrchestratorService({
+        storage,
+        policy,
+        models: MODELS,
+        runner,
+        catalog: catalogOf([routerRoute(ROUTE_A), routerRoute(ROUTE_B)]),
+        now: () => new Date(T0),
+      });
+      service.quotaManager.ingestSnapshot(snapshot());
+      return { storage, service };
+    };
+
+    // R2-1a: recoverOnRestart で show=model-b・configure 失敗でも部分観測から不一致停止する
+    const s1 = makePartialStack({ mismatchModel: 'model-b', failConfigure: true, threadState: 'completed' });
+    const p1 = await s1.service.planTask(planArgs('task-r21-recov'));
+    const lost1 = await s1.service.dispatchTask({
+      runId: p1.runId,
+      taskId: 'task-r21-recov',
+      planId: p1.planId,
+      idempotencyKey: 'r21-recov-key',
+      packet: packet('task-r21-recov'),
+    });
+    assert.equal(lost1.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    const recov1 = await s1.service.recoverOnRestart();
+    assert.deepEqual(recov1.haltedRuns, [str(p1.runId)], 'partial model mismatch on recovery must halt run');
+    assert.equal(s1.service.getRunStatus({ runId: p1.runId }).halted, true);
+    s1.storage.close();
+
+    // R2-1b: cancelRun でも show=model-b・configure 失敗なら不一致停止チェックポイントを記録する
+    const s2 = makePartialStack({ mismatchModel: 'model-b', failConfigure: true, threadState: 'cancelled' });
+    const p2 = await s2.service.planTask(planArgs('task-r21-cancel'));
+    await s2.service.dispatchTask({
+      runId: p2.runId,
+      taskId: 'task-r21-cancel',
+      planId: p2.planId,
+      idempotencyKey: 'r21-cancel-key',
+      packet: packet('task-r21-cancel'),
+    });
+    await s2.service.cancelRun({ runId: p2.runId, reason: 'abort' });
+    assert.equal(s2.service.getRunStatus({ runId: p2.runId }).halted, true, 'partial model mismatch on cancelRun must be recorded');
+    s2.storage.close();
+
+    // R2-4: 正常復旧（show + configure とも一致）時に DecisionRecord.executed が記録される
+    const s3 = makePartialStack({ failConfigure: false, threadState: 'completed' });
+    const p3 = await s3.service.planTask(planArgs('task-r24-ok'));
+    await s3.service.dispatchTask({
+      runId: p3.runId,
+      taskId: 'task-r24-ok',
+      planId: p3.planId,
+      idempotencyKey: 'r24-ok-key',
+      packet: packet('task-r24-ok'),
+    });
+    const recov3 = await s3.service.recoverOnRestart();
+    assert.deepEqual(recov3.haltedRuns, []);
+    const decisions = s3.storage.decisions.listByRun(str(p3.runId));
+    assert.ok(
+      decisions.some((d) => typeof d.executed === 'object' && d.executed.routeId === display(ROUTE_A) && d.executed.observedVia === 'recovery-lookup'),
+      `expected recovery DecisionRecord.executed, got: ${JSON.stringify(decisions.map((d) => d.executed))}`,
+    );
+    s3.storage.close();
+  });
+
+  it('R2-2: 非英字・非 JSON 開始の不正ヘッダー（-Content-Length 等）は即座にフレーム遮断し後続本文を 0 回実行する', async () => {
+    const h = harness();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let rawOut = '';
+    output.on('data', (c: Buffer) => (rawOut += c.toString('utf8')));
+    const server = new MochiyaStdioMcpServer({ service: h.service, input, output, log: null });
+    const done = server.start();
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 22, method: 'ping' });
+    input.write(`-Content-Length: -5\r\n\r\n${body}\n`);
+    input.end();
+    await done;
+    assert.match(rawOut, /invalid frame/);
+    assert.ok(!rawOut.includes('"id":22'), 'malformed prefix header body must NEVER execute');
+    h.storage.close();
+  });
 });

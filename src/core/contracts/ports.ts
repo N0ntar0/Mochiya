@@ -131,11 +131,18 @@ export function isPreLaunchRejection(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { preLaunchRejected?: unknown }).preLaunchRejected === true;
 }
 
+export interface ObservedModelRef {
+  providerInstanceId: string;
+  modelId: string;
+}
+
 export interface AgentLaunchResult {
   /** 外部側の実行識別子（スレッド ID 等）。 */
   externalRunId: string;
   /** 起動後に観測した実際の実行先。観測できなければ null。 */
   observedRoute: RouteKey | null;
+  /** 推論強度が取得できない部分観測でも判明したプロバイダー・モデルを保持する（R2-1）。 */
+  observedModel?: ObservedModelRef | null;
   /**
    * 起動後のルート照合結果（任意。未指定時は `observedRoute` の一致・null から判定する）。
    * 推論強度が非標準値（例: `ultrathink`）で `observedRoute` が null の場合でも、モデル不一致等を
@@ -154,6 +161,8 @@ export interface AgentLookupResult {
   externalRunId: string | null;
   state: AgentRunState;
   observedRoute: RouteKey | null;
+  /** `configure` 取得失敗時でも `show` で判明したプロバイダー・モデルを保持する（R2-1）。 */
+  observedModel?: ObservedModelRef | null;
   /** 照合時のルート整合（`show` と `configure` の相互不一致等を `'mismatched'` として伝える）。 */
   routeCheck?: RouteCheckOutcome;
   /** 照合時に観測した権限モード。 */

@@ -1324,7 +1324,7 @@ describe('T3AgentRunner', () => {
       externalRunId: id1,
       state: 'running',
       observedRoute: route(),
-      routeCheck: 'unobserved',
+      observedModel: { providerInstanceId: 'claudeAgent', modelId: 'claude-sonnet-5-5' },
       observedRuntimeMode: 'workspace-write',
     });
     assert.equal((await runner.lookup(H2)).externalRunId, id2);
@@ -1701,5 +1701,57 @@ describe('Round 1 独立レビュー回帰（R1-2 / R1-3 / R1-4 / R1-11 / R1-12 
       'runtime-mode-unknown',
     );
     assert.equal(launched, 0, 'unknown ceiling must reject BEFORE launching');
+  });
+
+  it('R2-3: ExternalT3McpAdapter の起動後応答不正（launchThread / readThread）は preLaunchRejected: false で分類される', async () => {
+    // 1) launchThread が不正な threadId を返した場合（外部呼出し後）
+    const badLaunchClient: ExternalT3McpClient = {
+      async listCapabilities() {
+        return CATALOG;
+      },
+      async launchThread() {
+        return { threadId: 'bad id with spaces' };
+      },
+      async interruptThread() {},
+      async readThread() {
+        return {};
+      },
+    };
+    const ext1 = new ExternalT3McpAdapter({ client: badLaunchClient, approved: true, policy: POLICY, now: () => NOW });
+    let err1: unknown;
+    try {
+      await ext1.launchThread({ project: 'proj', prompt: 'hi', ...BASE });
+    } catch (e) {
+      err1 = e;
+    }
+    assert.ok(err1 instanceof T3AdapterRejectedError);
+    assert.equal(err1.reason, 'external-response-invalid');
+    assert.equal(err1.preLaunchRejected, false);
+    assert.equal(isPreLaunchRejection(err1), false);
+
+    // 2) launchThread 成功後の readThread が不正応答を返した場合
+    const badReadClient: ExternalT3McpClient = {
+      async listCapabilities() {
+        return CATALOG;
+      },
+      async launchThread() {
+        return { threadId: 'mcp:ext-r23' };
+      },
+      async interruptThread() {},
+      async readThread() {
+        return { broken: true };
+      },
+    };
+    const ext2 = new ExternalT3McpAdapter({ client: badReadClient, approved: true, policy: POLICY, now: () => NOW });
+    let err2: unknown;
+    try {
+      await ext2.launchThread({ project: 'proj', prompt: 'hi', ...BASE });
+    } catch (e) {
+      err2 = e;
+    }
+    assert.ok(err2 instanceof T3AdapterRejectedError);
+    assert.equal(err2.reason, 'external-response-invalid');
+    assert.equal(err2.preLaunchRejected, false);
+    assert.equal(isPreLaunchRejection(err2), false);
   });
 });

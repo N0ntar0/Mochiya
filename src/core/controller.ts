@@ -13,7 +13,7 @@
  * - 失敗の分類と外部実行の終了確認は分ける。終了が確認されるまで attempt を終了させず、タスク排他を保つ。
  */
 import { randomBytes } from 'node:crypto';
-import type { AgentLaunchResult, AgentLookupResult, AgentRunner, RouteCheckOutcome, Storage } from './contracts/ports.ts';
+import type { AgentLaunchResult, AgentLookupResult, AgentRunner, ObservedModelRef, RouteCheckOutcome, Storage } from './contracts/ports.ts';
 import {
   DispatchIntentStatusSchema,
   RouteKeySchema,
@@ -171,6 +171,7 @@ export interface IntentReconciliation {
   observed: AgentLookupResult['state'] | 'not-found' | 'lookup-failed' | 'no-runner';
   found: boolean;
   observedRoute: RouteKey | null;
+  observedModel?: ObservedModelRef | null | undefined;
   routeCheck?: RouteCheckOutcome | undefined;
   observedRuntimeMode?: string | null | undefined;
 }
@@ -624,6 +625,7 @@ export class ControllerCore {
       let observed: ObservedRunState;
       let label: IntentReconciliation['observed'];
       let observedRoute: RouteKey | null = null;
+      let observedModel: ObservedModelRef | null | undefined;
       let routeCheck: RouteCheckOutcome | undefined;
       let observedRuntimeMode: string | null | undefined;
       if (this.#runner === null) {
@@ -635,6 +637,7 @@ export class ControllerCore {
           observed = { state: found.state, found: found.found, externalRunId: found.externalRunId };
           label = found.found ? found.state : 'not-found';
           observedRoute = found.observedRoute;
+          observedModel = found.observedModel;
           routeCheck = found.routeCheck;
           observedRuntimeMode = found.observedRuntimeMode;
         } catch {
@@ -672,6 +675,7 @@ export class ControllerCore {
         observed: label,
         found: observed.found === true,
         observedRoute,
+        ...(observedModel === undefined ? {} : { observedModel }),
         ...(routeCheck === undefined ? {} : { routeCheck }),
         ...(observedRuntimeMode === undefined ? {} : { observedRuntimeMode }),
       });

@@ -107,7 +107,7 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
     this.assertApproved();
     const raw = await this.client.listCapabilities();
     const parsed = LiveCatalogSchema.safeParse(raw);
-    if (!parsed.success) throw new T3AdapterRejectedError('catalog-invalid');
+    if (!parsed.success) throw new T3AdapterRejectedError('catalog-invalid', false);
     return parsed.data;
   }
 
@@ -125,20 +125,20 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
     });
     const ceiling = this.ceiling();
     // ポリシー上限・親権限自体が未知モードの場合は、runtimeMode 未指定でも起動前に拒否する。
-    if (ceiling !== undefined && runtimeModeRank(ceiling) < 0) throw new T3AdapterRejectedError('runtime-mode-unknown');
+    if (ceiling !== undefined && runtimeModeRank(ceiling) < 0) throw new T3AdapterRejectedError('runtime-mode-unknown', true);
     if (input.runtimeMode !== undefined) {
       const violation = runtimeModeViolation({ actual: input.runtimeMode, max: ceiling });
-      if (violation !== null) throw new T3AdapterRejectedError(violation);
-      if (runtimeModeRank(input.runtimeMode) < 0) throw new T3AdapterRejectedError('runtime-mode-unknown');
+      if (violation !== null) throw new T3AdapterRejectedError(violation, true);
+      if (runtimeModeRank(input.runtimeMode) < 0) throw new T3AdapterRejectedError('runtime-mode-unknown', true);
     }
     if (typeof input.project !== 'string' || input.project.trim() === '' || input.project.startsWith('-') || /[\0\r\n]/.test(input.project)) {
-      throw new T3AdapterRejectedError('project-required');
+      throw new T3AdapterRejectedError('project-required', true);
     }
     if (typeof input.prompt !== 'string' || input.prompt.trim() === '' || input.prompt.includes('\0')) {
-      throw new T3AdapterRejectedError('message-required');
+      throw new T3AdapterRejectedError('message-required', true);
     }
     if (input.title !== undefined && (typeof input.title !== 'string' || input.title.trim() === '' || input.title.startsWith('-') || /[\0\r\n]/.test(input.title))) {
-      throw new T3AdapterRejectedError('unsafe-argument');
+      throw new T3AdapterRejectedError('unsafe-argument', true);
     }
 
     const launched = LaunchResponseSchema.safeParse(
@@ -152,7 +152,8 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
         ...(input.title === undefined ? {} : { title: input.title }),
       }),
     );
-    if (!launched.success) throw new T3AdapterRejectedError('external-response-invalid');
+    // R2-3: 外部起動要求の送出以降は未起動を証明できないため、すべて preLaunchRejected=false（fail-closed）とする。
+    if (!launched.success) throw new T3AdapterRejectedError('external-response-invalid', false);
     const threadId = launched.data.threadId;
 
     const state = await this.readThread(threadId);
@@ -166,15 +167,15 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
 
   async interruptThread(threadId: string): Promise<void> {
     this.assertApproved();
-    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(threadId)) throw new T3AdapterRejectedError('unsafe-argument');
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(threadId)) throw new T3AdapterRejectedError('unsafe-argument', false);
     await this.client.interruptThread(threadId);
   }
 
   async readThread(threadId: string): Promise<ThreadState> {
     this.assertApproved();
-    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(threadId)) throw new T3AdapterRejectedError('unsafe-argument');
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(threadId)) throw new T3AdapterRejectedError('unsafe-argument', false);
     const parsed = ThreadResponseSchema.safeParse(await this.client.readThread(threadId));
-    if (!parsed.success) throw new T3AdapterRejectedError('external-response-invalid');
+    if (!parsed.success) throw new T3AdapterRejectedError('external-response-invalid', false);
     return { threadId, ...parsed.data };
   }
 

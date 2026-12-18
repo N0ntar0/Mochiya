@@ -16,7 +16,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { isPreLaunchRejection, runtimeModeViolation } from '../core/contracts/ports.ts';
-import type { AgentLaunchResult, AgentRunner, QuotaSource, QuotaStorage, RouteCheckOutcome } from '../core/contracts/ports.ts';
+import type { AgentLaunchResult, AgentRunner, ObservedModelRef, QuotaSource, QuotaStorage, RouteCheckOutcome } from '../core/contracts/ports.ts';
 import {
   DecisionRecordSchema,
   DispatchIntentStatusSchema,
@@ -387,6 +387,12 @@ function canonicalJson(value: unknown): string {
     .filter(([, v]) => v !== undefined)
     .sort(([a], [b]) => a.localeCompare(b));
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+/** プロバイダー＋モデルの不可逆指紋（`pm_<32 hex>`）。推論強度が欠落した部分観測でもモデル不一致を照合する（R2-1）。 */
+function canonicalProviderModelId(providerInstanceId: string, modelId: string): string {
+  const payload = JSON.stringify([providerInstanceId, modelId]);
+  return `pm_${createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 32)}`;
 }
 
 /** 冪等キー衝突検出用の不可逆フィンガープリント（`fp_<32 hex>`）。秘密値を含めない。 */
@@ -1113,7 +1119,8 @@ export class MochiyaOrchestratorService {
             createdAt: at,
             updatedAt: at,
           });
-          // R1-5 / R1-9: 要求ルート・権限モード・要求フィンガープリントを同一トランザクションで永続化する。
+          // R1-5 / R1-9 / R2-1: 要求ルート・プロバイダー/モデル指紋・権限モード・要求フィンガープリントを同一トランザクションで永続化する。
+          const pmId = canonicalProviderModelId(step.route.providerInstanceId, step.route.modelId);
           this.#storage.checkpoints.insert({
             checkpointId: this.#newId('checkpoint'),
             runId: input.runId,
@@ -1121,7 +1128,7 @@ export class MochiyaOrchestratorService {
             reason: DISPATCH_EXPECTATION_REASON,
             fromMode: null,
             toMode: null,
-            summary: `intent=${intentId} attempt=${attemptId} route=${routeId} routeLabel=${step.routeId} runtimeMode=${plan.requestedRuntimeMode ?? 'none'} fp=${requestFp}`,
+            summary: `intent=${intentId} attempt=${attemptId} route=${routeId} pm=${pmId} routeLabel=${step.routeId} runtimeMode=${plan.requestedRuntimeMode ?? 'none'} fp=${requestFp}`,
             createdAt: at,
           });
           this.#advanceRun(input.runId, 'RESERVED');
@@ -1174,8 +1181,10 @@ export class MochiyaOrchestratorService {
     try {
       const check = this.#evaluateObservedExecution({
         expectedRouteId: routeId,
+        expectedProviderModelId: canonicalProviderModelId(step.route.providerInstanceId, step.route.modelId),
         expectedRuntimeMode: plan.requestedRuntimeMode,
         observedRoute: launch.observedRoute,
+        observedModel: launch.observedModel,
         routeCheck: launch.routeCheck,
         observedRuntimeMode: launch.observedRuntimeMode,
       });
@@ -1372,6 +1381,7 @@ export class MochiyaOrchestratorService {
         attemptId: rec.attemptId,
         expectedRouteId: rec.routeId,
         observedRoute: rec.observedRoute,
+        observedModel: rec.observedModel,
         routeCheck: rec.routeCheck,
         observedRuntimeMode: rec.observedRuntimeMode,
         observedVia: 'recovery-lookup',
@@ -1639,6 +1649,7 @@ export class MochiyaOrchestratorService {
       let observed: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'not-found' = intent.status === 'DISPATCHED' ? 'running' : 'unknown';
       let foundExternal = intent.status === 'DISPATCHED' || intent.externalRunId !== null;
       let observedRoute: RouteKey | null = null;
+      let observedModel: ObservedModelRef | null | undefined;
       let routeCheck: RouteCheckOutcome | undefined;
       let observedRuntimeMode: string | null | undefined;
       if (this.#runner !== null) {
@@ -1648,13 +1659,14 @@ export class MochiyaOrchestratorService {
           if (found.found) foundExternal = true;
           if (found.externalRunId !== null) externalRunId = found.externalRunId;
           observedRoute = found.observedRoute;
+          observedModel = found.observedModel;
           routeCheck = found.routeCheck;
           observedRuntimeMode = found.observedRuntimeMode;
         } catch {
           observed = intent.status === 'DISPATCHED' ? 'running' : 'unknown';
         }
       }
-      // R1-5: 取消時の照合でも実ルート・権限モード不一致を検知・記録する
+      // R1-5 / R2-1: 取消時の照合でも実ルート・部分観測モデル・権限モード不一致を検知・記録する
       if (foundExternal) {
         this.#verifyReconciledExecution({
           runId: intent.runId,
@@ -1662,6 +1674,7 @@ export class MochiyaOrchestratorService {
           attemptId: intent.attemptId,
           expectedRouteId: intent.routeId,
           observedRoute,
+          observedModel,
           routeCheck,
           observedRuntimeMode,
           observedVia: 'cancel-lookup',
@@ -1801,11 +1814,14 @@ export class MochiyaOrchestratorService {
     return this.#storage.checkpoints.listByRun(runId).some((c) => c.reason === ROUTE_MISMATCH_HALT_REASON);
   }
 
-  /** 永続化された起動時期待値（ルート表示名・要求 runtimeMode・要求フィンガープリント）を読み出す。 */
-  #readDispatchExpectation(runId: string, attemptId: string): { routeLabel: string | null; runtimeMode: string | null; fp: string | null } {
+  /** 永続化された起動時期待値（ルート表示名・プロバイダー/モデル指紋・要求 runtimeMode・要求フィンガープリント）を読み出す。 */
+  #readDispatchExpectation(
+    runId: string,
+    attemptId: string,
+  ): { routeLabel: string | null; providerModelId: string | null; runtimeMode: string | null; fp: string | null } {
     const marker = `attempt=${attemptId} `;
     const found = this.#storage.checkpoints.listByRun(runId).find((c) => c.reason === DISPATCH_EXPECTATION_REASON && c.summary.includes(marker));
-    if (found === undefined) return { routeLabel: null, runtimeMode: null, fp: null };
+    if (found === undefined) return { routeLabel: null, providerModelId: null, runtimeMode: null, fp: null };
     const grab = (key: string): string | null => {
       const m = new RegExp(`\\b${key}=([^\\s]+)`).exec(found.summary);
       return m?.[1] ?? null;
@@ -1813,6 +1829,7 @@ export class MochiyaOrchestratorService {
     const rm = grab('runtimeMode');
     return {
       routeLabel: grab('routeLabel'),
+      providerModelId: grab('pm'),
       runtimeMode: rm === null || rm === 'none' ? null : rm,
       fp: grab('fp'),
     };
@@ -1839,11 +1856,13 @@ export class MochiyaOrchestratorService {
     });
   }
 
-  /** 通常起動・再起動照合・取消時照合で共通の実行先／権限モード検証（R1-1 / R1-3 / R1-5）。 */
+  /** 通常起動・再起動照合・取消時照合で共通の実行先／権限モード検証（R1-1 / R1-3 / R1-5 / R2-1 / R2-4）。 */
   #evaluateObservedExecution(params: {
     expectedRouteId: string;
+    expectedProviderModelId: string | null;
     expectedRuntimeMode: string | null;
     observedRoute: RouteKey | null;
+    observedModel?: ObservedModelRef | null | undefined;
     routeCheck?: RouteCheckOutcome | undefined;
     observedRuntimeMode?: string | null | undefined;
   }): {
@@ -1857,23 +1876,39 @@ export class MochiyaOrchestratorService {
     const parsed = params.observedRoute === null ? null : RouteKeySchema.safeParse(params.observedRoute);
     const parsedObserved = parsed !== null && parsed.success ? parsed.data : null;
     const malformedObserved = params.observedRoute !== null && parsedObserved === null;
+    const partialModel =
+      params.observedModel !== null &&
+      params.observedModel !== undefined &&
+      typeof params.observedModel.providerInstanceId === 'string' &&
+      params.observedModel.providerInstanceId.length > 0 &&
+      typeof params.observedModel.modelId === 'string' &&
+      params.observedModel.modelId.length > 0
+        ? params.observedModel
+        : null;
+    const partialModelMismatch =
+      partialModel !== null &&
+      params.expectedProviderModelId !== null &&
+      canonicalProviderModelId(partialModel.providerInstanceId, partialModel.modelId) !== params.expectedProviderModelId;
     const routeMismatch =
       params.routeCheck === 'mismatched' ||
       malformedObserved ||
+      partialModelMismatch ||
       (parsedObserved !== null && canonicalRouteId(parsedObserved) !== params.expectedRouteId);
     const runtimeViolation =
       params.expectedRuntimeMode === null
         ? null
         : runtimeModeViolation({ actual: params.observedRuntimeMode ?? null, requested: params.expectedRuntimeMode });
     const mismatch = routeMismatch || runtimeViolation !== null;
-    const unobserved =
-      !mismatch && (params.routeCheck === 'unobserved' || (params.routeCheck === undefined && params.observedRoute === null));
+    // R2-4: 完全な observedRoute が存在する場合は、期待値との比較結果が確定するため unobserved にしない。
+    const unobserved = !mismatch && parsedObserved === null;
     const executedRouteLabel =
       parsedObserved !== null
         ? displayRouteId(parsedObserved)
-        : params.routeCheck === 'mismatched'
-          ? 'mismatched-route'
-          : 'invalid-observed-route';
+        : partialModel !== null
+          ? `${partialModel.providerInstanceId}::${partialModel.modelId}::unobserved`
+          : params.routeCheck === 'mismatched'
+            ? 'mismatched-route'
+            : 'invalid-observed-route';
     return { mismatch, unobserved, routeMismatch, runtimeViolation, parsedObserved, executedRouteLabel };
   }
 
@@ -1898,13 +1933,14 @@ export class MochiyaOrchestratorService {
     }
   }
 
-  /** 再起動照合・取消時照合で観測した実ルート／権限モードを検証し、決定ログ更新と不一致停止を行う（R1-5）。 */
+  /** 再起動照合・取消時照合で観測した実ルート／権限モードを検証し、決定ログ更新と不一致停止を行う（R1-5 / R2-1 / R2-4）。 */
   #verifyReconciledExecution(params: {
     runId: string;
     taskId: string;
     attemptId: string;
     expectedRouteId: string;
     observedRoute: RouteKey | null;
+    observedModel?: ObservedModelRef | null | undefined;
     routeCheck?: RouteCheckOutcome | undefined;
     observedRuntimeMode?: string | null | undefined;
     observedVia: 'recovery-lookup' | 'cancel-lookup';
@@ -1912,8 +1948,10 @@ export class MochiyaOrchestratorService {
     const expectation = this.#readDispatchExpectation(params.runId, params.attemptId);
     const check = this.#evaluateObservedExecution({
       expectedRouteId: params.expectedRouteId,
+      expectedProviderModelId: expectation.providerModelId,
       expectedRuntimeMode: expectation.runtimeMode,
       observedRoute: params.observedRoute,
+      observedModel: params.observedModel,
       routeCheck: params.routeCheck,
       observedRuntimeMode: params.observedRuntimeMode,
     });

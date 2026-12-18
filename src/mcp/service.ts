@@ -3371,23 +3371,26 @@ export class MochiyaOrchestratorService {
     if (this.#verificationCandidate(input.runId, task)?.attemptId !== attempt.attemptId) return reject({ notLatestAttempt: true });
     if (gate !== 'passed') return reject({ qualityGate: gate, checks: counts, awaitingVerification: true, nextAction: 'report_result_with_passing_evidence' });
 
-    let approval: unknown = null;
-    const checkpoint = this.#storage.transaction(() => {
-      approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
-      return this.#controller.recordCheckpoint({
+    // R1-2: Task・Run の前進・チェックポイント・実績記録の検証結果の反映は 1 つの最外側トランザクションにする。記録の更新が例外になると、
+    // Task だけが SUCCEEDED になり記録が検証待ちのまま残る（再報告は ALREADY_FINALIZED）状態を作らず、全体を巻き戻して再報告で完了できる。
+    const replay = this.#storage.transaction(() => {
+      const approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
+      const checkpoint = this.#controller.recordCheckpoint({
         runId: input.runId,
         taskId: input.taskId,
         reason: 'result-reported',
         summary: `attempt ${attempt.ordinal} outcome=${input.outcome} gate=${gate} checks pass=${counts.pass} fail=${counts.fail} notRun=${counts.notRun} reviewed=${input.evidence?.reviewed === true} finalized-replay`,
       });
+      return { approval, checkpoint, reservationStatus: this.#syncReservation(input.attemptId, recordEvidenceOf(input, gate, counts)) };
     });
+    const { approval, checkpoint, reservationStatus } = replay;
     return this.#result('report_result', true, {
       finalized: true,
       replayed: true,
       qualityGate: gate,
       checks: counts,
       failure: null,
-      reservationStatus: this.#syncReservation(input.attemptId, recordEvidenceOf(input, gate, counts)),
+      reservationStatus,
       approval,
       checkpoint,
       attempt: this.#storage.attempts.get(input.attemptId),

@@ -1080,3 +1080,38 @@ describe('R1-1: stats は読み取り専用接続で開き、DB を一切変更�
     assert.throws(() => new SqliteStorage({ dbPath, readOnly: true, writerLease: {} }), TypeError);
   });
 });
+
+describe('R1-2: 確定済みの検証待ちへの再報告は、Task の前進と実績記録の更新を 1 つのトランザクションで行う', () => {
+  it('記録の検証反映が例外になると Task・Run・チェックポイントごと巻き戻り、再報告で完了できる（Task だけ SUCCEEDED・記録は incomplete のまま、にならない）', async () => {
+    const h = harness();
+    const s = await start(h);
+    h.clock.t = minutes(5);
+    assert.equal((await h.service.callTool('report_result', reportArgs(s))).finalized, true);
+    assert.equal(recordOf(h, s)?.qualityGate, 'incomplete');
+    const taskBefore = h.storage.tasks.get(s.taskId)?.status;
+    const runBefore = h.storage.runs.get(s.runId)?.status;
+    const checkpointsBefore = h.storage.checkpoints.listByRun(s.runId).length;
+    assert.notEqual(taskBefore, 'SUCCEEDED');
+
+    const original = h.storage.analytics.applyVerification;
+    h.storage.analytics.applyVerification = () => {
+      throw new Error('synthetic verification failure');
+    };
+    h.clock.t = minutes(20);
+    const failed = await h.service.callTool('report_result', reportArgs(s, { evidence: PASSING }));
+    h.storage.analytics.applyVerification = original;
+    assert.equal(failed.ok, false);
+    assert.equal(h.storage.tasks.get(s.taskId)?.status, taskBefore, 'Task は前進していない');
+    assert.equal(h.storage.runs.get(s.runId)?.status, runBefore);
+    assert.equal(h.storage.checkpoints.listByRun(s.runId).length, checkpointsBefore, 'result-reported も増えていない');
+    assert.equal(recordOf(h, s)?.qualityGate, 'incomplete');
+
+    h.clock.t = minutes(21);
+    const retried = await h.service.callTool('report_result', reportArgs(s, { evidence: PASSING }));
+    assert.equal(retried.ok, true, JSON.stringify(retried));
+    assert.equal(retried.replayed, true);
+    assert.equal(h.storage.tasks.get(s.taskId)?.status, 'SUCCEEDED');
+    assert.equal(recordOf(h, s)?.qualityGate, 'passed');
+    assert.equal(recordCount(h), 1);
+  });
+});

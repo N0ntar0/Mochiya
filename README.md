@@ -16,18 +16,19 @@
 | **Phase 0** | 技術検証・設計原則（AO-001〜003） | **完了** | T3 Code 統合方式決定（ADR-001）、0 トークン使用量取得調査、Phase 2 必須回帰ゲート（HIGH 7 件）の固定 |
 | **Phase 1** | Skill MVP（AO-004〜006） | **実装・検証済み（実用可能）** | 明示起動・**助言モード** Skill（`$mochiya` / `/mochiya`、修飾子 `plan` / `review` / `economy` / `quality`）、単一正本同期スクリプト、匿名設定テンプレート、日本語マニュアル |
 | **Phase 2A** | Controller Core・永続化・状態管理（AO-007） | **実装・CI 検証済み** | バックエンド中立な Zod 契約、設定ローダー、線形時間秘密値伏せ字化境界、決定的実行モード判定、単調状態機械、保守的失敗分類・累積リトライ予算、SQLite 永続化・write-ahead outbox 復旧（Linux / Windows / macOS 全 CI PASS） |
-| **Phase 2B** | Quota Manager・Model Router（AO-008） | **未実装** | 実使用枠取得、共有プール原子予約、動的ルーティングエンジン |
-| **Phase 2C** | MCP・CLI・T3 Adapter（AO-009） | **未実装** | stdio MCP サーバー、T3 CLI Adapter 実機連携 |
-| **Phase 3〜5** | 自律実行・統計・配布整備（AO-010〜014） | **未実装** | Worktree 隔離・統合自動化、任意 Workflows 連携、実績統計、インストーラー |
+| **Phase 2B** | Quota Manager・Model Router（AO-008） | **実装・CI 検証済み** | 0 トークン経路の使用枠取得アダプター、全必須ウィンドウ一括判定・共有プール原子予約、ハードフィルタ優先の動的ルーティングエンジン |
+| **Phase 2C** | MCP・CLI・T3 Adapter（AO-009） | **実装・3-OS CI 検証済み** | ローカル stdio MCP サーバー、`mochiya` CLI（`doctor` / `plan --dry-run` / `run` / `mcp`）、Platform BinaryResolver・ProcessRunner、T3 Thread Adapter |
+| **Phase 3** | 自律実行・品質ゲート・フェイルオーバー（AO-010） | **実装・3-OS CI 検証済み** | 隔離 worktree の作成・決定的順次統合・安全な後片付け、リスク階層別品質ゲート・子の再委譲の事後監査、安全な使用制限フェイルオーバー、タスク DAG ランナー・再起動復旧・親モデル切替 |
+| **Phase 3〜5** | 任意 Workflows・統計・配布整備（AO-011〜014） | **未実装** | 任意 Workflows 連携、実績統計・自動最適化、インストーラー・汎用化 |
 | **非対応** | 通常チャット送信前の自動モデル切替 | **`unsupported`** | T3 Code 公開 API 非対応のため対象外（明示起動・外部オーケストレーションで対応） |
 
-> **現在の利用上の注意**: 現時点で実用提供している `$mochiya` Skill（Phase 1）は**明示起動・助言モード**です。実運用時の予算予約・並列上限・書込みスコープ・再委譲禁止のプログラム強制は Phase 2B〜2C 完了後に有効化されます。
+> **現在の利用上の注意**: Controller（Phase 2〜3）のコードはマージ済みですが、既定の実行構成にはライブモデルカタログ・エージェント起動（AgentRunner）・実使用枠取得がまだ接続されていません。そのため `mochiya run` や MCP の `dispatch_task` は全経路を `catalog-missing` として安全側に停止し、何も起動しません。日常の開発で実用できるのは、`$mochiya` Skill（Phase 1・**明示起動・助言モード**）と、CLI の `doctor` / `plan --dry-run`（判断の記録のみ・外部起動なし）です。予算予約・並列上限・書込みスコープ・再委譲禁止のプログラム強制は、実行時の接続が入るまで実運用では有効になりません。
 
 ---
 
 ## クイックスタート
 
-### 1. 開発・検証テストの実行（Phase 1 + Phase 2A）
+### 1. 開発・検証テストの実行
 
 テストおよび CI はすべてモックと匿名 fixture のみで動作し、**実 LLM 呼出し・プロバイダー認証・契約使用量の消費は一切行いません**。
 
@@ -57,6 +58,21 @@ T3 Code 上で **Restart agent session** 後、以下のように明示起動し
 - `$mochiya review <対象>` — 読み取り専用の独立レビュー
 - `$mochiya economy <開発指示>` — 品質下限内で消費効率優先
 - `$mochiya quality <開発指示>` — 品質・検証優先
+
+### 3. Controller CLI（環境診断と判断の記録）
+
+```bash
+# 環境診断（t3 バイナリ・設定・Skill 同期・課金証拠・カタログ・使用枠の状態）
+node src/cli/index.ts doctor
+
+# 個人用設定を使う場合（.mochiya/ は .gitignore 済み。個人の契約情報はコミットしない）
+node src/cli/index.ts doctor --models .mochiya/models.yaml
+
+# 判断だけを記録する（外部起動なし）
+node src/cli/index.ts plan --dry-run --input <task.yaml> --models .mochiya/models.yaml
+```
+
+個人用設定は [config/models.example.yaml](config/models.example.yaml) をコピーし、T3 Code の `orchestrator_capabilities` で確認した実在のモデル ID だけを書きます。
 
 ---
 

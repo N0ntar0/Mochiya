@@ -207,3 +207,34 @@
 | **Rounds 10〜13** (`b2ce43e`〜`36f7444`) | **R10〜R13 (`integrateSequentially` 最終堅牢化＋`cleanupWorktree` 基盤)** | `git replace` 迂回（R10-2）、`refs/heads/*` 公開と `git switch`/`switch --orphan` 競合（R10-1/R11-1/R12-1/R13-1）、自動ロールバック禁止（R11-2）、`cleanupWorktree` の ignore・index 省略フラグ・遅延ファイル（R10-3/R11-3/R11-4/R12-2/R13-2） | **全件採用・根本対応**（`4239b0c`〜`5d96229`）。全 Git 呼出に `--no-replace-objects`、`refs/mochiya/integrations/<targetBranch>` へのゼロ OID 作成専用原子公開により **`integrateSequentially` は Round 14 以降指摘 0 件** |
 | **Rounds 14〜17** (`5d96229`〜`ab35526`) | **R14〜R17 (`cleanupWorktree` 非破壊保全の厳密化)** | 退避後ステージ変更・`HEAD` 基準（R14-1/R15-2）、復元競合時の vault 保護と非上書き原子復元（R14-2/R15-1/R16-1）、オープン FD/cwd 検知（R14-3）、`core.fileMode` 実行ビット（R14-4）、`.gitattributes` 順序（R14-5）、排他 `locked` 所有トークンと原子隔離（R16-2/R17-1）、非 UTF-8 symlink 生 Buffer 照合（R17-2） | **全件採用・根本対応**（`7ab7a62`〜`67c6da5`）。排他 `index.lock`/`HEAD.lock`/`locked`、`linkSync`/`symlinkSync` 非上書き復元、`<linkedGitDir>` 原子隔離、`readlinkSync(..., { encoding: 'buffer' })` を実装 |
 | **Round 18** (`67c6da5`) | **R18-1 (HIGH 1)** | `chmod 000` 等の読取り不能な外部 `locked` ファイルで `releaseWorktreeLockIfOwned()` が隔離先を元位置へ戻さずロック無効化 | **採用・根本修正＋回帰テスト追加**（`6177778`）。`lstatSync().isFile()` かつ内容一致のみ所有と判定し、読取り失敗・非通常ファイルは外部ロックとして `linkSync` 復元（復元不能時は `RESTORE_CONFLICT` 返却・隔離先保全）。Round 19 で **完全解消・残存指摘 0 件・Go** |
+
+---
+
+## AO-016（Issue #22）実行時構成の実接続 委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠の確認可否 | 判定と制約 |
+|---|---|---|---|---|
+| 親（G-PLAN 作成・裁定・統合・Rounds 9〜11 の小規模修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` (`effort: medium`) | 各 Wave の差分を allowedPaths と照合し、統合後に `npm test` を再実行 | `claude auth status --json` で claude.ai 認証・`max` を確認。残量は 0 トークン経路で未取得（不明・100% 扱いなし） | **PASS**。G-PLAN はユーザー承認済み |
+| Wave 1〜8（初期実装・Round 1〜7 指摘の修正） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。起動後の `providerInstanceId` / `model` / `effort` が希望と一致することを確認。各 Wave 完了後に親が範囲照合・全テスト再実行 | Claude Max サブスク共有枠 | **PASS**。再委譲なし・push なし |
+| 独立レビュー Rounds 1〜12（読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | `delegate_task`（`isolation: worktree`）。各ラウンドで独自再現（モック・一時 DB・別プロセス）を実施（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠 | Rounds 1〜11 **No-Go** → Round 12（`4469192`）**Conditional Go（3-OS CI 全成功が条件）・新規指摘 0 件** |
+
+### AO-016 独立レビュー主要指摘事項と親の裁定（Rounds 1〜12 要約）
+
+| ラウンド | 重大度・ID | 指摘内容 | 親の裁定・対応と固定コミット |
+|---|---|---|---|
+| **Round 1** (`341df82`) | HIGH 4 / MEDIUM 3 / LOW 1 | 起動直前の再取得が予約判定に未反映（R1-1）、await 中のカタログ失効（R1-2）、Codex 認証の部分文字列判定（R1-3）、`driverKind` 未照合（R1-4）、`capturedAt` 省略ファイルの鮮度（R1-5）、プラン識別子の平文保存（R1-6）、WAL 検査の不足（R1-7）、手順書不足（R1-8） | **全件採用**（`e47ad43`） |
+| **Round 2** (`e47ad43`) | HIGH 3 / LOW 1 | 二重の再取得間隔管理による残量 0% 起動（R2-1）、追加枠キーの平文保存（R2-2）、Codex 認証の未知・失効形式受理（R2-3）、入力例の誤り（R2-4） | **全件採用**。観測世代の一元化、外部由来識別子のハッシュ化、出力全体の許可リスト化（`766cf5a`） |
+| **Round 3** (`766cf5a`) | HIGH 2 | 起動処理内の再プローブ（R3-1）、T3 観測値の平文保存（R3-2） | **全件採用・構造変更**。起動コンテキストの凍結と同期ガード、観測値サニタイザ（`09cc389`） |
+| **Round 4** (`09cc389`) | HIGH 1 / MEDIUM 1 / LOW 2 | 再検証中の取消後の起動（R4-1）、評価なし直接起動（R4-2）、例外時の後始末（R4-3）、threadId の平文例外（R4-4） | **全件採用**。起動許可と撤回、未評価起動の拒否、例外安全化、文書化（`54936f6`） |
+| **Round 5** (`54936f6`) | HIGH 1 / MEDIUM 2 | 取消処理中の別タスク起動（R5-1）、許可なし bind（R5-2）、復旧との競合（R5-3） | **全件採用・構造変更**。Run 単位の直列化、復旧の排他、一度きりの起動トークン（`1c0d077`） |
+| **Round 6** (`1c0d077`) | HIGH 2 / MEDIUM 2 / LOW 1 | 共有 DB 上の別サービスとの競合（R6-1・R6-2・R6-4）、起動許可の偽造（R6-3）、取消制約の文書（R6-5） | **全件採用・設計判断**: `--live` の DB は書込みプロセス 1 つに限定。永続状態での起動直前再評価、偽造不能トークン（`f868eb5`） |
+| **Round 7** (`f868eb5`) | HIGH 2 / MEDIUM 1 | 非ライターによる必須窓の上書き（R7-1）、シンボリックリンク別名によるロック迂回（R7-2）、リース喪失後の書込み（R7-3） | **全件採用・構造変更**: DB 内のフェンス付き書込みリース（スキーマ v8）、非ライターの読み取り専用化（`990baa0`） |
+| **Round 8** (`990baa0`) | HIGH 1 / MEDIUM 1 | 別プロセスのハードリンクによる二重ライター（R8-1）、未起動予約の取り残し（R8-2） | **全件採用**。`nlink` 検査、起動段階マーカー（スキーマ v9）、起動時の自動復旧（`852665c`） |
+| **Round 9** (`852665c`) | HIGH 1 / MEDIUM 1 | 使用中サイドカーの入れ替え（R9-1）、別名での実体サイドカー見落とし（R9-2） | **全件採用・親が修正**。サイドカー同一性の固定、実パスでの検査と open（`a4c639f`） |
+| **Round 10** (`a4c639f`) | MEDIUM 2 | 未作成 DB を指すシンボリックリンク（R10-1）、Windows での使用中ファイル rename（R10-2） | **全件採用・親が修正**（`d698a73`） |
+| **Round 11** (`d698a73`) | MEDIUM 1 | 実パス解決と dangling 判定の間の競合（R11-1） | **採用・親が修正**。解決失敗時点で判定を確定（`4469192`）。対象外の脅威（動作中 DB ファイルの手動操作）との組合せだが、拒否を厳しくするだけの変更のため修正 |
+| **Round 12** (`4469192`) | なし | R11-1 解消を独自再現で確認 | **Conditional Go**（3-OS CI 全成功が条件） |
+
+- 脅威モデル（Round 10 以降に明示）: 単一ライターのリースは、複数プロセス・パスの別名・異常終了・引き継ぎ・通常の SQLite / OS の挙動による誤用を防ぐ。動作中の SQLite ファイルを手作業で意図的に操作する行為は対象外（LOW）。
+- 既知の制約（ガイドに記載）: `--live` の DB は `--live` のプロセスだけが書く／書込みプロセス以外からの取消は不可／既定構成では実行中スレッドを中断できない／壊れた・他ホストのリース記録は手動で解消。
+- 3-OS CI（`4469192`、[run 50299490053](https://github.com/N0ntar0/Mochiya/actions/runs/50299490053)）: Linux / Windows / macOS すべて成功し、Round 12 の条件を満たして **Go**。Windows では使用中サイドカーの rename を OS が `EBUSY` で拒否したため、R9-1 の 2 テストは理由付きの `not-run`（入れ替え自体が起きない）。それ以外のハードリンク・シンボリックリンクのテストは Windows でも実行・成功。

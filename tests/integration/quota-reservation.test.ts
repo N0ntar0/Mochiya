@@ -1908,4 +1908,98 @@ describe('独立レビュー Round 4 回帰（R4-1・R4-2）', () => {
     assert.equal(effective(h, 'session'), 66);
     h.storage.close();
   });
+
+  it('R5-1 (MEDIUM): 同一観測時刻の複数保留断片（[70,73] と [75,80]）でも上端側から消費し不要ドリフトを出さない', () => {
+    const h = harness(':memory:', { ...policy, maxChildConcurrency: 3 });
+    h.manager.setSlotPolicy(3);
+    h.manager.ingestSnapshot(snap([win('session', 80), win('weekly_all', 90)]));
+    const a = okReservation(reserveFor(h, 'tA', [['session', 5], ['weekly_all', 1]]));
+    assert.equal(claim(h, a).ok, true);
+    h.manager.markActive(a);
+
+    // estimated 75 で B（上限 2）起動
+    h.setTime(1 * MIN);
+    h.manager.ingestSnapshot(
+      snap([win('session', 75, { observedAt: iso(1 * MIN), confidence: 'estimated' }), win('weekly_all', 90, { observedAt: iso(1 * MIN) })], {
+        observedAt: iso(1 * MIN),
+      }),
+    );
+    const b = okReservation(reserveFor(h, 'tB', [['session', 2], ['weekly_all', 1]]));
+    assert.equal(claim(h, b).ok, true);
+    h.manager.markActive(b);
+
+    // estimated 73 で C（上限 3）起動
+    h.setTime(2 * MIN);
+    h.manager.ingestSnapshot(
+      snap([win('session', 73, { observedAt: iso(2 * MIN), confidence: 'estimated' }), win('weekly_all', 90, { observedAt: iso(2 * MIN) })], {
+        observedAt: iso(2 * MIN),
+      }),
+    );
+    const c = okReservation(reserveFor(h, 'tC', [['session', 3], ['weekly_all', 1]]));
+    assert.equal(claim(h, c).ok, true);
+    h.manager.markActive(c);
+
+    // 精算順: B=3分, A=6分, C=7分
+    h.setTime(3 * MIN);
+    h.manager.settle(b);
+    h.setTime(6 * MIN);
+    h.manager.settle(a);
+    h.setTime(7 * MIN);
+    h.manager.settle(c);
+
+    // 14 分: verified 70 → B のみ lag 経過済み。[73,75] 消費後、[70,73] と [75,80] が保留
+    h.setTime(14 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(14 * MIN) }), win('weekly_all', 90, { observedAt: iso(14 * MIN) })], { observedAt: iso(14 * MIN) }));
+    assert.equal(unreflected(h, b, 'session'), 0);
+
+    // 18 分: 同値再観測 → A が [75,80]、C が [70,73] を消費し全予約未反映 0・ドリフト 0
+    h.setTime(18 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(18 * MIN) }), win('weekly_all', 90, { observedAt: iso(18 * MIN) })], { observedAt: iso(18 * MIN) }));
+    assert.equal(unreflected(h, a, 'session'), 0);
+    assert.equal(unreflected(h, b, 'session'), 0);
+    assert.equal(unreflected(h, c, 'session'), 0);
+    assert.deepEqual(h.manager.listDrift(POOL), []);
+    h.storage.close();
+  });
+
+  it('R5-2 (MEDIUM): explainable 照合は古い区間から先に照合し、後発予約の起動時刻制約で古い区間を誤ドリフトにしない', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 80), win('weekly_all', 90)]));
+    const a = okReservation(reserveFor(h, 'tA', [['session', 5], ['weekly_all', 1]]));
+    assert.equal(claim(h, a).ok, true);
+    h.manager.markActive(a);
+
+    // 1 分: verified 75 → 古い区間 [75, 80]（1 分）
+    h.setTime(1 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 75, { observedAt: iso(1 * MIN) }), win('weekly_all', 90, { observedAt: iso(1 * MIN) })], { observedAt: iso(1 * MIN) }));
+
+    // 2 分: estimated 81 → 3 分: B（基準 81・上限 5）起動
+    h.setTime(2 * MIN);
+    h.manager.ingestSnapshot(
+      snap([win('session', 81, { observedAt: iso(2 * MIN), confidence: 'estimated' }), win('weekly_all', 90, { observedAt: iso(2 * MIN) })], {
+        observedAt: iso(2 * MIN),
+      }),
+    );
+    h.setTime(3 * MIN);
+    const b = okReservation(reserveFor(h, 'tB', [['session', 5], ['weekly_all', 1]]));
+    assert.equal(claim(h, b).ok, true);
+    h.manager.markActive(b);
+
+    // 4 分: verified 70 → 新区間 [70, 75]（4 分）。古い区間を A・新区間を B が説明しドリフト 0
+    h.setTime(4 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(4 * MIN) }), win('weekly_all', 90, { observedAt: iso(4 * MIN) })], { observedAt: iso(4 * MIN) }));
+    assert.deepEqual(h.manager.listDrift(POOL), []);
+
+    // 5 分・6 分で A・B を精算 → 17 分に 70 再観測 → 双方未反映 0・ドリフト 0
+    h.setTime(5 * MIN);
+    h.manager.settle(a);
+    h.setTime(6 * MIN);
+    h.manager.settle(b);
+    h.setTime(17 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(17 * MIN) }), win('weekly_all', 90, { observedAt: iso(17 * MIN) })], { observedAt: iso(17 * MIN) }));
+    assert.equal(unreflected(h, a, 'session'), 0);
+    assert.equal(unreflected(h, b, 'session'), 0);
+    assert.deepEqual(h.manager.listDrift(POOL), []);
+    h.storage.close();
+  });
 });

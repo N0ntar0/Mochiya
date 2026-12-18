@@ -1190,7 +1190,10 @@ export class QuotaReservationManager {
     const credits = new Map<string, number>();
     let credited = 0;
     let pending: ReflectionEvent[] = [];
-    for (const e of [...events].sort((a, b) => Date.parse(a.toObservedAt) - Date.parse(b.toObservedAt))) {
+    // R5-1: 観測時刻の昇順で処理し、同一観測時刻の保留断片間は上端（fromRemainingPercent 降順）から消費して下端を後発予約へ残す
+    for (const e of [...events].sort(
+      (a, b) => Date.parse(a.toObservedAt) - Date.parse(b.toObservedAt) || (b.fromRemainingPercent ?? 0) - (a.fromRemainingPercent ?? 0),
+    )) {
       // R4-1: 端点欠落の旧形式イベントは現在の残量から再構成しない（消費済み区間の復活を防ぐ）
       if (e.fromRemainingPercent === undefined || e.toRemainingPercent === undefined || e.fromRemainingPercent <= e.toRemainingPercent + EPSILON) {
         continue;
@@ -1258,8 +1261,9 @@ export class QuotaReservationManager {
       const orderedRows = rows
         .filter((r) => remainingCap.has(r.reservationId))
         .sort((a, b) => (a.baselineRemainingPercent as number) - (b.baselineRemainingPercent as number) || a.reservationId.localeCompare(b.reservationId));
+      // R5-2: 起動時刻制約を満たすため観測時刻の昇順（古い区間優先）で照合し、同一時刻内は低い残量側から基準残量昇順の予約へ照合する
       const orderedPending = [...pending].sort(
-        (a, b) => (a.toRemainingPercent as number) - (b.toRemainingPercent as number) || Date.parse(a.toObservedAt) - Date.parse(b.toObservedAt),
+        (a, b) => Date.parse(a.toObservedAt) - Date.parse(b.toObservedAt) || (a.toRemainingPercent as number) - (b.toRemainingPercent as number),
       );
       const kept: ReflectionEvent[] = [];
       let explainedTotal = 0;

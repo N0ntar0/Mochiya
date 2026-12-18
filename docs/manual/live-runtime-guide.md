@@ -26,7 +26,7 @@
    node src/cli/index.ts plan --dry-run --live --catalog caps.json --input plan.yaml --models .mochiya/models.yaml
    node src/cli/index.ts run --live --catalog caps.json --input run.yaml --models .mochiya/models.yaml
    ```
-   `doctor` で課金区分・使用量・カタログが想定どおりかを確認し、`plan --dry-run`（エージェントを起動しない）でルート選択を確認してから、`run` で実際に起動します。`doctor` に WARN があるまま `run` へ進まないでください。
+   `doctor` で課金区分・使用量・カタログが想定どおりかを確認し、`plan --dry-run`（エージェントを起動しない）でルート選択を確認してから、`run` で実際に起動します。`doctor` に WARN があるまま `run` へ進まないでください。起動した子の完了は、[完了の確定](#完了の確定-mochiya-status--mochiya-reportao-023)の手順（`status` → 証跡付きの `report`）で確定します。
 
 ### タスクファイルから組み立てる（推奨）
 
@@ -252,9 +252,9 @@ Run ごとのロック（上記）は**プロセス内**の直列化です。同
   ```
   `releasedUnlaunched`: 未起動と証明して解放した件数。`outcomes`: `lookup` の照合結果（遷移先の状態ごとの件数）。`unknownOutcome`: 人の判断が必要なまま残る件数。照合に失敗しても起動は止めず、`{"status":"failed","reason":"writer-lease-lost"|"recovery-error"}` を出します（意図・予約は変更されないか、保守的なままです）。
 - **`UNKNOWN_OUTCOME` の手動解決手順（R8-2）**: 自動では解決しない（マーカーがある・照合できなかった）意図は、予約・スロット・タスクの排他を保持したまま止まり、同じタスクの再ディスパッチは `TASK_HAS_UNRESOLVED_ATTEMPT` で拒否されます。次の順で、起動の有無を**人が確認してから**報告します（確認できないまま解放しないでください。二重起動になり得ます）。
-  1. `get_run_status`（`runId`）で、`dispatchIntents` の `UNKNOWN_OUTCOME` の意図と、その `attemptId` / `taskId` を確認する（`startup-recovery` の `unknownOutcome` 件数と一致します）。
+  1. `get_run_status`（`runId`。CLI では `mochiya status --run <runId>`）で、`dispatchIntents` の `UNKNOWN_OUTCOME` の意図と、その `attemptId` / `taskId` を確認する（`startup-recovery` の `unknownOutcome` 件数と一致します）。
   2. T3 側で、そのタスクのスレッドが**起動されたか**・実行中か・終了したかを確認する（T3 のスレッド一覧・各スレッドの状態）。実行中なら、T3 側でスレッドを止め、終了を確認してから次へ進む。
-  3. `report_result` で結果を報告する（`externalTerminationConfirmed: true` が必須。`false` なら何も確定しません）。
+  3. `report_result`（CLI では `mochiya report --input <file>`。[完了の確定](#完了の確定-mochiya-status--mochiya-reportao-023)）で結果を報告する（`externalTerminationConfirmed: true` が必須。`false` なら何も確定しません）。
      - スレッドが**起動されていなかった／起動後に取消した**: `outcome: "cancelled"`。意図は `CANCELLED`、attempt は終了し、予約は**精算**（使用量の控除を保つ。起動された可能性が残るため解放ではない）、スロットは返ります。
      - 完了していた: `outcome: "completed"`（`evidence.checks` を添える）。失敗していた: `outcome: "failed"`（`failure` を添える）。
   4. その後、`plan_task`（同じ `runId`）で計画し直し、**新しい冪等キー**で `dispatch_task` する。使用量は予約の精算と次の観測で反映されます。
@@ -283,6 +283,43 @@ T3 が起動時に返すスレッド ID（`t3 thread start` の `threadId`。Moc
 - 同じ流れで T3 が観測する他の値（実際の provider / model / 推論強度 / 権限モード）は、上のとおり設定・ルートの識別子に完全一致するものだけ平文で、それ以外は不可逆ハッシュまたは `unrecognized` に置き換わり、DB・応答に生の値は残りません。
 
 スナップショットの鮮度は `quota.maxAgeSeconds`（既定 300 秒）です。超過・未提出・不正なスナップショットは**エラーではなく** `catalog-missing`（安全停止）で、`plan_task` / `dispatch_task` の直前に渡し直します。
+
+### 完了の確定: `mochiya status` → `mochiya report`（AO-023）
+
+子スレッドの作業が終わったら、`get_run_status` と `report_result` を CLI から呼んで完了を確定します（`mochiya mcp` を起動して JSON-RPC を手書きする必要はありません）。どちらも `run` と同じ `--db`（状態を記録したファイル DB）を指定してください。`--db` を省略すると `MOCHIYA_DB_PATH`、それも無ければ `:memory:`（空の DB）になり、Run は見つかりません。
+
+1. **`status` で状態と検証待ちを確認する**（読み取りのみ。書込みリースを持たないプロセスでも動きます）:
+   ```bash
+   node src/cli/index.ts status --live --run run-xxxxxxxx --db .mochiya/state.sqlite --models .mochiya/models.yaml
+   ```
+   Run・Task・attempt の状態、未解決の意図（`unresolvedIntents`。`UNKNOWN_OUTCOME` など）、検証待ち（`awaitingVerification`: 証跡付きの完了報告を待っている `taskId` / `attemptId`）を出します。`--json` なら要約（`run` / `tasks` / `attempts` / `unresolvedIntents` / `awaitingVerification`）と `get_run_status` の結果全体を出します。
+2. **成果物を確認し、検査を実行する**（`npm test` など。結果は自分で確認します。Mochiya は検査を実行しません）。
+3. **証跡付きで `report` する**: `report_result` の引数を YAML か JSON のファイルに書き、`--input` で渡します（`attemptId` は `status` の出力から）。
+   ```yaml
+   # report.yaml（report_result の引数そのもの。匿名の例）
+   runId: run-xxxxxxxx
+   taskId: task-xxxxxxxx
+   attemptId: att-xxxxxxxx
+   outcome: completed                  # completed / failed / cancelled
+   externalTerminationConfirmed: true  # 子の終了を確認済み（false なら何も確定しない）
+   evidence:
+     checks:                           # 検査の名前と結果だけ（コマンド出力は書かない・保存されない）
+       - { name: typecheck, result: pass }
+       - { name: unit, result: pass }
+     reviewed: true
+   ```
+   ```bash
+   node src/cli/index.ts report --live --input report.yaml --db .mochiya/state.sqlite --models .mochiya/models.yaml
+   ```
+   全検査が `pass` なら品質ゲートは `passed` で、Task は `SUCCEEDED`、全 Task が成功なら Run も `SUCCEEDED`（G-RESULT が必要な高リスクの Run は `VERIFYING` で承認待ち）になります。照合で完了が確定して検証待ちになった attempt への報告（上の AO-018）も同じ手順です。出力には確定後の Task の状態と、残っている検証待ちが出ます。
+4. もう一度 `status` を実行し、`awaitingVerification: 0` と Task / Run の状態を確認します。
+
+終了コード（`report`）: 確定した（`finalized`）なら 0。終了未確認で何も確定しない（`externalTerminationConfirmed: false` → `not-finalized`）・拒否（`ATTEMPT_NOT_FOUND` / `ALREADY_FINALIZED` / `INTENT_NOT_FOUND` / `writer-lease-held` など）は 3、サービス内部のエラーは 1。証跡なし・`not-run` / `fail` を含む完了報告は attempt を確定しても Task を成功にしない（品質ゲート `incomplete` / `failed`。出力の `qualityGate` と `nextAction` を確認してください）ため、合格の証跡で報告し直します。
+終了コード（`status`）: 見つかれば 0、未知の Run は固定文言 `status: run not found (RUN_NOT_FOUND)` で 3（runId は出しません）。
+
+- **入力の誤りは終了コード 2**: ファイルが読めない（`report input could not be read`）・YAML / JSON でない（`report input is not valid YAML / JSON`）・オブジェクトでない（`--input must contain a report_result object`）入力は、DB を開く前に固定文言で拒否します。引数のスキーマ違反（未知のキー・不正な `outcome`・秘密値らしい識別子など）は `invalid report_result arguments (<パス>:<種別>)` / `invalid get_run_status arguments (...)` で、入力値は出しません。
+- **書込みリース**: `report --live` をファイル DB で実行するとき、同じ DB の書込み権を別の Mochiya プロセス（`mcp --live` など）が保持していれば、stderr に固定の案内を出し、`report: rejected (writer-lease-held)`（終了コード 3）で何も書きません。そのプロセスを止めてから実行するか、そのプロセスの MCP `report_result` を使ってください。`status` はリースが無くても読めます。
+- `report` / `status` は起動直後の照合（`startup-recovery`）を行わず、外部プロセスも起動しません。
 
 ### 取り込み拒否の理由コード（固定・入力値を含まない）
 

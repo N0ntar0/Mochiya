@@ -151,7 +151,7 @@ export function loadTaskFile(path: string): TaskFile {
   // 警告・エラーを自分で検査し、どちらかがあれば固定文言で拒否する（R1-1）
   let raw: unknown;
   try {
-    const doc = parseDocument(text);
+    const doc = parseDocument(text, { stringKeys: true });
     if (doc.errors.length > 0 || doc.warnings.length > 0) throw new Error('yaml issues');
     raw = doc.toJS();
   } catch {

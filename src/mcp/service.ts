@@ -1292,6 +1292,7 @@ export class MochiyaOrchestratorService {
         kind: analysis.kind,
         risk: d.riskLevel,
         minTier: input.task?.minTier ?? implementUnit?.executor.minTier ?? 0,
+        ...(implementUnit?.executor.minEffort === undefined ? {} : { minEffort: implementUnit.executor.minEffort }),
         requiredCapabilities: input.task?.requiredCapabilities ?? analysis.requiredCapabilities,
         invocation: input.task?.invocation ?? 'interactive',
         ...(input.task?.runtimeMode === undefined ? {} : { runtimeMode: input.task.runtimeMode }),

@@ -14,13 +14,14 @@
  * - 契約名・モデル ID・個人優先順位はすべて入力（設定・ライブカタログ・Quota Manager）から受け取る。
  */
 import { randomBytes } from 'node:crypto';
-import { DecisionRecordSchema } from '../contracts/schemas.ts';
+import { DecisionRecordSchema, REASONING_EFFORT_ORDER } from '../contracts/schemas.ts';
 import type {
   BillingEvidence,
   DecisionRecord,
   ExecutionPlanCandidate,
   InvocationKind,
   PolicyConfig,
+  ReasoningEffort,
   RiskLevel,
   RouteCandidate,
   RouteKey,
@@ -61,6 +62,11 @@ export interface RouterTask {
   kind: TaskKind;
   risk: RiskLevel;
   minTier: 0 | 1 | 2 | 3 | 4;
+  /**
+   * complexity 由来の最低抽象推論強度（AO-004 §3）。HF-5 で下回るルートを除外する（要求ルートも対象）。
+   * 省略時は下限なし。コスト係数などのソフトスコアでは覆せない。
+   */
+  minEffort?: ReasoningEffort;
   requiredCapabilities: readonly string[];
   invocation: InvocationKind;
   /** タスクが要する runtimeMode（HF-4）。 */
@@ -212,6 +218,9 @@ function evaluateRoute(route: RouterRoute, input: RouterInput, isRequested: bool
   const profile = route.profile;
   if (profile === null) return exclude('HF-5', 'profile-missing', assessment);
   if (profile.tier < task.minTier) return exclude('HF-5', 'below-min-tier', assessment);
+  if (task.minEffort !== undefined && REASONING_EFFORT_ORDER.indexOf(route.reasoningEffort) < REASONING_EFFORT_ORDER.indexOf(task.minEffort)) {
+    return exclude('HF-5', 'effort-below-floor', assessment);
+  }
   for (const cap of task.requiredCapabilities) {
     if (!profile.capabilities.includes(cap)) return exclude('HF-5', `capability-missing:${cap}`, assessment);
   }

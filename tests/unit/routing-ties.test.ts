@@ -379,3 +379,59 @@ describe('AO-022: 係数が未設定なら従来のスコア計算と同一', ()
     assert.equal(base.selected?.plan.planId, 'plan-b');
   });
 });
+
+// ---------------------------------------------------------------------------
+// AO-022 R1-1: complexity 由来の最低推論強度（HF-5 effort-below-floor）
+// ---------------------------------------------------------------------------
+
+describe('AO-022: HF-5 最低推論強度（effort-below-floor）', () => {
+  // レビュアーの再現: 同一モデル・同一プール・tier 4・適性 80 の high / low。係数だけなら安い low が勝つ。
+  const hi = route('p-a', 'model-a', 'high', 'pool-a', 4, 80);
+  const lo = route('p-a', 'model-a', 'low', 'pool-a', 4, 80);
+  const plans = (): ExecutionPlanCandidate[] =>
+    [hi, lo].map((r) => plan(`plan-${r.reasoningEffort}`, [{ route: r, session: 10, weekly: 1, multiplier: costMultiplier(policy.routing.costMultipliers, 4, r.reasoningEffort) }]));
+  const task = (minEffort?: ReasoningEffort): RouterTask => ({ ...TASK, minTier: 4, ...(minEffort === undefined ? {} : { minEffort }) });
+
+  it('下限なしなら係数で low が選ばれる（再現）。下限 high なら high が選ばれ、low は HF-5 で除外される', () => {
+    const before = routeTask(input([hi, lo], plans(), { task: task() }));
+    assert.equal(before.selected?.plan.planId, 'plan-low');
+    const after = routeTask(input([hi, lo], plans(), { task: task('high') }));
+    assert.equal(after.selected?.plan.planId, 'plan-high');
+    assert.deepEqual(
+      after.exclusions.filter((e) => e.routeId === lo.routeId).map((e) => [e.filter, e.reason]),
+      [['HF-5', 'effort-below-floor']],
+    );
+  });
+
+  it('下限以上の強度（medium 下限に対する high / xhigh / max）は通り、下限ちょうども通る', () => {
+    const routes = (['low', 'medium', 'high', 'xhigh', 'max'] as const).map((e) => route('p-a', 'model-a', e, 'pool-a', 3));
+    const res = routeTask(input(routes, routes.map((r) => plan(`plan-${r.reasoningEffort}`, [{ route: r, session: 5, weekly: 1 }])), { task: { ...TASK, minEffort: 'medium' } }));
+    assert.deepEqual(
+      res.exclusions.filter((e) => e.reason === 'effort-below-floor').map((e) => e.routeId),
+      [routes[0]?.routeId],
+    );
+    assert.equal(res.scored.length, 4);
+  });
+
+  it('係数がどれだけ小さくても（ソフトスコア）下限は覆らない', () => {
+    const cheapLow = plan('plan-low', [{ route: lo, session: 0.1, weekly: 0.1, multiplier: 0.01 }]);
+    const res = routeTask(input([lo], [cheapLow], { task: task('high') }));
+    assert.equal(res.selected, null);
+    assert.ok(res.exclusions.some((e) => e.filter === 'HF-5' && e.reason === 'effort-below-floor'));
+  });
+
+  it('要求ルート（requested）が下限未満なら選定せず、理由に requested-route-excluded: HF-5 effort-below-floor を残す', () => {
+    const res = routeTask(input([hi, lo], plans(), { task: task('high'), requested: { routeId: lo.routeId } }));
+    assert.equal(res.selected, null);
+    assert.ok(res.decision.summary.includes('requested-route-excluded: HF-5 effort-below-floor'), res.decision.summary);
+    const ok = routeTask(input([hi, lo], plans(), { task: task('high'), requested: { routeId: hi.routeId } }));
+    assert.equal(ok.selected?.plan.planId, 'plan-high');
+  });
+
+  it('自動選定対象外の強度（HF-1）を要求ルートで許す場合でも、下限（HF-5）は適用される', () => {
+    const narrow: PolicyConfig = { ...policy, routing: { ...policy.routing, autoEffortLevels: ['high'] } };
+    const res = routeTask(input([hi, lo], plans(), { policy: narrow, task: task('high'), requested: { routeId: lo.routeId } }));
+    assert.equal(res.selected, null);
+    assert.ok(res.exclusions.some((e) => e.routeId === lo.routeId && e.filter === 'HF-5' && e.reason === 'effort-below-floor'));
+  });
+});

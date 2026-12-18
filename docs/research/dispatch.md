@@ -437,3 +437,32 @@
 | R2-1 (MEDIUM) | 候補数・展開深度の上限で打ち切ると、未探索の record を無視して固定名を表示した | **採用・親が修正**。打ち切りを呼出元へ通知し、その位置以降を `<key>`。両上限の回帰テスト・変異確認 |
 | R2-2 (LOW) | 偽 ZodError の任意 `code` を出力した | **採用・親が修正**。`ZodIssueCode` の既知値のみ許可 |
 | 診断の減少 | スキーマを持たない CLI 最上位の設定エラーが `<key>.1.<key>:custom` になる。`superRefine` の文言は利用者 ID を補間するため非表示 | **許容**（レビュアー裁定）。ローダーで検証済みスキーマから安全なパスを持つ専用エラーへ変換する改善は後続候補 |
+
+## AO-011 T3 Workflows アダプター（承認不要範囲） 委譲・検証・独立レビュー記録（2026-12-19）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（範囲確定・Windows CI 修正・R3 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | Windows 専用のテスト失敗 3 件（環境変数の順序・パス区切り・POSIX 前提の SIGINT）と R3-1 を修正、変異確認 | Claude Max | **PASS** |
+| 実装・R1 修正・R2 修正 | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。隔離 `--base-dir` の実 T3 v0.1.16 で E2E 6/6 PASS（`--with-agent` は not-run）。各修正に変異確認 | Claude Max | **PASS**（`fe6b034` / `a8306d8` / `2d3da4e`） |
+| 独立レビュー Round 1（`fe6b034`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 実 Controller の契約（`src/mcp/service.ts`）と照合（`reviewIndependence: independent`） | ChatGPT Plus | **No-Go**（HIGH 5 / MEDIUM 4） |
+| 独立レビュー Round 2（`a8306d8`） | 同上 | 独自再現あり・対象テスト 86 PASS | ChatGPT Plus | **No-Go**（HIGH 3 / MEDIUM 1） |
+| 独立レビュー Round 3（`58815a6`） | 同上 | 対象テスト 82 PASS | ChatGPT Plus | **Go**（LOW 2） |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (HIGH) | 実 Controller の dry-run は常に `dispatchable: false` で、実運用では承認前に必ず止まった。偽 Controller が `true` を返し隠していた | **採用**。受理された dry-run の `selected` を進める計画とし、起動可否は `run` 時に再検査。実 CLI の統合テストを追加 |
+| R1-2 (HIGH) | 応答喪失後の `run` 再送が計画 ID の再採番で衝突し、重複時も `launched:false` だった | **採用**。`run` の前に `status` で突き合わせる reconcile-first に変更（計画 ID はサーバー採番のため固定不可） |
+| R1-3 (HIGH) | 承認の `ask` 待ち中に完了 signal を送れ、取消との競合で偽の成功を返した | **採用**。待機名の一致を必須化し、送信後のバッファ・取消を検出して `sent:false` |
+| R1-4 (HIGH) | E2E のガード付き show/signal が親の `T3CODE_*` を継承した | **採用**。すべての T3 呼出しに同じ隔離環境を強制する実行器 |
+| R1-5 (HIGH) | 耐久ステップ結果に packet 全体・stderr・例外本文が残った | **採用**。固定コード・識別子・ダイジェストのみ保存 |
+| R1-6 (MEDIUM) | 終了確認の前に attempt を確定せず、別の attempt を精算し得た | **採用**。`ask` 前に attempt を束縛し報告前に再検証 |
+| R1-7 (MEDIUM) | 利用誤り・未分類の失敗も再試行し、probe は割当超過後も再実行し得た | **採用**。timeout と起動失敗のみ再試行、他は fail-closed |
+| R1-8 (MEDIUM) | 配置した probe の相対 import が解決できず、失敗した agent 結果も合格扱いだった | **採用**。配置時に import を書換え、成功と timeout を個別に検証 |
+| R1-9 (MEDIUM) | Windows の `.cmd` 起動・spawn エラー・fd・SIGINT 時の後始末 | **採用**。node 起動／`t3.exe` 解決、error 処理、fd close、後始末の一元化 |
+| R2-1 (HIGH) | 突合せが起動前に取消された attempt 等も `launched` にした | **採用**。RUNNING かつ一致する DISPATCHED 意図が各 1 件の場合のみ起動済み。終端・未起動・不明は個別に扱い再起動しない |
+| R2-2 (HIGH) | 承認ダイジェストが `modifier`・`refreshQuota` 等を含まなかった | **採用**。揮発値 3 項目を除く plan と packet 全体をハッシュ化（未知の新フィールドも既定で対象） |
+| R2-3 (HIGH) | 完了確認の待機中に lease が替わると別の attempt を精算し得た | **採用**。`ask` に示した (run, task, attempt) の組を固定し、lease と Controller 状態を照合 |
+| R2-4 (MEDIUM) | 500 文字で切った分類で、末尾の割当超過を基盤障害として再試行した | **採用**。全文の拒否語検索を先に行い、長大で曖昧なものは再試行しない |
+| R3-1 (LOW) | Windows では環境変数名の大小文字が区別されず `T3Code_Home` 等が残り得た | **採用・親が修正**。大文字化して判定、混在ケースのテストと変異確認 |
+| R3-2 (LOW) | SIGINT テストの Windows スキップで全 CLI 呼出しの環境隔離検証も外れた | **許容**（レビュアー裁定）。環境注入の単体テストが Windows でも走る。正常終了シナリオへの分離は後続候補 |
+| 範囲外 | 実モデル `T3.agent` E2E とライブ T3 の Labs 有効化 | **未実施**。割当消費・ライブ設定変更のため利用者承認待ち。Issue #11 は open のまま |

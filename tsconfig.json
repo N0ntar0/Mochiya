@@ -20,6 +20,7 @@
   "include": [
     "src/**/*.ts",
     "scripts/**/*.ts",
+    "workflows/lib/**/*.ts",
     "tests/**/*.ts"
   ],
   "exclude": [

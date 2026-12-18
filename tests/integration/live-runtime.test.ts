@@ -13,9 +13,10 @@
  * 実行: node --test tests/integration/live-runtime.test.ts
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -45,13 +46,21 @@ function tempDir(label: string): string {
 
 const T0 = new Date('2026-12-18T00:00:00.000Z');
 
+/** カタログファイルを書き、更新時刻を仮想時計（T0）に合わせる（更新時刻が未来のファイルは拒否される: R1-5）。 */
+function writeCatalogFile(path: string, text: string, mtime: Date = T0): void {
+  writeFileSync(path, text);
+  utimesSync(path, mtime, mtime);
+}
+
 // 秘密値・個人識別子マーカー（コマンド出力に混ぜ、どこにも残らないことを検証する）
 const EMAIL = 'synthetic.person@example.invalid';
 const TOKEN = 'sk-ant-api03-SYNTHETICTOKEN0123456789abcdef';
 const ORG = 'SYNTHETICORGMARKER0123456789';
 const BEARER = 'SYNTHETICBEARER0123456789abcdef';
 const BAD_INPUT = 'BADSNAPSHOTINPUTMARKER0123456789';
-const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT] as const;
+/** プラン識別子（許可文字のみの値）。生の値は永続化・出力されず、ハッシュだけが残る（R1-6）。 */
+const PLAN_MARKER = 'fixturePrivateValue74';
+const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT, PLAN_MARKER] as const;
 
 // ---------------------------------------------------------------------------
 // 設定・fixture
@@ -99,7 +108,7 @@ function caps(o: CapsOptions = {}): Record<string, unknown> {
     providers: [
       {
         providerInstanceId: 'provider-a',
-        driverKind: 'driver-a',
+        driverKind: 'claudeAgent',
         displayName: ORG,
         models: o.modelA === false ? [] : [{ id: 'model-a', options: [{ id: 'effort', values: o.efforts ?? ['low', 'medium', 'high'] }] }],
         runtimeModes: ['full-access'],
@@ -109,7 +118,7 @@ function caps(o: CapsOptions = {}): Record<string, unknown> {
       },
       {
         providerInstanceId: 'provider-b',
-        driverKind: 'driver-b',
+        driverKind: 'codex',
         displayName: 'B',
         models: [{ id: 'model-b', options: [{ id: 'effort', values: ['low', 'high'] }] }],
         canRunChildTask: bEnabled,
@@ -191,12 +200,20 @@ interface Behavior {
   claudeLoggedIn?: boolean;
   /** t3 の起動後に `show` / `configure` が返すモデル（実行先不一致のシミュレーション）。 */
   observedModel?: string;
+  /** Claude `/usage` の使用率（%、使用済み）。テスト中に書き換えて他ワークロードによる消費を再現する。 */
+  claudeUsed?: { session: number; weekly: number };
+  /** `broken`: 課金確認（auth status）は成功するが使用量の窓が解析できない。`fail`: `/usage` が失敗する。 */
+  claudeUsage?: 'ok' | 'broken' | 'fail';
+  /** Claude `auth status` の `subscriptionType`（既定 `max`）。テスト中に書き換えてプラン変更を再現する。 */
+  claudePlan?: string;
+  /** Codex の `planType`（既定 `plus`）。 */
+  codexPlan?: string;
 }
 
-function usageStdout(): string {
+function usageStdout(used: { session: number; weekly: number } = { session: 2, weekly: 11 }): string {
   const limits = [
-    { kind: 'session', group: 'session', percent: 2, resets_at: '2026-12-18T03:00:00+00:00', scope: null },
-    { kind: 'weekly_all', group: 'weekly', percent: 11, resets_at: '2026-12-19T22:00:00+00:00', scope: null },
+    { kind: 'session', group: 'session', percent: used.session, resets_at: '2026-12-18T03:00:00+00:00', scope: null },
+    { kind: 'weekly_all', group: 'weekly', percent: used.weekly, resets_at: '2026-12-19T22:00:00+00:00', scope: null },
   ];
   const events = [
     { type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' },
@@ -209,13 +226,13 @@ function usageStdout(): string {
   return events.map((e) => JSON.stringify(e)).join('\n') + '\n';
 }
 
-function codexStdout(): string {
+function codexStdout(planType = 'plus'): string {
   const limit = {
     limitId: 'main_limit',
     primary: { usedPercent: 32, windowDurationMins: 300, resetsAt: 1797551028 },
     secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: 1798069529 },
     credits: { hasCredits: false, unlimited: false, balance: '0' },
-    planType: 'plus',
+    planType,
   };
   return [
     JSON.stringify({ id: 1, result: { userAgent: 'synthetic/0.0.0' } }),
@@ -263,18 +280,23 @@ class World {
 
   #handle(command: string, args: readonly string[]): ProcessRunResult {
     if (command.endsWith('/claude')) {
-      if (args.includes('/usage')) return this.#reply({ stdout: usageStdout(), stderr: `Authorization: Bearer ${BEARER}` });
+      if (args.includes('/usage')) {
+        const mode = this.behavior.claudeUsage ?? 'ok';
+        if (mode === 'fail') return this.#reply({ exitCode: 1, stderr: `usage failed ${EMAIL}` });
+        const stdout = mode === 'broken' ? `${JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' })}\n` : usageStdout(this.behavior.claudeUsed);
+        return this.#reply({ stdout, stderr: `Authorization: Bearer ${BEARER}` });
+      }
       if (args[0] === 'auth') {
         const status =
           this.behavior.claudeLoggedIn === false
             ? { loggedIn: false, email: EMAIL }
-            : { loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max', email: EMAIL, orgName: ORG, apiToken: TOKEN };
+            : { loggedIn: true, authMethod: 'claude.ai', subscriptionType: this.behavior.claudePlan ?? 'max', email: EMAIL, orgName: ORG, apiToken: TOKEN };
         return this.#reply({ stdout: JSON.stringify(status), stderr: `warning: token ${TOKEN} for ${EMAIL}` });
       }
     }
     if (command.endsWith('/codex')) {
       if (args[0] === 'login') return this.#reply({ stdout: `Logged in using ChatGPT as ${EMAIL} (${TOKEN})` });
-      if (args[0] === 'app-server') return this.#reply({ stdout: codexStdout() });
+      if (args[0] === 'app-server') return this.#reply({ stdout: codexStdout(this.behavior.codexPlan) });
     }
     if (command.endsWith('/t3')) return this.#handleT3(args);
     return this.#reply({ exitCode: 1, stderr: `unsupported ${EMAIL}` });
@@ -693,7 +715,7 @@ describe('--live: スナップショット × 課金 × 使用量を満たすル
     const world = new World();
     const dir = tempDir('catalog file');
     const good = join(dir, 'caps.json');
-    writeFileSync(good, JSON.stringify({ capabilities: caps(), capturedAt: world.clock().toISOString() }));
+    writeCatalogFile(good, JSON.stringify({ capabilities: caps(), capturedAt: world.clock().toISOString() }));
     const input = join(dir, 'plan.json');
     writeFileSync(input, JSON.stringify({ analysis: analysis('task-f'), environment: env(), refreshQuota: true }));
 
@@ -706,7 +728,7 @@ describe('--live: スナップショット × 課金 × 使用量を満たすル
     assert.ok(world.providerCalls().length > 0, '--live では 0 トークンのプローブを実行する');
 
     const stale = join(dir, 'stale.json');
-    writeFileSync(stale, JSON.stringify({ capabilities: caps(), capturedAt: new Date(world.now - (MAX_AGE + 5) * 1000).toISOString() }));
+    writeCatalogFile(stale, JSON.stringify({ capabilities: caps(), capturedAt: new Date(world.now - (MAX_AGE + 5) * 1000).toISOString() }));
     const noRefreshInput = join(dir, 'plan-no-refresh.json');
     writeFileSync(noRefreshInput, JSON.stringify({ analysis: analysis('task-f2'), environment: env() }));
     for (const file of [stale, join(dir, 'missing.json')]) {
@@ -730,6 +752,144 @@ describe('--live: スナップショット × 課金 × 使用量を満たすル
 });
 
 // ---------------------------------------------------------------------------
+// 独立レビュー R1 の指摘修正（AO-016）
+// ---------------------------------------------------------------------------
+
+/** 読み取り専用の別接続で DB（WAL を含む）を問い合わせる。 */
+function dbQuery(dbPath: string, sql: string): Array<Record<string, unknown>> {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return db.prepare(sql).all() as Array<Record<string, unknown>>;
+  } finally {
+    db.close();
+  }
+}
+
+/** 解決待ちの予約・保持中のスロットが残っていないこと（拒否した起動が予約・スロットを漏らさない）。 */
+function assertNothingHeld(dbPath: string, label: string): void {
+  const reservations = dbQuery(dbPath, "SELECT status FROM quota_reservations WHERE status IN ('held','claimed','active','unknown_outcome')");
+  const slots = dbQuery(dbPath, "SELECT status FROM execution_slots WHERE status = 'held'");
+  assert.deepEqual([reservations.length, slots.length], [0, 0], `${label}: 予約・スロットが残っている`);
+}
+
+describe('R1-1: dispatch_task は起動直前に使用量を再取得して取り込み、最新の観測で予約・クレームを検証する', () => {
+  const ROUTE = 'provider-a::model-a::high';
+
+  /** 初回の使用量を取得して計画（選択）まで進める。 */
+  async function planAt(s: Session, taskId: string): Promise<Record<string, unknown>> {
+    await s.submit();
+    const selected = await s.plan(taskId, { refreshQuota: true, requestedRouteId: ROUTE });
+    assert.equal(selected.outcome, 'selected', JSON.stringify(exclusionReasons(selected)));
+    return selected;
+  }
+
+  it('対照: 使用量が変わっていなければ最小間隔後の dispatch は再取得して起動する', async () => {
+    const dir = tempDir('r11 control');
+    const dbPath = join(dir, 'state.sqlite');
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      const selected = await planAt(s, 'task-ctl');
+      world.advance(90);
+      const usageCalls = world.providerCalls().filter((c) => c.args.includes('/usage')).length;
+      const dispatched = await s.dispatch(selected, 'task-ctl', 'ctl-key');
+      assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+      assert.equal(world.providerCalls().filter((c) => c.args.includes('/usage')).length, usageCalls + 1, '起動直前に使用量を再取得する');
+    });
+  });
+
+  it('急落: 計画後（90 秒）に別ワークロードが使用量を 0% まで消費したら、課金が検証済みでも起動せず予約・スロットを残さない', async () => {
+    const dir = tempDir('r11 drop');
+    const dbPath = join(dir, 'state.sqlite');
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      const selected = await planAt(s, 'task-drop');
+      world.advance(90);
+      world.behavior.claudeUsed = { session: 100, weekly: 100 };
+      const rejected = await s.dispatch(selected, 'task-drop', 'drop-key');
+      assert.equal(rejected.ok, false, JSON.stringify(rejected));
+      assert.notEqual(rejected.launched, true);
+      assert.ok(['RESERVATION_REJECTED', 'CLAIM_REJECTED'].includes(String(rejected.reason)), String(rejected.reason));
+      assert.equal(world.t3Calls('start').length, 0);
+      assertNothingHeld(dbPath, 'sudden drop');
+    });
+  });
+
+  it('無効な窓: 課金（auth status）は確認できるが使用量の窓が解析できない / 使用量の取得が失敗したら、以前の良い値へ戻らず拒否する', async () => {
+    for (const mode of ['broken', 'fail'] as const) {
+      const dir = tempDir(`r11 invalid ${mode}`);
+      const dbPath = join(dir, 'state.sqlite');
+      const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+      await withMcp(world, { live: true, db: dbPath }, async (s) => {
+        const selected = await planAt(s, `task-${mode}`);
+        world.advance(90);
+        world.behavior.claudeUsage = mode;
+        const rejected = await s.dispatch(selected, `task-${mode}`, `${mode}-key`);
+        assert.equal(rejected.ok, false, JSON.stringify(rejected));
+        assert.equal(rejected.launched, false);
+        assert.equal(rejected.reason, 'QUOTA_REFRESH_FAILED', mode);
+        assert.deepEqual(rejected.reasons, ['quota-refresh-failed'], mode);
+        assert.equal(world.t3Calls('start').length, 0, mode);
+        assertNothingHeld(dbPath, mode);
+
+        // バックオフ中の再試行も、直前の良い観測（90 秒前）で通さず拒否し続ける
+        world.advance(5);
+        world.behavior.claudeUsage = 'ok';
+        const again = await s.dispatch(selected, `task-${mode}`, `${mode}-key-2`);
+        assert.equal(again.ok, false, JSON.stringify(again));
+        assert.equal(again.reason, 'QUOTA_REFRESH_FAILED', mode);
+        assert.equal(world.t3Calls('start').length, 0, mode);
+        assertNothingHeld(dbPath, `${mode} retry`);
+      });
+    }
+  });
+
+  it('プラン変更: 計画後にプラン識別子が変わったら（課金は検証済みのままでも）起動せず予約・スロットを残さない', async () => {
+    const dir = tempDir('r11 plan');
+    const dbPath = join(dir, 'state.sqlite');
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 }, claudePlan: 'plan-small' });
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      const selected = await planAt(s, 'task-plan');
+      world.advance(90);
+      world.behavior.claudePlan = 'plan-large';
+      const rejected = await s.dispatch(selected, 'task-plan', 'plan-key');
+      assert.equal(rejected.ok, false, JSON.stringify(rejected));
+      assert.notEqual(rejected.launched, true);
+      assert.ok(['RESERVATION_REJECTED', 'CLAIM_REJECTED'].includes(String(rejected.reason)), String(rejected.reason));
+      assert.equal(world.t3Calls('start').length, 0);
+      assertNothingHeld(dbPath, 'plan change');
+    });
+  });
+
+  it('R1-4（起動時）: 計画後のスナップショットで driverKind が別アダプター種別に変わったら起動前に拒否する', async () => {
+    const world = new World();
+    await withMcp(world, { live: true }, async (s) => {
+      const selected = await planAt(s, 'task-drv');
+      world.advance(5);
+      const mismatched = caps();
+      for (const p of mismatched.providers as Array<{ providerInstanceId: string; driverKind: string }>) if (p.providerInstanceId === 'provider-a') p.driverKind = 'codex';
+      await s.submit(mismatched);
+      const rejected = await s.dispatch(selected, 'task-drv', 'drv-key');
+      assert.equal(rejected.ok, false, JSON.stringify(rejected));
+      assert.notEqual(rejected.launched, true);
+      assert.equal(world.t3Calls('start').length, 0);
+    });
+  });
+
+  it('R1-4（計画時）: driverKind が一致しないプロバイダーのルートは get_capabilities に現れず、plan も選択しない', async () => {
+    const world = new World();
+    await withMcp(world, { live: true }, async (s) => {
+      const mismatched = caps();
+      for (const p of mismatched.providers as Array<{ providerInstanceId: string; driverKind: string }>) if (p.providerInstanceId === 'provider-a') p.driverKind = 'codex';
+      await s.submit(mismatched);
+      const routes = ((await s.client.call('get_capabilities', {})).s.routes as Array<{ routeId: string }>).map((r) => r.routeId);
+      assert.deepEqual(routes, []);
+      const plan = await s.plan('task-drv2', { refreshQuota: true });
+      assert.notEqual(plan.outcome, 'selected');
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // doctor --live
 // ---------------------------------------------------------------------------
 
@@ -738,7 +898,7 @@ describe('doctor --live', () => {
     const dir = tempDir('doctor');
     const world = new World();
     const file = join(dir, 'caps.json');
-    writeFileSync(file, JSON.stringify({ capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() }));
+    writeCatalogFile(file, JSON.stringify({ capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() }));
 
     const withCatalog = await cli(['doctor', '--live', '--json', '--catalog', file, ...COMMON], world);
     const report = JSON.parse(withCatalog.out) as { checks: Array<{ id: string; status: string; summary: string; details: string[] }> };
@@ -776,18 +936,26 @@ describe('doctor --live', () => {
 // 秘密値非残留
 // ---------------------------------------------------------------------------
 
+/** 永続テーブルごとの行数（`sqlite_*` を除く）。 */
+function tableRowCounts(dbPath: string): Record<string, number> {
+  const names = dbQuery(dbPath, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map((r) => String(r.name));
+  return Object.fromEntries(names.map((name) => [name, Number(dbQuery(dbPath, `SELECT COUNT(*) AS n FROM "${name}"`)[0]?.n)]));
+}
+
 describe('秘密値非残留: 課金確認コマンドの出力（メール・トークン様）が出力・ログ・SQLite のどこにも残らない', () => {
-  it('フルフロー（提出 → 計画 → 起動 → 結果報告）+ doctor の全出力と DB（WAL を含む）を走査する', async () => {
+  it('フルフロー（提出 → 計画 → 起動 → 結果報告）の全出力と DB を、接続を開いたまま（WAL を含む）と閉じた後の両方で走査する', async () => {
     const dir = tempDir('residue');
     const dbPath = join(dir, 'state db.sqlite');
-    const world = new World();
+    // プラン識別子（許可文字のみの秘密値様の文字列）を Claude / Codex の両方に混ぜる（R1-6）
+    const world = new World({ claudePlan: PLAN_MARKER, codexPlan: PLAN_MARKER, claudeUsed: { session: 2, weekly: 11 } });
     const transcript: string[] = [];
 
     const client = new McpClient();
     const stderr = new Sink();
-    const done = runCli(['mcp', '--live', '--db', dbPath, ...COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr }));
+    const stdout = new Sink();
+    const done = runCli(['mcp', '--live', '--db', dbPath, ...COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr, stdout }));
     await client.request('initialize', {});
-    await client.call('submit_catalog_snapshot', { capabilities: caps(), capturedAt: world.clock().toISOString() });
+    await client.call('submit_catalog_snapshot', { capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() });
     await client.call('submit_catalog_snapshot', { capabilities: { providers: BAD_INPUT }, capturedAt: world.clock().toISOString() });
     const quota = await client.call('get_quota_status', { refresh: true });
     transcript.push(JSON.stringify(quota.s));
@@ -806,16 +974,43 @@ describe('秘密値非残留: 課金確認コマンドの出力（メール・�
     });
     const status = await client.call('get_run_status', { runId: plan.runId });
     transcript.push(JSON.stringify(status.s));
+    // 全テーブルに 1 行以上入れる: 明示指定ルートが未登録の計画（needs-approval → approvals）と、
+    // 予約のない窓の使用量減少（unattributed_drift）
+    const needsApproval = (await client.call('plan_task', { analysis: analysis('task-na'), environment: env(), requestedRouteId: 'provider-z::model-z::high' })).s;
+    assert.equal(needsApproval.outcome, 'needs-approval');
+    world.advance(MAX_AGE + 10); // 取得の TTL を超えて再取得させる
+    world.behavior.claudeUsed = { session: 30, weekly: 30 };
+    transcript.push(JSON.stringify((await client.call('get_quota_status', { refresh: true })).s));
+    const capabilities = await client.call('get_capabilities', {});
+    transcript.push(JSON.stringify(capabilities.s));
+
+    // R1-7: 接続を開いたまま（書込みはコミット済み）で WAL を走査する。WAL が存在し空でないことを確認する
+    // （チェックポイントで消えた後に走査しても何も検証できない）。
+    const walPath = `${dbPath}-wal`;
+    assert.ok(existsSync(walPath), '接続中は WAL ファイルが存在する');
+    assert.ok(readFileSync(walPath).length > 0, 'WAL ファイルは空でない（コミット済みの書込みを含む）');
+    assertNoSecrets('sqlite bytes (open, incl. WAL)', dbBytes(dbPath));
+    assertNoSecrets('wal bytes (open)', readFileSync(walPath).toString('latin1'));
+    const openCounts = tableRowCounts(dbPath);
+    const emptyTables = Object.entries(openCounts).filter(([, n]) => n < 1).map(([name]) => name);
+    assert.deepEqual(emptyTables, [], '全ての永続テーブルに 1 行以上ある状態で走査する（空のテーブルは何も検証できない）');
+
     client.input.end();
     assert.equal(await done, 0);
 
     assert.ok(world.calls.some((c) => c.command.endsWith('/claude')), 'プローブが実際に実行された（マーカーを含む出力を受け取った）');
+    assert.ok(world.calls.some((c) => c.command.endsWith('/codex') && c.args[0] === 'app-server'), 'codex のプラン識別子も取り込まれた');
     assertNoSecrets('mcp responses', client.raw);
     assertNoSecrets('mcp transcript', transcript.join('\n'));
     assertNoSecrets('mcp log (stderr)', stderr.text);
-    assertNoSecrets('sqlite bytes', dbBytes(dbPath));
+    assertNoSecrets('cli stdout', stdout.text);
+    assertNoSecrets('sqlite bytes (closed)', dbBytes(dbPath));
+    assert.deepEqual(tableRowCounts(dbPath), openCounts, '閉じた後も同じ行数（走査対象が変わっていない）');
 
     // 提出されたスナップショット由来の表示名（未知フィールド）も DB・応答に残らない
     assert.ok(!dbBytes(dbPath).includes(ORG));
+    // プラン識別子はハッシュ（`plan_<32 hex>`）としてだけ残る
+    const identities = dbQuery(dbPath, 'SELECT observed_plan_identity AS id FROM quota_pools WHERE observed_plan_identity IS NOT NULL').map((r) => String(r.id));
+    assert.ok(identities.length >= 2 && identities.every((id) => /^plan_[0-9a-f]{32}$/.test(id)), identities.join(','));
   });
 });

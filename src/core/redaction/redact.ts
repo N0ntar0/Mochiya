@@ -10,6 +10,7 @@
  * - 伏せ字化は冪等（二重に適用しても結果が変わらない）。過剰な伏せ字化は許容し、取りこぼしを許容しない。
  */
 import { createHash } from 'node:crypto';
+import { safeIssuePath } from '../config/issue-path.ts';
 
 const REDACTED = '[REDACTED]';
 
@@ -547,8 +548,22 @@ export function redactValue(value: unknown): unknown {
   return redactInner(value, new Set());
 }
 
-/** エラーを永続化・表示してよい最小の形（名前と伏せ字化済みメッセージ）にする。 */
+/** `ZodError` かどうか（`message` が issue 一覧の JSON で、パスに利用者のキー名を含みうる）。 */
+function zodIssuesOf(error: unknown): ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }> | null {
+  if (!(error instanceof Error) || error.name !== 'ZodError') return null;
+  const issues = (error as { issues?: unknown }).issues;
+  return Array.isArray(issues) ? (issues as ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }>) : null;
+}
+
+/**
+ * エラーを永続化・表示してよい最小の形（名前と伏せ字化済みメッセージ）にする。
+ * `ZodError` は `message` を使わず、利用者のキーを含まない `パス:コード` の一覧にする（`safeIssuePath`）。
+ */
 export function summarizeError(error: unknown): { name: string; message: string } {
+  const zodIssues = zodIssuesOf(error);
+  if (zodIssues !== null) {
+    return { name: 'ZodError', message: `schema validation failed (${zodIssues.slice(0, 8).map((i) => `${safeIssuePath(i.path)}:${i.code}`).join(', ')})` };
+  }
   if (error instanceof Error) return { name: redactText(error.name), message: redactText(error.message) };
   return { name: 'NonError', message: redactText(typeof error === 'string' ? error : String(error)) };
 }

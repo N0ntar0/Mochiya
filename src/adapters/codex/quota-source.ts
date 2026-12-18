@@ -21,6 +21,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { safeIssuePath } from '../../core/config/issue-path.ts';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
 import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
@@ -488,34 +489,15 @@ function launchErrorCode(error: unknown): string {
   return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? ` (${code})` : '';
 }
 
-/** 応答スキーマが定義する固定のフィールド名。ここに無いパス要素（応答由来のレコードキーなど）は `*` に伏せる。 */
-const SCHEMA_FIELD_NAMES: ReadonlySet<string> = new Set([
-  'rateLimits',
-  'rateLimitsByLimitId',
-  'ordinaryUsageAllowed',
-  'limitId',
-  'primary',
-  'secondary',
-  'credits',
-  'planType',
-  'usedPercent',
-  'windowDurationMins',
-  'resetsAt',
-  'hasCredits',
-  'unlimited',
-  'balance',
-]);
-
 /**
  * Zod の指摘をパスとコードだけに要約する（受け取った値は含めない）。パス要素は、固定のフィールド名と配列添字だけを残し、
- * 応答由来のレコードキー（追加 `limitId` など）は `*` に伏せる（`errors` は永続化されるため）。
+ * 応答由来のレコードキー（追加 `limitId` など）は `<key>` に伏せる（`errors` は永続化されるため）。
  */
 function describeIssues(error: z.ZodError): string {
   return error.issues
     .slice(0, 3)
     .map((issue) => {
-      const path = issue.path.map((segment) => (typeof segment === 'number' ? String(segment) : SCHEMA_FIELD_NAMES.has(segment) ? segment : '*')).join('.');
-      return `${path === '' ? '<root>' : path}:${issue.code}`;
+      return `${safeIssuePath(issue.path, [RateLimitsResultSchema])}:${issue.code}`;
     })
     .join(', ');
 }

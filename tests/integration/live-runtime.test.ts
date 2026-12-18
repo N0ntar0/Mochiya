@@ -1620,7 +1620,7 @@ describe('秘密値非残留: 課金確認コマンドの出力（メール・�
     assertNoSecrets('malformed sqlite bytes (open, incl. WAL)', dbBytes(dbPath));
     assertNoSecrets('malformed wal (open)', readFileSync(walPath).toString('latin1'));
     const errorsJson = dbQuery(dbPath, 'SELECT errors_json AS e FROM quota_snapshots').map((r) => String(r.e)).join('\n');
-    assert.match(errorsJson, /rateLimitsByLimitId\.\*\.primary/, 'errors にはマスクされたパスだけが残る');
+    assert.match(errorsJson, /rateLimitsByLimitId\.<key>\.primary/, 'errors にはマスクされたパスだけが残る');
     client.input.end();
     assert.equal(await done, 0);
     assertNoSecrets('malformed cli', stdout.text + stderr.text);
@@ -1777,8 +1777,9 @@ describe('AO-024: Antigravity は agy login --status で課金が確認でき、
     const doctor = await cli(['doctor', '--live', '--json', ...common], world);
     assert.equal(doctor.code, 1);
     assert.equal(doctor.out, '');
-    assert.match(doctor.err, /path[\s\S]*bindings[\s\S]*accountPoolId/);
-    assert.ok(doctor.err.includes('is shared by different quotaGroups'), doctor.err);
+    // Issue #47: ZodError は message（設定値を含みうる）を出さず、パスとコードだけにする
+    assert.match(doctor.err, /bindings\.1\.accountPoolId:custom/);
+    assert.ok(!doctor.err.includes('pool-gem'), doctor.err);
     const mcp = await cli(['mcp', '--live', '--db', ':memory:', ...common], world);
     assert.notEqual(mcp.code, 0);
     assert.equal(world.t3Calls('start').length, 0);

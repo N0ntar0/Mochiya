@@ -752,7 +752,19 @@ describe('CodexQuotaSource', () => {
     assertInvalid(snapshot);
     assert.ok(snapshot.errors.some((e) => e.startsWith('unexpected response shape')), snapshot.errors.join('|'));
     assert.ok(!JSON.stringify(snapshot).includes(KEY), snapshot.errors.join('|'));
-    assert.match(snapshot.errors.join('|'), /rateLimitsByLimitId\.\*\.primary/);
+    assert.match(snapshot.errors.join('|'), /rateLimitsByLimitId\.<key>\.primary/);
+  });
+
+  it('Issue #47: 固定フィールド名と同名の応答キー（primary / limitId）もパスでは <key> に伏せる（errors は永続化される）', async () => {
+    const main = codexLimit();
+    for (const collision of ['primary', 'limitId', 'rateLimits']) {
+      const stdout = codexStdout({ ordinaryUsageAllowed: true, rateLimits: main, rateLimitsByLimitId: { main_limit: main, [collision]: { primary: 'nope', secondary: null } } });
+      const snapshot = only(await codexSource(scriptedRunner({ stdout }).runner).fetchSnapshots());
+      assertInvalid(snapshot);
+      const errors = snapshot.errors.join('|');
+      assert.match(errors, /rateLimitsByLimitId\.<key>\.primary/, errors);
+      assert.ok(!errors.includes(`rateLimitsByLimitId.${collision}.`), errors);
+    }
   });
 
   it('危険な limitId（記号・長すぎる値）を窓 ID に採用せず invalid にする', async () => {

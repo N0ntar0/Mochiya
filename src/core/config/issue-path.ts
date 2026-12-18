@@ -6,6 +6,8 @@
  * 固定のフィールド名だけを残し、それ以外は固定のプレースホルダ `<key>` に置き換える。
  * 許可するフィールド名は `contracts/schemas.ts` の全スキーマを辿って集める。辿れなかった要素は `<key>` になる
  * （取りこぼしは「出さない」側へ倒れる）。
+ * アダプタが持つローカルのスキーマ（`contracts/schemas.ts` 外）のパスは、`extraSchemas` にそのスキーマを渡すと
+ * 同じ規則でフィールド名を許可できる。
  * `z.record` を値に持つフィールドの直後（入れ子の record なら段数分）の要素は、固定フィールド名と同じ文字列でも
  * 利用者のキーとして必ず `<key>` にする（例: `suitabilityPriors.modelId`）。
  */
@@ -48,7 +50,7 @@ function recordDepthOf(schema: unknown): number {
 }
 
 /** Zod（v3）のスキーマ定義を再帰的に辿り、オブジェクトの固定フィールド名を集める。 */
-function collectFieldNames(): FieldIndex {
+function collectFieldNames(roots: Iterable<unknown>): FieldIndex {
   const names = new Set<string>();
   const recordDepth = new Map<string, number>();
   const seen = new WeakSet<object>();
@@ -77,14 +79,29 @@ function collectFieldNames(): FieldIndex {
       } else visit(inner);
     }
   };
-  for (const exported of Object.values(schemas)) visit(exported);
+  for (const root of roots) visit(root);
   return { names, recordDepth };
 }
 
-/** `profiles.3.suitabilityPriors.<key>` のように、利用者のキー名を含まない issue パス。 */
-export function safeIssuePath(path: ReadonlyArray<string | number>): string {
-  fieldIndex ??= collectFieldNames();
-  const { names, recordDepth } = fieldIndex;
+const extraFieldIndexes = new WeakMap<object, FieldIndex>();
+
+/** `contracts/schemas.ts` 外のスキーマ 1 つ分のフィールド索引（スキーマごとに 1 回だけ作る）。 */
+function indexOfExtraSchema(schema: object): FieldIndex {
+  let index = extraFieldIndexes.get(schema);
+  if (index === undefined) {
+    index = collectFieldNames([schema]);
+    extraFieldIndexes.set(schema, index);
+  }
+  return index;
+}
+
+/**
+ * `profiles.3.suitabilityPriors.<key>` のように、利用者のキー名を含まない issue パス。
+ * `extraSchemas` は `contracts/schemas.ts` 外のローカルスキーマ（アダプタの応答スキーマなど）。
+ */
+export function safeIssuePath(path: ReadonlyArray<string | number>, extraSchemas: ReadonlyArray<object> = []): string {
+  fieldIndex ??= collectFieldNames(Object.values(schemas));
+  const indexes = [fieldIndex, ...extraSchemas.map(indexOfExtraSchema)];
   if (path.length === 0) return '(root)';
   let dynamicRemaining = 0;
   return path
@@ -94,8 +111,8 @@ export function safeIssuePath(path: ReadonlyArray<string | number>): string {
         return DYNAMIC_KEY_PLACEHOLDER;
       }
       if (typeof segment === 'number') return String(segment);
-      if (!names.has(segment)) return DYNAMIC_KEY_PLACEHOLDER;
-      dynamicRemaining = recordDepth.get(segment) ?? 0;
+      if (!indexes.some((index) => index.names.has(segment))) return DYNAMIC_KEY_PLACEHOLDER;
+      dynamicRemaining = Math.max(...indexes.map((index) => index.recordDepth.get(segment) ?? 0));
       return segment;
     })
     .join('.');

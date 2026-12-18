@@ -1429,6 +1429,17 @@ describe('H7: ディスパッチ前に TaskPacket を実行時検証し、秘密
     h.storage.close();
   });
 
+  it('Issue #47: 未知キー・固定フィールド名と同名のキーを含むパケットのエラーに、利用者のキーを出さない（パスは safeIssuePath 経由）', async () => {
+    const h = harness();
+    const bad = { ...packet(h.taskId), permissions: { ...packet(h.taskId).permissions, zzIssue47SentinelKey: true, taskId: 1 }, zzIssue47SentinelKey: 1 };
+    await assert.rejects(
+      badDispatch(h, 'i47-keys', bad),
+      (e: unknown) => e instanceof InvalidTaskPacketError && /^invalid task packet \(/.test(e.message) && !e.message.includes('zzIssue47SentinelKey'),
+    );
+    assertNothingWritten(h, 'i47-keys');
+    h.storage.close();
+  });
+
   it('秘密値を含むパケットは拒否し、エラーにも値を含めない', async () => {
     const h = harness();
     const leaky = { ...packet(h.taskId), constraints: ['use header Authorization: Bearer synthPacketSecretH7'] };

@@ -120,6 +120,14 @@ describe('タスクファイルの検証', () => {
     }
   });
 
+  it('Issue #47: パスは safeIssuePath 経由。タスクファイル固有のフィールド名は残り、未知キー・固定名と同名のキーは出さない', () => {
+    assert.match(rejection(minimalTask({ refreshQuota: 'yes' })), /(^|[ ,])refreshQuota:invalid_type/);
+    const marker = 'zzIssue47SentinelKey';
+    for (const raw of [minimalTask({ [marker]: 1, objective: 1 }), minimalTask({ risk: { [marker]: 1, level: 'bogus' } })]) {
+      assert.ok(!rejection(raw).includes(marker), rejection(raw));
+    }
+  });
+
   it('秘密値らしい文字列を含むタスクは、値を出さずに拒否する', () => {
     const secret = 'sk-ant-api03-SYNTHETICTOKEN0123456789abcdef';
     const message = rejection(minimalTask({ constraints: [`use ${secret} for the call`] }));

@@ -27,6 +27,7 @@ import {
   normalizeRepoRelPath,
 } from '../core/contracts/schemas.ts';
 import type { DemandEntry, ExecutionEnvironment, SkillModifier, TaskAnalysis, TaskPacket } from '../core/contracts/schemas.ts';
+import { safeIssuePath } from '../core/config/issue-path.ts';
 import { redactText, redactValue } from '../core/redaction/redact.ts';
 
 /** タスクファイルまたは生成結果が不正なとき。メッセージは固定で、入力値を含まない。 */
@@ -126,7 +127,7 @@ export type TaskFile = z.infer<typeof TaskFileSchema>;
 function issueLabels(error: z.ZodError): string {
   return error.issues
     .slice(0, 10)
-    .map((i) => `${i.path.join('.') || '(root)'}:${i.code === 'custom' ? i.message : i.code}`)
+    .map((i) => `${safeIssuePath(i.path, [TaskFileSchema])}:${i.code === 'custom' ? i.message : i.code}`)
     .join(', ');
 }
 

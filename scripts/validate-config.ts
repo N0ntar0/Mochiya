@@ -12,6 +12,7 @@
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ZodError } from 'zod';
+import { safeIssuePath } from '../src/core/config/issue-path.ts';
 import { loadModelsConfig, loadPolicyConfig, loadTaskPacketTemplate } from '../src/core/config/loader.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -56,7 +57,8 @@ for (const target of targets) {
     console.error(`FAIL ${label}`);
     if (error instanceof ZodError) {
       for (const issue of error.issues) {
-        console.error(`  - ${issue.path.join('.') || '(root)'}: ${issue.message} [${issue.code}]`);
+        // `issue.message` は未知キー名や設定値（accountPoolId / modelId 等）を含みうるため、パスとコードだけを出す
+        console.error(`  - ${safeIssuePath(issue.path)}: ${issue.code}`);
       }
     } else {
       console.error(`  - ${error instanceof Error ? error.message : String(error)}`);

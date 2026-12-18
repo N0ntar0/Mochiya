@@ -8,12 +8,13 @@
  *   ただしこの許可リストは「形」の検査にすぎない。退避なしの削除は、インストーラー自身が配布するファイル一覧
  *   （`installer.ts` の信頼する配布リスト）に含まれ、かつ現在の内容が今回の正本から作る配布内容と SHA-256 まで一致するものに限る
  *   （台帳のパス・ハッシュは単独の根拠にしない）。上書きは必ず退避する。
- * - `scripts/` と `src/cli/doctor.ts` が共有するため、`node:` 組み込みと `zod` だけに依存する。ホーム配下には触れない。
+ * - `scripts/` と `src/cli/doctor.ts` が共有するため、`node:` 組み込み・`zod`・`issue-path.ts`（issue パスの伏せ字化）だけに依存する。ホーム配下には触れない。
  */
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { safeIssuePath } from '../../src/core/config/issue-path.ts';
 
 export const MANIFEST_VERSION = 1;
 export const MANIFEST_REL = '.mochiya/install-manifest.json';
@@ -123,7 +124,7 @@ export function readManifest(root: string): ManifestRead {
   }
   const parsed = InstallManifestSchema.safeParse(raw);
   if (!parsed.success) {
-    return { state: 'invalid', reason: `manifest schema: ${parsed.error.issues.slice(0, 4).map((i) => `${i.path.join('.') || '(root)'}:${i.code}`).join(', ')}` };
+    return { state: 'invalid', reason: `manifest schema: ${parsed.error.issues.slice(0, 4).map((i) => `${safeIssuePath(i.path)}:${i.code}`).join(', ')}` };
   }
   return { state: 'ok', manifest: parsed.data };
 }

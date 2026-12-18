@@ -148,8 +148,8 @@ const GROUP_BETA = {
   ],
 };
 const AGY_BINDINGS = [
-  { groupName: 'Group Alpha', poolId: 'pool_alpha' },
-  { groupName: 'Group Beta', poolId: 'pool_beta' },
+  { groupName: 'Group Alpha', poolId: 'pool_alpha', billingAttested: true },
+  { groupName: 'Group Beta', poolId: 'pool_beta', billingAttested: true },
 ] as const;
 
 function agySource(runner: ProcessRunner, overrides: Partial<ConstructorParameters<typeof AntigravityQuotaSource>[0]> = {}) {
@@ -313,8 +313,22 @@ describe('AntigravityQuotaSource', () => {
     assert.equal(failed.getBillingEvidence('pool_alpha')?.class, 'unknown');
   });
 
+  it('R1-2: グループごとの申告（billingAttested）が無ければ、OAuth + グループ報告でもそのプールは unknown（申告はグループ単位で、他グループへ広がらない）', async () => {
+    const groups = [
+      { groupName: 'Group Alpha', poolId: 'pool_alpha', billingAttested: true },
+      { groupName: 'Group Beta', poolId: 'pool_beta' },
+    ];
+    const source = agySource(scriptedRunner(stdoutOf(agyFixture([GROUP_ALPHA, GROUP_BETA]))).runner, { authType: 'oauth-personal', groups });
+    await source.fetchSnapshots();
+    assert.equal(source.getBillingEvidence('pool_alpha')?.class, 'subscription-verified');
+    const beta = source.getBillingEvidence('pool_beta');
+    assert.equal(beta?.class, 'unknown');
+    assert.deepEqual(beta?.evidence, ['billing-attestation-missing']);
+    assert.ok(BillingEvidenceSchema.safeParse(beta).success);
+  });
+
   it('classifyAntigravityBilling: API キー・Vertex・未確認は安全側に分類する', () => {
-    const base = { usageSucceeded: true, groupReported: true, authType: 'oauth-personal', env: {}, observedAt: OBSERVED_AT };
+    const base = { usageSucceeded: true, groupReported: true, billingAttested: true, authType: 'oauth-personal', env: {}, observedAt: OBSERVED_AT };
     assert.equal(classifyAntigravityBilling(base).class, 'subscription-verified');
     assert.ok(BillingEvidenceSchema.safeParse(classifyAntigravityBilling(base)).success);
     // 認証方式が未確認（証拠の欠落）では subscription-verified にしない。

@@ -35,13 +35,19 @@ export const DEFAULT_ANTIGRAVITY_API_KEY_ENV_NAMES: readonly string[] = [
 
 /** 従量課金経路とみなす認証方式（正規化後の小文字）。 */
 const PAID_AUTH_TYPES: ReadonlySet<string> = new Set(['gemini-api-key', 'vertex-ai', 'api-key']);
-const SUBSCRIPTION_AUTH_TYPE = 'oauth-personal';
+/** サブスク（アカウント権利）方式とみなす認証方式。`agy login --status` の許可リスト判定（`auth-status.ts`）もこの値へ写す。 */
+export const SUBSCRIPTION_AUTH_TYPE = 'oauth-personal';
 
 export interface AntigravityGroupBinding {
   /** `agy usage --json` の `groups[].name`（完全一致）。 */
   groupName: string;
   /** このグループを束ねる `accountPoolId`。 */
   poolId: string;
+  /**
+   * 利用者本人の申告（`models.yaml` の `bindings[].billingAttestation: subscription-no-overflow`）。このアカウントは上限超過時に
+   * AI credits / Pay As You Go を消費しない設定である、という申告があるときだけ true。未指定・false では `subscription-verified` にならない。
+   */
+  billingAttested?: boolean;
 }
 
 export interface AntigravityQuotaSourceOptions {
@@ -74,6 +80,8 @@ export interface AntigravityBillingInput {
   usageSucceeded: boolean;
   /** 対象グループが応答に含まれていたか。 */
   groupReported: boolean;
+  /** 「上限超過時に AI credits / Pay As You Go を消費しない」という利用者本人の申告があるか。未指定は申告なし。 */
+  billingAttested?: boolean;
   authType?: string | null;
   env?: Record<string, string | undefined>;
   apiKeyEnvNames?: readonly string[];
@@ -82,7 +90,10 @@ export interface AntigravityBillingInput {
 
 /**
  * 課金区分を安全側で判定する（AO-005 §5.2）。`subscription-verified` は、API キー環境が無く、認証方式が
- * サブスク方式（`oauth-personal`）と明示確認でき、`agy usage` が成功して対象グループが報告された場合に限る。
+ * サブスク方式（`oauth-personal`）と明示確認でき、`agy usage` が成功して対象グループが報告され、さらに利用者本人の
+ * 申告（`billingAttested`: 上限超過時に AI credits / Pay As You Go を消費しない設定）がある場合に限る。
+ * Google OAuth でのサインインは Pay As You Go / 購入済み AI credits の消費と両立し得るため、認証方式と使用量グループの
+ * 報告だけでは追加課金が無いことを証明できない。申告が無ければ `unknown`（`billing-attestation-missing`）。
  * API キー環境と認証方式の矛盾（例: `oauth-personal` + `GEMINI_API_KEY`）は `paid-api` に倒す。
  * 認証方式が未確認・未知なら `unknown`。
  */
@@ -102,7 +113,8 @@ export function classifyAntigravityBilling(input: AntigravityBillingInput): Bill
   if (authType !== SUBSCRIPTION_AUTH_TYPE) return result('unknown', ['auth-type:unrecognized']);
   if (!input.usageSucceeded) return result('unknown', ['usage-unavailable']);
   if (!input.groupReported) return result('unknown', ['group-not-reported']);
-  return result('subscription-verified', ['agy-usage-succeeded', 'group-reported', 'auth-type:oauth-personal']);
+  if (input.billingAttested !== true) return result('unknown', ['billing-attestation-missing']);
+  return result('subscription-verified', ['agy-usage-succeeded', 'group-reported', 'auth-type:oauth-personal', 'billing-attested']);
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +244,7 @@ export class AntigravityQuotaSource implements QuotaSource {
           // グループが見つからないだけなら応答自体は有効。形が壊れている場合は課金根拠として使わない。
           usageSucceeded: matches.length === 0,
           groupReported: false,
+          billingAttested: binding.billingAttested === true,
           authType: this.#options.authType ?? null,
           ...this.#envForDetection(),
           observedAt,
@@ -277,6 +290,7 @@ export class AntigravityQuotaSource implements QuotaSource {
       classifyAntigravityBilling({
         usageSucceeded: true,
         groupReported: true,
+        billingAttested: binding.billingAttested === true,
         authType: this.#options.authType ?? null,
         ...this.#envForDetection(),
         observedAt,
@@ -332,6 +346,7 @@ export class AntigravityQuotaSource implements QuotaSource {
         classifyAntigravityBilling({
           usageSucceeded: false,
           groupReported: false,
+          billingAttested: binding.billingAttested === true,
           authType: this.#options.authType ?? null,
           ...this.#envForDetection(),
           observedAt,

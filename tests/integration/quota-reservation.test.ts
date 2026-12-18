@@ -1232,7 +1232,7 @@ describe('アダプター ↔ QuotaRefreshCoordinator ↔ QuotaReservationManage
 
     const agy = new AntigravityQuotaSource({
       runner: agyRunner,
-      groups: [{ groupName: 'group-primary', poolId: 'pool-agy' }],
+      groups: [{ groupName: 'group-primary', poolId: 'pool-agy', billingAttested: true }],
       authType: 'oauth-personal',
       env: {},
       now: clock,

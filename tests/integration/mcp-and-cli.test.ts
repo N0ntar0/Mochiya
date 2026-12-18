@@ -3880,6 +3880,47 @@ describe('AO-020: 照合で失敗が確定した attempt への replan_task は�
     h2.storage.close();
   });
 
+  it('R2-1: 通常の report_result(failed) / replan_task が最後の記録の書込みで失敗しても、途中の記録は残らず（旧版の適用済みと誤認されず）、障害解除後の再試行で一度だけ適用される', async () => {
+    for (const path of ['report', 'replan'] as const) {
+      const h = harness();
+      const s = await start(h, `task-inject-${path}`);
+      const runBefore = h.storage.runs.get(s.runId);
+      // 最後に書く記録（report: result-reported / replan: replan-applied）の挿入だけを失敗させる
+      const last = path === 'report' ? 'result-reported' : 'replan-applied';
+      const raw = new DatabaseSync(h.dbPath);
+      raw.exec(`CREATE TRIGGER inject_fault BEFORE INSERT ON checkpoints WHEN NEW.reason = '${last}' BEGIN SELECT RAISE(ABORT, 'injected'); END`);
+      let failed = false;
+      try {
+        const res =
+          path === 'report'
+            ? await h.service.callTool('report_result', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: DESIGN })
+            : await replan(h, s, DESIGN, { externalTerminationConfirmed: true });
+        failed = res.ok === false;
+      } catch {
+        failed = true;
+      }
+      assert.equal(failed, true, `${path}: 障害注入で失敗する`);
+      // 全体が巻き戻る: 確定済みの失敗チェックポイントも、attempt の終了も、Run の遷移も残らない
+      const own = h.storage.checkpoints.listByRun(s.runId).filter((c) => c.taskId === s.taskId);
+      assert.ok(!own.some((c) => c.reason.startsWith('failure:')), `${path}: 失敗チェックポイントが部分的に残らない`);
+      assert.equal(h.storage.attempts.get(s.attemptId)?.endedAt, null, `${path}: attempt は終了していない`);
+      assert.deepEqual(h.storage.runs.get(s.runId), runBefore, `${path}: Run は変わらない`);
+      raw.exec('DROP TRIGGER inject_fault');
+      raw.close();
+      // 障害解除後の再試行: 旧版の適用済みと誤認されず、一度だけ適用される
+      if (path === 'report') {
+        const reported = await h.service.callTool('report_result', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: DESIGN });
+        assert.equal(reported.ok, true, JSON.stringify(reported));
+      }
+      const res = await replan(h, s, DESIGN, { externalTerminationConfirmed: true });
+      assert.equal(res.ok, true, `${path}: ${JSON.stringify(res)}`);
+      assert.notEqual(res.replayed, true, `${path}: 適用済みと誤認しない`);
+      assert.equal(res.runTransition, 'REPLAN', path);
+      assert.equal(h.storage.runs.get(s.runId)?.replanCount, 1, path);
+      h.storage.close();
+    }
+  });
+
   it('R1-1: report_result(failed) だけで処理した attempt（result-reported あり）は旧版の再計画済みとみなされず、replan_task で通常どおり一度だけ適用される', async () => {
     const h = harness();
     const s = await start(h, 'task-rr-notlegacy');

@@ -2362,36 +2362,42 @@ export class MochiyaOrchestratorService {
       return this.#reportOnFinalizedAttempt(input, attempt, intent, gate, counts);
     }
 
-    let failure: { kind: FailureKind; nextAction: FailureNextAction | null } | null = null;
-    if (input.outcome === 'failed' && intent.status === 'DISPATCHED') {
-      const res = this.#controller.classifyAndRecordFailure(input.taskId, input.attemptId, input.failure ?? { status: 'failed' }, { externalTerminationConfirmed: true });
-      failure = { kind: res.classification.kind, nextAction: res.nextAction };
-    } else {
-      this.#storage.transaction(() => {
-        const current = this.#requireIntent(intent.idempotencyKeyHash);
-        if (input.outcome === 'completed') this.#applyIntent(current, 'RECONCILED_COMPLETED', {});
-        else if (input.outcome === 'cancelled') this.#applyIntent(current, 'CANCELLED', {});
-        else {
-          const kind = classifyFailure(input.failure ?? { status: 'failed' }).kind;
-          this.#applyIntent(current, 'RECONCILED_FAILED', { failureKind: kind });
-          failure = { kind, nextAction: null };
-        }
-      });
-    }
-    const reservationStatus = this.#syncReservation(input.attemptId);
-
-    let approval: unknown = null;
-    const checkpoint = this.#storage.transaction(() => {
-      if (input.outcome === 'completed') {
-        approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
+    // 分類・終端化から `result-reported` までを 1 つのトランザクションにする。途中で止まると、確定済みの失敗チェックポイントだけが
+    // 残り、`replan_task` が旧版の適用済みデータと誤認して再計画できなくなるため（AO-020 R2-1）。
+    const finalized = this.#storage.transaction(() => {
+      let failure: { kind: FailureKind; nextAction: FailureNextAction | null } | null = null;
+      if (input.outcome === 'failed' && intent.status === 'DISPATCHED') {
+        const res = this.#controller.classifyAndRecordFailure(input.taskId, input.attemptId, input.failure ?? { status: 'failed' }, { externalTerminationConfirmed: true });
+        failure = { kind: res.classification.kind, nextAction: res.nextAction };
+      } else {
+        this.#storage.transaction(() => {
+          const current = this.#requireIntent(intent.idempotencyKeyHash);
+          if (input.outcome === 'completed') this.#applyIntent(current, 'RECONCILED_COMPLETED', {});
+          else if (input.outcome === 'cancelled') this.#applyIntent(current, 'CANCELLED', {});
+          else {
+            const kind = classifyFailure(input.failure ?? { status: 'failed' }).kind;
+            this.#applyIntent(current, 'RECONCILED_FAILED', { failureKind: kind });
+            failure = { kind, nextAction: null };
+          }
+        });
       }
-      return this.#controller.recordCheckpoint({
-        runId: input.runId,
-        taskId: input.taskId,
-        reason: 'result-reported',
-        summary: `attempt ${attempt.ordinal} outcome=${input.outcome} gate=${gate} checks pass=${counts.pass} fail=${counts.fail} notRun=${counts.notRun} reviewed=${input.evidence?.reviewed === true}`,
+      const reservationStatus = this.#syncReservation(input.attemptId);
+
+      let approval: unknown = null;
+      const checkpoint = this.#storage.transaction(() => {
+        if (input.outcome === 'completed') {
+          approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
+        }
+        return this.#controller.recordCheckpoint({
+          runId: input.runId,
+          taskId: input.taskId,
+          reason: 'result-reported',
+          summary: `attempt ${attempt.ordinal} outcome=${input.outcome} gate=${gate} checks pass=${counts.pass} fail=${counts.fail} notRun=${counts.notRun} reviewed=${input.evidence?.reviewed === true}`,
+        });
       });
+      return { failure, reservationStatus, approval, checkpoint };
     });
+    const { failure, reservationStatus, approval, checkpoint } = finalized;
     return this.#result('report_result', true, {
       finalized: true,
       qualityGate: gate,
@@ -2434,13 +2440,16 @@ export class MochiyaOrchestratorService {
     if (attempt.endedAt !== null || isTerminalAttemptStatus(attempt.status) || (intent !== null && isTerminalDispatchIntentStatus(intent.status))) {
       return this.#replanFinalizedFailure(input, attempt, intent, task);
     }
-    // 自由文 `message` は分類にのみ使われ、永続化・返却されない
-    const res = this.#controller.classifyAndRecordFailure(input.taskId, input.attemptId, input.signal, {
-      ...(input.externalTerminationConfirmed === undefined ? {} : { externalTerminationConfirmed: input.externalTerminationConfirmed }),
-      ...(input.internalRetryCount === undefined ? {} : { internalRetryCount: input.internalRetryCount }),
-      ...(input.nextRoute === undefined ? {} : { nextRoute: input.nextRoute }),
+    // 自由文 `message` は分類にのみ使われ、永続化・返却されない。
+    // 分類・終端化から遷移・適用の印までを 1 つのトランザクションにする（途中で止まると旧版の適用済みデータと誤認されるため。AO-020 R2-1）
+    return this.#storage.transaction(() => {
+      const res = this.#controller.classifyAndRecordFailure(input.taskId, input.attemptId, input.signal, {
+        ...(input.externalTerminationConfirmed === undefined ? {} : { externalTerminationConfirmed: input.externalTerminationConfirmed }),
+        ...(input.internalRetryCount === undefined ? {} : { internalRetryCount: input.internalRetryCount }),
+        ...(input.nextRoute === undefined ? {} : { nextRoute: input.nextRoute }),
+      });
+      return this.#applyReplanDecision(input, res, false);
     });
-    return this.#applyReplanDecision(input, res, false);
   }
 
   /**

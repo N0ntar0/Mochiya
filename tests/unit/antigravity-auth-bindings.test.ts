@@ -217,6 +217,14 @@ describe('AO-024: resolvePoolId（ルート → 使用量プール）', () => {
     assert.equal(resolvePoolId(twoDefaults, 'provider-g', 'model-g9'), null);
   });
 
+  it('スキーマを経由しない設定で同じモデル ID が複数の binding に載っていても、先頭を採らず曖昧として null（fail-closed）', () => {
+    const duplicated = modelsWith([
+      { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group Alpha', modelIds: ['model-g1'] }, accountPoolId: 'pool-gem' },
+      { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group Beta', modelIds: ['model-g1'] }, accountPoolId: 'pool-3p' },
+    ]);
+    assert.equal(resolvePoolId(duplicated, 'provider-g', 'model-g1'), null);
+  });
+
   it('modelIds のない従来の設定の挙動は不変: binding 1 件ならどのモデルでもそのプール、2 件以上は曖昧で null', () => {
     const single = modelsWith([{ match: { providerInstanceId: 'provider-g' }, accountPoolId: 'pool-gem' }]);
     assert.equal(resolvePoolId(single, 'provider-g', 'any-model'), 'pool-gem');

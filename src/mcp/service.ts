@@ -136,6 +136,12 @@ export interface MochiyaOrchestratorServiceOptions {
   models?: ModelsConfig;
   runner?: AgentRunner;
   quotaSources?: readonly QuotaSource[];
+  /**
+   * 起動直前（予約の前）に再取得する使用量ソースをルートから選ぶ（AO-016 / R1-1）。指定すると `dispatch_task` は
+   * 予約・クレームの前に該当ソースを再取得して取り込み、取得失敗・不正な窓・再取得できない状態なら
+   * 以前の良い観測へ戻らず `QUOTA_REFRESH_FAILED` で拒否する。未指定なら従来どおり取り込み済みの観測だけで判定する。
+   */
+  launchQuotaSources?: (route: RouteKey) => readonly QuotaSource[];
   now?: () => Date;
   idFactory?: (prefix: string) => string;
   minStatisticsSample?: number;
@@ -323,6 +329,7 @@ export type DispatchRejectCode =
   | 'TASK_HAS_UNRESOLVED_ATTEMPT'
   | 'RETRY_LIMIT_EXCEEDED'
   | 'INVALID_TASK_PACKET'
+  | 'QUOTA_REFRESH_FAILED'
   | 'RESERVATION_REJECTED'
   | 'CLAIM_REJECTED'
   | 'PRE_LAUNCH_REJECTED'
@@ -534,6 +541,7 @@ export class MochiyaOrchestratorService {
   readonly #models: ModelsConfig | null;
   readonly #runner: AgentRunner | null;
   readonly #sources: readonly QuotaSource[];
+  readonly #launchSources: ((route: RouteKey) => readonly QuotaSource[]) | null;
   readonly #now: () => Date;
   readonly #newId: (prefix: string) => string;
   readonly #minSample: number;
@@ -551,6 +559,7 @@ export class MochiyaOrchestratorService {
     this.#models = options.models ?? null;
     this.#runner = options.runner ?? null;
     this.#sources = options.quotaSources ?? [];
+    this.#launchSources = options.launchQuotaSources ?? null;
     this.#now = options.now ?? (() => new Date());
     this.#newId = options.idFactory ?? defaultIdFactory;
     this.#minSample = options.minStatisticsSample ?? DEFAULT_MIN_STATISTICS_SAMPLE;
@@ -1081,6 +1090,20 @@ export class MochiyaOrchestratorService {
     const pre = this.#dispatchPrecheck(input.runId, input.taskId, step.route);
     if (pre !== null) return this.#reject(pre.reason, pre.extra);
 
+    // 4b. 起動直前の使用量再取得（R1-1）。予約・クレームは必ずこの結果を取り込んだ後の観測で検証する。
+    // 再取得できなければ以前の良い観測へ戻らず拒否する（予約・スロットはまだ取っていない）。
+    if (this.#launchSources !== null) {
+      const failed = await this.#refreshForLaunch(step.route);
+      if (failed !== null) return this.#reject('QUOTA_REFRESH_FAILED', { reasons: failed });
+      // await の間に状態が変わり得るため、冪等・停止・計画失効・排他を再確認する
+      const raced = this.#storage.dispatchIntents.getByIdempotencyKeyHash(idempotencyKeyHash);
+      if (raced !== null) return this.#idempotentReplayOrConflict(raced, input, requestFp);
+      if (this.#isHalted(input.runId)) return this.#reject('RUN_HALTED_ROUTE_MISMATCH', { runId: input.runId });
+      if (plan.invalidatedReason !== null) return this.#reject('PLAN_INVALIDATED', { invalidatedReason: plan.invalidatedReason });
+      const again = this.#dispatchPrecheck(input.runId, input.taskId, step.route);
+      if (again !== null) return this.#reject(again.reason, again.extra);
+    }
+
     // 5. 原子予約（共有プール + モデル固有枠の全窓。1 窓でも不足なら何も書かない）
     const attemptId = this.#newId('attempt');
     const reserved = this.#quota.reserve({
@@ -1277,6 +1300,34 @@ export class MochiyaOrchestratorService {
       // 起動後の記録に失敗: 起動済みか確定できないものとして扱い、照合まで排他を保持する
       return this.#launchOutcomeUnknown(intent, reservationId, summarizeError(error));
     }
+  }
+
+  /**
+   * 起動直前の再取得（R1-1）。ルートの使用量ソースを最小間隔・バックオフを守って再取得し、取り込む（`sink`）。
+   * 取得成功、または最小間隔内で直近の取得が成功済み（最大でも最小間隔ぶんの古さ）のときだけ通す。
+   * 失敗・不正な窓・バックオフ中・ソースなしは理由コード（固定文字列）を返す。
+   */
+  async #refreshForLaunch(route: RouteKey): Promise<string[] | null> {
+    const sources = this.#launchSources?.(route) ?? [];
+    if (sources.length === 0) return ['quota-source-missing'];
+    const reasons: string[] = [];
+    const outcomes = await Promise.all(
+      sources.map((source) =>
+        this.#refresher.refresh(source).then(
+          (outcome) => ({ source, status: outcome.status }),
+          () => ({ source, status: 'failed' as const }),
+        ),
+      ),
+    );
+    for (const { source, status } of outcomes) {
+      if (status === 'fetched') continue;
+      if (status === 'skipped-min-interval') {
+        const state = this.#refresher.state(source);
+        if (state.consecutiveFailures === 0 && state.lastSuccessAt !== null) continue;
+      }
+      reasons.push(`quota-refresh-${status}`);
+    }
+    return reasons.length === 0 ? null : [...new Set(reasons)];
   }
 
   /** 予約前・クレーム内で共通の起動可否検査。null なら起動してよい。 */

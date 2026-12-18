@@ -14,6 +14,7 @@
  * 外部プロセスはすべて注入された `ProcessRunner` / `BinaryResolver` を通す（テストはモックで検証する）。
  * 生のコマンド出力・生のカタログ JSON は保持・出力・永続化しない（課金区分と固定の根拠ラベルだけを使う）。
  */
+import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { AntigravityQuotaSource, ANTIGRAVITY_SOURCE_ID } from '../adapters/antigravity/quota-source.ts';
 import { ClaudeQuotaSource, CLAUDE_USAGE_SOURCE_ID } from '../adapters/claude/quota-source.ts';
@@ -21,10 +22,10 @@ import { CodexQuotaSource, CODEX_SOURCE_ID } from '../adapters/codex/quota-sourc
 import { PlatformBinaryResolver } from '../adapters/platform/binary-resolver.ts';
 import { SafeProcessRunner } from '../adapters/platform/process-runner.ts';
 import { CatalogSnapshotStore, isSnapshotFresh, isSubscriptionVerified, snapshotToLiveCatalog, submitCatalogSnapshot } from '../adapters/t3/capabilities-snapshot.ts';
-import type { CapabilitiesSnapshot, CapabilitiesSnapshotReason } from '../adapters/t3/capabilities-snapshot.ts';
+import type { CapabilitiesSnapshot, CapabilitiesSnapshotReason, SnapshotProvider } from '../adapters/t3/capabilities-snapshot.ts';
 import { validateRouteAgainstCatalog } from '../adapters/t3/catalog.ts';
 import type { LiveCatalog } from '../adapters/t3/catalog.ts';
-import { DEFAULT_EFFORT_OPTION_IDS, T3AgentRunner, T3ThreadAdapter } from '../adapters/t3/thread-adapter.ts';
+import { DEFAULT_EFFORT_OPTION_IDS, T3AdapterRejectedError, T3AgentRunner, T3ThreadAdapter } from '../adapters/t3/thread-adapter.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
 import type { AgentRunner, BinaryResolver, ProcessRunner, QuotaSource } from '../core/contracts/ports.ts';
 import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot, RouteKey } from '../core/contracts/schemas.ts';
@@ -60,6 +61,13 @@ export const DEFAULT_PROVIDER_KINDS: Readonly<Record<string, LiveProviderKind>> 
   antigravity: 'antigravity',
 };
 
+/**
+ * T3 スナップショットの `driverKind` → アダプター種別。`providerKinds`（プロバイダーインスタンス ID → アダプター種別）と
+ * 一致しないルートは、計画時に除外し起動時にも拒否する（別ドライバーのインスタンスへ別プロバイダーの課金根拠を
+ * 当てはめない）。ここに無い `driverKind` は不明として除外する。
+ */
+export const DEFAULT_DRIVER_KINDS: Readonly<Record<string, LiveProviderKind>> = DEFAULT_PROVIDER_KINDS;
+
 /** アダプターごとの CLI 名（`BinaryResolver` で解決する）。 */
 const BINARY_NAMES: Readonly<Record<LiveProviderKind, string>> = { claude: 'claude', codex: 'codex', antigravity: 'agy' };
 
@@ -84,6 +92,8 @@ export interface LiveContextOptions {
   now?: () => Date;
   /** プロバイダーインスタンス ID → アダプター種別（既定 `DEFAULT_PROVIDER_KINDS` を上書き）。 */
   providerKinds?: Readonly<Record<string, LiveProviderKind>>;
+  /** スナップショットの `driverKind` → アダプター種別（既定 `DEFAULT_DRIVER_KINDS`）。 */
+  driverKinds?: Readonly<Record<string, LiveProviderKind>>;
   /**
    * 認証方式を 0 トークンで確認できないプロバイダー（Antigravity）の観測値（例: doctor 等で確認した認証方式）。
    * 未指定なら `subscription-verified` にならない（`unknown`）。
@@ -107,6 +117,8 @@ export interface LiveContext {
   store: CatalogSnapshotStore;
   catalogProvider: RouteCatalogProvider;
   quotaSources: QuotaSource[];
+  /** `dispatch_task` が予約・クレームの前に再取得する使用量ソース（ルートのプールを担うもの。無ければ空）。 */
+  launchQuotaSources(route: RouteKey): QuotaSource[];
   agentRunner: AgentRunner;
   /** MCP `submit_catalog_snapshot` の本体。 */
   catalogSubmission: CatalogSubmissionPort;
@@ -250,12 +262,14 @@ class LiveProviderMonitor {
 class MonitoredQuotaSource implements QuotaSource {
   readonly sourceId: string;
   readonly instanceKey: string;
+  readonly poolIds: readonly string[];
   readonly #probe: LiveProbe;
   readonly #monitor: LiveProviderMonitor;
 
   constructor(probe: LiveProbe, monitor: LiveProviderMonitor) {
     this.sourceId = probe.sourceId;
     this.instanceKey = probe.instanceKey;
+    this.poolIds = probe.poolIds;
     this.#probe = probe;
     this.#monitor = monitor;
   }
@@ -266,6 +280,43 @@ class MonitoredQuotaSource implements QuotaSource {
     if (outcome === null || outcome.snapshots.length === 0) throw new Error('live probe produced no snapshot');
     return outcome.snapshots;
   }
+}
+
+/** 認証方式の否定・失敗を示す語。ひとつでもあれば方式を断定しない。 */
+const AUTH_NEGATION = /\b(?:not|never|without|unauthenticated|logged out|failed|expired)\b|n't|^error\b/i;
+/** API キー系の表記（`api_key` / `API key` / `apikey` / 環境変数名など）。 */
+const API_KEY_MENTION = /api[ _-]?key/i;
+/** ChatGPT 方式の肯定表記。行頭に一致するものだけ採用する（行中の部分一致は採用しない。末尾の付記は否定語・API キー表記の検査を通る場合のみ許す）。 */
+const CHATGPT_LOGIN_LINE = /^logged in using chatgpt(?![A-Za-z0-9_])/i;
+
+/**
+ * `codex login status` の出力からログイン方式を判定する（純粋関数。生の出力は保持しない）。
+ *
+ * 判定は fail-closed: 明示的に知られた肯定形式（行頭が `Logged in using ChatGPT`）だけを `chatgpt` とし、
+ * API キー系の表記（`api_key` / `API key` / `apikey` / 環境変数名）は `api-key`（従量課金側）とする。
+ * 否定・失敗語を含む、ChatGPT と API キーの両方に触れる（矛盾・複数方式）、ChatGPT に言及しても肯定形式に
+ * 一致しない、未知の形式はいずれも `null`（= unknown。自動委譲しない）。
+ *
+ * **注意**: ここで許す出力形式は実 CLI に対して未検証（匿名 fixture のみ）。実機での表記は G-OPERATE で確認し、
+ * 異なる場合はこの許可リストを更新すること（更新までは `null` に倒れて自動委譲されない）。
+ */
+export function parseCodexAuthMethod(stdout: string, stderr: string): 'chatgpt' | 'api-key' | null {
+  const lines = `${stdout}\n${stderr}`
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  if (lines.some((line) => AUTH_NEGATION.test(line))) return null;
+  const apiKey = lines.some((line) => API_KEY_MENTION.test(line));
+  const chatgptMentioned = lines.some((line) => /chatgpt/i.test(line));
+  const chatgptPositive = lines.some((line) => CHATGPT_LOGIN_LINE.test(line));
+  if (apiKey && chatgptMentioned) return null;
+  if (apiKey) return 'api-key';
+  if (chatgptMentioned) {
+    // 肯定形式の行があり、ChatGPT に言及する行がすべて肯定形式のときだけ採用する
+    const allPositive = lines.filter((line) => /chatgpt/i.test(line)).every((line) => CHATGPT_LOGIN_LINE.test(line));
+    return chatgptPositive && allPositive ? 'chatgpt' : null;
+  }
+  return null;
 }
 
 /** `codex login status`（0 トークン）の結果からログイン方式だけを取り出す。出力の生文字列は保持しない。 */
@@ -281,14 +332,24 @@ async function detectCodexAuthMethod(
       ...(env === undefined ? {} : { env }),
     });
     if (result.timedOut || result.truncated || result.exitCode !== 0) return null;
-    const text = `${result.stdout}\n${result.stderr}`.toLowerCase();
-    // API キー系は従量課金側へ倒すため先に判定する
-    if (/api[ -]?key/.test(text)) return 'api-key';
-    if (/chatgpt/.test(text)) return 'chatgpt';
-    return null;
+    return parseCodexAuthMethod(result.stdout, result.stderr);
   } catch {
     return null;
   }
+}
+
+/**
+ * プラン識別子（Codex `planType` / Claude `subscriptionType`）の不可逆ハッシュ。生の値は永続化・出力しない。
+ * 用途は「前回と同じプランか」の等値比較（プラン変更検出）だけなので、固定プレフィックス付き SHA-256 の先頭 128 bit を使う。
+ * 同じ入力は常に同じ出力になる（プロセスをまたいで安定）。
+ */
+export function hashPlanIdentity(value: string): string {
+  return `plan_${createHash('sha256').update(`mochiya:plan-identity:v1\0${value}`, 'utf8').digest('hex').slice(0, 32)}`;
+}
+
+/** 使用量スナップショットの `observedPlanIdentity` をハッシュへ置き換える（それ以外は変更しない）。 */
+function withHashedPlanIdentity(snapshots: PoolSnapshot[]): PoolSnapshot[] {
+  return snapshots.map((snap) => (snap.observedPlanIdentity === null ? snap : { ...snap, observedPlanIdentity: hashPlanIdentity(snap.observedPlanIdentity) }));
 }
 
 interface ProbeFactoryContext {
@@ -345,7 +406,7 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
             now: ctx.now,
             ...(ctx.env === undefined ? {} : { env: ctx.env }),
           });
-          const snapshots = await source.fetchSnapshots();
+          const snapshots = withHashedPlanIdentity(await source.fetchSnapshots());
           const now = ctx.now();
           return {
             snapshots,
@@ -378,7 +439,7 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
               now: ctx.now,
               ...(ctx.env === undefined ? {} : { env: ctx.env }),
             });
-            const snapshots = await source.fetchSnapshots();
+            const snapshots = withHashedPlanIdentity(await source.fetchSnapshots());
             return { snapshots, billing: new Map([[poolId, source.getBillingEvidence() ?? unknownBilling(ctx.now(), 'billing-not-observed')]]) };
           },
         });
@@ -397,7 +458,7 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
               now: ctx.now,
               ...(ctx.env === undefined ? {} : { env: ctx.env }),
             });
-            const snapshots = await source.fetchSnapshots();
+            const snapshots = withHashedPlanIdentity(await source.fetchSnapshots());
             return { snapshots, billing: new Map([[poolId, source.getBillingEvidence() ?? unknownBilling(ctx.now(), 'billing-not-observed')]]) };
           },
         });
@@ -445,6 +506,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
   const runner = options.runner ?? new SafeProcessRunner();
   const resolver = options.resolver ?? new PlatformBinaryResolver(options.env === undefined ? {} : { deps: { env: options.env } });
   const kinds = options.providerKinds ?? DEFAULT_PROVIDER_KINDS;
+  const driverKinds = options.driverKinds ?? DEFAULT_DRIVER_KINDS;
   const maxAgeSeconds = policy.quota.maxAgeSeconds;
   const policyView = { allowPaidApi: policy.allowPaidApi, quota: { maxAgeSeconds } };
 
@@ -462,7 +524,20 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     const b = monitor.providerBilling(providerInstanceId, isVerified);
     return b !== null && isVerified(b);
   };
-  const liveCatalogOf = (snapshot: CapabilitiesSnapshot): LiveCatalog => snapshotToLiveCatalog(snapshot, providerVerified);
+  /**
+   * スナップショットの `driverKind` が、プロバイダーインスタンスに結び付けたアダプター種別と一致するか（R1-4）。
+   * 不一致・未知は false（課金根拠はアダプター種別ごとの証拠なので、別ドライバーのインスタンスへ当てはめない）。
+   */
+  const driverMatches = (provider: SnapshotProvider): boolean => {
+    const expected = Object.hasOwn(kinds, provider.providerInstanceId) ? kinds[provider.providerInstanceId] : undefined;
+    const actual = Object.hasOwn(driverKinds, provider.driverKind) ? driverKinds[provider.driverKind] : undefined;
+    return expected !== undefined && actual === expected;
+  };
+  const liveCatalogOf = (snapshot: CapabilitiesSnapshot): LiveCatalog =>
+    snapshotToLiveCatalog(snapshot, (providerInstanceId) => {
+      const provider = snapshot.providers.find((p) => p.providerInstanceId === providerInstanceId);
+      return provider !== undefined && driverMatches(provider) && providerVerified(providerInstanceId);
+    });
 
   const routeBilling = (providerInstanceId: string): BillingEvidence => {
     const poolId = resolvePoolId(models, providerInstanceId);
@@ -501,9 +576,11 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
 
   const catalogProvider: RouteCatalogProvider = {
     async getCatalog(): Promise<RouteCatalogSnapshot> {
+      if (store.current(now(), maxAgeSeconds) === null) return options.offlineCatalog(models, policy);
+      await monitor.ensure();
+      // R1-2: プローブの await の間にスナップショットが鮮度切れ・差し替えになり得るため、await の後で読み直す
       const snapshot = store.current(now(), maxAgeSeconds);
       if (snapshot === null) return options.offlineCatalog(models, policy);
-      await monitor.ensure();
       return { catalogVersion: `t3-capabilities@${snapshot.capturedAt}`, routes: deriveRoutes(snapshot), runtimeModes: [] };
     },
   };
@@ -514,18 +591,42 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     policy: policyView,
     now,
     catalogSource: async () => {
+      if (store.current(now(), maxAgeSeconds) === null) throw new Error('catalog-missing');
+      await monitor.ensure();
+      // R1-2: await の後で読み直す（鮮度切れ・無効化されたプロバイダーへの差し替えを見逃さない）
       const snapshot = store.current(now(), maxAgeSeconds);
       if (snapshot === null) throw new Error('catalog-missing');
-      await monitor.ensure();
       return liveCatalogOf(snapshot);
     },
   });
+
+  /**
+   * 起動直前ゲート（R1-2 / R1-1）。`T3AgentRunner` が外部プロセスを起動する前に、プローブ再実行（await）の後で
+   * スナップショットの鮮度・ルートの存在・ドライバー種別・使用量観測の有効性を読み直す。満たさなければ
+   * 起動前確定拒否（予約・スロットは呼び出し側が解放する）。以前の良い値へはフォールバックしない。
+   */
+  const assertLaunchable = (route: RouteKey): void => {
+    const snapshot = store.current(now(), maxAgeSeconds);
+    if (snapshot === null) throw new T3AdapterRejectedError('catalog-missing', true);
+    const provider = snapshot.providers.find((p) => p.providerInstanceId === route.providerInstanceId);
+    if (provider === undefined || !provider.enabled) throw new T3AdapterRejectedError('provider-unavailable', true);
+    if (!driverMatches(provider)) throw new T3AdapterRejectedError('driver-kind-mismatch', true);
+    const model = provider.models.find((m) => m.id === route.modelId);
+    const effort = model === undefined ? undefined : model.options.find((o) => DEFAULT_EFFORT_OPTION_IDS.includes(o.id) && o.type === 'enum' && o.values.includes(route.reasoningEffort));
+    if (model === undefined || effort === undefined) throw new T3AdapterRejectedError('route-not-in-snapshot', true);
+    const poolId = resolvePoolId(models, route.providerInstanceId);
+    const quota = poolId === null ? null : monitor.latestSnapshot(poolId);
+    if (quota === null || quota.schemaStatus !== 'ok' || quota.windows.length === 0) throw new T3AdapterRejectedError('quota-unverified', true);
+    const age = now().getTime() - Date.parse(quota.observedAt);
+    if (!(age >= 0 && age <= maxAgeSeconds * 1000)) throw new T3AdapterRejectedError('quota-unverified', true);
+  };
   const agentRunner = new T3AgentRunner({
     adapter,
     project: options.repoRoot,
     now,
     billingProvider: async (route) => {
       await monitor.ensure(route.providerInstanceId);
+      assertLaunchable(route);
       return routeBilling(route.providerInstanceId);
     },
   });
@@ -536,6 +637,10 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     store,
     catalogProvider,
     quotaSources,
+    launchQuotaSources(route: RouteKey): QuotaSource[] {
+      const poolId = resolvePoolId(models, route.providerInstanceId);
+      return poolId === null ? [] : quotaSources.filter((source) => source.poolIds.includes(poolId));
+    },
     agentRunner,
     catalogSubmission: { submit: (args) => submitCatalogSnapshot(store, args, accept()) },
 
@@ -556,11 +661,20 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
       } catch {
         return (catalogLoad = { ok: false, reason: 'catalog-file-invalid' });
       }
-      // `{ capabilities, capturedAt? }` の包みか、`orchestrator_capabilities` の出力そのもの（取得時刻はファイル更新時刻）。
+      // `{ capabilities, capturedAt? }` の包みか、`orchestrator_capabilities` の出力そのもの。取得時刻は、
+      // 包みの `capturedAt`（省略可）とファイル更新時刻のうち古い方（どちらも無ければ更新時刻）。未来のものは拒否する。
+      // 包み形式で `capturedAt` を省略したときに「今」を採用して鮮度チェックを素通りさせない（R1-5）。
       const enveloped = isRecord(value) && Object.hasOwn(value, 'capabilities');
-      const capturedAt = enveloped ? (value as Record<string, unknown>).capturedAt : mtime;
-      if (capturedAt !== undefined && typeof capturedAt !== 'string' && !(capturedAt instanceof Date)) {
-        return (catalogLoad = { ok: false, reason: 'catalog-file-invalid' });
+      const declared = enveloped ? (value as Record<string, unknown>).capturedAt : undefined;
+      if (declared !== undefined && typeof declared !== 'string') return (catalogLoad = { ok: false, reason: 'catalog-file-invalid' });
+      const at = now();
+      if (mtime.getTime() > at.getTime()) return (catalogLoad = { ok: false, reason: 'captured-at-in-future' });
+      let capturedAt: string | Date = mtime;
+      if (declared !== undefined) {
+        const declaredMs = Date.parse(declared);
+        // 形式不正は `store.submit` が `captured-at-invalid` で拒否する（宣言値をそのまま渡す）
+        // 未来の宣言値は更新時刻で隠さず、そのまま渡して `captured-at-in-future` で拒否させる
+        capturedAt = Number.isFinite(declaredMs) && declaredMs > mtime.getTime() && declaredMs <= at.getTime() ? mtime : declared;
       }
       const result = store.submit(enveloped ? (value as Record<string, unknown>).capabilities : value, capturedAt, accept());
       return (catalogLoad = result);
@@ -651,6 +765,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions): LiveRuntime {
       catalog: context.catalogProvider,
       runner: context.agentRunner,
       quotaSources: context.quotaSources,
+      launchQuotaSources: (route) => context.launchQuotaSources(route),
       ...(options.now === undefined ? {} : { now: options.now }),
     });
     return {

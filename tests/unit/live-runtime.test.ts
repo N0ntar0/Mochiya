@@ -25,11 +25,13 @@ import {
   submitCatalogSnapshot,
 } from '../../src/adapters/t3/capabilities-snapshot.ts';
 import { validateRouteAgainstCatalog } from '../../src/adapters/t3/catalog.ts';
-import { createLiveContext, LIVE_PROBE_MIN_INTERVAL_SECONDS } from '../../src/cli/live-runtime.ts';
+import { T3AdapterRejectedError } from '../../src/adapters/t3/thread-adapter.ts';
+import { createLiveContext, hashPlanIdentity, LIVE_PROBE_MIN_INTERVAL_SECONDS, parseCodexAuthMethod } from '../../src/cli/live-runtime.ts';
 import type { LiveContext } from '../../src/cli/live-runtime.ts';
 import { offlineCatalog, parseArgs } from '../../src/cli/index.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
-import type { BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
+import { isPreLaunchRejection } from '../../src/core/contracts/ports.ts';
+import type { AgentLaunchRequest, BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
 import type { BillingEvidence, ModelsConfig, PolicyConfig } from '../../src/core/contracts/schemas.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 
@@ -57,7 +59,7 @@ function rawCapabilities(): Record<string, unknown> {
     providers: [
       {
         providerInstanceId: 'provider-a',
-        driverKind: 'driver-a',
+        driverKind: 'claudeAgent',
         displayName: MARK_DISPLAY,
         models: [
           {
@@ -80,7 +82,7 @@ function rawCapabilities(): Record<string, unknown> {
       },
       {
         providerInstanceId: 'provider-b',
-        driverKind: 'driver-b',
+        driverKind: 'codex',
         displayName: 'B',
         models: [{ id: 'model-b', options: [{ id: 'effort', values: ['low', 'high'] }] }],
         canRunChildTask: true,
@@ -171,13 +173,13 @@ function usageEvent(): string {
   return events.map((e) => JSON.stringify(e)).join('\n') + '\n';
 }
 
-function codexAppServer(): string {
+function codexAppServer(planType = 'plus'): string {
   const limit = {
     limitId: 'main_limit',
     primary: { usedPercent: 32, windowDurationMins: 300, resetsAt: 1797551028 },
     secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: 1798069529 },
     credits: { hasCredits: false, unlimited: false, balance: '0' },
-    planType: 'plus',
+    planType,
   };
   return [
     JSON.stringify({ id: 1, result: { userAgent: 'synthetic/0.0.0' } }),
@@ -188,6 +190,13 @@ function codexAppServer(): string {
 interface ProviderBehavior {
   claudeLoggedIn?: boolean;
   codexLogin?: string;
+  codexLoginStderr?: string;
+  /** Claude `auth status` の `subscriptionType`（既定 `max`）。 */
+  claudePlan?: string;
+  /** Codex の `planType`（既定 `plus`）。 */
+  codexPlan?: string;
+  /** Claude `/usage` の出力を窓のない形（課金の確認は成功するが使用量が解析できない）にする。 */
+  claudeUsageBroken?: boolean;
   failAll?: boolean;
 }
 
@@ -196,20 +205,23 @@ function providerHandler(b: ProviderBehavior = {}): Handler {
   return ({ command, args }) => {
     if (b.failAll === true) return Object.assign(new Error(`boom ${EMAIL} ${TOKEN}`), { code: 'ENOENT' });
     if (command.endsWith('/claude')) {
-      if (args.includes('/usage')) return { stdout: usageEvent(), stderr: `Authorization: Bearer ${TOKEN}` };
+      if (args.includes('/usage')) {
+        const stdout = b.claudeUsageBroken === true ? `${JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' })}\n` : usageEvent();
+        return { stdout, stderr: `Authorization: Bearer ${TOKEN}` };
+      }
       if (args[0] === 'auth') {
         return {
           stdout: JSON.stringify(
             b.claudeLoggedIn === false
               ? { loggedIn: false, email: EMAIL }
-              : { loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max', email: EMAIL, orgName: MARK_DISPLAY },
+              : { loggedIn: true, authMethod: 'claude.ai', subscriptionType: b.claudePlan ?? 'max', email: EMAIL, orgName: MARK_DISPLAY },
           ),
         };
       }
     }
     if (command.endsWith('/codex')) {
-      if (args[0] === 'login') return { stdout: b.codexLogin ?? `Logged in using ChatGPT (${EMAIL}) token=${TOKEN}`, stderr: '' };
-      if (args[0] === 'app-server') return { stdout: codexAppServer() };
+      if (args[0] === 'login') return { stdout: b.codexLogin ?? `Logged in using ChatGPT (${EMAIL}) token=${TOKEN}`, stderr: b.codexLoginStderr ?? '' };
+      if (args[0] === 'app-server') return { stdout: codexAppServer(b.codexPlan) };
     }
     return { exitCode: 1, stderr: `unsupported ${EMAIL}` };
   };
@@ -596,6 +608,7 @@ describe('createLiveContext: diagnose / loadCatalogFile', () => {
 
     const enveloped = join(tempRoot, 'enveloped.json');
     writeFileSync(enveloped, JSON.stringify({ capabilities: rawCapabilities(), capturedAt: '2026-12-17T23:59:00.000Z' }));
+    utimesSync(enveloped, T0, T0); // 仮想時計に合わせる（更新時刻が未来だと拒否される: R1-5）
     assert.deepEqual(makeContext(providerHandler()).ctx.loadCatalogFile(enveloped), { ok: true, capturedAt: '2026-12-17T23:59:00.000Z', providerCount: 3 });
 
     const broken = join(tempRoot, 'broken.json');
@@ -606,6 +619,302 @@ describe('createLiveContext: diagnose / loadCatalogFile', () => {
       { ok: false, reason: 'catalog-file-unreadable' },
     ]);
     assert.ok(!JSON.stringify(results).includes(MARK_INPUT));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 独立レビュー R1 の指摘修正（AO-016）
+// ---------------------------------------------------------------------------
+
+/** 子プロセスの完了を呼び出し側が制御できるランナー（プローブ中の競合を再現する）。 */
+function gatedRunner(handler: Handler): { runner: ProcessRunner; calls: Call[]; hold(): void; release(): void } {
+  const calls: Call[] = [];
+  let gate: Promise<void> | null = null;
+  let open: (() => void) | null = null;
+  const runner: ProcessRunner = {
+    async run(command, args, options) {
+      calls.push({ command, args, options });
+      if (gate !== null) await gate;
+      const reply = handler({ command, args, options });
+      if (reply instanceof Error) throw reply;
+      return result(reply);
+    },
+  };
+  return {
+    runner,
+    calls,
+    hold: () => void (gate = new Promise<void>((resolveGate) => void (open = resolveGate))),
+    release: () => {
+      gate = null;
+      open?.();
+    },
+  };
+}
+
+function makeGatedContext(h: Handler): { ctx: LiveContext; c: ReturnType<typeof clock>; gate: ReturnType<typeof gatedRunner> } {
+  const c = clock();
+  const gate = gatedRunner(h);
+  const ctx = createLiveContext({ repoRoot, policy, models: MODELS, offlineCatalog, runner: gate.runner, resolver, env: {}, now: c.now, providerKinds: KINDS });
+  return { ctx, c, gate };
+}
+
+function launchRequest(providerInstanceId: string, modelId: string, reasoningEffort: 'low' | 'medium' | 'high'): AgentLaunchRequest {
+  return {
+    idempotencyKeyHash: 'idk_00000000000000000000000000000001',
+    runId: 'run-1',
+    taskId: 'task-1',
+    attemptId: 'attempt-1',
+    route: { providerInstanceId, modelId, reasoningEffort },
+    providerOptions: { effort: reasoningEffort },
+    packet: {
+      schemaVersion: 1,
+      taskId: 'task-1',
+      objective: 'sample objective',
+      baseCommit: 'abc1234',
+      allowedPaths: ['src/a'],
+      readOnlyPaths: [],
+      excludedPaths: [],
+      constraints: [],
+      acceptanceCriteria: ['tests pass'],
+      requiredChecks: [],
+      dependencies: [],
+      permissions: { delegate: false, deploy: false, push: false },
+      handoff: { decisions: [], changedFiles: [], testResults: [], unresolved: [] },
+    },
+    isolation: 'none',
+    workspaceRef: null,
+  };
+}
+
+async function launchError(ctx: LiveContext, request: AgentLaunchRequest): Promise<unknown> {
+  try {
+    await ctx.agentRunner.launch(request);
+  } catch (error) {
+    return error;
+  }
+  assert.fail('launch should have been rejected');
+}
+
+describe('R1-3: codex 認証方式の判定は明示的な肯定形式だけを採用する（fail-closed）', () => {
+  const table: Array<[string, string, string, 'chatgpt' | 'api-key' | null]> = [
+    // 既知の肯定形式（実 CLI の表記は未検証。G-OPERATE で確認する）
+    ['ChatGPT ログイン', 'Logged in using ChatGPT', '', 'chatgpt'],
+    ['改行・大文字小文字・末尾付記', '  logged in using chatgpt.\n', '', 'chatgpt'],
+    ['付記にメール・トークン様の文字列', `Logged in using ChatGPT (${EMAIL}) token=${TOKEN}`, '', 'chatgpt'],
+    // API キー系（従量課金側）
+    ['API key', 'Logged in using an API key', '', 'api-key'],
+    ['api_key', 'auth_method=api_key', '', 'api-key'],
+    ['apikey', 'apikey', '', 'api-key'],
+    ['環境変数', 'Using OPENAI_API_KEY from environment', '', 'api-key'],
+    ['stderr 側の API key', '', 'Logged in using an API key', 'api-key'],
+    // 否定・矛盾・複数方式・未知形式は null（unknown）
+    ['再現ケース: 否定 + stderr の api_key', 'Not logged in using ChatGPT', 'auth_method=api_key', null],
+    ['未ログイン', 'Not logged in', '', null],
+    ['ログアウト', 'Logged out', '', null],
+    ['空出力', '', '', null],
+    ['矛盾: ChatGPT 肯定 + API キー', 'Logged in using ChatGPT', 'auth_method=api_key', null],
+    ['複数方式', 'Logged in using ChatGPT\nLogged in using an API key', '', null],
+    ['肯定形式に付いた失効', 'Logged in using ChatGPT (expired)', '', null],
+    ['否定を含む API キー言及', 'Not using API key', '', null],
+    ['ChatGPT に言及するが肯定形式ではない', 'Welcome back to ChatGPT', '', null],
+    ['ChatGPT 肯定 + 別行の ChatGPT 言及', 'Logged in using ChatGPT\nChatGPT session unknown', '', null],
+    ['未知の形式', 'Authenticated via oauth', '', null],
+    ['未知の方式', 'Logged in using Foo', '', null],
+    ['別語に埋め込まれた chatgpt', 'Logged in using ChatGPTX', '', null],
+  ];
+  for (const [label, stdout, stderr, expected] of table) {
+    it(`parseCodexAuthMethod: ${label}`, () => {
+      assert.equal(parseCodexAuthMethod(stdout, stderr), expected);
+    });
+  }
+
+  it('再現ケース（stdout が否定・stderr が api_key）は chatgpt と判定されず、codex のルートが作られない', async () => {
+    const { ctx, c } = makeContext(providerHandler({ codexLogin: 'Not logged in using ChatGPT', codexLoginStderr: 'auth_method=api_key' }));
+    submit(ctx, c);
+    const ids = routeIds((await ctx.catalogProvider.getCatalog()).routes);
+    assert.ok(ids.length > 0 && ids.every((id) => id.startsWith('provider-a::')), ids.join(','));
+    assert.equal(ctx.quotaSources.length, 2);
+    // 使用量の取得自体は成功しても、課金は subscription-verified にならない
+    const diag = await ctx.diagnose();
+    assert.notEqual(diag.billingEvidence.find((e) => e.routeId === 'provider-b')?.billing.class, 'subscription-verified');
+  });
+});
+
+describe('R1-4: スナップショットの driverKind はアダプター種別と一致しなければならない', () => {
+  function withDriver(providerInstanceId: string, driverKind: string): Record<string, unknown> {
+    const raw = rawCapabilities();
+    for (const p of raw.providers as Array<{ providerInstanceId: string; driverKind: string }>) if (p.providerInstanceId === providerInstanceId) p.driverKind = driverKind;
+    return raw;
+  }
+
+  it('計画時: 不一致（別アダプター種別）・未知の driverKind のプロバイダーはルートが作られない', async () => {
+    for (const driverKind of ['claudeAgent', 'driver-unknown']) {
+      const { ctx, c } = makeContext(providerHandler());
+      submit(ctx, c, withDriver('provider-b', driverKind));
+      const ids = routeIds((await ctx.catalogProvider.getCatalog()).routes);
+      assert.ok(ids.length > 0 && ids.every((id) => id.startsWith('provider-a::')), `${driverKind}: ${ids.join(',')}`);
+    }
+    // 一致していれば provider-b のルートが現れる（対照）
+    const ok = makeContext(providerHandler());
+    submit(ok.ctx, ok.c);
+    assert.ok(routeIds((await ok.ctx.catalogProvider.getCatalog()).routes).some((id) => id.startsWith('provider-b::')));
+  });
+
+  it('起動時: 計画後のスナップショットで driverKind が食い違ったら起動前確定拒否（外部プロセスを起動しない）', async () => {
+    const { ctx, calls, c } = makeContext(providerHandler());
+    submit(ctx, c);
+    await ctx.catalogProvider.getCatalog();
+    c.advance(1);
+    submit(ctx, c, withDriver('provider-b', 'claudeAgent'));
+    const before = calls.length;
+    const error = await launchError(ctx, launchRequest('provider-b', 'model-b', 'low'));
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.equal(error.reason, 'driver-kind-mismatch');
+    assert.equal(isPreLaunchRejection(error), true);
+    assert.equal(calls.slice(before).filter((x) => x.command.endsWith('/t3')).length, 0);
+  });
+});
+
+describe('R1-2: await の後でスナップショットを読み直す（競合）', () => {
+  it('プローブ待ちの間に鮮度切れになったスナップショットでルートを導出しない（299 秒 → 301 秒）', async () => {
+    const { ctx, c, gate } = makeGatedContext(providerHandler());
+    submit(ctx, c);
+    c.advance(MAX_AGE - 1);
+    gate.hold();
+    const pending = ctx.catalogProvider.getCatalog();
+    c.advance(2); // await 中に 301 秒目へ（鮮度切れ）
+    gate.release();
+    const catalog = await pending;
+    assert.equal(catalog.catalogVersion, 'offline');
+    assert.ok(catalog.routes.every((r) => !r.availability.inLiveCatalog));
+  });
+
+  it('プローブ待ちの間にプロバイダーを無効化する新しいスナップショットが入ったら、古い有効な定義でルートを作らない', async () => {
+    const { ctx, c, gate } = makeGatedContext(providerHandler());
+    submit(ctx, c);
+    gate.hold();
+    const pending = ctx.catalogProvider.getCatalog();
+    c.advance(1);
+    const disabled = rawCapabilities();
+    for (const p of disabled.providers as Array<{ providerInstanceId: string; canRunChildTask: boolean; constraints: string[] }>) {
+      if (p.providerInstanceId === 'provider-a') Object.assign(p, { canRunChildTask: false, constraints: ['Provider instance is disabled.'] });
+    }
+    submit(ctx, c, disabled);
+    gate.release();
+    const ids = routeIds((await pending).routes);
+    assert.ok(ids.length > 0 && ids.every((id) => id.startsWith('provider-b::')), ids.join(','));
+  });
+
+  it('起動直前: プローブ待ちの間に鮮度切れ・差し替えで経路が消えたら起動前確定拒否する', async () => {
+    // 鮮度切れ
+    const stale = makeGatedContext(providerHandler());
+    submit(stale.ctx, stale.c);
+    stale.c.advance(MAX_AGE - 1);
+    stale.gate.hold();
+    const pendingStale = launchError(stale.ctx, launchRequest('provider-a', 'model-a', 'low'));
+    stale.c.advance(2);
+    stale.gate.release();
+    const staleError = await pendingStale;
+    assert.ok(staleError instanceof T3AdapterRejectedError);
+    assert.deepEqual([staleError.reason, isPreLaunchRejection(staleError)], ['catalog-missing', true]);
+    assert.equal(stale.gate.calls.filter((x) => x.command.endsWith('/t3')).length, 0);
+
+    // 差し替え（推論強度の値が消える）
+    const replaced = makeGatedContext(providerHandler());
+    submit(replaced.ctx, replaced.c);
+    replaced.gate.hold();
+    const pendingReplaced = launchError(replaced.ctx, launchRequest('provider-a', 'model-a', 'high'));
+    replaced.c.advance(1);
+    const narrowed = rawCapabilities();
+    (narrowed.providers as Array<{ models: Array<{ options: unknown }> }>)[0]!.models[0]!.options = [{ id: 'effort', values: ['low'] }];
+    submit(replaced.ctx, replaced.c, narrowed);
+    replaced.gate.release();
+    const replacedError = await pendingReplaced;
+    assert.ok(replacedError instanceof T3AdapterRejectedError);
+    assert.deepEqual([replacedError.reason, isPreLaunchRejection(replacedError)], ['route-not-in-snapshot', true]);
+    assert.equal(replaced.gate.calls.filter((x) => x.command.endsWith('/t3')).length, 0);
+  });
+});
+
+describe('R1-1: 起動直前は使用量の観測を検証する（課金だけで通さない）', () => {
+  it('課金は確認できるが使用量の窓が解析できない（無効）なら起動前確定拒否する', async () => {
+    const { ctx, c } = makeContext(providerHandler({ claudeUsageBroken: true }));
+    submit(ctx, c);
+    const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['quota-unverified', true]);
+  });
+
+  it('launchQuotaSources: ルートのプールを担うソースだけを返す（プール不明は空）', () => {
+    const { ctx } = makeContext(providerHandler());
+    const ids = (providerInstanceId: string): Array<string | undefined> => ctx.launchQuotaSources({ providerInstanceId, modelId: 'm', reasoningEffort: 'low' }).map((s) => s.instanceKey);
+    assert.deepEqual(ids('provider-a'), ['pool-a']);
+    assert.deepEqual(ids('provider-b'), ['pool-b']);
+    assert.deepEqual(ids('provider-unbound'), []);
+  });
+});
+
+describe('R1-5: --catalog ファイルの取得時刻は更新時刻で下限される', () => {
+  function file(label: string, body: unknown, mtime: Date): string {
+    const path = join(tempRoot, `${label}.json`);
+    writeFileSync(path, JSON.stringify(body));
+    utimesSync(path, mtime, mtime);
+    return path;
+  }
+  const old = new Date(T0.getTime() - (MAX_AGE + 5) * 1000);
+  const load = (path: string) => makeContext(providerHandler()).ctx.loadCatalogFile(path);
+
+  it('capturedAt を省略した包み形式でも更新時刻を使う（古いファイルは snapshot-stale）', () => {
+    assert.deepEqual(load(file('wrapped-old', { capabilities: rawCapabilities() }, old)), { ok: false, reason: 'snapshot-stale' });
+    assert.deepEqual(load(file('wrapped-fresh', { capabilities: rawCapabilities() }, T0)), { ok: true, capturedAt: T0.toISOString(), providerCount: 3 });
+  });
+
+  it('capturedAt と更新時刻の両方があれば古い方を取得時刻にする', () => {
+    const recentMtime = new Date(T0.getTime() - 10_000);
+    const newerDeclared = file('declared-newer', { capabilities: rawCapabilities(), capturedAt: T0.toISOString() }, recentMtime);
+    assert.deepEqual(load(newerDeclared), { ok: true, capturedAt: recentMtime.toISOString(), providerCount: 3 });
+    const olderDeclared = file('declared-older', { capabilities: rawCapabilities(), capturedAt: new Date(T0.getTime() - 20_000).toISOString() }, T0);
+    assert.deepEqual(load(olderDeclared), { ok: true, capturedAt: new Date(T0.getTime() - 20_000).toISOString(), providerCount: 3 });
+    // 新しい capturedAt を宣言しても更新時刻が古ければ鮮度切れ
+    assert.deepEqual(load(file('declared-fresh-mtime-old', { capabilities: rawCapabilities(), capturedAt: T0.toISOString() }, old)), { ok: false, reason: 'snapshot-stale' });
+  });
+
+  it('未来の更新時刻・未来の capturedAt は拒否する（生出力・包み形式とも）', () => {
+    const future = new Date(T0.getTime() + 60_000);
+    assert.deepEqual(load(file('raw-future', rawCapabilities(), future)), { ok: false, reason: 'captured-at-in-future' });
+    assert.deepEqual(load(file('wrapped-future', { capabilities: rawCapabilities() }, future)), { ok: false, reason: 'captured-at-in-future' });
+    assert.deepEqual(load(file('wrapped-future-with-declared', { capabilities: rawCapabilities(), capturedAt: T0.toISOString() }, future)), { ok: false, reason: 'captured-at-in-future' });
+    assert.deepEqual(load(file('declared-future', { capabilities: rawCapabilities(), capturedAt: future.toISOString() }, T0)), { ok: false, reason: 'captured-at-in-future' });
+    assert.deepEqual(load(file('declared-invalid', { capabilities: rawCapabilities(), capturedAt: 'not-a-date' }, T0)), { ok: false, reason: 'captured-at-invalid' });
+    assert.deepEqual(load(file('declared-nonstring', { capabilities: rawCapabilities(), capturedAt: 123 }, T0)), { ok: false, reason: 'catalog-file-invalid' });
+  });
+});
+
+describe('R1-6: プラン識別子（planType / subscriptionType）は不可逆ハッシュで保持する', () => {
+  const PLAN_MARKER = 'fixturePrivateValue74';
+
+  it('hashPlanIdentity: 決定的・値ごとに異なる・元の値を含まない', () => {
+    assert.equal(hashPlanIdentity(PLAN_MARKER), hashPlanIdentity(PLAN_MARKER));
+    assert.notEqual(hashPlanIdentity(PLAN_MARKER), hashPlanIdentity(`${PLAN_MARKER}x`));
+    assert.match(hashPlanIdentity(PLAN_MARKER), /^plan_[0-9a-f]{32}$/);
+    assert.ok(!hashPlanIdentity(PLAN_MARKER).includes(PLAN_MARKER));
+  });
+
+  it('QuotaSource が返すスナップショットに生のプラン識別子が残らず、同じ値は同じハッシュ・別の値は別のハッシュ（プラン変更検出）', async () => {
+    const observed = async (plan: { claudePlan: string; codexPlan: string }): Promise<Array<string | null>> => {
+      const { ctx } = makeContext(providerHandler(plan));
+      const out: Array<string | null> = [];
+      for (const source of ctx.quotaSources) for (const snap of await source.fetchSnapshots()) out.push(snap.observedPlanIdentity);
+      return out;
+    };
+    const first = await observed({ claudePlan: PLAN_MARKER, codexPlan: PLAN_MARKER });
+    const again = await observed({ claudePlan: PLAN_MARKER, codexPlan: PLAN_MARKER });
+    const changed = await observed({ claudePlan: 'other-plan', codexPlan: 'other-plan' });
+    assert.equal(first.length, 2);
+    assert.ok(first.every((id) => id !== null && /^plan_[0-9a-f]{32}$/.test(id)), JSON.stringify(first));
+    assert.ok(!JSON.stringify(first).includes(PLAN_MARKER));
+    assert.deepEqual(first, again);
+    assert.ok(first.every((id, i) => id !== changed[i]));
   });
 });
 

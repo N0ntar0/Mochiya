@@ -367,6 +367,9 @@ describe('R2-3: doctor の config チェックは Zod issue パスに利用者�
     assert.equal(safeIssuePath([]), '(root)');
     assert.equal(safeIssuePath(['profiles', 3, 'suitabilityPriors', SECRET]), 'profiles.3.suitabilityPriors.<key>');
     assert.equal(safeIssuePath(['profiles', 0, 'suitabilityPriors', 'token=abc123']), 'profiles.0.suitabilityPriors.<key>');
+    // R3-1: record のキーが固定フィールド名と同じ文字列でも利用者キーとして伏せる
+    assert.equal(safeIssuePath(['profiles', 3, 'suitabilityPriors', 'modelId']), 'profiles.3.suitabilityPriors.<key>');
+    assert.equal(safeIssuePath(['providerOptions', 'modelId']), 'providerOptions.<key>');
   });
 });
 

@@ -31,7 +31,7 @@
 | **AO-010** | [#10 自律実行・品質ゲート・フェイルオーバー](https://github.com/N0ntar0/Mochiya/issues/10) | Phase 3 - Autonomous Execution（Closed） | Closed | #9 | [delegation.md](docs/research/delegation.md), [recovery.md](docs/research/recovery.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
 | **AO-011** | [#11 T3 Workflows統合・E2E（オプション）](https://github.com/N0ntar0/Mochiya/issues/11) | Phase 3 - Autonomous Execution | Open | #10 | [workflows.md](docs/research/workflows.md), [ADR-001](docs/adr/001-t3-integration.md) |
 | **AO-012** | [#12 実績収集・統計・評価](https://github.com/N0ntar0/Mochiya/issues/12) | Phase 4 - Analytics and Optimization（Closed） | Closed | #10（#11 は任意連携） | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
-| **AO-013** | [#13 自動最適化（オプション）](https://github.com/N0ntar0/Mochiya/issues/13) | Phase 4 - Analytics and Optimization | Open（仕様確定 PR #45・実装は保留可） | #12 | [AO-013-auto-optimization.md](docs/specs/AO-013-auto-optimization.md), [AO-005](docs/specs/AO-005-routing-and-quota.md) |
+| **AO-013** | [#13 自動最適化（オプション）](https://github.com/N0ntar0/Mochiya/issues/13) | Phase 4 - Analytics and Optimization | Closed（仕様 PR #45。自動適用の実装は実績データが揃うまで保留） | #12 | [AO-013-auto-optimization.md](docs/specs/AO-013-auto-optimization.md), [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-014** | [#14 インストール・汎用化](https://github.com/N0ntar0/Mochiya/issues/14) | Phase 5 - Distribution | Closed（PR #46） | #10, #12（#11 は任意連携） | [AO-001](docs/specs/AO-001-design-principles.md), [providers.md](docs/research/providers.md), [install-guide.md](docs/manual/install-guide.md) |
 | **AO-015** | [#15 Public化準備・プライバシー保護・OSS配布整備](https://github.com/N0ntar0/Mochiya/issues/15) | Phase 5 - Distribution | Open（進行中） | #7, #14（Phase 2A 完了後に先行実施） | [公開前最終チェックリスト](docs/release/public-readiness-checklist.md), [LICENSE](LICENSE), [AO-001](docs/specs/AO-001-design-principles.md) |
 | **AO-016** | [#22 実行時構成の実接続（ライブカタログ・AgentRunner・QuotaSource）と明示 opt-in](https://github.com/N0ntar0/Mochiya/issues/22) | Phase 3 - Autonomous Execution（Closed） | Closed | #8, #9, #10 | [ADR-001](docs/adr/001-t3-integration.md), [AO-005](docs/specs/AO-005-routing-and-quota.md), [quota-access.md](docs/research/quota-access.md) |
@@ -63,6 +63,6 @@ Phase 2A (Closed): #7 [AO-007] (Controller Core・永続化・状態管理 + CI 
 Phase 2B (Closed): #8 [AO-008] (Quota Manager・Model Router・原子予約)
 Phase 2C (Closed): #9 [AO-009] (MCP・CLI・T3 Adapter)
 Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正・Closed) / #35 [AO-021] (Closed) / #37 [AO-022] (Closed) / #38 [AO-023] (Closed) / #41 [AO-024] (Closed) / #11 [AO-011] (任意 Workflows)
-Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用・Closed) → #13 [AO-013] (任意自動最適化)
+Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用・Closed) → #13 [AO-013] (任意自動最適化・仕様のみ Closed)
 Phase 5:          #14 [AO-014] (インストール・汎用化・Closed) → #15 [AO-015]（Public化準備・別途承認）
 ```

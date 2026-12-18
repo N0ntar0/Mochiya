@@ -959,14 +959,15 @@ export const PolicyConfigSchema = PolicyConfigBaseSchema.superRefine((p, ctx) =>
     issue(`weightPreset '${p.routing.weightPreset}' is not defined in weightPresets`, ['routing', 'weightPreset']);
   }
   // 相対コスト係数は高い tier・高い推論強度ほど小さくならない（逆転すると高コスト経路が有利になる）
+  // 検証は実効値（未設定キーは cost.ts と同じく 1.0）で行う。設定済みのキーだけを比べると `effort: { low: 2 }` が
+  // 通り、実効値 [2, 1, 1, 1, 1] の逆転を許してしまう。
   const monotonic = <K extends string>(table: Partial<Record<K, number>> | undefined, keys: readonly K[], name: string): void => {
     if (table === undefined) return;
     let prev: number | undefined;
     for (const key of keys) {
-      const value = table[key];
-      if (value === undefined) continue;
+      const value = table[key] ?? 1;
       if (prev !== undefined && value < prev) {
-        issue(`costMultipliers.${name} must be non-decreasing in ascending order`, ['routing', 'costMultipliers', name, key]);
+        issue(`costMultipliers.${name} must be non-decreasing in ascending order (unset keys count as 1.0)`, ['routing', 'costMultipliers', name, key]);
       }
       prev = value;
     }

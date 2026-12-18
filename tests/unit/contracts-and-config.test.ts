@@ -250,7 +250,8 @@ describe('PolicyConfigSchema の拒否条件', () => {
     };
     assert.equal(withTable(undefined), true, '省略可（未設定は 1.0 扱い）');
     assert.equal(withTable({}), true);
-    assert.equal(withTable({ tier: { 1: 0.5, 4: 2 } }), true, '一部のキーだけでもよい');
+    assert.equal(withTable({ tier: { 3: 1, 4: 2 } }), true, '一部のキーだけでもよい（未設定は 1.0 として単調なら可）');
+    assert.equal(withTable({ effort: { high: 1.3, xhigh: 1.6, max: 2 } }), true, '未設定の low / medium が 1.0 で、設定済みより小さい');
     assert.equal(withTable({ effort: { low: 1, max: 1 } }), true, '同値は単調非減少として許可');
     assert.equal(withTable({ tier: { 0: 0 } }), false, '0 は不可');
     assert.equal(withTable({ tier: { 0: -1 } }), false, '負値は不可');
@@ -262,6 +263,20 @@ describe('PolicyConfigSchema の拒否条件', () => {
     assert.equal(withTable({ tier: { 2: 1, 3: 0.9 } }), false, '高 tier ほど小さい係数は不可');
     assert.equal(withTable({ tier: { 0: 0.5, 4: 0.4 } }), false, '飛び飛びのキーでも逆転は不可');
     assert.equal(withTable({ effort: { low: 2, medium: 1 } }), false, '高い推論強度ほど小さい係数は不可');
+  });
+
+  it('AO-022 R1-2: 単調性は未設定キーを 1.0 とした実効値で検証する', () => {
+    const withTable = (table: unknown): boolean => {
+      const q = base();
+      q.routing.costMultipliers = table;
+      return PolicyConfigSchema.safeParse(q).success;
+    };
+    assert.equal(withTable({ effort: { low: 2 } }), false, '実効値 [2,1,1,1,1] は逆転');
+    assert.equal(withTable({ tier: { 1: 0.5, 4: 2 } }), false, '実効値 [1,0.5,1,1,2]: tier 0→1 が逆転');
+    assert.equal(withTable({ tier: { 0: 1.5 } }), false, 'tier 0 だけ大きいと 1 以降が逆転');
+    assert.equal(withTable({ tier: { 4: 0.5 } }), false, '最上位だけ 1.0 未満だと逆転');
+    assert.equal(withTable({ effort: { max: 2 } }), true, '最上位だけ大きいのは単調');
+    assert.equal(withTable({ tier: { 0: 0.5, 1: 0.5, 2: 0.5 } }), true, '実効値 [0.5,0.5,0.5,1,1] は単調');
   });
 
   it('AO-022: 同梱の policies.yaml の既定係数は単調非減少で、tier 3 / medium を基準 1.0 とする', () => {

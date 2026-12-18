@@ -481,6 +481,123 @@ describe('sanitizeSpawnEnv / SafeProcessRunner', () => {
     assert.equal(result.stdout, 'HELLO');
   });
 
+  describe('AO-017: closeStdinWhen（応答を待ってから標準入力を閉じる）', () => {
+    // 実機の `codex app-server` を模した Node 自身のスクリプト: 標準入力に `ping` を受けて 100ms 後に `pong` を返す。
+    // 応答前に EOF を受けたら応答せず終了コード 3、応答後に EOF を受けたら終了コード 0。
+    const RESPONDS_AFTER_DELAY = [
+      "let buf='';let replied=false;",
+      "process.stdin.on('data',(c)=>{buf+=c;if(buf.includes('ping')&&!replied){setTimeout(()=>{replied=true;process.stdout.write('pong\\n')},100)}});",
+      "process.stdin.on('end',()=>process.exit(replied?0:3));",
+    ].join('');
+
+    it('対照: 未指定なら従来どおり input の直後に閉じる（応答前に終了する子は応答を返せない）', async () => {
+      const result = await new SafeProcessRunner().run(NODE, ['-e', RESPONDS_AFTER_DELAY], { env: BASE_ENV, input: 'ping\n', timeoutMs: 20_000 });
+      assert.equal(result.exitCode, 3);
+      assert.equal(result.stdout, '');
+    });
+
+    it('判定が true になるまで標準入力を開けておき、true になったら閉じる（応答を受け取れて終了コード 0）', async () => {
+      const seen: string[] = [];
+      const result = await new SafeProcessRunner().run(NODE, ['-e', RESPONDS_AFTER_DELAY], {
+        env: BASE_ENV,
+        input: 'ping\n',
+        timeoutMs: 20_000,
+        closeStdinWhen: (stdoutSoFar) => {
+          seen.push(stdoutSoFar);
+          return stdoutSoFar.includes('pong');
+        },
+      });
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.stdout, 'pong\n');
+      assert.equal(result.timedOut, false);
+      assert.deepEqual(seen, ['pong\n'], '判定には取り込み済みの標準出力全文が渡される');
+    });
+
+    it('判定が true にならなければタイムアウトで強制終了する（標準入力は閉じない）', async () => {
+      const result = await new SafeProcessRunner().run(NODE, ['-e', RESPONDS_AFTER_DELAY], {
+        env: BASE_ENV,
+        input: 'ping\n',
+        timeoutMs: 600,
+        closeStdinWhen: () => false,
+      });
+      assert.equal(result.timedOut, true);
+      assert.equal(result.stdout, 'pong\n');
+      assert.notEqual(result.exitCode, 0);
+    });
+
+    it('標準出力が maxOutputBytes に達したら判定に関わらず閉じる（子が EOF で終了できる）', async () => {
+      const script = "process.stdout.write('x'.repeat(5000));process.stdin.resume();process.stdin.on('end',()=>process.exit(0))";
+      const result = await new SafeProcessRunner().run(NODE, ['-e', script], {
+        env: BASE_ENV,
+        timeoutMs: 20_000,
+        maxOutputBytes: 100,
+        closeStdinWhen: () => false,
+      });
+      assert.equal(result.truncated, true);
+      assert.equal(result.timedOut, false);
+      assert.equal(result.exitCode, 0);
+    });
+
+    it('R1-1: 標準出力がちょうど maxOutputBytes と同じ長さでも閉じる（上限超過でなくても以降は読めないため）', async () => {
+      const script = "process.stdout.write('x'.repeat(100));process.stdin.resume();process.stdin.on('end',()=>process.exit(0))";
+      const result = await new SafeProcessRunner().run(NODE, ['-e', script], {
+        env: BASE_ENV,
+        timeoutMs: 20_000,
+        maxOutputBytes: 100,
+        closeStdinWhen: () => false,
+      });
+      assert.equal(result.timedOut, false, 'ちょうど上限で止まってタイムアウトしない');
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.stdout.length, 100);
+    });
+
+    it('R1-2: 判定に渡す全文は、チャンク境界で分かれたマルチバイト文字も正しく復号される', async () => {
+      // 「あ」(E3 81 82) を 1 バイトずつ別のチャンクで書き、その後に終端の行を書く
+      const script = [
+        "const b=Buffer.from('あ\\n','utf8');let i=0;",
+        "const t=setInterval(()=>{process.stdout.write(b.subarray(i,i+1));i+=1;if(i>=b.length)clearInterval(t)},20);",
+        "process.stdin.resume();process.stdin.on('end',()=>process.exit(0))",
+      ].join('');
+      const seen: string[] = [];
+      const result = await new SafeProcessRunner().run(NODE, ['-e', script], {
+        env: BASE_ENV,
+        timeoutMs: 20_000,
+        closeStdinWhen: (out) => {
+          seen.push(out);
+          return out.endsWith('\n');
+        },
+      });
+      assert.equal(result.exitCode, 0);
+      assert.equal(seen.at(-1), 'あ\n');
+      assert.ok(seen.every((s) => !s.includes('�')), '途中の判定にも置換文字が混ざらない');
+    });
+
+    it('判定関数が例外を投げたら閉じる（子が終了できなくなるのを防ぐ。例外は呼び出し側へ伝播しない）', async () => {
+      const script = "process.stdout.write('tick\\n');process.stdin.resume();process.stdin.on('end',()=>process.exit(0))";
+      const result = await new SafeProcessRunner().run(NODE, ['-e', script], {
+        env: BASE_ENV,
+        timeoutMs: 20_000,
+        closeStdinWhen: () => {
+          throw new Error('boom');
+        },
+      });
+      assert.equal(result.timedOut, false);
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.stdout, 'tick\n');
+    });
+
+    it('input を省略しても指定どおりに待ってから閉じる（既定では閉じない）', async () => {
+      const script = "setTimeout(()=>process.stdout.write('ready\\n'),100);process.stdin.resume();process.stdin.on('end',()=>process.exit(0))";
+      const result = await new SafeProcessRunner().run(NODE, ['-e', script], {
+        env: BASE_ENV,
+        timeoutMs: 20_000,
+        closeStdinWhen: (out) => out.includes('ready'),
+      });
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.stdout, 'ready\n');
+    });
+  });
+
   it('終了コードを返し、起動失敗では例外にせず固定メッセージで解決する（パスを含めない）', async () => {
     const runner = new SafeProcessRunner();
     const failed = await runner.run(NODE, ['-e', 'process.exit(3)'], { env: BASE_ENV });

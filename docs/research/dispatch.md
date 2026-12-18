@@ -241,6 +241,20 @@
 
 ---
 
+## AO-017（Issue #26）Codex 実機 CLI 互換修正 委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（実機測定・G-PLAN 記録・統合・R1 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | 実機 `codex login status`・`codex app-server` の出力形式を 0 トークンで測定。修正後に実機で `CodexQuotaSource`（`schemaStatus: ok`）と `doctor --live`（codex `subscription-verified`・`chatgpt_plus: fresh`）を確認 | Claude Max | **PASS** |
+| Wave 1（実装） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。実行先一致を確認。親が範囲照合・全テスト再実行 | Claude Max | **PASS**（`d8d35f1`） |
+| 独立レビュー Round 1（`d8d35f1`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり（`reviewIndependence: independent`） | ChatGPT Plus | **Conditional Go**（HIGH 0 / MEDIUM 0 / LOW 2） |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (LOW) | stdout が出力上限とちょうど同じ長さのとき stdin が閉じず、タイムアウトまで待つ | **採用・親が修正**。上限到達（`>=`）で閉じる。境界値テストを追加し、修正を外すと失敗することを確認 |
+| R1-2 (LOW) | 細かいチャンクごとに出力全体を連結・再解析して処理量が二次的に増える | **採用・親が修正**。`StringDecoder` による差分復号と、判定済みの行を記録する検出器。マルチバイト分割・伸びる出力のテストを追加 |
+
+- レビュアーの条件（R1-1 の修正と境界値テスト）を満たし **Go**。
 ## AO-018（Issue #27）照合後の Run / Task 前進 委譲・検証・独立レビュー記録（2026-12-18）
 
 | 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |

@@ -33,6 +33,7 @@ import {
   isPathWithin,
   isPathWithinInsensitive,
   normalizeRepoRelPath,
+  REASONING_EFFORT_ORDER,
 } from '../core/contracts/schemas.ts';
 import type {
   ApprovalGateId,
@@ -59,6 +60,7 @@ import type {
   TaskPacket,
   TaskRecord,
   UsagePoolBinding,
+  ReasoningEffort,
 } from '../core/contracts/schemas.ts';
 import { ControllerCore } from '../core/controller.ts';
 import type { FailureNextAction, FailureRecordResult, IntentReconciliation } from '../core/controller.ts';
@@ -1300,7 +1302,12 @@ export class MochiyaOrchestratorService {
       };
       const quota = new Map<string, RouteQuotaAssessment>();
       for (const r of catalog.routes) quota.set(r.routeId, this.#quota.assessRoute(r, r.usagePool));
-      const plans = input.plans ?? this.#generatePlans(catalog.routes, quota, analysis.implementationLoad.score, d.mode, routerTask.independentReviewRequired === true, analysis.estimatedDemand.estimatedWallClockMinutes?.high ?? null, notes);
+      const plans =
+        input.plans ??
+        this.#generatePlans(catalog.routes, quota, analysis.implementationLoad.score, d.mode, routerTask.independentReviewRequired === true, analysis.estimatedDemand.estimatedWallClockMinutes?.high ?? null, notes, {
+          minTier: routerTask.minTier,
+          ...(routerTask.minEffort === undefined ? {} : { minEffort: routerTask.minEffort }),
+        });
       const routed = routeTask({
         runId,
         taskId: analysis.taskId,
@@ -1412,6 +1419,7 @@ export class MochiyaOrchestratorService {
     reviewRequired: boolean,
     wallClockHigh: number | null,
     notes: string[],
+    floor: { minTier: number; minEffort?: ReasoningEffort } = { minTier: 0 },
   ): ExecutionPlanCandidate[] {
     const priors = this.#models?.estimatePriors.byImplementationLoad;
     if (priors === undefined) {
@@ -1454,6 +1462,9 @@ export class MochiyaOrchestratorService {
       return scaleConsumptionEstimate({ routeId: route.routeId, perWindow, basis: 'prior', sampleSize: 0 }, multiplier);
     };
     const minutes = wallClockHigh ?? 30;
+    const meetsFloor = (route: RouterRoute): boolean =>
+      (route.profile?.tier ?? 0) >= floor.minTier &&
+      (floor.minEffort === undefined || REASONING_EFFORT_ORDER.indexOf(route.reasoningEffort) >= REASONING_EFFORT_ORDER.indexOf(floor.minEffort));
     const plans: ExecutionPlanCandidate[] = [];
     for (const r of routes) {
       const implement = { stepId: 'implement', role: 'implement' as const, routeId: r.routeId, estimate: estimateFor(r, implementPrior), expectedMinutes: minutes, dependsOn: [] };
@@ -1461,8 +1472,12 @@ export class MochiyaOrchestratorService {
         plans.push({ planId: `gen:${r.routeId}`, mode, steps: [implement], maxConcurrentChildren: mode === 'A' ? 0 : 1 });
         continue;
       }
+      // 組み合わせは件数上限（50）で打ち切るので、品質下限（HF-5 の tier・推論強度）を満たさない経路は先に除いてから組み合わせる。
+      // 除かないと、下限未満の組み合わせだけで上限に達し、下限を満たす組み合わせがあっても候補なし（paused）になる（AO-022 R2-1）。
+      // 下限未満の経路は、ルーターの HF-5 が除外理由を記録する（単独の計画は上限が無いので、ここでは組み合わせだけを絞る）。
+      if (!meetsFloor(r)) continue;
       for (const reviewer of routes) {
-        if (reviewer.modelId === r.modelId || plans.length >= 50) continue;
+        if (reviewer.modelId === r.modelId || !meetsFloor(reviewer) || plans.length >= 50) continue;
         plans.push({
           planId: `gen:${r.routeId}+review:${reviewer.routeId}`,
           mode,

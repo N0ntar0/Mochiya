@@ -877,6 +877,27 @@ describe('AO-022 effort floor: plan_task は complexity 別の最低推論強度
     h.storage.close();
   });
 
+  it('R2-1 再現: 独立レビュー必須（risk high）で多数の経路があっても、組み合わせの件数上限より前に下限未満を除くので、経路の並び順によらず選ばれる', async () => {
+    const efforts: Array<RouteKey['reasoningEffort']> = ['low', 'medium', 'high', 'xhigh', 'max'];
+    const many: RouterRoute[] = [];
+    for (let m = 0; m < 7; m += 1) for (const effort of efforts) many.push(tier4({ providerInstanceId: 'provider-a', modelId: `model-r21-${m}`, reasoningEffort: effort }));
+    for (const [label, ordered] of [['ascending', many], ['descending', [...many].reverse()]] as const) {
+      const h = harness({ routes: ordered });
+      const taskId = `task-r21-${label}`;
+      const result = await plan(h, taskId, {
+        analysis: { ...analysis(taskId), complexity: { score: level5(5), rationale: 'r', confidence: 'high' }, risk: { level: 'high', floorReasons: ['sample-floor'] } },
+      });
+      assert.equal(result.outcome, 'selected', `${label}: ${JSON.stringify(result.decision)}`);
+      const steps = rec(result.selectedPlan).steps as Array<{ routeId: string; role: string }>;
+      assert.ok(steps.some((s) => s.role === 'review'), `${label}: 独立レビューの手順がある`);
+      for (const s of steps) {
+        const effort = s.routeId.split('::')[2] as RouteKey['reasoningEffort'];
+        assert.ok(['high', 'xhigh', 'max'].includes(effort), `${label}: ${s.role} ${s.routeId} は下限 high 以上`);
+      }
+      h.storage.close();
+    }
+  });
+
   it('下限を下回る要求ルート（requestedRouteId）は HF-5 effort-below-floor で拒否される', async () => {
     const h = harness({ routes: routes() });
     const result = await plan(h, 'task-r11-req', withComplexity('task-r11-req', 5, { requestedRouteId: display(LOW) }));

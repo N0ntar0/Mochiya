@@ -1129,6 +1129,28 @@ describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の�
     assert.equal(calls.filter(isT3Start).length, 0);
   });
 
+  it('最終検証の後・起動の直前に別の呼び出しが新しい観測を得たら（世代が変わった）、その観測で予約を評価していないので事前拒否する', async () => {
+    const c = clock();
+    let claudeResolvable = true;
+    let src: ObservingQuotaSource | null = null;
+    const base = sectionHarness(() => {
+      // 並行する別の呼び出しが、最小間隔を過ぎた観測を（同期的に完結する失敗結果として）得る
+      c.advance(MIN + 1);
+      claudeResolvable = false;
+      void (src as ObservingQuotaSource).observe().catch(() => undefined);
+    });
+    const racing: BinaryResolver = { resolve: (name) => (name === 'claude' && !claudeResolvable ? null : base.resolver.resolve(name)) };
+    const { ctx, calls } = makeContext(base.handler, { resolver: racing, c });
+    submit(ctx, c);
+    src = claudeSource(ctx);
+    const first = await src.observe();
+    src.bindLaunchObservation?.('attempt-1', first.generation); // サービスが評価した世代
+    const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['quota-observation-changed', true]);
+    assert.equal(calls.filter(isT3Start).length, 0);
+  });
+
   it('並行する起動: 起動 A が得た新しい観測は、その観測で予約を評価していない起動 B を隠さない（起動ごとの世代）', async () => {
     const { ctx, calls, c } = makeContext(withT3(providerHandler()));
     submit(ctx, c);

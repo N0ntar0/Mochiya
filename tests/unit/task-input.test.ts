@@ -10,13 +10,18 @@
  * 実行: node --test tests/unit/task-input.test.ts
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { parse as parseYaml } from 'yaml';
 import { parsePorcelainPaths } from '../../src/cli/task-environment.ts';
 import { TaskInputError, buildRunInput, generateTaskId, parseTaskFile } from '../../src/cli/task-input.ts';
 import type { BuildRunInputOptions } from '../../src/cli/task-input.ts';
 import { TaskAnalysisSchema, TaskPacketSchema } from '../../src/core/contracts/schemas.ts';
 import type { ExecutionEnvironment } from '../../src/core/contracts/schemas.ts';
 
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NOW = new Date('2026-12-18T00:00:00.000Z');
 const BASE = 'a'.repeat(40);
 
@@ -275,5 +280,18 @@ describe('git status --porcelain=v1 -z のパース', () => {
 
   it('空の出力は空配列', () => {
     assert.deepEqual(parsePorcelainPaths(''), []);
+  });
+});
+
+describe('ガイドの記載例', () => {
+  it('docs/manual/task-input-guide.md のタスクファイル例は、そのまま検証と組み立てを通る', () => {
+    const guide = readFileSync(join(repoRoot, 'docs', 'manual', 'task-input-guide.md'), 'utf8');
+    const section = guide.slice(guide.indexOf('## タスクファイルの形'));
+    const block = /```yaml\n([\s\S]*?)```/.exec(section)?.[1];
+    assert.ok(block !== undefined, 'yaml example not found');
+    const task = parseTaskFile(parseYaml(block));
+    const { plan, packet } = buildRunInput(task, options({ poolIds: ['example-pool'] }));
+    assert.ok(TaskAnalysisSchema.safeParse(plan.analysis).success);
+    assert.ok(TaskPacketSchema.safeParse(packet).success);
   });
 });

@@ -75,6 +75,8 @@ node src/cli/index.ts plan --dry-run --input plan.yaml --models .mochiya/models.
 
 個人用設定は [config/models.example.yaml](config/models.example.yaml) をコピーし、T3 Code の `orchestrator_capabilities` で確認した実在のモデル ID だけを書きます。
 
+タスク 1 件分の最小入力（タスクファイル）から `plan` / `packet` を整合して組み立てる `run --task` / `plan --dry-run --task` / `task show` は [docs/manual/task-input-guide.md](docs/manual/task-input-guide.md) を参照してください。
+
 ### 4. 実行時の接続（`--live`、明示 opt-in）
 
 既定の構成は何も起動しません。T3 のライブカタログ・0 トークンの課金/使用量確認・`T3AgentRunner` を接続するには、`--live` を付けます（`plan` / `run` / `mcp` / `doctor`）。カタログは T3 の `orchestrator_capabilities` の出力を MCP の `submit_catalog_snapshot` か `--catalog <file>` で渡します（`--catalog` は `--live` 専用）。有効なスナップショットが無ければ全ルート `catalog-missing` で安全停止します。

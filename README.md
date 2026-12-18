@@ -19,6 +19,7 @@
 | **Phase 2B** | Quota Manager・Model Router（AO-008） | **実装・CI 検証済み** | 0 トークン経路の使用枠取得アダプター、全必須ウィンドウ一括判定・共有プール原子予約、ハードフィルタ優先の動的ルーティングエンジン |
 | **Phase 2C** | MCP・CLI・T3 Adapter（AO-009） | **実装・3-OS CI 検証済み** | ローカル stdio MCP サーバー、`mochiya` CLI（`doctor` / `plan --dry-run` / `run` / `mcp`）、Platform BinaryResolver・ProcessRunner、T3 Thread Adapter |
 | **Phase 3** | 自律実行・品質ゲート・フェイルオーバー（AO-010） | **実装・3-OS CI 検証済み** | 隔離 worktree の作成・決定的順次統合・安全な後片付け、リスク階層別品質ゲート・子の再委譲の事後監査、安全な使用制限フェイルオーバー、タスク DAG ランナー・再起動復旧・親モデル切替 |
+| **Phase 3（実接続）** | 実行時構成の実接続・明示 opt-in（AO-016） | **実装・3-OS CI 検証済み** | 明示的な `--live` フラグによるライブカタログ・AgentRunner・QuotaSource の接続。詳細は **[実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md)** を参照 |
 | **Phase 3〜5** | 任意 Workflows・統計・配布整備（AO-011〜014） | **未実装** | 任意 Workflows 連携、実績統計・自動最適化、インストーラー・汎用化 |
 | **非対応** | 通常チャット送信前の自動モデル切替 | **`unsupported`** | T3 Code 公開 API 非対応のため対象外（明示起動・外部オーケストレーションで対応） |
 

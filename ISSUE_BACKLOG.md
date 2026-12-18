@@ -34,7 +34,7 @@
 | **AO-013** | [#13 自動最適化（オプション）](https://github.com/N0ntar0/Mochiya/issues/13) | Phase 4 - Analytics and Optimization | Open（保留可） | #12 | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-014** | [#14 インストール・汎用化](https://github.com/N0ntar0/Mochiya/issues/14) | Phase 5 - Distribution | Open | #10, #12（#11 は任意連携） | [AO-001](docs/specs/AO-001-design-principles.md), [providers.md](docs/research/providers.md) |
 | **AO-015** | [#15 Public化準備・プライバシー保護・OSS配布整備](https://github.com/N0ntar0/Mochiya/issues/15) | Phase 5 - Distribution | Open（進行中） | #7, #14（Phase 2A 完了後に先行実施） | [公開前最終チェックリスト](docs/release/public-readiness-checklist.md), [LICENSE](LICENSE), [AO-001](docs/specs/AO-001-design-principles.md) |
-| **AO-016** | [#22 実行時構成の実接続（ライブカタログ・AgentRunner・QuotaSource）と明示 opt-in](https://github.com/N0ntar0/Mochiya/issues/22) | Phase 3 - Autonomous Execution | Open | #8, #9, #10 | [ADR-001](docs/adr/001-t3-integration.md), [AO-005](docs/specs/AO-005-routing-and-quota.md), [quota-access.md](docs/research/quota-access.md) |
+| **AO-016** | [#22 実行時構成の実接続（ライブカタログ・AgentRunner・QuotaSource）と明示 opt-in](https://github.com/N0ntar0/Mochiya/issues/22) | Phase 3 - Autonomous Execution（Closed） | Closed | #8, #9, #10 | [ADR-001](docs/adr/001-t3-integration.md), [AO-005](docs/specs/AO-005-routing-and-quota.md), [quota-access.md](docs/research/quota-access.md) |
 
 ---
 
@@ -54,7 +54,7 @@ Phase 1 (Closed): #4 [AO-004] / #5 [AO-005] → #6 [AO-006] (Skill MVP 実用開
 Phase 2A (Closed): #7 [AO-007] (Controller Core・永続化・状態管理 + CI / AGENTS.md)
 Phase 2B (Closed): #8 [AO-008] (Quota Manager・Model Router・原子予約)
 Phase 2C (Closed): #9 [AO-009] (MCP・CLI・T3 Adapter)
-Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in) / #11 [AO-011] (任意 Workflows)
+Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) / #11 [AO-011] (任意 Workflows)
 Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用) → #13 [AO-013] (任意自動最適化)
 Phase 5:          #14 [AO-014] (インストール・汎用化) → #15 [AO-015]（Public化準備・別途承認）
 ```

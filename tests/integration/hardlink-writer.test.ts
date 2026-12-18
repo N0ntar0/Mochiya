@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -271,5 +271,110 @@ describe('R8-1: ハードリンク経由で同じ DB 本体を開く別プロセ
     assert.ok(text.includes(DB_HARDLINKED_MESSAGE), text);
     assert.match(text, /db-hardlinked/);
     assert.match(text, /ハードリンクを解除/);
+  });
+});
+
+/** シンボリックリンクを作る。作れない環境（Windows の権限不足等）では `not-run`（テストを skip して false）。 */
+function symlinkOrSkip(t: TestContext, target: string, alias: string): boolean {
+  try {
+    symlinkSync(target, alias, 'file');
+    return true;
+  } catch (error) {
+    t.skip(`not-run: symbolic links cannot be created on this platform/filesystem (${(error as NodeJS.ErrnoException).code ?? 'unknown'})`);
+    return false;
+  }
+}
+
+describe('R9-1: ライターが開いている間に -wal / -shm を外部で入れ替えても、二重ライター・二重起動にならない', () => {
+  it('R9-1 再現（A がライターのまま -wal / -shm を rename し、B が同じパスで開く）: 起動は 0 または 1 回。A は入れ替えを検出してライターでなくなる', async () => {
+    const dir = tempDir('sidecar-swap');
+    const dbPath = join(dir, 'state db.sqlite');
+    const launchLog = join(dir, 'launches.log');
+    writeFileSync(launchLog, '');
+    seedDbFile(dbPath);
+
+    const a = new Child(dbPath, launchLog);
+    const openedA = await a.event('opened');
+    assert.equal((openedA.lease as { status: string }).status, 'held', '前提: A がライター');
+    let swapped = 0;
+    for (const suffix of ['-wal', '-shm']) {
+      if (existsSync(`${dbPath}${suffix}`)) {
+        renameSync(`${dbPath}${suffix}`, `${dbPath}${suffix}.bak`);
+        swapped += 1;
+      }
+    }
+    assert.ok(swapped > 0, '前提: WAL モードのサイドカーが存在する');
+
+    const b = new Child(dbPath, launchLog);
+    await b.event('opened');
+    a.go();
+    b.go();
+    const [doneA, doneB] = await Promise.all([a.event('done'), b.event('done')]);
+    await Promise.all([a.finish(), b.finish()]);
+    assert.ok(launchCount(launchLog) <= 1, `同じタスク・冪等キーの二重起動: ${JSON.stringify([doneA, doneB])}`);
+    assert.equal(doneA.launched, false, 'サイドカーを入れ替えられた A は起動しない');
+  });
+
+  it('固定済みのサイドカーが消えた・別のファイルになったら holdsWriterLease() は false になり、書込みもフェンスで拒否される', () => {
+    const dir = tempDir('sidecar-pin');
+    const dbPath = join(dir, 'state db.sqlite');
+    const storage = new SqliteStorage({ dbPath, writerLease: {} });
+    try {
+      assert.equal(storage.writerLease.status, 'held');
+      assert.equal(storage.holdsWriterLease(), true);
+      const wal = `${dbPath}-wal`;
+      assert.ok(existsSync(wal), '前提: WAL が存在する');
+      renameSync(wal, `${wal}.bak`);
+      writeFileSync(wal, '');
+      assert.equal(storage.holdsWriterLease(), false);
+    } finally {
+      storage.close();
+    }
+  });
+});
+
+describe('R9-2: シンボリックリンクの別名で開いても、SQLite が実際に使う実体側の -wal / -shm を検査する', () => {
+  it('R9-2 再現（取得前）: 実体の -wal がハードリンクされていれば、別名から開いても db-hardlinked で拒否される', (t) => {
+    const dir = tempDir('symlink-pre');
+    const realPath = join(dir, 'real db.sqlite');
+    const holder = new SqliteStorage({ dbPath: realPath }); // 非リースで WAL モードのまま開いておく（-wal を存在させる）
+    try {
+      const alias = join(dir, 'alias db.sqlite');
+      if (!symlinkOrSkip(t, realPath, alias)) return;
+      if (!existsSync(`${realPath}-wal`)) {
+        t.skip('not-run: WAL sidecar was not materialized on this platform');
+        return;
+      }
+      if (!hardlinkOrSkip(t, `${realPath}-wal`, join(dir, 'wal link'))) return;
+      const viaReal = new SqliteStorage({ dbPath: realPath, writerLease: {} });
+      const viaAlias = new SqliteStorage({ dbPath: alias, writerLease: {} });
+      try {
+        assert.deepEqual(viaReal.writerLease, { status: 'not-held', denial: 'db-hardlinked' });
+        assert.deepEqual(viaAlias.writerLease, { status: 'not-held', denial: 'db-hardlinked' });
+      } finally {
+        viaReal.close();
+        viaAlias.close();
+      }
+    } finally {
+      holder.close();
+    }
+  });
+
+  it('R9-2 再現（取得後）: 別名から取得したライターも、実体の -wal が後からハードリンクされたら holdsWriterLease() は false', (t) => {
+    const dir = tempDir('symlink-post');
+    const realPath = join(dir, 'real db.sqlite');
+    seedDbFile(realPath);
+    const alias = join(dir, 'alias db.sqlite');
+    if (!symlinkOrSkip(t, realPath, alias)) return;
+    const storage = new SqliteStorage({ dbPath: alias, writerLease: {} });
+    try {
+      assert.equal(storage.writerLease.status, 'held');
+      assert.ok(existsSync(`${realPath}-wal`), 'SQLite は実体側のサイドカーを使う');
+      assert.ok(!existsSync(`${alias}-wal`), '別名側のサイドカーは作られない');
+      if (!hardlinkOrSkip(t, `${realPath}-wal`, join(dir, 'wal link'))) return;
+      assert.equal(storage.holdsWriterLease(), false);
+    } finally {
+      storage.close();
+    }
   });
 });

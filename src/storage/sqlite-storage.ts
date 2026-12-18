@@ -14,7 +14,6 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type { z } from 'zod';
@@ -101,7 +100,7 @@ import {
   writeLease,
 } from './writer-lease.ts';
 import type { WriterLeaseOptions, WriterLeaseState } from './writer-lease.ts';
-import { checkDbFiles } from './db-file-guard.ts';
+import { checkDbFiles, resolveDbRealPath } from './db-file-guard.ts';
 import { IntentNotLaunchableError } from './launch-stage.ts';
 import type { IntentLaunchStage, LaunchStageStorage } from './launch-stage.ts';
 import type { DbFileIdentity } from './db-file-guard.ts';
@@ -1118,15 +1117,24 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
   #dbIdentity: DbFileIdentity | null = null;
 
   constructor(options: SqliteStorageOptions) {
+    // R9-2: リース対象は、シンボリックリンクを解決した実パスで検査し、SQLite も同じ実パスで開く（実際に使われるサイドカーを検査する）
     this.#leasedDbPath =
-      options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath) ? resolve(options.dbPath) : null;
-    this.#db = new DatabaseSync(options.dbPath, { enableForeignKeyConstraints: true, timeout: 5000 });
+      options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath) ? resolveDbRealPath(options.dbPath) : null;
+    this.#db = new DatabaseSync(this.#leasedDbPath ?? options.dbPath, { enableForeignKeyConstraints: true, timeout: 5000 });
     this.#db.exec('PRAGMA busy_timeout = 5000');
     this.#db.exec('PRAGMA foreign_keys = ON');
     if (options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath)) {
       // 取得できなかったストレージは、スキーマ移行も WAL への切替えも含め、DB を一切書かない（R7-1）
       this.#acquireWriterLease(options.writerLease);
-      if (this.#lease.status === 'held') this.#db.exec('PRAGMA journal_mode = WAL');
+      if (this.#lease.status === 'held') {
+        this.#db.exec('PRAGMA journal_mode = WAL');
+        // SQLite は `-wal` / `-shm` を最初の読取りで作るので、固定する前に 1 回読んで実体を作らせる（固定前の入れ替えの隙を作らない）
+        this.#db.prepare('SELECT COUNT(*) AS n FROM writer_lease').get();
+        // R9-1: WAL へ切り替えて作られた `-wal` / `-shm` の同一性をここで固定する（以降、消えた・入れ替わったら保持していない扱い）
+        const check = this.#leasedDbPath === null ? null : checkDbFiles(this.#leasedDbPath, this.#dbIdentity);
+        if (check !== null && check.ok && check.identity !== null) this.#dbIdentity = check.identity;
+        else if (check !== null) this.#releaseAfterFileDenial(!check.ok && check.reason === 'hardlinked' ? 'db-hardlinked' : 'io-error');
+      }
     } else {
       if (options.dbPath !== ':memory:') this.#db.exec('PRAGMA journal_mode = WAL');
       this.#migrate();
@@ -1228,7 +1236,23 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
   /** リース対象のファイル DB が、取得時と同じファイルのままハードリンクされていないか（R8-1）。対象外（`:memory:` 等）は true。 */
   #dbFilesIntact(): boolean {
     if (this.#leasedDbPath === null) return true;
-    return checkDbFiles(this.#leasedDbPath, this.#dbIdentity).ok;
+    const check = checkDbFiles(this.#leasedDbPath, this.#dbIdentity);
+    // 初めて観測したサイドカーを固定し直す（R9-1）。失敗時は固定を変えない
+    if (check.ok && check.identity !== null && this.#dbIdentity !== null) this.#dbIdentity = check.identity;
+    return check.ok;
+  }
+
+  /** WAL 切替え直後の検査で失敗したとき、取ったリースを返して取得失敗にする（R9-1）。 */
+  #releaseAfterFileDenial(denial: 'db-hardlinked' | 'io-error'): void {
+    if (this.#leaseToken !== null) {
+      try {
+        deleteLease(this.#db, this.#leaseToken);
+      } catch {
+        // 消せなければ、古いリースとして次の起動が（pid 不在を証明して）引き継ぐ
+      }
+    }
+    this.#leaseToken = null;
+    this.#lease = { status: 'not-held', denial };
   }
 
   /**

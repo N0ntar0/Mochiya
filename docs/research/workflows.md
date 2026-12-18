@@ -59,3 +59,16 @@
 - **結果（実サーバー、コード step のみ・実 LLM なし。Controller は `scripts/lib/fake-controller.ts`）: 6/6 PASS** — `controller-call`（Controller 連携・`ask`・精算）/ `persistent-slots`（2 件保持中に 3 件目が Controller に拒否され、精算で空く）/ `ask-and-cancel-precheck`（選択肢外は型検証で拒否・cancel 済み run への signal をガードが拒否・`onEnd` が lease を `orphaned` で保全）/ `key-idempotency` / `restart-recovery`（待機中に再起動しても継続・二重起動なし）/ `timeout-fallback`（応答喪失 → kill → 同一冪等キーの順次やり直しで単一起動）。
 - **新たに確認した実測事項**: `t3 workflow start|show --json` は `{ run: { runId, status, detail, … }, steps: [...] }`（`status` は `run.status`、待機中の質問名は `run.detail`）。`t3 workflow store set <key> '<json>'` / `store list <prefix>` が使える。`within` は run に `@pool:<pool>`（2 回目は `#2`）という queue step を足す。キャンセル済み run への raw `signal` が exit 0 で `Kept until a run waits for it.` とバッファされる挙動を再確認（ガードの根拠）。`onEnd` は cancel でも実行され `store` を更新できる。
 - **未検証（`not-run`）**: `T3.agent` 構造化 step・timeout の実モデル実行（`workflows/optional/mochiya-agent-probe.ts`。契約使用量を消費するためユーザー承認待ち）、webhook トリガー、`ask` の実タイムアウト経過。実 Controller（`--live`）経由の永続スロットは `tests/integration/` の既存テストが担い、E2E の Controller は形式を再現した代替。
+
+### AO-011 独立レビュー（GPT-6.3 Astra）の No-Go 対応（2026-12-19）
+
+HIGH 5 件・MEDIUM 4 件の指摘（R1-1〜R1-9）をすべて修正し、各項目に回帰テストを追加した（実装を指摘前の挙動へ戻すと失敗することを確認済み）。実 CLI・実サービスで確かめた契約（偽 Controller もこの契約に合わせた）:
+
+- `plan --dry-run` の応答は `selected` でも常に `dispatchable: false`（`dryRun: true`）。実サービスが起動可とするのは `selected && !dryRun` だけ。
+- `run` は呼ぶたびに計画 ID を採番し直し、冪等キーの要求指紋は計画 ID を含む。起動済みの Run に同じ冪等キーで `run` を呼び直すと `dispatch: { reason: IDEMPOTENCY_KEY_CONFLICT }`（`status: rejected`・終了コード 3）。同一要求の再送は `launched: false, duplicate: true, reason: IDEMPOTENCY_KEY_EXISTS`。いずれも「起動済み」の意味で、スロットなしの拒否ではない。
+- スロット不足は `dispatch.reason: CLAIM_REJECTED`（予約の不足は `RESERVATION_REJECTED`）に `reasons: ['concurrency-exhausted']` が付く。
+- `status --json` は `{ status: 'found', run, halted, tasks, attempts, unresolvedIntents, awaitingVerification }`。Run 不明は `{ status: 'not-found' }` で終了コード 3。
+- `t3 workflow show --json` は `run.status` に加えて `run.detail` に待機中の質問名を持ち、完了した run の戻り値は `run.result` から読める（隔離 E2E で確認）。`t3 workflow signal` の出力が `Kept until` を含むときはバッファされた（受け手がいない）。
+- 実行環境の注意: 閉じたポートへの TCP 接続が `ECONNREFUSED` にならず無応答になる環境（サンドボックス等）がある。ポート使用中の確認は接続ではなくバインドで行う。
+
+結果（隔離 T3 `v0.1.16`、コード step のみ・実 LLM なし）: 6/6 PASS（`controller-call` は戻り値の読み取りも検証）。`agent-structured-step`（成功と timeout を別々に検証）は引き続き `not-run`（契約使用量を消費するためユーザー承認待ち）。

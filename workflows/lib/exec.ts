@@ -14,6 +14,8 @@ export interface ExecResult {
 export interface ExecOptions {
   timeoutMs: number;
   cwd?: string;
+  /** 子へ渡す環境変数（指定したら、それだけを渡す。省略時は親の環境を引き継ぐ）。隔離実行で `T3CODE_*` を除くために使う。 */
+  env?: NodeJS.ProcessEnv;
 }
 
 export type ExecFn = (file: string, args: readonly string[], options: ExecOptions) => Promise<ExecResult>;
@@ -26,7 +28,15 @@ export const nodeExec: ExecFn = (file, args, options) =>
     execFile(
       file,
       [...args],
-      { timeout: options.timeoutMs, maxBuffer: MAX_BUFFER, shell: false, windowsHide: true, encoding: 'utf8', ...(options.cwd === undefined ? {} : { cwd: options.cwd }) },
+      {
+        timeout: options.timeoutMs,
+        maxBuffer: MAX_BUFFER,
+        shell: false,
+        windowsHide: true,
+        encoding: 'utf8',
+        ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+        ...(options.env === undefined ? {} : { env: options.env }),
+      },
       (error, stdout, stderr) => {
         if (error === null) {
           resolve({ exitCode: 0, stdout, stderr, timedOut: false });

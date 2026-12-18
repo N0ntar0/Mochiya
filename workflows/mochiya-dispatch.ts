@@ -14,32 +14,17 @@
  * 永続スロット: 起動後の同時実行数は Controller が `report` で精算されるまで保持する。`within` は起動呼び出しの入口を絞るだけ（Phase 0 MED-1）。
  * Workflow が精算前に終わっても（cancel / stop）、`onEnd` が `store` の lease を `orphaned` として残し、運用者が精算できる。
  *
- * ファンアウト失敗の緩和（上流 #48702）: 呼び出しごとのタイムアウト、並列は上限付き、基盤側の失敗だけを 1 回・順次でやり直す。
+ * ファンアウト失敗の緩和（上流 #48702）: 呼び出しごとのタイムアウト、並列は上限付き、基盤側の一時的な失敗（タイムアウト・実行時エラー）だけを
+ * 1 回・順次でやり直す。やり直しの前に必ず `status` で起動の有無を突き合わせる（`run` を呼び直すと冪等キーの要求が食い違う）。
+ *
+ * 耐久ジャーナルに残すもの（AO-011 R1-5）: 固定コード・識別子・ダイジェストだけ。タスクの目的文・パケット・標準エラー・例外本文は保存しない
+ * （後続の step は `task show` を呼び直し、承認時のダイジェストと一致するときだけ進む）。
  */
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { MAX_TASKS_PER_RUN, parseControllerConfig } from './lib/config.ts';
-import { callController } from './lib/controller.ts';
-import {
-  COMPLETION_CHOICES,
-  attemptFromStatus,
-  buildReportInput,
-  identifiersOf,
-  interpretPlan,
-  interpretReport,
-  interpretRun,
-  isSafeTaskFile,
-  leaseKey,
-  leasePrefix,
-  markLeaseEnded,
-  newLease,
-  parseEvidence,
-  parseGeneratedInput,
-  planInputFor,
-  withDerivedIds,
-} from './lib/dispatch.ts';
+import { COMPLETION_CHOICES, isSafeTaskFile, leaseKey, leasePrefix, markLeaseEnded, newLease } from './lib/dispatch.ts';
 import { nodeExec } from './lib/exec.ts';
 import { fanoutConcurrency, mergeRetries, selectSequentialRetries } from './lib/fanout.ts';
+import { ioFailureCode, launchTask, planTask, prepareTask, reportTask, resolveAttempt } from './lib/ops.ts';
 
 const { workflow, step, ask, within, store, stop, title } = T3;
 
@@ -79,22 +64,11 @@ const LeaseEntry = Schema.Struct({
 
 const data = (ok, code, value) => ({ ok, code, json: JSON.stringify(value ?? null) });
 
-/** Promise を返す処理を Effect にする。内側は例外を投げず `data(...)` を返す設計だが、ファイル I/O の想定外はここで step 失敗（paused）にする。 */
-const io = (run) => Effect.tryPromise({ try: run, catch: (cause) => new Error(`step failed: ${String(cause).slice(0, 200)}`) });
-
-/** 生成した入力を一時ファイルに書き、`use` に渡して、必ず消す（0600）。 */
-const withTempJson = async (config, name, value, use) => {
-  await mkdir(config.workDir, { recursive: true });
-  const file = join(config.workDir, name);
-  await writeFile(file, JSON.stringify(value), { mode: 0o600 });
-  try {
-    return await use(file);
-  } finally {
-    await rm(file, { force: true });
-  }
-};
-
-const safeName = (workflowRunId, index, label) => `${workflowRunId.replace(/[^A-Za-z0-9._-]/g, '-')}-${index}-${label}.json`;
+/**
+ * Promise を返す処理を Effect にする。内側は例外を投げずデータを返す設計だが、ファイル I/O の想定外はここで step 失敗（paused）にする。
+ * 失敗メッセージは T3 が保存・表示するため、例外本文（パスを含み得る）ではなく固定コード（errno 名か `unknown`）だけにする。
+ */
+const io = <T>(run: () => Promise<T>) => Effect.tryPromise({ try: run, catch: (cause) => new Error(`step-failed:${ioFailureCode(cause)}`) });
 
 /**
  * Controller の状態を変える呼び出し（plan の使用量再取得・run・report）は、同じ DB の書込みリースを 1 プロセスだけが持つため、
@@ -109,7 +83,7 @@ const leaseOf = (stored) => ({ controllerRunId: stored.controllerRunId, taskId: 
 workflow(
   'mochiya-dispatch',
   {
-    version: 1,
+    version: 2,
     payload: Payload,
     asks: { approval: 'Mochiya dispatch approval', completion: 'Mochiya completion report' },
     /** 精算前に終わった run の lease を `orphaned` で残す（run.id でキー付けしているので本体の変数は不要）。 */
@@ -144,36 +118,37 @@ workflow(
     const config = JSON.parse(loaded.json);
 
     // 1. 準備（task show）と計画（plan --dry-run）。何も起動しない・スロットも取らない。
-    const prepared: string[] = [];
+    // 保存するのはダイジェストと固定コードだけ。後続の step は task show を呼び直し、承認時のダイジェストと一致するときだけ進む。
+    const digests: string[] = [];
     const plans: unknown[] = [];
     for (let i = 0; i < count; i += 1) {
       const prep = yield* step(
         `prepare-${i}`,
         { returns: StepData },
         io(async () => {
-          const out = await callController(nodeExec, config, { kind: 'task-show', taskFile: input.taskFiles[i] });
-          if (out.kind !== 'ok') return data(false, `task-show:${out.kind}`, { diagnostic: out.diagnostic });
-          const generated = parseGeneratedInput(out.json);
-          return generated === null ? data(false, 'task-show:bad-shape', null) : data(true, 'ok', withDerivedIds(generated, run.id, i));
+          const out = await prepareTask(nodeExec, config, { taskFile: input.taskFiles[i], workflowRunId: run.id, index: i });
+          return out.ok ? data(true, 'ok', { digest: out.digest, taskId: out.taskId }) : data(false, out.code, null);
         }),
       );
       if (!prep.ok) return yield* stop(`prepare-${i}: ${prep.code}`);
-      prepared.push(prep.json);
+      const digest = JSON.parse(prep.json).digest;
+      digests.push(digest);
 
       const planned = yield* locked(
         step(
           `plan-${i}`,
           { returns: StepData },
           io(async () => {
-            const generated = JSON.parse(prep.json);
-            const summary = await withTempJson(config, safeName(run.id, i, 'plan'), planInputFor(generated), async (file) => interpretPlan(await callController(nodeExec, config, { kind: 'plan', inputFile: file })));
+            const out = await planTask(nodeExec, config, { taskFile: input.taskFiles[i], workflowRunId: run.id, index: i, expectedDigest: digest });
+            if (!out.ok) return data(false, out.code, null);
+            const summary = out.summary;
             return data(summary.accepted && summary.dispatchable, summary.reason ?? summary.outcome ?? 'ok', summary);
           }),
         ),
       );
       // Controller 側の承認ゲート（needs-approval）は CLI から回答できないため、起動せずここで止める。
       if (!planned.ok) return yield* stop(`plan-${i}: ${planned.code}`);
-      plans.push(JSON.parse(planned.json));
+      plans.push({ index: i, ...JSON.parse(planned.json) });
     }
 
     // 2. 人間承認（T3 の ask）。期限切れ・拒否なら何も起動しない。
@@ -196,12 +171,8 @@ workflow(
             `dispatch-${i}${suffix}`,
             { returns: StepData },
             Effect.gen(function* () {
-              const generated = JSON.parse(prepared[i]);
-              const summary = yield* io(async () => {
-                const out = await withTempJson(config, safeName(run.id, i, 'run'), generated, (file) => callController(nodeExec, config, { kind: 'run', inputFile: file }));
-                return interpretRun(out, identifiersOf(generated));
-              });
-              // 起動した（かもしれない）なら、同じ step の中で lease を記録する。step が再実行されても同じ run id / 冪等キーなので同じ lease になる。
+              const summary = yield* io(() => launchTask(nodeExec, config, { taskFile: input.taskFiles[i], workflowRunId: run.id, index: i, expectedDigest: digests[i] }));
+              // 起動した（かもしれない）なら、同じ step の中で lease を記録する。step が再実行されても同じ Run / Task なので同じ lease になる。
               const lease = newLease(summary);
               if (lease !== null) yield* store.entry(leaseKey(run.id, i), LeaseEntry).set(lease);
               return data(summary.status === 'launched', summary.status, summary);
@@ -211,7 +182,8 @@ workflow(
       );
     const indexes = Array.from({ length: count }, (_, i) => i);
     let results = yield* Effect.all(indexes.map((i) => dispatchOne(i, '')), { concurrency: fanoutConcurrency(count, config.maxParallelDispatch) });
-    const retry = selectSequentialRetries(results, (r) => JSON.parse(r.json).status === 'controller-error');
+    // 順次でやり直すのは、基盤側の一時的な失敗（タイムアウト・実行時エラー）だけ。使い方の誤り・安全でない引数・不明な失敗はやり直さない。
+    const retry = selectSequentialRetries(results, (r) => JSON.parse(r.json).retryable === true);
     if (retry.length > 0) {
       const retried = [];
       for (const i of retry) retried.push(yield* dispatchOne(i, '-seq'));
@@ -228,11 +200,33 @@ workflow(
         outcomes.push({ index: i, dispatch: d.status, completion: 'not-launched' });
         continue;
       }
+      // 運用者に確認してもらう attempt を、ask の前に 1 件へ特定して lease に束縛する（特定できないものは確認させない）。
+      const resolved = yield* locked(
+        step(
+          `resolve-${i}`,
+          { returns: StepData },
+          Effect.gen(function* () {
+            const stored = yield* store.entry(leaseKey(run.id, i), LeaseEntry).get;
+            if (Option.isNone(stored)) return data(false, 'lease-missing', null);
+            const lease = leaseOf(stored.value);
+            if (lease.attemptId !== null) return data(true, 'ok', { attemptId: lease.attemptId });
+            const binding = yield* io(() => resolveAttempt(nodeExec, config, lease));
+            if (binding.kind !== 'bound') return data(false, `attempt-${binding.kind}`, null);
+            yield* store.entry(leaseKey(run.id, i), LeaseEntry).set({ ...lease, attemptId: binding.attemptId });
+            return data(true, 'ok', { attemptId: binding.attemptId });
+          }),
+        ),
+      );
+      if (!resolved.ok) {
+        outcomes.push({ index: i, dispatch: d.status, completion: resolved.code });
+        continue;
+      }
+      const attemptId = JSON.parse(resolved.json).attemptId;
       const answer = yield* ask(`confirm-${i}`, {
         title: `Task ${i}: has the child finished? (choose only after confirming it is no longer running)`,
         choices: [...COMPLETION_CHOICES],
         kind: 'completion',
-        data: { controllerRunId: d.runId, taskId: d.taskId, attemptId: d.attemptId },
+        data: { controllerRunId: d.runId, taskId: d.taskId, attemptId },
         timeout: config.completionTimeout,
       });
       if (Option.isNone(answer) || answer.value.choice === 'keep-holding') {
@@ -247,31 +241,12 @@ workflow(
           Effect.gen(function* () {
             const stored = yield* store.entry(leaseKey(run.id, i), LeaseEntry).get;
             if (Option.isNone(stored)) return data(false, 'lease-missing', null);
-            const found = yield* io(async () => {
-              let lease = leaseOf(stored.value);
-              if (lease.attemptId === null) {
-                const attempt = attemptFromStatus(await callController(nodeExec, config, { kind: 'status', runId: lease.controllerRunId }), lease.taskId);
-                if (attempt === null) return { error: 'attempt-unknown' };
-                lease = { ...lease, attemptId: attempt };
-              }
-              let evidence = null;
-              const evidenceFile = input.evidenceFiles[i];
-              if (choice === 'completed' && evidenceFile !== undefined && evidenceFile !== '') {
-                try {
-                  evidence = parseEvidence(JSON.parse(await readFile(evidenceFile, 'utf8')));
-                } catch {
-                  return { error: 'evidence-unreadable' };
-                }
-              }
-              const body = buildReportInput(lease, choice, true, evidence);
-              if (body === null) return { error: 'attempt-unknown' };
-              const summary = await withTempJson(config, safeName(run.id, i, 'report'), body, async (file) => interpretReport(await callController(nodeExec, config, { kind: 'report', inputFile: file })));
-              return { lease, summary };
-            });
-            if ('error' in found) return data(false, found.error, null);
+            const lease = leaseOf(stored.value);
+            const out = yield* io(() => reportTask(nodeExec, config, { lease, workflowRunId: run.id, index: i, choice, evidenceFile: input.evidenceFiles[i] ?? null }));
+            if (!out.ok) return data(false, out.code, null);
             // 精算（finalized）が確認できたときだけ lease を settled にする。それ以外は held のまま。
-            if (found.summary.finalized) yield* store.entry(leaseKey(run.id, i), LeaseEntry).set({ ...found.lease, state: 'settled', endedWith: null });
-            return data(found.summary.finalized, found.summary.status, found.summary);
+            if (out.summary.finalized) yield* store.entry(leaseKey(run.id, i), LeaseEntry).set({ ...lease, state: 'settled', endedWith: null });
+            return data(out.summary.finalized, out.summary.status, out.summary);
           }),
         ),
       );

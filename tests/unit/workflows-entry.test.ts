@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { deriveControllerRunId } from '../../workflows/lib/dispatch.ts';
 import { FakeT3 } from '../helpers/fake-t3-runtime.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -54,7 +55,21 @@ function newEnv(options: { limit?: number; stepTimeoutMs?: number; config?: Reco
     },
   };
 }
-const db = (env: Env): { limit: number; held: string[]; runs: Record<string, { attempt: { attemptId: string; status: string } }> } => JSON.parse(readFileSync(env.dbPath, 'utf8'));
+interface FakeAttempt {
+  attemptId: string;
+  taskId: string;
+  ordinal: number;
+  status: string;
+}
+interface FakeDbShape {
+  limit: number;
+  held: string[];
+  runs: Record<string, { attempt: FakeAttempt; extraAttempts?: FakeAttempt[] }>;
+  runCalls?: Record<string, number>;
+  reportCalls?: Record<string, number>;
+}
+const db = (env: Env): FakeDbShape => JSON.parse(readFileSync(env.dbPath, 'utf8'));
+const writeDb = (env: Env, value: FakeDbShape): void => writeFileSync(env.dbPath, JSON.stringify(value));
 const lease = (id: string, i: number): { state: string; endedWith: string | null; attemptId: string | null } => t3.storeData.get(`mochiya/leases/${id}/${i}`) as never;
 const payload = (taskFiles: string[], evidenceFiles: string[] = []) => ({ taskFiles, evidenceFiles });
 let runSeq = 0;
@@ -201,6 +216,128 @@ describe('AO-011 Workflow 本体（偽 T3 + 偽 Controller）', () => {
     assert.equal(Object.keys(db(env).runs).length, 1);
     assert.deepEqual(r.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'slot-held' }] });
     assert.notEqual(lease(id, 0).attemptId, null);
+    // R1-2: 実 Controller は run を呼び直すと IDEMPOTENCY_KEY_CONFLICT になる。やり直しは status で起動済みを突き合わせ、run を再送しない
+    const controllerRunId = deriveControllerRunId(id, 0);
+    assert.equal(db(env).runCalls?.[controllerRunId], 1, 'タイムアウトのあとのやり直しは run を呼ばず、status の attempt を起動済みとして使う');
+    assert.equal(lease(id, 0).attemptId, db(env).runs[controllerRunId]?.attempt.attemptId, 'lease は Controller が実際に持つ attempt に束縛される');
+  });
+
+  it('R1-2: 同じ step の再実行（クラッシュ後の再開）でも、起動済みなら run を再送せず同じ attempt を使う（スロットを二重に取らない）', async () => {
+    const env = newEnv();
+    const id = runId();
+    const first = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'x')]), { id, answers: { 'approve-dispatch': 'approve', 'confirm-0': 'keep-holding' } });
+    assert.equal(first.error, null);
+    const controllerRunId = deriveControllerRunId(id, 0);
+    const attempt = db(env).runs[controllerRunId]?.attempt.attemptId;
+    // dispatch-0 の記録だけ失われた状況（step は終わったが耐久ジャーナルに残らなかった）を、ジャーナルから消して再現する
+    const journal = new Map(first.journal);
+    journal.delete('dispatch-0');
+    const replay = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'x')]), { id, answers: { 'approve-dispatch': 'approve', 'confirm-0': 'keep-holding' }, journal });
+    assert.equal(replay.error, null);
+    assert.equal(db(env).runCalls?.[controllerRunId], 1, 'run は 1 回だけ');
+    assert.equal(db(env).held.length, 1);
+    assert.equal(lease(id, 0).attemptId, attempt);
+    assert.deepEqual(replay.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'slot-held' }] });
+  });
+
+  it('R1-7: 使い方の誤り（終了コード 2）はやり直さない。順次やり直しの step も走らない', async () => {
+    const env = newEnv();
+    const before = t3.stepsRun.length;
+    const r = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'scenario=usage-error x')]), { id: runId(), answers: { 'approve-dispatch': 'approve' } });
+    assert.equal(r.reason, 'nothing-launched: usage-error');
+    assert.ok(!t3.stepsRun.slice(before).some((step) => step.endsWith('-seq')), 'やり直し step を実行しない');
+    const calls = Object.values(db(env).runCalls ?? {});
+    assert.deepEqual(calls, [1], 'run は 1 回だけ');
+    assert.deepEqual(db(env).held, []);
+  });
+
+  it('R1-6: 運用者が終了を確認した attempt を ask の前に束縛し、確認後に新しい attempt が現れたら別の attempt を精算せず止める', async () => {
+    const env = newEnv();
+    const id = runId();
+    const controllerRunId = deriveControllerRunId(id, 0);
+    const bound: string[] = [];
+    const r = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'x')]), {
+      id,
+      answers: {
+        'approve-dispatch': 'approve',
+        'confirm-0': () => {
+          // ask の時点で束縛済みの attempt を記録し、運用者が答える間に別の attempt（再起動・フェイルオーバー）が現れた状況を作る
+          bound.push(String(lease(id, 0).attemptId));
+          const current = db(env);
+          const run = current.runs[controllerRunId];
+          if (run === undefined) throw new Error('run missing');
+          run.extraAttempts = [{ attemptId: 'attempt-later', taskId: run.attempt.taskId, ordinal: 2, status: 'running' }];
+          writeDb(env, current);
+          return 'failed';
+        },
+      },
+    });
+    assert.equal(r.error, null);
+    assert.deepEqual(bound, [db(env).runs[controllerRunId]?.attempt.attemptId], 'ask の前に attempt が lease に束縛されている');
+    assert.deepEqual(r.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'attempt-changed' }] });
+    assert.equal(db(env).reportCalls?.[controllerRunId] ?? 0, 0, '別の attempt を終了済みとして report しない');
+    assert.equal(db(env).held.length, 1, 'スロットは保持されたまま');
+    assert.equal(lease(id, 0).state, 'orphaned');
+  });
+
+  it('R1-5: 耐久ジャーナル・store・停止理由に、目的文の秘密値・標準エラーの秘密値・絶対パスを残さない', async () => {
+    const SECRETS = ['hunter2', 'sk-abc', 'Bearer abc.def', 'sk-live-TOPSECRET', 'objective-password'];
+    const leakyObjective = 'objective-password=hunter2 key sk-live-TOPSECRET "quoted-secret"';
+    /** `config` step の結果は、運用者が store に置いた設定（Controller の場所）そのもの。ここで検査するのは、それ以外の step が残す値。 */
+    const journalText = (journal: Map<string, string>): string => [...journal.entries()].filter(([name]) => name !== 'config').map(([, value]) => value).join('\n');
+    const notLeaked = (label: string, text: string, env: Env): void => {
+      for (const secret of [...SECRETS, 'quoted-secret', env.dir]) assert.ok(!text.includes(secret), `${label} に ${secret} が残っている`);
+    };
+
+    // (a) 正常系: 目的文・パケットは step の結果にもジャーナルにも入らない（task show で呼び直す）
+    const ok = newEnv();
+    const okId = runId();
+    const done = await t3.run('mochiya-dispatch', payload([ok.taskFile('a', leakyObjective)]), { id: okId, answers: { 'approve-dispatch': 'approve', 'confirm-0': 'keep-holding' } });
+    assert.equal(done.error, null);
+    notLeaked('journal', journalText(done.journal), ok);
+    notLeaked('store(lease)', JSON.stringify([...t3.storeData.entries()].filter(([key]) => key.startsWith('mochiya/leases/'))), ok);
+    assert.ok(t3.stepsRun.includes('prepare-0') && done.journal.get('prepare-0') !== undefined);
+
+    // (b) Controller の標準エラー（秘密値・絶対パス入り）: 固定コードだけ
+    const leaky = newEnv();
+    const leakyRun = await t3.run('mochiya-dispatch', payload([leaky.taskFile('a', `scenario=leaky-stderr ${leakyObjective}`)]), { id: runId(), answers: { 'approve-dispatch': 'approve' } });
+    assert.equal(leakyRun.outcome, 'stopped');
+    notLeaked('journal(leaky stderr)', journalText(leakyRun.journal), leaky);
+    notLeaked('stop reason', String(leakyRun.reason), leaky);
+
+    // (c) task show が失敗（読めないタスクファイル。例外本文にパス・内容が入る）: 固定コードだけ
+    const broken = newEnv();
+    const file = join(broken.dir, 'broken.json');
+    writeFileSync(file, `{ not json ${leakyObjective}`);
+    const brokenRun = await t3.run('mochiya-dispatch', payload([file]), { id: runId() });
+    assert.equal(brokenRun.reason, 'prepare-0: task-show:error');
+    notLeaked('journal(task show failure)', journalText(brokenRun.journal) + String(brokenRun.reason), broken);
+
+    // (d) ファイル I/O の失敗（作業ディレクトリが通常ファイル）: 例外本文（パスを含む）ではなく errno コードだけで step が失敗する
+    const fsEnv = newEnv();
+    writeFileSync(join(fsEnv.dir, 'work'), 'a file, not a directory');
+    const fsRun = await t3.run('mochiya-dispatch', payload([fsEnv.taskFile('a', 'x')]), { id: runId() });
+    assert.equal(fsRun.outcome, 'paused');
+    assert.match(String(fsRun.error), /^step-failed:E[A-Z]+$/, String(fsRun.error));
+    notLeaked('error message', String(fsRun.error) + journalText(fsRun.journal), fsEnv);
+  });
+
+  it('R1-5: 承認後にタスクファイルが書き換えられていたら、起動せず task-changed で止まる（承認した内容だけを起動する）', async () => {
+    const env = newEnv();
+    const file = env.taskFile('a', 'original objective');
+    const id = runId();
+    const r = await t3.run('mochiya-dispatch', payload([file]), {
+      id,
+      answers: {
+        'approve-dispatch': () => {
+          writeFileSync(file, JSON.stringify({ objective: 'changed after approval' }));
+          return 'approve';
+        },
+      },
+    });
+    assert.equal(r.reason, 'nothing-launched: task-changed');
+    assert.deepEqual(db(env).held, []);
+    assert.equal(Object.keys(db(env).runCalls ?? {}).length, 0, 'run を呼ばない');
   });
 
   it('基盤側エラー（exit 1）は 1 回だけ順次でやり直す。Controller の拒否（スロット不足）はやり直さない', async () => {

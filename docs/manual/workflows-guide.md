@@ -73,24 +73,36 @@ t3 workflow start mochiya-dispatch --key <任意の一意キー> \
 
 | 段階 | 内容 |
 |---|---|
-| `prepare-N` / `plan-N` | `task show` / `plan --dry-run`。何も起動せずスロットも取らない。Controller 側の承認ゲート（`needs-approval`）は CLI から回答できないため、その場合は起動せず `stopped` |
+| `prepare-N` / `plan-N` | `task show` / `plan --dry-run`。何も起動せずスロットも取らない。実サービスの dry-run 応答は常に `dispatchable: false` なので、**受理された `selected` を実行へ進める計画**として読む（起動可否は `run` 時に Controller が再検査する）。Controller 側の承認ゲート（`needs-approval`）は CLI から回答できないため、その場合は起動せず `stopped` |
 | `approve-dispatch`（ask） | 計画の要約を見て `approve` / `reject`。期限切れ・拒否なら何も起動しない |
-| `dispatch-N` | `run`。**Controller が永続スロットを確保**し、Workflow は `mochiya/leases/<run>/<N>` に lease（`held`）を記録する |
+| `dispatch-N` | `run`。**先に `status` で起動済みでないかを突き合わせ**（§5）、未起動のときだけ `run` を呼ぶ。**Controller が永続スロットを確保**し、Workflow は `mochiya/leases/<run>/<N>` に lease（`held`）を記録する。承認時と内容が変わっていたら（`task-changed`）起動しない |
+| `resolve-N` | 運用者に終了確認をしてもらう **attempt を `status` で 1 件に特定して lease に束縛**する。特定できない（複数・不明・読めない）ときは確認の ask へ進まず、スロットを保持したまま終える |
 | `confirm-N`（ask） | **子が終了したことを確認してから**回答する: `completed` / `failed` / `cancelled`（終了確認済みとして `report` を送る）または `keep-holding`（何も報告せずスロットを保持したまま終える） |
-| `report-N` | `report`。精算（`finalized`）が確認できたときだけ lease を `settled` にする。`completed` で証跡が不足なら Controller は検証待ち（`awaitingVerification`）のままにし、スロットも保持される |
+| `report-N` | 報告の直前に `status` を再確認し、**確認した attempt が同じ Task の最新の attempt のままのときだけ** `report` を送る（新しい attempt が現れていたら `attempt-changed` で止まる）。精算（`finalized`）が確認できたときだけ lease を `settled` にする。`completed` で証跡が不足なら Controller は検証待ち（`awaitingVerification`）のままにし、スロットも保持される |
 
-### 回答は `signal`、送る前に必ず状態を確認する
+### 耐久ジャーナルに残すもの
 
-キャンセル済み（や終了済み）の run へ `t3 workflow signal` を送ってもエラーにならず、**exit 0 で無言でバッファされます**（`Kept until a run waits for it.`。実測済み）。送り手には届いたように見えるため、次のガード付きで送ってください。
+step の結果・`store`・`ask` の `data`・停止理由は T3 に保存・表示されます。ここには**固定コード・識別子・ダイジェストだけ**を残します。タスクの目的文・パケット・Controller の標準エラー・例外本文（ファイルパス・資格情報を含み得る）は残しません（正規表現の伏せ字化では短い資格情報や引用符付きの値を取りこぼすため、「伏せる」のではなく「そもそも保存しない」方式です）。
+
+- `prepare-N` は内容の SHA-256 ダイジェスト（`plan.analysis` と `packet`。観測時刻は除く）だけを保存し、`plan-N` / `dispatch-N` は `task show` を呼び直して**同じダイジェストのときだけ**進みます。承認後にタスクファイルや Git の基準コミットが変わっていたら起動しません（`task-changed`）。
+- `taskId` は `task show` が呼ぶたびに採番し直すため、Workflow の run id 由来の決定的な値（`mochiya-wf-task-<run>-<N>`）へ差し替えます。Run ID・冪等キーも同様です。
+- 想定外のファイル I/O の失敗は、例外本文ではなく errno コード（`step-failed:ENOENT` など）だけで step を失敗（paused・再開可能）にします。
+- 理由コードは `UPPER_SNAKE` の拒否コードか既知の小文字語彙（`concurrency-exhausted` など）だけを通します。
+
+### 回答は `signal`、送る前と送ったあとに状態を確認する
+
+キャンセル済み（や終了済み）の run へ `t3 workflow signal` を送ってもエラーにならず、**exit 0 で無言でバッファされます**（`Kept until a run waits for it.`。実測済み）。バッファされた回答は、**あとで同名の質問に達したとき消費されます**。たとえば承認待ちの間に完了確認（`confirm-N`）を送ると、子の終了を確認していない回答で精算が進んでしまいます。次のガードで送ってください。
 
 ```ts
 import { guardedSignal } from './workflows/lib/signal-guard.ts';
 import { nodeExec } from './workflows/lib/exec.ts';
-// run が waiting のときだけ送る（cancelled / completed / stopped / 不明は送らない）
-await guardedSignal(nodeExec, { binPath: '/abs/t3', baseDir: null, timeoutMs: 30000 }, { runId, waitName: 'confirm-0', valueJson: '{"choice":"completed"}' });
+// 事前: run が waiting かつ「いま待っている質問名（show の run.detail）」が waitName と一致するときだけ送る
+// 事後: 回答が消費されたこと（その質問でもう待っていない・cancelled ではない）を確かめる。確認できなければ sent:false
+const result = await guardedSignal(nodeExec, { binPath: '/abs/t3', baseDir: null, timeoutMs: 30000 }, { runId, waitName: 'confirm-0', valueJson: '{"choice":"completed"}' });
+// result.sent が false なら「子の終了が確認済み」と読まない（reason: run-waiting-elsewhere / run-not-waiting / signal-buffered / run-cancelled-after-signal / signal-unconfirmed ...）
 ```
 
-手で送る場合も、先に `t3 workflow show <run> --json` で `run.status` が `waiting` であることを確認してください。
+送れなかった（`sent: false`）ときは、Controller 側（`mochiya status` / `report`）で状態を確かめてください。確認と送信の間の競合（`signal` は原子的な比較交換ではない）は消せないため、事後確認でバッファや cancel を検出します。手で送る場合も、先に `t3 workflow show <run> --json` で `run.status` が `waiting` かつ `run.detail` が質問名と一致することを確認し、送った後にもう一度確認してください。
 
 ### 精算前に終わった run（cancel・stop）の後始末
 
@@ -108,7 +120,8 @@ node src/cli/index.ts report --live --input report.yaml --db <dbPath>       # �
 
 - **永続スロット**: 起動後の同時数は Controller が数え、`report` の精算まで保持します（run が終わっても保持）。上限（既定 2、最大 3）に達すると `run` は `concurrency-exhausted` で拒否され、Workflow は `stopped`（`nothing-launched: concurrency-exhausted`）になります。
 - **直列化ロック**: 同じ DB の書込みリースは 1 プロセスだけが持つため、Controller の状態を変える呼び出し（`plan`・`run`・`report`）は `within('mochiya-controller-lock', {limit: 1})` で 1 件ずつに直列化します（サーバー全体）。子の並列実行そのものは直列化されません。
-- **上流の既知課題 [#48702](https://github.com/pingdotgg/t3code/issues/48702)**（ACP の失敗ターンがプロセスを約 30 分保持し、ファンアウト失敗でメモリを食う）の緩和: ① すべての Controller 呼び出しにタイムアウト（`stepTimeoutMs`）。② 並列度は `min(件数, maxParallelDispatch)`。③ **基盤側の失敗（タイムアウト・実行時エラー・出力不正）だけ**を、1 件ずつ・1 回だけ順次でやり直す（`dispatch-N-seq`）。やり直しは同じ冪等キー・Run ID なので二重起動しません。Controller が判断した結果（拒否・承認待ち・スロット不足）はやり直しません。④ 自動の無限リトライはしません。任意 probe の `agent.try` も同じ方針です（`timeout` 付き・失敗分だけ順次）。
+- **上流の既知課題 [#48702](https://github.com/pingdotgg/t3code/issues/48702)**（ACP の失敗ターンがプロセスを約 30 分保持し、ファンアウト失敗でメモリを食う）の緩和: ① すべての Controller 呼び出しにタイムアウト（`stepTimeoutMs`）。② 並列度は `min(件数, maxParallelDispatch)`。③ **基盤側の一時的な失敗（タイムアウト・終了コード 1 の実行時エラー・起動失敗）だけ**を、1 件ずつ・1 回だけ順次でやり直す（`dispatch-N-seq`）。使い方の誤り（終了コード 2）・安全でない引数・出力不正・その他の終了コード・Controller が判断した結果（拒否・承認待ち・スロット不足）はやり直しません（fail-closed）。④ 自動の無限リトライはしません。任意 probe の `agent.try` も同じ方針で、**時間切れ・起動／通信の失敗と読める理由だけ**をやり直し、使用量・ポリシー・権限・認証・課金の拒否と読める理由・理由が不明な失敗はやり直しません（契約使用量を二重に消費しないため。理由の分類は `classifyAgentFailure`。T3 は失敗理由を機械可読に分類しないので、実機で理由の文言を確認したら許可リストを更新します）。
+- **応答喪失後のやり直しは `run` を再送しません**: 実サービスの `run` は呼ぶたびに計画 ID を採番し直し、冪等キーの照合は計画 ID を含む要求の指紋で行います。起動済みの Run に同じ冪等キーで `run` を呼び直すと `IDEMPOTENCY_KEY_CONFLICT`（同一要求の再送でも `launched: false, duplicate: true`）になり、「起動していない」と読み違えます。そのため `dispatch-N` は毎回、先に `status --run <Run ID>` で突き合わせます: attempt が 1 件に特定できれば**起動済み（`launched`）として `run` を呼ばず**、何も無ければ `run` を呼び、複数・意図だけ・読めないときは `run` を呼ばずスロットを保持している可能性ありとして止まります（lease は `held` → run 終了時に `orphaned`）。`CONFLICT` / `duplicate` が返っても起動済みとして扱い、スロットなしとは読みません。（計画 ID は呼び出し側から指定できないため、計画 ID を固定してやり直す方式は取れません。）
 - **T3 の自動再試行との二重化に注意**: step が失敗（例外）すると run は `paused` になり、5・20・80 分後に自動で resume されます。Controller の拒否・タイムアウトは「データ」として返し step を失敗させないので、この二重化は起きません（想定外のファイル I/O 失敗だけが `paused` になります）。
 
 ## 6. 隔離 E2E（再現確認）
@@ -120,7 +133,9 @@ node scripts/e2e-workflows.ts --i-understand-isolated --t3-bin /abs/path/to/t3
 ```
 
 - `--i-understand-isolated` が無いと何もせず終了します（終了コード 2）。
-- 一時ホーム（`--base-dir`）・非既定ポート（既定 13874。3773 / 3774 は拒否）で起動し、`workflowsEnabled: true` は**その隔離 `settings.json` にだけ**書きます。`T3CODE_*` 環境変数はすべて除きます。起動待ちは `server-runtime.json` の生成と `t3 workflow list` の成功の両方。終了時にサーバー停止と一時ディレクトリの削除を行います（`--keep` で残す）。
+- 一時ホーム（`--base-dir`）・非既定ポート（既定 13874。3773 / 3774 は拒否）で起動し、`workflowsEnabled: true` は**その隔離 `settings.json` にだけ**書きます。`T3CODE_*` 環境変数はすべて除き、**T3 への呼び出し（`workflow ...`・ガード付き `show` / `signal`・サーバー起動）は同一の実行器（`T3CODE_*` を除いた環境を必ず渡す）を通ります**。起動待ちは `server-runtime.json` の生成と `t3 workflow list` の成功の両方。ポート使用中の確認は接続ではなくバインドで行います（接続を黙って捨てる環境で固まらないように）。
+- 後始末は 1 か所です: 正常終了・失敗・`SIGINT` / `SIGTERM` のどれでも、サーバーを止めて**終了を待ち**（TERM → 8 秒で KILL）、一時ディレクトリを削除します（`--keep` で残す）。T3 の呼び出しは非同期なので、待っている間も Ctrl-C を処理できます。サーバーを起動できなかった場合（`EACCES` / `ENOENT` など）は固定の案内で終了します。
+- **Windows**: `.cmd` / `.bat` はシェル無しでは起動できません。ネイティブの `t3.exe`（隣にあれば自動で使います）か、JS エントリ（`--t3-bin C:\abs\entry.mjs`。`node <entry>` で起動）を指定してください。
 - 使うシナリオ（実 LLM・契約使用量なし。Controller は `scripts/lib/fake-controller.ts`＝実 CLI の `--json` 形式だけを再現する決定的な代替）:
 
 | シナリオ | 確認すること |
@@ -141,6 +156,14 @@ node scripts/e2e-workflows.ts --i-understand-isolated --with-agent --i-understan
 ```
 
 `--agent-project` は使い捨てのフォルダにしてください（プローブは読み取り専用の質問だけを送りますが、プロジェクトの既定モデル・既定の権限モードで動きます）。モデル・推論強度は Workflow に埋め込んでいません（プロジェクト既定、または payload の `model`）。未実施の間、この受入項目（REQUIREMENTS §14 の `T3.agent` 構造化 step・timeout）は `not-run` です。
+
+このシナリオは次を**別々に**確認します（Workflow の完了だけでは成功としません）: ① 構造化結果の成功: run が `completed` で、戻り値（`show --json`）の `outcomes[0].outcome` が `done` かつ `summary` が非空。② timeout: `timeout: "1 second"`（`retryInfrastructure: false` で呼び出しを 1 回に保つ）で、run が `paused` にならず `completed` になり、`outcomes[0]` が `failed` かつ `failureClass: "timeout"`。②で `unknown` になったら、T3 の失敗理由の文言が `classifyAgentFailure` の許可リストに無いので、実測の文言に合わせて更新してください（理由の本文は保存しません）。
+
+probe は `workflows/optional/` にあり（直下には置かない）、リポジトリ内では共有ヘルパーを `../lib/fanout.ts` として読みます。配置先（`<T3 ホーム>/workflows/` 直下）では `./lib/fanout.ts` になるため、E2E は import 指定子を置き換えて配置します（`scripts/lib/e2e-support.ts` の `deployAgentProbe`）。手で置くときも同じ置き換えが必要です:
+
+```bash
+sed "s#'../lib/fanout.ts'#'./lib/fanout.ts'#" workflows/optional/mochiya-agent-probe.ts > "<T3 ホーム>/workflows/mochiya-agent-probe.ts"   # lib/ は導入済み（§3）
+```
 
 ## 7. 既知の制約
 

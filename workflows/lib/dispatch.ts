@@ -9,6 +9,7 @@
  *   `onEnd` が lease を残す（`orphaned`）ので、運用者が `mochiya report` で精算できる（docs/manual/workflows-guide.md）。
  * - 子の終了を確認できないまま `report` を送ってもスロットは解放されない（Controller 側の設計）。ここでも解放済みとみなさない。
  */
+import { createHash } from 'node:crypto';
 import { isSafeArgValue } from './config.ts';
 import type { ControllerOutcome } from './controller.ts';
 
@@ -21,9 +22,38 @@ export function isIdentifier(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 200 && /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value);
 }
 
-/** 理由コードとして保存・表示してよい短い文字列だけを通す。 */
+/** Controller が返す小文字ハイフン区切りの固定語彙（計画の結果・報告の状態・予約／書込みリースの拒否理由）。これ以外の小文字の文字列は通さない。 */
+const KNOWN_LOWER_CODES: ReadonlySet<string> = new Set([
+  'selected',
+  'needs-approval',
+  'paused',
+  'stopped',
+  'planned',
+  'launched',
+  'rejected',
+  'finalized',
+  'not-finalized',
+  'found',
+  'not-found',
+  'error',
+  'concurrency-exhausted',
+  'writer-lease-held',
+]);
+
+/**
+ * 理由コードとして保存・表示してよい固定語彙だけを通す: `UPPER_SNAKE`（実サービスの拒否コードの形、60 文字以内）か、上の既知の小文字語彙。
+ * 自由文・パス・資格情報になり得る文字列（`sk-live-…` のような小文字とハイフンと数字の組、`/` や `=` を含むもの）は、形が似ていても通さない。
+ */
 function reasonCode(value: unknown): string | null {
-  return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,100}$/.test(value) ? value : null;
+  if (typeof value !== 'string') return null;
+  return /^[A-Z][A-Z0-9_]{1,59}$/.test(value) || KNOWN_LOWER_CODES.has(value) ? value : null;
+}
+
+/** 予約・スロット確保の拒否の詳細理由（`reasons`）から、既知の小文字語彙の最初の 1 件。 */
+function firstKnownReason(value: unknown): string | null {
+  if (!Array.isArray(value)) return null;
+  for (const item of value) if (typeof item === 'string' && KNOWN_LOWER_CODES.has(item)) return item;
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -61,19 +91,50 @@ export function deriveControllerRunId(workflowRunId: string, index: number): str
   return `mochiya-wf-run-${safe}-${index}`;
 }
 
-/**
- * 生成された冪等キーと Run ID を、Workflow の run id 由来の決定的な値へ差し替える。
- * step は再実行され得る（クラッシュ・resume・応答喪失後のやり直し）。同じ `runId` と冪等キーで `run` を呼び直せば、
- * Controller は同じ Run / Task に対して起動を重複排除し、応答が失われても lease の対象（runId / taskId）を特定できる。
- */
-export function withDerivedIds(input: GeneratedInput, workflowRunId: string, index: number): GeneratedInput {
-  return { plan: { ...input.plan, runId: deriveControllerRunId(workflowRunId, index) }, packet: input.packet, idempotencyKey: deriveIdempotencyKey(workflowRunId, index) };
+/** Workflow 由来の決定的な Task ID（`task show` は呼ぶたびに別の taskId を採番するため、差し替えて step をまたいで一定にする）。 */
+export function deriveTaskId(workflowRunId: string, index: number): string {
+  const safe = workflowRunId.replace(/[^A-Za-z0-9._:-]/g, '-').slice(0, 120);
+  return `mochiya-wf-task-${safe}-${index}`;
 }
 
-/** 生成入力から Controller の Run ID・Task ID を取り出す（応答が失われたときの lease 用）。 */
-export function identifiersOf(input: GeneratedInput): { runId: string | null; taskId: string | null } {
+/**
+ * 生成された taskId・冪等キー・Run ID を、Workflow の run id 由来の決定的な値へ差し替える。
+ * step は再実行され得る（クラッシュ・resume・応答喪失後のやり直し）。Run / Task / 冪等キーが一定なら、応答が失われても
+ * Controller の `status` で起動の有無を突き合わせられ、lease の対象（runId / taskId）を特定できる。
+ */
+export function withDerivedIds(input: GeneratedInput, workflowRunId: string, index: number): GeneratedInput {
+  const taskId = deriveTaskId(workflowRunId, index);
   const analysis = isRecord(input.plan.analysis) ? input.plan.analysis : {};
-  return { runId: isIdentifier(input.plan.runId) ? input.plan.runId : null, taskId: isIdentifier(analysis.taskId) ? analysis.taskId : null };
+  return {
+    plan: { ...input.plan, runId: deriveControllerRunId(workflowRunId, index), analysis: { ...analysis, taskId } },
+    packet: { ...input.packet, taskId },
+    idempotencyKey: deriveIdempotencyKey(workflowRunId, index),
+  };
+}
+
+/** キー順を固定した JSON（ダイジェスト用）。 */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (isRecord(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/**
+ * 承認した内容を特定するダイジェスト（`plan.analysis` と `packet` の SHA-256 先頭 32 桁）。
+ * step の結果（耐久ジャーナル）へは目的文・パケット本体を保存せず、このダイジェストだけを残す。後続の step は `task show` を
+ * 呼び直して同じダイジェストになることを確かめ、承認後にタスクファイル・Git 状態が変わっていたら起動しない（AO-011 R1-5）。
+ * 呼ぶたびに変わる値（`plan.environment` の観測時刻、`analysis.analysis.analyzedAt`）は含めない。
+ */
+export function digestOf(input: GeneratedInput): string {
+  const raw = isRecord(input.plan.analysis) ? input.plan.analysis : ({} as Record<string, unknown>);
+  const inner = isRecord(raw.analysis) ? raw.analysis : null;
+  const analysis = { ...raw, ...(inner === null ? {} : { analysis: Object.fromEntries(Object.entries(inner).filter(([k]) => k !== 'analyzedAt')) }) };
+  return createHash('sha256').update(canonicalJson({ analysis, packet: input.packet }), 'utf8').digest('hex').slice(0, 32);
 }
 
 /** `plan --dry-run --input` に渡すのは `plan_task` の引数（`plan`）だけ。`run --input` には `{ plan, packet, idempotencyKey }` 全体を渡す。 */
@@ -90,7 +151,10 @@ export interface PlanSummary {
   accepted: boolean;
   /** `selected` / `needs-approval` / `paused` など（無ければ null）。 */
   outcome: string | null;
-  /** そのまま起動できる計画か（`dispatchable: true`）。 */
+  /**
+   * 実行（`run`）へ進める計画か。**dry-run の応答は常に `dispatchable: false`**（実サービスは `selected && !dryRun` を起動可とする）なので、
+   * 受理された dry-run の `selected` を「起動へ進める」と読む。実際の起動可否（スロット・使用量・実行先）は `run` 時に Controller が再検査する。
+   */
   dispatchable: boolean;
   /** 人間承認が必須の計画か。 */
   needsApproval: boolean;
@@ -104,10 +168,14 @@ export function interpretPlan(result: ControllerOutcome): PlanSummary {
   const body = isRecord(result.json.result) ? result.json.result : {};
   const accepted = result.json.status === 'planned' && result.kind === 'ok';
   const outcome = reasonCode(body.outcome);
+  const notes = Array.isArray(body.notes) ? body.notes : [];
+  // 計画モディファイア dry-run-only の計画は、実行しても起動されない（dry-run の応答とは別。notes で見分ける）
+  const dryRunOnly = notes.includes('plan-modifier:dry-run-only');
+  const wouldDispatch = body.dispatchable === true || (body.dryRun === true && !dryRunOnly);
   return {
     accepted,
     outcome,
-    dispatchable: accepted && body.dispatchable === true,
+    dispatchable: accepted && outcome === 'selected' && wouldDispatch,
     needsApproval: outcome === 'needs-approval',
     planId: isIdentifier(body.planId) ? body.planId : null,
     reason: accepted ? null : (reasonCode(body.reason) ?? 'plan-not-accepted'),
@@ -129,34 +197,62 @@ export interface RunSummary {
   attemptId: string | null;
   /** `concurrency-exhausted` など。スロット不足は `paused` / `rejected` で表れる。 */
   reason: string | null;
+  /**
+   * 基盤側の一時的な失敗として、1 回だけ順次でやり直してよいか。タイムアウトと実行時エラー（終了コード 1・起動失敗）だけ。
+   * 使い方の誤り・安全でない引数・出力不正・不明な失敗は、やり直しても同じ結果か、状態が分からないのでやり直さない（fail-closed）。
+   */
+  retryable: boolean;
 }
 
 const RUN_STATUSES: readonly string[] = ['launched', 'approval-required', 'paused', 'halted-route-mismatch', 'unknown-outcome', 'rejected'];
 
+/** 基盤側の一時的な失敗か（タイムアウト、終了コード 1 の実行時エラー、起動失敗）。 */
+function isRetryableInfrastructure(result: ControllerOutcome): boolean {
+  if (result.kind === 'timeout') return true;
+  return result.kind === 'error' && (result.exitCode === null || result.exitCode === 1);
+}
+
 /**
  * `run --json` の解釈。起動済み・実行先不一致で停止・結果不明（照合待ち）は、Controller がスロットと予約を保持するので
  * 「保持中の可能性あり」とする（安全側。解放済みとみなさない）。
+ *
+ * 同じ冪等キーでの再送: 実サービスは、同一要求なら `dispatch: { launched: false, duplicate: true, reason: IDEMPOTENCY_KEY_EXISTS, attempt }`、
+ * 異なる要求（`run` は呼ぶたびに計画 ID を採番し直すので、通常はこちら）なら `IDEMPOTENCY_KEY_CONFLICT` を返す。どちらも「すでに起動している」
+ * 意味なので、起動済み（attempt があれば `launched`、無ければ結果不明）として扱い、新規起動とも「スロットなし」とも読まない。
  */
 export function interpretRun(result: ControllerOutcome, fallback: { runId: string | null; taskId: string | null } = { runId: null, taskId: null }): RunSummary {
-  const none: RunSummary = { status: 'controller-error', slotMayBeHeld: false, runId: null, taskId: null, attemptId: null, reason: result.kind };
+  const none: RunSummary = { status: 'controller-error', slotMayBeHeld: false, runId: null, taskId: null, attemptId: null, reason: result.kind, retryable: isRetryableInfrastructure(result) };
   if (result.kind === 'timeout' || result.kind === 'bad-output') {
-    // 応答が失われた: 起動したかもしれない。同じ冪等キーでの再実行（または status 確認）で確定させる。
+    // 応答が失われた: 起動したかもしれない。再実行の前に `status` で突き合わせる（呼び出し側）。
     return { ...none, slotMayBeHeld: true, runId: fallback.runId, taskId: fallback.taskId, reason: result.kind };
   }
   if ((result.kind !== 'ok' && result.kind !== 'halted') || !isRecord(result.json)) return none;
   const status = typeof result.json.status === 'string' && RUN_STATUSES.includes(result.json.status) ? (result.json.status as RunStatus) : null;
-  if (status === null) return none;
+  if (status === null) return { ...none, retryable: false };
   const plan = isRecord(result.json.plan) ? result.json.plan : {};
   const dispatch = isRecord(result.json.dispatch) ? result.json.dispatch : {};
   const attempt = isRecord(dispatch.attempt) ? dispatch.attempt : {};
-  const reason = status === 'launched' ? null : (reasonCode(dispatch.reason) ?? reasonCode(plan.reason) ?? reasonCode(plan.outcome));
+  const runId = isIdentifier(plan.runId) ? plan.runId : fallback.runId;
+  const taskId = isIdentifier(plan.taskId) ? plan.taskId : fallback.taskId;
+  const attemptId = isIdentifier(attempt.attemptId) ? attempt.attemptId : null;
+  const dispatchReason = reasonCode(dispatch.reason);
+  if (status === 'rejected' && dispatch.duplicate === true && dispatchReason === 'IDEMPOTENCY_KEY_EXISTS') {
+    return { status: attemptId === null ? 'unknown-outcome' : 'launched', slotMayBeHeld: true, runId, taskId, attemptId, reason: attemptId === null ? dispatchReason : null, retryable: false };
+  }
+  if (status === 'rejected' && dispatchReason === 'IDEMPOTENCY_KEY_CONFLICT') {
+    return { status: 'unknown-outcome', slotMayBeHeld: true, runId, taskId, attemptId: null, reason: dispatchReason, retryable: false };
+  }
+  // 予約・スロット確保の拒否（`RESERVATION_REJECTED` / `CLAIM_REJECTED`）は、詳細理由（スロット不足 `concurrency-exhausted` など）があればそれを返す
+  const detail = dispatchReason === 'RESERVATION_REJECTED' || dispatchReason === 'CLAIM_REJECTED' ? firstKnownReason(dispatch.reasons) : null;
+  const reason = status === 'launched' ? null : (detail ?? dispatchReason ?? reasonCode(plan.reason) ?? reasonCode(plan.outcome));
   return {
     status,
     slotMayBeHeld: status === 'launched' || status === 'halted-route-mismatch' || status === 'unknown-outcome',
-    runId: isIdentifier(plan.runId) ? plan.runId : fallback.runId,
-    taskId: isIdentifier(plan.taskId) ? plan.taskId : fallback.taskId,
-    attemptId: isIdentifier(attempt.attemptId) ? attempt.attemptId : null,
+    runId,
+    taskId,
+    attemptId,
     reason,
+    retryable: false,
   };
 }
 
@@ -198,19 +294,46 @@ export function markLeaseEnded(lease: Lease, outcome: string): Lease {
 // 完了報告
 // ---------------------------------------------------------------------------
 
+/** `status --json` の結果から、Task に属する attempt を特定した結果。 */
+export type AttemptBinding =
+  | { kind: 'bound'; attemptId: string }
+  /** この Task の attempt も未解決の意図も無い（Run が無い場合を含む）。起動されていない。 */
+  | { kind: 'none' }
+  /** 複数の attempt がある、または attempt 無しの未解決の意図がある。どれが対象か決められない。 */
+  | { kind: 'ambiguous' }
+  /** `status` を読めなかった。起動の有無を決められない（`retryable` はタイムアウト・実行時エラー）。 */
+  | { kind: 'unreadable'; retryable: boolean };
+
 /**
- * 起動の応答が失われて attempt ID を知らないとき、`status --json` の結果から対象 Task の最新の attempt を探す。
- * （`attempts` は `{ attemptId, taskId, ordinal, status }` の配列。`ordinal` が最大のものを選ぶ。）
+ * `status --json`（`{ status: 'found', attempts, unresolvedIntents, ... }` / Run 不明は `{ status: 'not-found' }` で終了コード 3）から、
+ * 対象 Task の attempt を**ちょうど 1 件に特定できたときだけ** `bound` にする。最新の ordinal を推測で選ばない
+ * （別の attempt を終了済みとして精算してしまう: AO-011 R1-6）。
  */
-export function attemptFromStatus(result: ControllerOutcome, taskId: string): string | null {
-  if (result.kind !== 'ok' || !isRecord(result.json) || !Array.isArray(result.json.attempts)) return null;
-  let best: { id: string; ordinal: number } | null = null;
-  for (const a of result.json.attempts) {
-    if (!isRecord(a) || a.taskId !== taskId || !isIdentifier(a.attemptId)) continue;
-    const ordinal = typeof a.ordinal === 'number' ? a.ordinal : 0;
-    if (best === null || ordinal > best.ordinal) best = { id: a.attemptId, ordinal };
+export function bindAttemptFromStatus(result: ControllerOutcome, taskId: string): AttemptBinding {
+  if (result.kind === 'halted' && isRecord(result.json) && result.json.status === 'not-found') return { kind: 'none' };
+  if (result.kind !== 'ok' || !isRecord(result.json) || result.json.status !== 'found' || !Array.isArray(result.json.attempts)) {
+    return { kind: 'unreadable', retryable: isRetryableInfrastructure(result) };
   }
-  return best === null ? null : best.id;
+  const attempts = result.json.attempts.filter((a): a is Record<string, unknown> => isRecord(a) && a.taskId === taskId);
+  const intents = Array.isArray(result.json.unresolvedIntents) ? result.json.unresolvedIntents.filter((i) => isRecord(i) && i.taskId === taskId) : [];
+  if (attempts.length === 1 && isIdentifier(attempts[0]?.attemptId)) return { kind: 'bound', attemptId: attempts[0]?.attemptId as string };
+  if (attempts.length === 0 && intents.length === 0) return { kind: 'none' };
+  return { kind: 'ambiguous' };
+}
+
+export type AttemptCheck = 'ok' | 'attempt-missing' | 'attempt-changed' | 'status-unavailable';
+
+/**
+ * 運用者が終了を確認した attempt（`ask` の前に束縛した ID）が、報告の直前にも同じ Task の**最新の** attempt であることを確かめる。
+ * 確認後に新しい attempt（再起動・フェイルオーバー）が現れていたら、確認の対象と別のものを精算しないよう `attempt-changed` で止める。
+ */
+export function checkBoundAttempt(result: ControllerOutcome, taskId: string, attemptId: string): AttemptCheck {
+  if (result.kind !== 'ok' || !isRecord(result.json) || result.json.status !== 'found' || !Array.isArray(result.json.attempts)) return 'status-unavailable';
+  const mine = result.json.attempts.filter((a): a is Record<string, unknown> => isRecord(a) && a.taskId === taskId);
+  const bound = mine.find((a) => a.attemptId === attemptId);
+  if (bound === undefined) return 'attempt-missing';
+  const ordinal = typeof bound.ordinal === 'number' ? bound.ordinal : 0;
+  return mine.some((a) => a !== bound && (typeof a.ordinal === 'number' ? a.ordinal : 0) >= ordinal) ? 'attempt-changed' : 'ok';
 }
 
 export type ReportOutcome = 'completed' | 'failed' | 'cancelled';

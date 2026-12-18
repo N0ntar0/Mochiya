@@ -19,14 +19,16 @@ import type { CliRuntime, CliWriter } from '../../src/cli/index.ts';
 import type { MochiyaToolResult } from '../../src/mcp/service.ts';
 import { MAX_TASKS_PER_RUN, isSafeArgValue, parseControllerConfig } from '../../workflows/lib/config.ts';
 import type { ControllerConfig } from '../../workflows/lib/config.ts';
-import { UnsafeArgumentError, buildControllerArgs, callController, sanitizeDiagnostic } from '../../workflows/lib/controller.ts';
+import { UnsafeArgumentError, buildControllerArgs, callController } from '../../workflows/lib/controller.ts';
 import type { ControllerOutcome } from '../../workflows/lib/controller.ts';
 import {
-  attemptFromStatus,
+  bindAttemptFromStatus,
   buildReportInput,
+  checkBoundAttempt,
   deriveControllerRunId,
   deriveIdempotencyKey,
-  identifiersOf,
+  deriveTaskId,
+  digestOf,
   interpretPlan,
   interpretReport,
   interpretRun,
@@ -41,8 +43,10 @@ import {
 } from '../../workflows/lib/dispatch.ts';
 import type { Lease } from '../../workflows/lib/dispatch.ts';
 import type { ExecFn, ExecResult } from '../../workflows/lib/exec.ts';
-import { fanoutConcurrency, mergeRetries, selectSequentialRetries } from '../../workflows/lib/fanout.ts';
-import { decideSignal, guardedSignal, parseRunStatus } from '../../workflows/lib/signal-guard.ts';
+import { classifyAgentFailure, fanoutConcurrency, isRetryableAgentFailure, mergeRetries, selectSequentialRetries } from '../../workflows/lib/fanout.ts';
+import { ioFailureCode } from '../../workflows/lib/ops.ts';
+import { decideSignal, guardedSignal, parseRunState, parseRunStatus } from '../../workflows/lib/signal-guard.ts';
+import type { T3Cli } from '../../workflows/lib/signal-guard.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const tempRoot = mkdtempSync(join(tmpdir(), 'mochiya ao011 wf '));
@@ -187,13 +191,16 @@ describe('AO-011 controller: 引数の組み立てと終了コードの分類', 
     assert.equal(e.calls[0]?.cwd, abs('repo'));
   });
 
-  it('標準エラーは先頭 1 行・200 文字・長いトークン状の文字列を伏せる', () => {
-    const text = `\n\nmochiya: failed with sk-ant-api03-SYNTHETICTOKEN0123456789abcdef and more ${'x'.repeat(400)}\nsecond line`;
-    const safe = sanitizeDiagnostic(text);
-    assert.ok(safe.length <= 200);
-    assert.ok(!safe.includes('SYNTHETICTOKEN'));
-    assert.ok(!safe.includes('second line'));
-    assert.ok(safe.includes('[redacted]'));
+  it('標準エラー・例外本文は結果に一切含めず、診断は固定コードだけ（短い資格情報・引用符付き秘密値・絶対パスも残さない: R1-5）', async () => {
+    const leaky = 'mochiya: failed password=hunter2 token "sk-abc" Authorization: Bearer abc.def at /home/someone/secret-project/file.ts\nsecond line';
+    const c = config();
+    for (const r of [{ exitCode: 1, stderr: leaky }, { exitCode: 2, stderr: leaky }, { exitCode: 0, stdout: leaky, stderr: leaky }, { exitCode: 3, stdout: leaky, stderr: leaky }, { exitCode: null, stderr: leaky, timedOut: true }]) {
+      const out = await callController(exec(r).fn, c, { kind: 'status', runId: 'r1' });
+      assert.match(out.diagnostic, /^[a-z0-9:-]{1,40}$/, `diagnostic は固定コードの形 (${out.diagnostic})`);
+      assert.ok(!JSON.stringify(out).includes('hunter2') && !out.diagnostic.includes('sk-abc') && !out.diagnostic.includes('/home/'), JSON.stringify(out));
+    }
+    const thrown = await callController(() => Promise.reject(new Error('ENOENT /home/someone/secret path password=hunter2')), c, { kind: 'status', runId: 'r1' });
+    assert.equal(thrown.diagnostic, 'spawn-failed');
   });
 
   it('安全でない引数は unsafe-argument として返し、プロセスを起動しない', async () => {
@@ -255,7 +262,7 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
     );
     assert.equal(code, 0);
     const summary = interpretRun(asOutcome(code, stdout));
-    assert.deepEqual(summary, { status: 'launched', slotMayBeHeld: true, runId: 'run-1', taskId: 'task-1', attemptId: 'attempt-1', reason: null });
+    assert.deepEqual(summary, { status: 'launched', slotMayBeHeld: true, runId: 'run-1', taskId: 'task-1', attemptId: 'attempt-1', reason: null, retryable: false });
     const lease = newLease(summary);
     assert.deepEqual(lease, { controllerRunId: 'run-1', taskId: 'task-1', attemptId: 'attempt-1', state: 'held', endedWith: null });
   });
@@ -294,27 +301,63 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
     assert.deepEqual([u.status, u.slotMayBeHeld, u.runId], ['unknown-outcome', true, 'run-1']);
   });
 
-  it('応答喪失（timeout / bad-output）は保持中の可能性あり。生成入力の runId / taskId を lease に使う', () => {
-    const generated = withDerivedIds({ plan: { analysis: { taskId: 'task-9' } }, packet: {}, idempotencyKey: 'x' }, 'wf-run', 0);
-    const fallback = identifiersOf(generated);
-    assert.deepEqual(fallback, { runId: deriveControllerRunId('wf-run', 0), taskId: 'task-9' });
+  it('応答喪失（timeout / bad-output）は保持中の可能性あり。決定的な runId / taskId を lease に使う。やり直してよいのは timeout だけ（R1-7）', () => {
+    const generated = withDerivedIds({ plan: { analysis: { taskId: 'task-9' } }, packet: { taskId: 'task-9' }, idempotencyKey: 'x' }, 'wf-run', 0);
+    const fallback = { runId: deriveControllerRunId('wf-run', 0), taskId: deriveTaskId('wf-run', 0) };
+    assert.equal(generated.plan.runId, fallback.runId);
+    assert.deepEqual([(generated.plan.analysis as { taskId: string }).taskId, generated.packet.taskId], [fallback.taskId, fallback.taskId], 'taskId は plan.analysis と packet の両方で差し替える');
     for (const kind of ['timeout', 'bad-output'] as const) {
       const summary = interpretRun(outcome(kind, null, null), fallback);
-      assert.deepEqual([summary.status, summary.slotMayBeHeld, summary.runId, summary.taskId, summary.attemptId], ['controller-error', true, fallback.runId, 'task-9', null]);
+      assert.deepEqual([summary.status, summary.slotMayBeHeld, summary.runId, summary.taskId, summary.attemptId], ['controller-error', true, fallback.runId, fallback.taskId, null]);
+      assert.equal(summary.retryable, kind === 'timeout');
       assert.equal(newLease(summary)?.state, 'held');
     }
-    // 起動前に確定した失敗（exit 1 / 2）は保持しない
-    assert.equal(interpretRun(outcome('error', null, 1)).slotMayBeHeld, false);
+    // 起動前に確定した失敗: 保持しない。やり直してよいのは終了コード 1（実行時エラー）・起動失敗だけ。使い方の誤り（2）・その他は fail-closed
+    assert.deepEqual([interpretRun(outcome('error', null, 1)).slotMayBeHeld, interpretRun(outcome('error', null, 1)).retryable], [false, true]);
+    assert.equal(interpretRun(outcome('error', null, null)).retryable, true, '起動失敗（終了コードなし）');
     assert.equal(interpretRun(outcome('usage-error', null, 2)).slotMayBeHeld, false);
+    for (const r of [outcome('usage-error', null, 2), outcome('unsafe-argument', null, null), outcome('error', null, 127), outcome('error', null, 137)]) assert.equal(interpretRun(r).retryable, false, `${r.kind}/${r.exitCode} はやり直さない`);
   });
 
-  it('plan --dry-run: selected は dispatchable、needs-approval は dispatchable でない（exit 0 でも）', async () => {
-    const selected = await cli(['plan', '--dry-run', '--json', '--input', planArgs], fakeRuntime({ plan_task: { ok: true, outcome: 'selected', dispatchable: true, planId: 'plan-1' } }), cwd);
+  it('同じ冪等キーの再送（実サービスの形）: 同一要求の duplicate + attempt は launched、attempt 無しは結果不明、CONFLICT は起動済みとして扱う（R1-2）', () => {
+    const plan = { ok: true, outcome: 'selected', dispatchable: true, planId: 'plan-2', runId: 'run-1', taskId: 'task-1' };
+    const duplicate = interpretRun(
+      outcome('halted', { status: 'rejected', plan, dispatch: { ok: true, launched: false, duplicate: true, reason: 'IDEMPOTENCY_KEY_EXISTS', attempt: { attemptId: 'attempt-1' } } }, 3),
+    );
+    assert.deepEqual(duplicate, { status: 'launched', slotMayBeHeld: true, runId: 'run-1', taskId: 'task-1', attemptId: 'attempt-1', reason: null, retryable: false });
+    assert.equal(newLease(duplicate)?.attemptId, 'attempt-1');
+    const noAttempt = interpretRun(outcome('halted', { status: 'rejected', plan, dispatch: { ok: true, launched: false, duplicate: true, reason: 'IDEMPOTENCY_KEY_EXISTS' } }, 3));
+    assert.deepEqual([noAttempt.status, noAttempt.slotMayBeHeld, noAttempt.attemptId, noAttempt.retryable], ['unknown-outcome', true, null, false]);
+    const conflict = interpretRun(outcome('halted', { status: 'rejected', plan, dispatch: { ok: false, launched: false, reason: 'IDEMPOTENCY_KEY_CONFLICT', existingRunId: 'run-1' } }, 3));
+    assert.deepEqual([conflict.status, conflict.slotMayBeHeld, conflict.reason, conflict.retryable], ['unknown-outcome', true, 'IDEMPOTENCY_KEY_CONFLICT', false]);
+    assert.equal(newLease(conflict)?.state, 'held', 'CONFLICT でも保持中の lease を残す（スロットなしと読まない）');
+  });
+
+  it('理由コードは固定語彙の形だけを通す（パス・資格情報になり得る文字列は通さない）', () => {
+    const run = (reason: unknown) => interpretRun(outcome('halted', { status: 'rejected', plan: { runId: 'run-1', taskId: 'task-1' }, dispatch: { ok: false, launched: false, reason } }, 3)).reason;
+    assert.equal(run('concurrency-exhausted'), 'concurrency-exhausted');
+    assert.equal(run('PLAN_NOT_FOUND'), 'PLAN_NOT_FOUND');
+    for (const bad of ['sk-live-abc123def', 'sk-abcdef', '/home/user/secret', 'password=hunter2', 'A'.repeat(80), 'Mixed_case-Value', 'has space', 'hunter2']) assert.equal(run(bad), null, `${bad} は通さない`);
+    // 実サービスのスロット不足は CLAIM_REJECTED（予約の不足は RESERVATION_REJECTED）+ reasons: [concurrency-exhausted]。詳細理由が既知ならそれを返す
+    const rejected = (code: string, reasons: unknown) => interpretRun(outcome('halted', { status: 'rejected', plan: { runId: 'run-1', taskId: 'task-1' }, dispatch: { ok: false, launched: false, reason: code, reasons } }, 3)).reason;
+    for (const code of ['CLAIM_REJECTED', 'RESERVATION_REJECTED']) {
+      assert.equal(rejected(code, ['concurrency-exhausted']), 'concurrency-exhausted');
+      assert.equal(rejected(code, ['sk-secret-0123']), code);
+    }
+  });
+
+  it('plan --dry-run（実サービスの形）: 受理された selected は dryRun の dispatchable:false でも実行へ進める。needs-approval・dry-run-only・不受理は進めない（R1-1）', async () => {
+    const dry = { ok: true, dryRun: true, outcome: 'selected', dispatchable: false, planId: 'plan-1', notes: [] };
+    const selected = await cli(['plan', '--dry-run', '--json', '--input', planArgs], fakeRuntime({ plan_task: dry }), cwd);
     const s = interpretPlan(asOutcome(selected.code, selected.stdout));
     assert.deepEqual([s.accepted, s.dispatchable, s.needsApproval, s.planId], [true, true, false, 'plan-1']);
-    const approval = await cli(['plan', '--dry-run', '--json', '--input', planArgs], fakeRuntime({ plan_task: { ok: true, outcome: 'needs-approval', dispatchable: false, planId: 'plan-2' } }), cwd);
+    const approval = await cli(['plan', '--dry-run', '--json', '--input', planArgs], fakeRuntime({ plan_task: { ...dry, outcome: 'needs-approval', planId: 'plan-2' } }), cwd);
     const a = interpretPlan(asOutcome(approval.code, approval.stdout));
     assert.deepEqual([a.accepted, a.dispatchable, a.needsApproval], [true, false, true]);
+    const paused = await cli(['plan', '--dry-run', '--json', '--input', planArgs], fakeRuntime({ plan_task: { ...dry, outcome: 'paused' } }), cwd);
+    assert.equal(interpretPlan(asOutcome(paused.code, paused.stdout)).dispatchable, false);
+    const dryRunOnly = await cli(['plan', '--dry-run', '--json', '--input', planArgs], fakeRuntime({ plan_task: { ...dry, notes: ['plan-modifier:dry-run-only'] } }), cwd);
+    assert.equal(interpretPlan(asOutcome(dryRunOnly.code, dryRunOnly.stdout)).dispatchable, false, 'dry-run-only モディファイアの計画は起動されない');
     const rejected = await cli(['plan', '--dry-run', '--json', '--input', planArgs], fakeRuntime({ plan_task: { ok: false, reason: 'RUN_TERMINAL' } }), cwd);
     const r = interpretPlan(asOutcome(rejected.code, rejected.stdout));
     assert.deepEqual([r.accepted, r.dispatchable, r.reason], [false, false, 'RUN_TERMINAL']);
@@ -337,20 +380,34 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
     assert.equal(interpretReport(asOutcome(refused.code, refused.stdout)).finalized, false);
   });
 
-  it('status: attempts から対象 Task の最新 attempt を選ぶ', async () => {
-    const attempts = [
-      { attemptId: 'attempt-1', taskId: 'task-1', ordinal: 1, status: 'FAILED', routeId: null },
-      { attemptId: 'attempt-2', taskId: 'task-1', ordinal: 2, status: 'RUNNING', routeId: null },
-      { attemptId: 'attempt-x', taskId: 'task-other', ordinal: 9, status: 'RUNNING', routeId: null },
-    ];
-    const { code, stdout } = await cli(
-      ['status', '--json', '--run', 'run-1'],
-      fakeRuntime({ get_run_status: { ok: true, run: { runId: 'run-1', status: 'RUNNING', replanCount: 0 }, tasks: [], attempts, dispatchIntents: [], awaitingVerification: [] } }),
-      cwd,
-    );
-    assert.equal(attemptFromStatus(asOutcome(code, stdout), 'task-1'), 'attempt-2');
-    assert.equal(attemptFromStatus(asOutcome(code, stdout), 'task-none'), null);
-    assert.equal(attemptFromStatus(outcome('error', null, 1), 'task-1'), null);
+  it('status（実 CLI の出力）: 対象 Task の attempt が 1 件に特定できるときだけ束縛する。複数・意図だけ・読めないときは推測しない（R1-6）', async () => {
+    const status = async (attempts: unknown[], dispatchIntents: unknown[] = []) => {
+      const { code, stdout } = await cli(
+        ['status', '--json', '--run', 'run-1'],
+        fakeRuntime({ get_run_status: { ok: true, run: { runId: 'run-1', status: 'RUNNING', replanCount: 0 }, tasks: [], attempts, dispatchIntents, awaitingVerification: [] } }),
+        cwd,
+      );
+      return asOutcome(code, stdout);
+    };
+    const one = { attemptId: 'attempt-1', taskId: 'task-1', ordinal: 1, status: 'RUNNING', routeId: null };
+    const other = { attemptId: 'attempt-x', taskId: 'task-other', ordinal: 9, status: 'RUNNING', routeId: null };
+    assert.deepEqual(bindAttemptFromStatus(await status([one, other]), 'task-1'), { kind: 'bound', attemptId: 'attempt-1' });
+    assert.deepEqual(bindAttemptFromStatus(await status([one, other]), 'task-none'), { kind: 'none' });
+    // 複数の attempt: 最新の ordinal を選ばない
+    const second = { ...one, attemptId: 'attempt-2', ordinal: 2 };
+    assert.deepEqual(bindAttemptFromStatus(await status([one, second]), 'task-1'), { kind: 'ambiguous' });
+    // attempt 無しの未解決の意図
+    assert.deepEqual(bindAttemptFromStatus(await status([], [{ intentId: 'i-1', runId: 'run-1', taskId: 'task-1', attemptId: 'attempt-9', status: 'PENDING' }]), 'task-1'), { kind: 'ambiguous' });
+    // 読めない・Run 不明
+    assert.deepEqual(bindAttemptFromStatus(outcome('error', null, 1), 'task-1'), { kind: 'unreadable', retryable: true });
+    assert.deepEqual(bindAttemptFromStatus(outcome('usage-error', null, 2), 'task-1'), { kind: 'unreadable', retryable: false });
+    assert.deepEqual(bindAttemptFromStatus(outcome('halted', { status: 'not-found', reason: 'RUN_NOT_FOUND' }, 3), 'task-1'), { kind: 'none' });
+    // 報告直前の再検証: 確認した attempt が最新でなくなっていたら止める
+    assert.equal(checkBoundAttempt(await status([one]), 'task-1', 'attempt-1'), 'ok');
+    assert.equal(checkBoundAttempt(await status([one, second]), 'task-1', 'attempt-1'), 'attempt-changed');
+    assert.equal(checkBoundAttempt(await status([one, second]), 'task-1', 'attempt-2'), 'ok');
+    assert.equal(checkBoundAttempt(await status([one]), 'task-1', 'attempt-zzz'), 'attempt-missing');
+    assert.equal(checkBoundAttempt(outcome('error', null, 1), 'task-1', 'attempt-1'), 'status-unavailable');
   });
 
   it('task show --json: 生成した { plan, packet, idempotencyKey } を読め、Workflow 由来の決定的な ID へ差し替えられる', async () => {
@@ -362,19 +419,28 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
       taskFile,
       ['objective: Add a helper', 'kind: feature', 'allowedPaths: [src/example]', 'acceptanceCriteria: [tests pass]', 'risk: normal', 'complexity: 1', 'implementationLoad: 1'].join('\n'),
     );
-    let stdout = '';
-    let stderr = '';
-    const code = await runCli(['task', 'show', taskFile, '--json', '--repo', repo, '--policy', join(repoRoot, 'config', 'policies.yaml'), '--models', join(repoRoot, 'config', 'models.example.yaml')], { stdout: { write: (c) => (stdout += c) }, stderr: { write: (c) => (stderr += c) }, cwd: repoRoot });
-    assert.equal(code, 0, stderr);
+    const show = async (): Promise<string> => {
+      let out = '';
+      let err = '';
+      const code = await runCli(['task', 'show', taskFile, '--json', '--repo', repo, '--policy', join(repoRoot, 'config', 'policies.yaml'), '--models', join(repoRoot, 'config', 'models.example.yaml')], { stdout: { write: (c) => (out += c) }, stderr: { write: (c) => (err += c) }, cwd: repoRoot });
+      assert.equal(code, 0, err);
+      return out;
+    };
+    const stdout = await show();
     const generated = parseGeneratedInput(JSON.parse(stdout));
     assert.notEqual(generated, null);
     if (generated === null) return;
     const derived = withDerivedIds(generated, 'wf-abc', 1);
     assert.equal(derived.idempotencyKey, deriveIdempotencyKey('wf-abc', 1));
     assert.equal(derived.plan.runId, deriveControllerRunId('wf-abc', 1));
-    const ids2 = identifiersOf(derived);
-    assert.equal(ids2.runId, derived.plan.runId);
-    assert.equal(typeof ids2.taskId, 'string');
+    assert.equal((derived.plan.analysis as { taskId: string }).taskId, deriveTaskId('wf-abc', 1));
+    assert.equal(derived.packet.taskId, deriveTaskId('wf-abc', 1));
+    // ダイジェストは呼ぶたびに採番される taskId・冪等キー・観測時刻に左右されず、内容（目的・パス境界・基準コミット）が変わると変わる
+    const again = withDerivedIds(parseGeneratedInput(JSON.parse(await show())) as never, 'wf-abc', 1);
+    assert.equal(digestOf(derived), digestOf(again), '2 回目の task show（別の taskId・冪等キー・観測時刻）でも同じダイジェスト');
+    const changed = { ...derived, packet: { ...derived.packet, objective: 'changed' } };
+    assert.notEqual(digestOf(changed), digestOf(derived));
+    assert.match(digestOf(derived), /^[0-9a-f]{32}$/);
     // plan --dry-run には plan（plan_task の引数）だけを渡す
     assert.equal(planInputFor(derived), derived.plan);
   });
@@ -397,7 +463,7 @@ describe('AO-011 dispatch: 冪等キー・lease・証跡・報告入力', () => 
     assert.equal(markLeaseEnded(held, 'weird outcome!!').endedWith, 'ended');
     assert.equal(leaseKey('wf-1', 2), 'mochiya/leases/wf-1/2');
     assert.ok(leaseKey('wf-1', 2).startsWith(leasePrefix('wf-1')));
-    assert.equal(newLease({ status: 'paused', slotMayBeHeld: false, runId: 'r', taskId: 't', attemptId: null, reason: null }), null);
+    assert.equal(newLease({ status: 'paused', slotMayBeHeld: false, runId: 'r', taskId: 't', attemptId: null, reason: null, retryable: false }), null);
   });
 
   it('証跡はホワイトリストで写し、未知のキー・不正値は捨てる（Workflow は検証結果を作らない）', () => {
@@ -453,60 +519,115 @@ describe('AO-011 fanout: ACP ファンアウト失敗（上流 #48702）の緩�
     // 元の配列は変えない
     assert.equal(results[1]?.status, 'controller-error');
   });
+
+  it('agent の失敗は許可リスト方式: 時間切れ・基盤の失敗だけやり直す。拒否（使用量・ポリシー・権限・認証・課金）と不明はやり直さない（R1-7）', () => {
+    for (const reason of ['agent timed out after 10 minutes', 'Timeout exceeded', 'deadline exceeded', 'ETIMEDOUT', 'spawn failed: ENOENT', 'ECONNRESET', 'process exited unexpectedly', 'transport closed']) {
+      assert.equal(isRetryableAgentFailure(reason), true, reason);
+    }
+    // 拒否が優先（許可リストの語を含んでいても、拒否の語があればやり直さない）
+    for (const reason of ['usage quota exhausted', 'rate limit exceeded (timeout in 30s)', 'HTTP 429', 'blocked by policy', 'permission denied', 'Unauthorized', 'authentication failed', 'paid API not allowed', 'insufficient credit', 'budget exceeded']) {
+      assert.equal(isRetryableAgentFailure(reason), false, reason);
+      assert.equal(classifyAgentFailure(reason), 'rejected', reason);
+    }
+    // 不明・空・文字列でない
+    for (const reason of ['something odd happened', '', '   ', undefined, null, 42, { message: 'timeout' }]) assert.equal(isRetryableAgentFailure(reason), false, String(reason));
+    assert.equal(classifyAgentFailure('timed out'), 'timeout');
+    assert.equal(classifyAgentFailure('ECONNRESET'), 'infrastructure');
+    assert.equal(classifyAgentFailure('???'), 'unknown');
+  });
 });
 
 // ---------------------------------------------------------------------------
 // signal 事前確認
 // ---------------------------------------------------------------------------
 
-describe('AO-011 signal-guard: キャンセル済み run への signal は送らない', () => {
-  const t3 = { binPath: abs('t3'), baseDir: abs('isolated-home'), timeoutMs: 5000 };
+describe('AO-011 signal-guard: 質問名の一致確認・キャンセル競合・事後確認・隔離環境', () => {
+  const t3: T3Cli = { binPath: abs('t3'), baseDir: abs('isolated-home'), timeoutMs: 5000, confirmTimeoutMs: 50, pollIntervalMs: 0, sleep: () => Promise.resolve() };
+  const ok = (stdout = ''): ExecResult => ({ exitCode: 0, stdout, stderr: '', timedOut: false });
+  const shown = (status: string, detail: string | null): string => JSON.stringify({ run: { runId: 'run-1', status, detail } });
+  const req = { runId: 'run-1', waitName: 'confirm-0', valueJson: '{"choice":"completed"}' };
 
-  it('状態の取り出し: 最上位または run.status。想定外の形式は null', () => {
-    assert.equal(parseRunStatus('{"status":"waiting"}'), 'waiting');
-    assert.equal(parseRunStatus('{"run":{"status":"cancelled"}}'), 'cancelled');
-    assert.equal(parseRunStatus('not json'), null);
-    assert.equal(parseRunStatus('{"status":"Weird Status"}'), null);
-    assert.equal(parseRunStatus('[]'), null);
-  });
-
-  it('waiting のときだけ許可（fail-closed）', () => {
-    assert.equal(decideSignal('waiting').allow, true);
-    for (const status of ['cancelled', 'completed', 'stopped', 'skipped', 'paused', 'running', null]) assert.equal(decideSignal(status).allow, false);
-  });
-
-  it('waiting なら show → signal の順に呼ぶ（--base-dir を引き継ぐ）', async () => {
-    const calls: Array<readonly string[]> = [];
-    const fn: ExecFn = (_file, args) => {
-      calls.push(args);
-      return Promise.resolve({ exitCode: 0, stdout: args[1] === 'show' ? '{"status":"waiting"}' : '', stderr: '', timedOut: false });
+  /** `show` を台本どおりに返し（尽きたら最後を繰り返す）、`signal` の出力を指定する実行器。 */
+  function script(shows: string[], signal: ExecResult = ok('Delivered.')): { fn: ExecFn; calls: Array<{ args: readonly string[]; env: NodeJS.ProcessEnv | undefined }> } {
+    const calls: Array<{ args: readonly string[]; env: NodeJS.ProcessEnv | undefined }> = [];
+    let showIndex = 0;
+    const fn: ExecFn = (_file, args, options) => {
+      calls.push({ args, env: options.env });
+      if (args.includes('show')) return Promise.resolve(ok(shows[Math.min(showIndex++, shows.length - 1)] as string));
+      return Promise.resolve(signal);
     };
-    const result = await guardedSignal(fn, t3, { runId: 'run-1', waitName: 'approve-dispatch', valueJson: '{"choice":"approve"}' });
-    assert.deepEqual(result, { sent: true, reason: 'ok', status: 'waiting', exitCode: 0 });
-    assert.deepEqual(calls[0], ['workflow', 'show', 'run-1', '--json', '--base-dir', t3.baseDir]);
-    assert.deepEqual(calls[1], ['workflow', 'signal', '{"choice":"approve"}', '--run', 'run-1', '--wait', 'approve-dispatch', '--base-dir', t3.baseDir]);
+    return { fn, calls };
+  }
+  const verbs = (calls: Array<{ args: readonly string[] }>): string[] => calls.map((c) => c.args.find((a) => a === 'show' || a === 'signal') ?? '?');
+
+  it('状態の取り出し: run.status と待機中の質問名（run.detail）。想定外の形式は null', () => {
+    assert.deepEqual(parseRunState(shown('waiting', 'confirm-0')), { status: 'waiting', detail: 'confirm-0' });
+    assert.deepEqual(parseRunState('{"status":"waiting"}'), { status: 'waiting', detail: null });
+    assert.equal(parseRunStatus('{"run":{"status":"cancelled"}}'), 'cancelled');
+    for (const bad of ['not json', '{"status":"Weird Status"}', '[]', '{}']) assert.equal(parseRunState(bad), null, bad);
+  });
+
+  it('許可は「waiting かつ待っている質問名が一致」だけ（fail-closed）', () => {
+    assert.equal(decideSignal({ status: 'waiting', detail: 'confirm-0' }, 'confirm-0').allow, true);
+    assert.deepEqual(decideSignal({ status: 'waiting', detail: 'approve-dispatch' }, 'confirm-0'), { allow: false, status: 'waiting', reason: 'run-waiting-elsewhere' });
+    assert.equal(decideSignal({ status: 'waiting', detail: null }, 'confirm-0').allow, false);
+    for (const status of ['cancelled', 'completed', 'stopped', 'skipped', 'paused', 'running']) assert.equal(decideSignal({ status, detail: 'confirm-0' }, 'confirm-0').allow, false, status);
+    assert.equal(decideSignal(null, 'confirm-0').reason, 'run-status-unreadable');
+  });
+
+  it('R1-3: 別の質問（承認待ち）で待っている間は、完了確認の signal を送らない（バッファして後で別の attempt の精算に使われるのを防ぐ）', async () => {
+    const s = script([shown('waiting', 'approve-dispatch')]);
+    const result = await guardedSignal(s.fn, t3, req);
+    assert.deepEqual([result.sent, result.reason], [false, 'run-waiting-elsewhere']);
+    assert.deepEqual(verbs(s.calls), ['show'], 'signal を 1 回も呼ばない');
+  });
+
+  it('R1-3: show のあと signal までの間に cancel された（signal はバッファされる）なら、送れていない（false success にしない）', async () => {
+    const s = script([shown('waiting', 'confirm-0'), shown('cancelled', null)], ok('Kept until a run waits for it.'));
+    const result = await guardedSignal(s.fn, t3, req);
+    assert.deepEqual([result.sent, result.reason], [false, 'signal-buffered']);
+    assert.deepEqual(verbs(s.calls), ['show', 'signal'], 'バッファと分かれば事後確認の待機はしない');
+  });
+
+  it('R1-3: 出力が配送に見えても、直後に cancelled なら送れたと報告しない。同じ質問で待ち続けるなら未確認', async () => {
+    const cancelled = script([shown('waiting', 'confirm-0'), shown('cancelled', null)]);
+    const r1 = await guardedSignal(cancelled.fn, t3, req);
+    assert.deepEqual([r1.sent, r1.reason], [false, 'run-cancelled-after-signal']);
+    const stuck = script([shown('waiting', 'confirm-0')]);
+    const r2 = await guardedSignal(stuck.fn, t3, req);
+    assert.deepEqual([r2.sent, r2.reason], [false, 'signal-unconfirmed']);
+    const unreadable = script([shown('waiting', 'confirm-0'), 'garbage']);
+    assert.equal((await guardedSignal(unreadable.fn, t3, req)).reason, 'signal-unconfirmed');
+  });
+
+  it('回答が消費されたと確認できたら sent:true（次の質問で待つ・完了・stopped でもよい）。show → signal → show の順で --base-dir を引き継ぐ', async () => {
+    for (const after of [shown('waiting', 'confirm-1'), shown('running', null), shown('completed', null), shown('stopped', null)]) {
+      const s = script([shown('waiting', 'confirm-0'), after]);
+      const result = await guardedSignal(s.fn, t3, req);
+      assert.deepEqual([result.sent, result.reason], [true, 'ok']);
+      assert.deepEqual(verbs(s.calls), ['show', 'signal', 'show']);
+    }
+    const s = script([shown('waiting', 'confirm-0'), shown('running', null)]);
+    await guardedSignal(s.fn, t3, req);
+    assert.deepEqual(s.calls[0]?.args, ['workflow', 'show', 'run-1', '--json', '--base-dir', t3.baseDir]);
+    assert.deepEqual(s.calls[1]?.args, ['workflow', 'signal', '{"choice":"completed"}', '--run', 'run-1', '--wait', 'confirm-0', '--base-dir', t3.baseDir]);
   });
 
   it('cancelled の run には signal を送らない（バッファ保留を作らない）', async () => {
-    const calls: Array<readonly string[]> = [];
-    const fn: ExecFn = (_file, args) => {
-      calls.push(args);
-      return Promise.resolve({ exitCode: 0, stdout: '{"status":"cancelled"}', stderr: '', timedOut: false });
-    };
-    const result = await guardedSignal(fn, t3, { runId: 'run-1', waitName: 'approve-dispatch', valueJson: '{"choice":"approve"}' });
+    const s = script([shown('cancelled', null)]);
+    const result = await guardedSignal(s.fn, t3, req);
     assert.deepEqual([result.sent, result.reason, result.status], [false, 'run-not-waiting', 'cancelled']);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0]?.[1], 'show');
+    assert.deepEqual(verbs(s.calls), ['show']);
   });
 
   it('状態が読めない・show が失敗・タイムアウトのときも送らない', async () => {
-    for (const r of [{ exitCode: 1, stdout: '', stderr: '', timedOut: false }, { exitCode: 0, stdout: 'garbage', stderr: '', timedOut: false }, { exitCode: null, stdout: '{"status":"waiting"}', stderr: '', timedOut: true }] satisfies ExecResult[]) {
+    for (const r of [{ exitCode: 1, stdout: '', stderr: '', timedOut: false }, { exitCode: 0, stdout: 'garbage', stderr: '', timedOut: false }, { exitCode: null, stdout: shown('waiting', 'confirm-0'), stderr: '', timedOut: true }] satisfies ExecResult[]) {
       let calls = 0;
       const fn: ExecFn = () => {
         calls += 1;
         return Promise.resolve(r);
       };
-      const result = await guardedSignal(fn, t3, { runId: 'run-1', waitName: 'w', valueJson: '{}' });
+      const result = await guardedSignal(fn, t3, req);
       assert.equal(result.sent, false);
       assert.equal(result.reason, 'run-status-unreadable');
       assert.equal(calls, 1);
@@ -514,25 +635,39 @@ describe('AO-011 signal-guard: キャンセル済み run への signal は送ら
   });
 
   it('不正な run id / wait 名 / JSON は実行前に拒否する', async () => {
-    let calls = 0;
-    const fn: ExecFn = () => {
-      calls += 1;
-      return Promise.resolve({ exitCode: 0, stdout: '{"status":"waiting"}', stderr: '', timedOut: false });
-    };
+    const s = script([shown('waiting', 'w')]);
     for (const request of [
       { runId: '--run', waitName: 'w', valueJson: '{}' },
       { runId: 'run-1', waitName: 'a b', valueJson: '{}' },
       { runId: 'run-1', waitName: 'w', valueJson: '{not json' },
     ]) {
-      assert.equal((await guardedSignal(fn, t3, request)).reason, 'invalid-request');
+      assert.equal((await guardedSignal(s.fn, t3, request)).reason, 'invalid-request');
     }
-    assert.equal(calls, 0);
+    assert.equal(s.calls.length, 0);
   });
 
   it('signal 自体が失敗したら sent:false（signal-failed）', async () => {
-    const fn: ExecFn = (_file, args) => Promise.resolve(args[1] === 'show' ? { exitCode: 0, stdout: '{"status":"waiting"}', stderr: '', timedOut: false } : { exitCode: 1, stdout: '', stderr: 'x', timedOut: false });
-    const result = await guardedSignal(fn, t3, { runId: 'run-1', waitName: 'w', valueJson: '{}' });
+    const s = script([shown('waiting', 'confirm-0')], { exitCode: 1, stdout: '', stderr: 'x', timedOut: false });
+    const result = await guardedSignal(s.fn, t3, req);
     assert.deepEqual([result.sent, result.reason], [false, 'signal-failed']);
+  });
+
+  it('R1-4: すべての T3 呼び出し（show・signal・事後 show）に、指定した環境変数と prefixArgs を渡す', async () => {
+    const env = { PATH: '/usr/bin' };
+    const s = script([shown('waiting', 'confirm-0'), shown('running', null)]);
+    const files: string[] = [];
+    const wrapped: ExecFn = (file, args, options) => {
+      files.push(file);
+      return s.fn(file, args, options);
+    };
+    const result = await guardedSignal(wrapped, { ...t3, env, prefixArgs: ['/abs/t3-entry.mjs'] }, req);
+    assert.equal(result.sent, true);
+    assert.equal(s.calls.length, 3);
+    for (const call of s.calls) {
+      assert.equal(call.env, env, 'env を省略・上書きしない');
+      assert.equal(call.args[0], '/abs/t3-entry.mjs', 'prefixArgs が先頭に付く');
+    }
+    assert.ok(files.every((f) => f === t3.binPath));
   });
 });
 

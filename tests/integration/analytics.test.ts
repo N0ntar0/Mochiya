@@ -642,9 +642,13 @@ function seed(
     concurrent?: number;
     gate?: ExecutionRecord['qualityGate'];
     outcome?: ExecutionRecord['outcome'];
+    /** 予測の窓のプール（既定は `POOL`）。 */
+    poolId?: string;
+    /** 確定時刻（既定は `T0`）。 */
+    at?: string;
   },
 ): void {
-  const at = T0;
+  const at = spec.at ?? T0;
   storage.runs.insert({ runId: `run-${spec.id}`, status: 'SUCCEEDED', modifier: 'default', mode: 'A', policyVersion: 1, catalogVersion: 'cat-1', replanCount: 0, summary: null, createdAt: at, updatedAt: at });
   storage.tasks.insert({ taskId: `task-${spec.id}`, runId: `run-${spec.id}`, unitId: null, objective: 'synthetic', status: 'SUCCEEDED', createdAt: at, updatedAt: at });
   storage.attempts.insert({
@@ -676,7 +680,7 @@ function seed(
     modelId: 'model-a',
     reasoningEffort: 'high',
     tier: 3,
-    predicted: [{ poolId: POOL, windowId: 'session', scopeKey: '*', planEpoch: 0, expectedPercent: 2, upperPercent: 4, baselineRemainingPercent: 80, baselineObservedAt: at, periodResetsAt: null }],
+    predicted: [{ poolId: spec.poolId ?? POOL, windowId: 'session', scopeKey: '*', planEpoch: 0, expectedPercent: 2, upperPercent: 4, baselineRemainingPercent: 80, baselineObservedAt: at, periodResetsAt: null }],
     outcome: spec.outcome ?? (spec.ok ? 'completed' : 'failed'),
     failureKind: spec.ok ? null : 'code_test_failure',
     startedAt: at,
@@ -1265,5 +1269,28 @@ describe('R1-5: 統計の絞り込みの入力値（--route / routeId）を出�
     }
     const matched = JSON.parse((await cli(['stats', '--json', '--db', dbPath, '--kind', 'bugfix', '--route', 'rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'])).out) as { filters: Record<string, string> };
     assert.deepEqual(matched.filters, { kind: 'bugfix', route: 'rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' });
+  });
+});
+
+describe('R1-6: 観測の反映待ちの走査は、観測が止まったプールの古い保留に塞がれない', () => {
+  it('先頭 200 件を超える古い保留（観測が出ないプール）があっても、後続の観測可能な記録は反映される。止まったプールの保留はそのまま', async () => {
+    const h = harness();
+    for (let i = 0; i < 205; i += 1) seed(h.storage, { id: `stalled-${String(i).padStart(3, '0')}`, kind: 'feature', complexity: 1, ok: true, poolId: 'pool-stalled' });
+    seed(h.storage, { id: 'live-0', kind: 'feature', complexity: 1, ok: true, at: minutes(1).toISOString() });
+    assert.equal(h.storage.analytics.listRecordsAwaitingObservation(1000).length, 206);
+
+    h.clock.t = minutes(20);
+    h.service.quotaManager.ingestSnapshot(snapshot(minutes(20).toISOString(), 75, 85));
+    assert.equal(h.service.collectObservedConsumption(), 1, '先頭の古い保留に塞がれず、後続の観測可能な記録が反映される');
+    const live = h.storage.analytics.getExecutionRecord('attempt-live-0');
+    assert.equal(live?.observedAttribution, 'aggregate-delta');
+    assert.deepEqual(live?.observed.map((o) => [o.windowId, o.observedPercent]), [['session', 5]]);
+    const pending = h.storage.analytics.listRecordsAwaitingObservation(1000);
+    assert.equal(pending.length, 205);
+    assert.ok(pending.every((r) => r.attemptId.startsWith('attempt-stalled-')));
+    // カーソル: 位置より後ろだけを返す（同時刻でも attemptId の順）
+    const first = pending[0];
+    assert.equal(h.storage.analytics.listRecordsAwaitingObservation(3, { endedAt: first?.endedAt ?? '', attemptId: first?.attemptId ?? '' })[0]?.attemptId, pending[1]?.attemptId);
+    h.storage.close();
   });
 });

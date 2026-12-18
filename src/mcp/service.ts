@@ -47,6 +47,7 @@ import type {
   DispatchIntentStatus,
   ExecutionMode,
   ExecutionPlanCandidate,
+  ExecutionRecord,
   FailureKind,
   Level5,
   ModelsConfig,
@@ -62,6 +63,7 @@ import type {
   TaskKind,
   TaskPacket,
   TaskRecord,
+  UnattributedDriftRecord,
   UsagePoolBinding,
 } from '../core/contracts/schemas.ts';
 import {
@@ -141,6 +143,10 @@ const RUNTIME_MODE_NAMES: ReadonlySet<string> = new Set(RUNTIME_MODES);
 
 /** モデル統計で「母数不足（低信頼）」とみなす既定のサンプル数。 */
 const DEFAULT_MIN_STATISTICS_SAMPLE = 5;
+
+/** 観測消費が未反映の記録を走査する 1 バッチの件数と、1 回の `collectObservedConsumption` で走査するバッチ数の上限（R1-6）。 */
+const OBSERVATION_SCAN_BATCH = 200;
+const OBSERVATION_SCAN_MAX_BATCHES = 50;
 
 // ---------------------------------------------------------------------------
 // 注入ポート
@@ -3008,26 +3014,36 @@ export class MochiyaOrchestratorService {
     const analytics = this.#analytics;
     if (analytics === null || this.#leaseLost()) return 0;
     try {
-      const pending = analytics.listRecordsAwaitingObservation(200);
-      if (pending.length === 0) return 0;
-      const poolIds = [...new Set(pending.flatMap((r) => r.predicted.map((p) => p.poolId)))];
-      const latestWindows = new Map(
-        this.#storage.quota.listWindows(poolIds).map((w) => [observationWindowKey(w.poolId, w.windowId, scopeKeyOf(w.appliesToModels)), w] as const),
-      );
-      const reservations = this.#storage.quota.listReservationsByStatus(['claimed', 'active', 'settled', 'unknown_outcome']);
-      const drift = this.#storage.quota.listDrift();
+      let reservations: QuotaReservationRecord[] | null = null;
+      let drift: UnattributedDriftRecord[] | null = null;
       let attached = 0;
-      for (const record of pending) {
-        const patch = deriveObservation({
-          record,
-          reflectionLagSeconds: this.#policy.quota.reflectionLagSeconds,
-          now: this.#now(),
-          latestWindows,
-          reservations,
-          drift,
-        });
-        if (patch === null) continue;
-        if (this.#storage.transaction(() => analytics.attachObservation(record.attemptId, patch))) attached += 1;
+      // R1-6: 保留の記録は確定の古い順にカーソルで最後まで走査する。先頭の固定件数だけを見ると、観測が止まったプールの古い保留が
+      // 他のプールの観測可能な記録を（7 日の観測断念まで）塞ぐ。1 回の呼び出しの走査量は OBSERVATION_SCAN_MAX_BATCHES 回分に抑える。
+      let cursor: { endedAt: string; attemptId: string } | undefined;
+      for (let batchNo = 0; batchNo < OBSERVATION_SCAN_MAX_BATCHES; batchNo += 1) {
+        const pending = analytics.listRecordsAwaitingObservation(OBSERVATION_SCAN_BATCH, cursor);
+        if (pending.length === 0) break;
+        const last = pending[pending.length - 1] as ExecutionRecord;
+        cursor = { endedAt: last.endedAt, attemptId: last.attemptId };
+        const poolIds = [...new Set(pending.flatMap((r) => r.predicted.map((p) => p.poolId)))];
+        const latestWindows = new Map(
+          this.#storage.quota.listWindows(poolIds).map((w) => [observationWindowKey(w.poolId, w.windowId, scopeKeyOf(w.appliesToModels)), w] as const),
+        );
+        reservations ??= this.#storage.quota.listReservationsByStatus(['claimed', 'active', 'settled', 'unknown_outcome']);
+        drift ??= this.#storage.quota.listDrift();
+        for (const record of pending) {
+          const patch = deriveObservation({
+            record,
+            reflectionLagSeconds: this.#policy.quota.reflectionLagSeconds,
+            now: this.#now(),
+            latestWindows,
+            reservations,
+            drift,
+          });
+          if (patch === null) continue;
+          if (this.#storage.transaction(() => analytics.attachObservation(record.attemptId, patch))) attached += 1;
+        }
+        if (pending.length < OBSERVATION_SCAN_BATCH) break;
       }
       return attached;
     } catch {

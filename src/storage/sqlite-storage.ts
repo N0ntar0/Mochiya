@@ -3003,11 +3003,21 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
         const clause = where.length === 0 ? '' : ` WHERE ${where.join(' AND ')}`;
         return this.#all(`SELECT * FROM execution_records${clause} ORDER BY ended_at, attempt_id`, ...params).map(toExecutionRecord);
       },
-      listRecordsAwaitingObservation: (limit = 500) => {
+      listRecordsAwaitingObservation: (limit = 500, after) => {
         if (!this.#hasTable('execution_records')) return [];
-        return this.#all('SELECT * FROM execution_records WHERE observed_at IS NULL ORDER BY ended_at, attempt_id LIMIT ?', Math.max(1, Math.trunc(limit))).map(
-          toExecutionRecord,
-        );
+        const bound = Math.max(1, Math.trunc(limit));
+        if (after === undefined) {
+          return this.#all('SELECT * FROM execution_records WHERE observed_at IS NULL ORDER BY ended_at, attempt_id LIMIT ?', bound).map(toExecutionRecord);
+        }
+        return this.#all(
+          `SELECT * FROM execution_records
+            WHERE observed_at IS NULL AND (ended_at > ? OR (ended_at = ? AND attempt_id > ?))
+            ORDER BY ended_at, attempt_id LIMIT ?`,
+          after.endedAt,
+          after.endedAt,
+          after.attemptId,
+          bound,
+        ).map(toExecutionRecord);
       },
       attachObservation: (attemptId, patch: ExecutionObservationPatch) => {
         const observed = validate(

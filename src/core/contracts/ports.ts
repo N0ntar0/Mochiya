@@ -407,8 +407,11 @@ export interface AnalyticsRepository {
   getExecutionRecord(attemptId: string): ExecutionRecord | null;
   /** 読み取り専用。フィルターは完全一致。古い DB（テーブルなし）では空。 */
   listExecutionRecords(filter?: { kind?: string; routeId?: string; runId?: string }): ExecutionRecord[];
-  /** 観測消費が未反映の記録（確定の古い順）。 */
-  listRecordsAwaitingObservation(limit?: number): ExecutionRecord[];
+  /**
+   * 観測消費が未反映の記録（確定の古い順 = `(endedAt, attemptId)` の昇順）。`after` を渡すと、その位置より後（カーソル。排他）から返す
+   * （R1-6: 古い保留が先頭を占めても、後続を順に走査できる）。
+   */
+  listRecordsAwaitingObservation(limit?: number, after?: { endedAt: string; attemptId: string }): ExecutionRecord[];
   /** 未反映の記録に観測消費を反映する。反映したら true（既に反映済みなら何もしない）。 */
   attachObservation(attemptId: string, patch: ExecutionObservationPatch): boolean;
   /** 検証待ちの記録に検証結果を反映する。更新したら true（既に検証済みなら何もしない）。 */

@@ -151,3 +151,30 @@
 | **Round 3** (`06ceb20`) | **R3-1〜R3-4 (HIGH 4)** | 同一 `windowId` の別モデル固有窓によるブロック解除（R3-1）と `full` 迂回（R3-3）、複数後発予約への起動後減少の重複帰属（R3-2）、独立二系列の分割レビューによる HF-5 通過（R3-4） | **全 4 件採用・即時修正＋回帰テスト追加**（`6e3962d`）。垂直残量区間 `[toRemainingPercent, fromRemainingPercent]` による共有帰属上限、アカウント必須窓の `scope === 'account'` 照合、単一最終独立レビュー必須化。R3-1/R3-3/R3-4 は Round 4 で完全解消 |
 | **Round 4** (`6e3962d`) | **R4-1 (HIGH) / R4-2 (MEDIUM)** | 両端点欠落の旧形式永続台帳からの再開時に消費済み区間が復活し重複控除（R4-1）、先発予約を先に精算すると下端消費により後発予約の帰属領域が消失し不要ドリフト（R4-2） | **全 2 件採用・即時修正＋回帰テスト追加**（`8e582fc`）。旧形式イベントのフェイルクローズ化、予約ごとの許容区間上端 `[highAllowed - c, highAllowed]` からの消費＋断片保持。R4-1 HIGH は Round 5 で完全解消 |
 | **Round 5** (`8e582fc`) | **R5-1 / R5-2 (MEDIUM 2)** | 同一観測時刻の保留断片（`[70,73]`・`[75,80]`）が下端側から消費される誤ドリフト（R5-1）、`explainable` 照合で古い観測時刻より新しい区間を先に照合し起動時刻制約を取り逃がす誤ドリフト（R5-2） | **全 2 件採用・即時修正＋回帰テスト追加**（本 PR 最終コミット）。同一観測時刻断片の上端優先ソート、`explainable` の観測時刻昇順ソートへ修正し 3 環境（通常・空白パス・CRLF）で 624/624 PASS・Conditional Go 条件充足 |
+
+---
+
+## Phase 2C（AO-009 / Issue #9 / PR #20）委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠の確認可否 | 判定と制約 |
+|---|---|---|---|---|
+| 親（設計統括・Wave 統合・E2E 結合・Rounds 1〜5 修正・PR 管理） | Antigravity 親モデル | 0 トークン残量確認の上で Wave 分割・契約統合・Rounds 1〜5 全指摘の修正と 3 環境・3-OS CI 検証を実施 | `agy usage --json`（0 トークン） | **PASS**。マージせず PR #20（`feat/ao-008-quota-router` 積み上げ）で保留 |
+| AO-009 Wave 1A（Platform `BinaryResolver`/`ProcessRunner`・`T3ThreadAdapter`・`ExternalT3McpAdapter`） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task` 完了後、`src/adapters/{platform,t3}/` と単体テスト 113 件 PASS を再検証 | Claude Max サブスク共有枠（0 トークン確認済み） | **PASS**。コミット `e6b5b2d` |
+| AO-009 Wave 1B（Stdio MCP サーバー 9 ツール・Orchestrator Service・`mochiya` CLI） | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | `delegate_task` 完了後、`src/mcp/`・`src/cli/`・Wave 1A↔1B フルスタック E2E を統合し 3 環境 761/761 PASS を確認 | Claude Max サブスク共有枠 | **PASS**。コミット `145c9a7` |
+| Phase 2C 独立レビュー Round 1（`145c9a7`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・`git archive` 複製 761/761 PASS＋独自境界再現（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠（0 トークン確認済み） | **No-go（HIGH 7 件 R1-1〜R1-7 / MEDIUM 5 件 R1-8〜R1-12）** |
+| Phase 2C 独立再レビュー Round 2（`831a4f1`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・775/775 PASS・3-OS CI (`50204424774`) 全 PASS＋独自境界再現 | ChatGPT Plus サブスク共有枠 | **No-go（R1 の 8 件解消・4 件部分解消／R2-1〜R2-3 HIGH 3・R2-4 MEDIUM 1）** |
+| Phase 2C 独立再レビュー Round 3（`33c07b5`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・778/778 PASS・3-OS CI (`50205217443`) 全 PASS＋独自境界再現 | ChatGPT Plus サブスク共有枠 | **No-go（R2-2・R2-4 解消／R3-1 HIGH 1・R3-2 MEDIUM 1）** |
+| Phase 2C 独立再レビュー Round 4（`6f41418`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・779/779 PASS・3-OS CI (`50205822536`) 全 PASS＋独自境界再現 | ChatGPT Plus サブスク共有枠 | **No-go（R3-2 解消／R4-1 HIGH 1）** |
+| Phase 2C 独立再レビュー Round 5（`5b25f43`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・779/779 PASS・3-OS CI (`50206234542`) 全 PASS＋独自境界再現 | ChatGPT Plus サブスク共有枠 | **No-go（R5-1 HIGH 1）** |
+| Phase 2C 独立再レビュー Round 6（`6a0e2b7`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・779/779 PASS・独自境界再現（悪意ある getter / revoked Proxy 等）全 PASS | ChatGPT Plus サブスク共有枠 | **Go（残存指摘 0 件・3-OS CI `50206639077` 全 OS SUCCESS 確認済み）** |
+
+### Phase 2C 独立レビュー指摘事項と親の裁定（Rounds 1〜6 全件）
+
+| ラウンド | 重大度・ID | 指摘内容と根拠 | 親の裁定・根本対応と固定コミット |
+|---|---|---|---|
+| **Round 1** (`145c9a7`) | **R1-1〜R1-7 (HIGH 7)** | `runtimeMode` の起動ポート未伝播（R1-1）、推論強度オプション欠落・固有値通過（R1-2）、実行先不一致の `unobserved` 化（R1-3）、`send` 直前の UI 並行変更見逃し（R1-4）、応答喪失復旧時の不一致無視（R1-5）、起動確認済み取消での予約解放（R1-6）、不正/重複 `Content-Length` 本文の NDJSON 再実行（R1-7） | **全 7 件採用・修正＋回帰テスト追加**（`831a4f1`）。`runtimeMode` 伝播と CLI 事前拒否、`effortOptionIds` 必須一致、判別可能 `routeCheck`、`send` 直前再照合、`dispatch-expectation` 永続化と復旧/取消共通検証、起動確認済み取消の `settled` 固定、`#abortFraming()` 導入。R1-1/2/4/6 は Round 2 で完全解消 |
+| Round 1 | **R1-8〜R1-12 (MEDIUM 5) + Win CI** | `dryRun` の DB 変更による後続計画阻害（R1-8）、同一冪等キー別要求の成功扱い（R1-9）、計画外 `TaskPacket` 通過（R1-10）、Windows `.cmd` 既定パケット拒否と起動前拒否の `UNKNOWN_OUTCOME` 化（R1-11）、`MOCHIYA_*`/`T3_*` 包括環境変数許可（R1-12）、Windows CI の `PATH` 区切りテスト不具合 | **全件採用・修正＋回帰テスト追加**（`831a4f1`）。`dryRun` 無書込み化、要求 SHA-256 フィンガープリント衝突拒否、計画範囲/基準コミット/目的検証、Windows シム向け base64url パケット符号化と `PRE_LAUNCH_REJECTED` 予約解放、明示非秘密環境変数リスト化、`path.delimiter` 対応。R1-8/9/10/12 は Round 2 で完全解消 |
+| **Round 2** (`831a4f1`) | **R2-1〜R2-3 (HIGH 3) / R2-4 (MEDIUM 1)** | `configure` 失敗時の部分モデル観測喪失（R2-1）、非英字先頭ヘッダー（`-Content-Length`）本文の NDJSON 実行（R2-2）、外部 MCP 起動後応答不正の `preLaunchRejected: true` 誤分類（R2-3）、正常復旧時の `DecisionRecord.executed` 未記録（R2-4） | **全 4 件採用・修正＋回帰テスト追加**（`33c07b5`）。`observedModel` と不可逆 `pm_<32hex>` 指紋導入、`{`/`[`・ASCII 英字以外の先頭バイト即時フレーム遮断、`T3AdapterRejectedError` 既定 `preLaunchRejected = false` 化、完全観測ルートの `unobserved = false` 化。R2-2/R2-4 は Round 3 で完全解消 |
+| **Round 3** (`33c07b5`) | **R3-1 (HIGH) / R3-2 (MEDIUM)** | 外部起動成功後のクライアント例外（`preLaunchRejected: true`）伝播（R3-1）、`pm=` 欠落の旧形式チェックポイント復旧時の部分観測検知漏れ（R3-2） | **全 2 件採用・修正＋回帰テスト追加**（`6f41418`）。`launchThread` 以降の `normalizePostLaunchError` 適用、旧形式 `routeLabel` の `canonicalRouteId` 暗号検証復元＋欠落時フェイルクローズ化。R3-2 は Round 4 で完全解消 |
+| **Round 4** (`6f41418`) | **R4-1 (HIGH)** | 起動後の同期 throw（`interruptThread` 同期例外・`threadId` getter 同期例外）の正規化漏れ | **採用・修正＋回帰テスト追加**（`5b25f43`）。`client.launchThread()` から事後検証・`interruptThread`・返却までを単一 `try/catch` で包括保護 |
+| **Round 5** (`5b25f43`) | **R5-1 (HIGH)** | 悪意ある例外オブジェクトの `preLaunchRejected` getter による throw / 値反転（初回 `false`→次回 `true`） | **採用・根本修正＋回帰テスト追加**（`6a0e2b7`）。`normalizePostLaunchError` が常に新規 `T3AdapterRejectedError(reason, false)` を生成し外部例外を返さない設計＋`isPreLaunchRejection` のデータプロパティ限定（getter 非呼出し）。Round 6 で **完全解消・残存指摘 0 件・Go** |

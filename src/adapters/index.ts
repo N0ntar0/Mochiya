@@ -12,3 +12,5 @@ export type { BillingEvidence } from '../core/contracts/schemas.ts';
 export * from './antigravity/quota-source.ts';
 export * from './codex/quota-source.ts';
 export * from './claude/quota-source.ts';
+export * from './platform/index.ts';
+export * from './t3/index.ts';

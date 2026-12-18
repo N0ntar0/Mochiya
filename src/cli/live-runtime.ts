@@ -34,6 +34,7 @@ import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
 import type { AgentLaunchRequest, AgentRunner, BinaryResolver, ProcessRunner, QuotaSource } from '../core/contracts/ports.ts';
 import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot, RouteKey } from '../core/contracts/schemas.ts';
 import { displayRouteId } from '../core/quota/cache.ts';
+import { resolvePoolId } from '../core/quota/pool-binding.ts';
 import { canonicalRouteId } from '../core/recovery/failure-classifier.ts';
 import { billingRejectReason } from '../core/quota/reservation.ts';
 import type { RouterRoute } from '../core/router/router.ts';
@@ -658,15 +659,6 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
 // ルートの導出
 // ---------------------------------------------------------------------------
 
-/**
- * プロバイダーの使用量プールを一意に決める。バインディングがちょうど 1 件のときだけ確定する。
- * 複数（例: `quotaGroup` ごとに別プール）はモデルとの対応が設定に無く曖昧なため null（pool-unbound で除外）。
- */
-function resolvePoolId(models: ModelsConfig, providerInstanceId: string): string | null {
-  const bindings = models.bindings.filter((b) => b.match.providerInstanceId === providerInstanceId);
-  return bindings.length === 1 ? (bindings[0]?.accountPoolId ?? null) : null;
-}
-
 /** カタログ中のモデルの推論強度オプション（enum のみ）。複数 ID があれば `DEFAULT_EFFORT_OPTION_IDS` の順に最初のもの。 */
 function effortOption(live: LiveCatalog, providerInstanceId: string, modelId: string): { id: string; values: readonly string[] } | null {
   const model = live.providers.find((p) => p.providerInstanceId === providerInstanceId)?.models.find((m) => m.id === modelId);
@@ -725,8 +717,8 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
       return provider !== undefined && driverMatches(provider) && providerVerified(providerInstanceId);
     });
 
-  const routeBilling = (providerInstanceId: string): BillingEvidence => {
-    const poolId = resolvePoolId(models, providerInstanceId);
+  const routeBilling = (providerInstanceId: string, modelId: string): BillingEvidence => {
+    const poolId = resolvePoolId(models, providerInstanceId, modelId);
     return (poolId === null ? null : monitor.billingForPool(poolId)) ?? unknownBilling(now(), 'billing-not-collected');
   };
 
@@ -737,7 +729,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     for (const p of models.profiles) {
       const effort = effortOption(live, p.providerInstanceId, p.modelId);
       if (effort === null) continue; // 推論強度オプションが無いモデルは起動ゲート（effort-option-required）を通れない
-      const binding = resolvePoolId(models, p.providerInstanceId);
+      const binding = resolvePoolId(models, p.providerInstanceId, p.modelId);
       for (const level of policy.routing.autoEffortLevels) {
         if (!effort.values.includes(level)) continue;
         const providerOptions = { [effort.id]: level };
@@ -748,7 +740,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
           ...key,
           providerOptions,
           usagePool: { accountPoolId: binding, modelScopedPoolIds: [] },
-          billing: routeBilling(p.providerInstanceId),
+          billing: routeBilling(p.providerInstanceId, p.modelId),
           allowedInvocations: models.routes.defaults.allowedInvocations,
           profile: { tier: p.tier, capabilities: p.capabilities, suitabilityPriors: p.suitabilityPriors, providerInstanceId: p.providerInstanceId },
           ...(p.modelFamilyKey === undefined ? {} : { modelFamilyKey: p.modelFamilyKey }),
@@ -839,7 +831,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     const model = provider.models.find((m) => m.id === route.modelId);
     const effort = model === undefined ? undefined : model.options.find((o) => DEFAULT_EFFORT_OPTION_IDS.includes(o.id) && o.type === 'enum' && o.values.includes(route.reasoningEffort));
     if (model === undefined || effort === undefined) throw new T3AdapterRejectedError('route-not-in-snapshot', true);
-    const poolId = resolvePoolId(models, route.providerInstanceId);
+    const poolId = resolvePoolId(models, route.providerInstanceId, route.modelId);
     const quota = poolId === null ? null : monitor.latestSnapshot(poolId);
     if (poolId === null || quota === null || !quotaFreshForLaunch(quota, at)) throw new T3AdapterRejectedError('quota-unverified', true);
 
@@ -853,7 +845,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
       if (evaluated !== undefined && evaluated !== current) throw new T3AdapterRejectedError('quota-observation-changed', true);
       baseline.set(probe, evaluated ?? current);
     }
-    const billing = routeBilling(route.providerInstanceId);
+    const billing = routeBilling(route.providerInstanceId, route.modelId);
     const catalog = liveCatalogOf(snapshot);
 
     return {
@@ -897,7 +889,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     catalogProvider,
     quotaSources,
     launchQuotaSources(route: RouteKey): QuotaSource[] {
-      const poolId = resolvePoolId(models, route.providerInstanceId);
+      const poolId = resolvePoolId(models, route.providerInstanceId, route.modelId);
       return poolId === null ? [] : quotaSources.filter((source) => source.poolIds.includes(poolId));
     },
     agentRunner,

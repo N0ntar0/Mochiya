@@ -37,9 +37,12 @@ bindings:
     accountPoolId: claude_max
   - match: { providerInstanceId: codex }
     accountPoolId: chatgpt_plus
-  - match: { providerInstanceId: antigravity, quotaGroup: "Gemini Models" }
+  # 同じプロバイダーに複数の quotaGroup（別プール）があるときは、modelIds で「どのモデルがどのグループか」を書く。
+  # modelIds を書かないと、そのプロバイダーのルートはプールが決まらず pool-unbound として自動委譲されない。
+  # 同じモデル ID を同じプロバイダーの複数の binding に書くことはできない（設定エラー）。
+  - match: { providerInstanceId: antigravity, quotaGroup: "Gemini Models", modelIds: ["<model-id-g>"] }
     accountPoolId: antigravity_gemini
-  - match: { providerInstanceId: antigravity, quotaGroup: "Claude and GPT models" }
+  - match: { providerInstanceId: antigravity, quotaGroup: "Claude and GPT models", modelIds: ["<model-id-a-3p>"] }
     accountPoolId: antigravity_3p
 
 # ---- モデル固有枠の対応付け（例）----

@@ -15,6 +15,7 @@ import type { BinaryResolver } from '../core/contracts/ports.ts';
 import { BillingEvidenceSchema } from '../core/contracts/schemas.ts';
 import type { ModelsConfig, PolicyConfig } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig, loadTaskPacketTemplate } from '../core/config/loader.ts';
+import { resolvePoolId } from '../core/quota/pool-binding.ts';
 import { billingRejectReason } from '../core/quota/reservation.ts';
 import { redactText, redactValue } from '../core/redaction/redact.ts';
 import { detectDuplicatePoolRisk } from '../core/router/router.ts';
@@ -303,6 +304,10 @@ function checkCatalog(options: DoctorOptions, models: ModelsConfig | null): Doct
   const bound = new Set(models.bindings.map((b) => b.match.providerInstanceId));
   for (const p of models.profiles) {
     if (!bound.has(p.providerInstanceId)) details.push(`pool-unbound: ${p.providerInstanceId} has no usage pool binding`);
+    // 結び付けはあるが、モデルから使用量プールを 1 つに決められない（複数の quotaGroup で modelIds が無い等）ルートも自動委譲されない
+    else if (resolvePoolId(models, p.providerInstanceId, p.modelId) === null) {
+      details.push(`pool-unbound: ${p.providerInstanceId}/${p.modelId} maps to no single usage pool (list the model in bindings[].match.modelIds)`);
+    }
   }
   if (catalog === null) {
     return check('catalog', 'warn', 'live catalog unavailable (all routes are treated as catalog-missing)', details);

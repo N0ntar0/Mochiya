@@ -1064,7 +1064,17 @@ export const ModelsConfigSchema = z
     bindings: z.array(
       z
         .object({
-          match: z.object({ providerInstanceId: NonEmptyString, quotaGroup: NonEmptyString.optional() }).strict(),
+          match: z
+            .object({
+              providerInstanceId: NonEmptyString,
+              quotaGroup: NonEmptyString.optional(),
+              /**
+               * この binding のプールに結び付けるモデル ID（任意。AO-024）。同じプロバイダーに複数の `quotaGroup` があるとき、
+               * ルートのモデル ID を含む binding のプールを使う。省略した設定は従来どおり（曖昧なら `pool-unbound`）。
+               */
+              modelIds: z.array(NonEmptyString).min(1).optional(),
+            })
+            .strict(),
           accountPoolId: NonEmptyString,
         })
         .strict(),
@@ -1118,6 +1128,22 @@ export const ModelsConfigSchema = z
           path: ['bindings', i, 'accountPoolId'],
           message: `unknown accountPoolId '${b.accountPoolId}'`,
         });
+      }
+    });
+    // 同じプロバイダーのモデル ID が複数の binding に載ると、ルートのプールが一意に決まらない（設定ミス）
+    const boundModels = new Map<string, number>();
+    m.bindings.forEach((b, i) => {
+      for (const modelId of new Set(b.match.modelIds ?? [])) {
+        const key = `${b.match.providerInstanceId}\u0000${modelId}`;
+        if (boundModels.has(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['bindings', i, 'match', 'modelIds'],
+            message: `modelId '${modelId}' is listed in more than one binding of provider '${b.match.providerInstanceId}'`,
+          });
+        } else {
+          boundModels.set(key, i);
+        }
       }
     });
     const seen = new Set<string>();

@@ -178,6 +178,14 @@ function outcomeSucceeded(outcome: ProbeOutcome): boolean {
   return outcome.snapshots.length > 0 && outcome.snapshots.every((snap) => snap.schemaStatus !== 'invalid');
 }
 
+/** 起動（attemptId）ごとの一度きりの起動トークン（`LiveProviderMonitor.bindLaunch` が発行し、起動直前のガードが消費する）。 */
+interface LaunchToken {
+  /** サービスが予約を評価した観測の世代（プローブごと）。 */
+  readonly generations: Map<LiveProbe, number>;
+  /** サービスが所有する起動許可の確認（取消・停止・計画の失効などの撤回を含む）。 */
+  permission: LaunchPermission;
+}
+
 /**
  * プローブの実行を最小間隔で間引き、観測（結果と世代）を保持する。プローブの実行間隔・失敗バックオフ・観測の世代の
  * **唯一の正本**（サービス側の時計と二重管理しない: R2-1）。`QuotaSource` の取得と課金根拠の収集は同じ 1 回の実行を
@@ -190,10 +198,11 @@ class LiveProviderMonitor {
   readonly #minIntervalMs: number;
   readonly #backoffSeconds: readonly number[];
   readonly #state = new Map<LiveProbe, ProbeState>();
-  /** 起動（attemptId）ごとに「サービスが予約を評価した観測の世代」。他の起動の観測に隠されない（R3-1）。 */
-  readonly #launchBindings = new Map<string, Map<LiveProbe, number>>();
-  /** 起動（attemptId）ごとの、サービスが所有する起動許可の確認（R4-1）。 */
-  readonly #launchPermissions = new Map<string, LaunchPermission>();
+  /**
+   * 起動（attemptId）ごとの**一度きりの起動トークン**（R5-2）: サービスが予約を評価した観測の世代（他の起動の観測に隠されない: R3-1）と、
+   * サービスが所有する起動許可の確認（R4-1）の組。サービスだけが発行し、外部プロセス起動の直前の同期ガードで原子的に消費される。
+   */
+  readonly #launchTokens = new Map<string, LaunchToken>();
 
   constructor(probes: readonly LiveProbe[], now: () => Date, quota: Pick<PolicyConfig['quota'], 'minRefetchIntervalSeconds' | 'refetchFailureBackoffSeconds'>) {
     this.#probes = probes;
@@ -268,25 +277,35 @@ class LiveProviderMonitor {
     return this.#state.get(probe)?.generation ?? 0;
   }
 
-  bindLaunch(attemptId: string, probe: LiveProbe, generation: number, permission?: LaunchPermission): void {
-    const bound = this.#launchBindings.get(attemptId) ?? new Map<LiveProbe, number>();
-    bound.set(probe, generation);
-    this.#launchBindings.set(attemptId, bound);
-    if (permission !== undefined) this.#launchPermissions.set(attemptId, permission);
+  /**
+   * サービスが評価した起動を記録する（起動トークンの発行）。起動許可（`permission`）は**必須**: 渡されなければトークンは
+   * 発行されず、その起動は `launch-not-evaluated` で事前拒否される（許可の無い手動の記録を「許可あり」とみなさない: R5-2）。
+   */
+  bindLaunch(attemptId: string, probe: LiveProbe, generation: number, permission: LaunchPermission | undefined): void {
+    if (permission === undefined) return;
+    const token = this.#launchTokens.get(attemptId) ?? { generations: new Map<LiveProbe, number>(), permission };
+    token.generations.set(probe, generation);
+    token.permission = permission;
+    this.#launchTokens.set(attemptId, token);
   }
 
   unbindLaunch(attemptId: string): void {
-    this.#launchBindings.delete(attemptId);
-    this.#launchPermissions.delete(attemptId);
+    this.#launchTokens.delete(attemptId);
   }
 
-  launchBinding(attemptId: string): ReadonlyMap<LiveProbe, number> | undefined {
-    return this.#launchBindings.get(attemptId);
+  /** 起動トークン（無ければ undefined）。 */
+  launchToken(attemptId: string): LaunchToken | undefined {
+    return this.#launchTokens.get(attemptId);
   }
 
-  /** サービスが渡した起動許可の確認（R4-1）。無ければ undefined（サービスが渡さない手動の bind）。 */
-  launchPermission(attemptId: string): LaunchPermission | undefined {
-    return this.#launchPermissions.get(attemptId);
+  /**
+   * 起動トークンを消費する（同期・原子的）。`token` が現在のトークンと同一のときだけ破棄して true を返す。すでに消費・破棄・
+   * 再発行されていれば false（同じ記録・許可で 2 回起動させない: R5-2）。
+   */
+  consumeLaunchToken(attemptId: string, token: LaunchToken): boolean {
+    if (this.#launchTokens.get(attemptId) !== token) return false;
+    this.#launchTokens.delete(attemptId);
+    return true;
   }
 
   /** プール単位の課金根拠。未取得なら null。 */
@@ -363,7 +382,7 @@ class MonitoredQuotaSource implements ObservingQuotaSource {
     return (await this.observe()).snapshots;
   }
 
-  bindLaunchObservation(attemptId: string, generation: number, permission?: LaunchPermission): void {
+  bindLaunchObservation(attemptId: string, generation: number, permission: LaunchPermission): void {
     this.#monitor.bindLaunch(attemptId, this.#probe, generation, permission);
   }
 
@@ -750,15 +769,16 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
    */
   const freezeLaunch = async (request: AgentLaunchRequest): Promise<FrozenLaunch> => {
     const route = request.route;
-    // R4-2: サービスが評価した起動の記録が無ければ、プローブも起動もせず拒否する
-    const bound = monitor.launchBinding(request.attemptId);
-    if (bound === undefined) throw new T3AdapterRejectedError('launch-not-evaluated', true);
+    // R4-2 / R5-2: サービスが発行した起動トークン（評価した世代 + 起動許可）が無ければ、プローブも起動もせず拒否する。
+    // 起動許可は必須（許可の無い手動の記録・消費済みのトークンは `launch-not-evaluated`）。
+    const token = monitor.launchToken(request.attemptId);
+    if (token === undefined) throw new T3AdapterRejectedError('launch-not-evaluated', true);
+    const bound = token.generations;
     // R4-1: サービスの起動許可（取消・停止・計画の失効の撤回を含む）。ここから外部プロセス起動まで await を挟まない
     // （プローブ・再取得・待機をしない）。外部プロセス起動の直前にも `assertUnchanged` で再確認する。
-    const permission = monitor.launchPermission(request.attemptId);
+    const permission = token.permission;
     /** 起動許可が撤回されているか。確認が例外を投げたら撤回扱い（fail-closed）。 */
     const revoked = (): boolean => {
-      if (permission === undefined) return false;
       try {
         return permission() !== null;
       } catch {
@@ -811,6 +831,9 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
         if (!quotaFreshForLaunch(quota, nowAt)) throw new T3AdapterRejectedError('quota-observation-stale', true);
         const billingReason = billingRejectReason(billing, policyView, nowAt);
         if (billingReason !== null) throw new T3AdapterRejectedError(billingReason, true);
+        // R5-2: 最後に起動トークンを原子的に消費する（この直後の外部プロセス起動まで await はない）。同じ記録・許可での
+        // 2 回目の起動、トークンの破棄・再発行後の起動はここで事前拒否される。
+        if (!monitor.consumeLaunchToken(request.attemptId, token)) throw new T3AdapterRejectedError('launch-not-evaluated', true);
       },
     };
   };

@@ -36,7 +36,7 @@ import type { AgentLaunchRequest, AgentRunner, BinaryResolver, ProcessRunOptions
 import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot } from '../../src/core/contracts/schemas.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 import { ToolInputSchemas } from '../../src/mcp/service.ts';
-import type { ObservingQuotaSource } from '../../src/mcp/service.ts';
+import type { LaunchPermission, ObservingQuotaSource } from '../../src/mcp/service.ts';
 import { TaskPacketSchema } from '../../src/core/contracts/schemas.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -693,11 +693,18 @@ function launchRequest(providerInstanceId: string, modelId: string, reasoningEff
 }
 
 /**
- * サービス（`dispatch_task`）が予約を評価した状態を模す: ルートの観測ソースを観測し、その世代を起動（attemptId）へ記録する。
- * `agentRunner.launch` は記録が無い起動を受け付けない（R4-2）ので、起動の検証を試すテストは先にこれを呼ぶ。
- * 観測に失敗しても（プローブ失敗など）、サービスなら拒否する場面だが、ここでは起動側の検証を試すため現在の世代で記録する。
+ * サービスが起動（attemptId）ごとに発行する起動許可の代わりに、テストが**明示的に**渡す許可トークン（常に許可）。
+ * 起動許可は必須（R5-2）なので、起動の成功を見るテストは、この許可を明示して記録する（記録の関数自体は許可を補わない）。
  */
-async function evaluateLikeService(ctx: LiveContext, request: AgentLaunchRequest): Promise<void> {
+const SERVICE_ISSUED_ALLOW: LaunchPermission = () => null;
+
+/**
+ * サービス（`dispatch_task`）が予約を評価した状態を模す: ルートの観測ソースを観測し、その世代と**渡された起動許可**を
+ * 起動（attemptId）へ記録する。**このヘルパー自身は起動を許可しない**（R5-2）: `permission` が `undefined` なら許可なしで記録し、
+ * `agentRunner.launch` は `launch-not-evaluated` で事前拒否する。観測に失敗しても（プローブ失敗など）、サービスなら拒否する
+ * 場面だが、ここでは起動側の検証を試すため現在の世代で記録する。
+ */
+async function evaluateLikeService(ctx: LiveContext, request: AgentLaunchRequest, permission: LaunchPermission | undefined): Promise<void> {
   for (const source of ctx.launchQuotaSources(request.route)) {
     const observing = source as unknown as ObservingQuotaSource;
     let generation = 1;
@@ -706,12 +713,26 @@ async function evaluateLikeService(ctx: LiveContext, request: AgentLaunchRequest
     } catch {
       // 失敗した観測も 1 回の実行（世代 1）として扱う
     }
-    observing.bindLaunchObservation?.(request.attemptId, generation);
+    // 許可なしの手動の記録を試す（型は許可を必須にしているので、JS 呼び出し相当で渡さない）
+    (observing.bindLaunchObservation as ((attemptId: string, generation: number, permission?: LaunchPermission) => void) | undefined)?.call(
+      observing,
+      request.attemptId,
+      generation,
+      permission,
+    );
   }
 }
 
-async function launchError(ctx: LiveContext, request: AgentLaunchRequest, options: { evaluate?: boolean } = {}): Promise<unknown> {
-  if (options.evaluate !== false) await evaluateLikeService(ctx, request);
+/**
+ * 起動を試して拒否の例外を返す。既定ではサービスの評価を模して**明示の許可トークン**で記録する。`evaluate: false` は記録しない
+ * （テスト側が先に記録している場合）、`permission: null` は許可なしで記録する。
+ */
+async function launchError(
+  ctx: LiveContext,
+  request: AgentLaunchRequest,
+  options: { evaluate?: boolean; permission?: LaunchPermission | null } = {},
+): Promise<unknown> {
+  if (options.evaluate !== false) await evaluateLikeService(ctx, request, options.permission === null ? undefined : (options.permission ?? SERVICE_ISSUED_ALLOW));
   try {
     await ctx.agentRunner.launch(request);
   } catch (error) {
@@ -720,9 +741,9 @@ async function launchError(ctx: LiveContext, request: AgentLaunchRequest, option
   assert.fail('launch should have been rejected');
 }
 
-/** サービスが評価した起動として `launch` し、成功を期待する。 */
+/** サービスが評価・許可した起動（明示の許可トークン）として `launch` し、成功を期待する。 */
 async function launchEvaluated(ctx: LiveContext, request: AgentLaunchRequest): Promise<Awaited<ReturnType<AgentRunner['launch']>>> {
-  await evaluateLikeService(ctx, request);
+  await evaluateLikeService(ctx, request, SERVICE_ISSUED_ALLOW);
   return ctx.agentRunner.launch(request);
 }
 
@@ -1021,7 +1042,7 @@ describe('R2-1: 観測の世代・最小間隔・失敗バックオフは LivePr
     submit(ctx, c);
     const src = claudeSource(ctx);
     const first = await src.observe(); // 世代 1（サービスが予約を評価した観測）
-    src.bindLaunchObservation?.('attempt-1', first.generation);
+    src.bindLaunchObservation?.('attempt-1', first.generation, SERVICE_ISSUED_ALLOW);
     c.advance(MIN + 1);
     submit(ctx, c);
     await ctx.catalogProvider.getCatalog(); // 世代 2（サービスの評価より新しい観測）
@@ -1033,7 +1054,7 @@ describe('R2-1: 観測の世代・最小間隔・失敗バックオフは LivePr
 
     // サービスが世代 2 で予約を再評価して記録し直せば、同じ起動は観測ゲートを通る
     const second = await src.observe();
-    src.bindLaunchObservation?.('attempt-1', second.generation);
+    src.bindLaunchObservation?.('attempt-1', second.generation, SERVICE_ISSUED_ALLOW);
     const after = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'), { evaluate: false });
     assert.ok(!(after instanceof T3AdapterRejectedError && after.reason === 'quota-observation-changed'));
   });
@@ -1171,7 +1192,7 @@ describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の�
     submit(ctx, c);
     src = claudeSource(ctx);
     const first = await src.observe();
-    src.bindLaunchObservation?.('attempt-1', first.generation); // サービスが評価した世代
+    src.bindLaunchObservation?.('attempt-1', first.generation, SERVICE_ISSUED_ALLOW); // サービスが評価した世代
     const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
     assert.ok(error instanceof T3AdapterRejectedError);
     assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['quota-observation-changed', true]);
@@ -1184,14 +1205,14 @@ describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の�
     const src = claudeSource(ctx);
     // 両方の起動（A / B）の予約が世代 1 の観測で評価された
     const first = await src.observe();
-    src.bindLaunchObservation?.('attempt-a', first.generation);
-    src.bindLaunchObservation?.('attempt-b', first.generation);
+    src.bindLaunchObservation?.('attempt-a', first.generation, SERVICE_ISSUED_ALLOW);
+    src.bindLaunchObservation?.('attempt-b', first.generation, SERVICE_ISSUED_ALLOW);
     // A（のサービス側の再評価）が新しい観測を得る。モニター全体の「消費側へ渡した世代」は 2 まで進む
     c.advance(MIN + 1);
     submit(ctx, c);
     const second = await src.observe();
     assert.equal(second.generation, first.generation + 1);
-    src.bindLaunchObservation?.('attempt-a', second.generation); // A は世代 2 で予約を再評価した
+    src.bindLaunchObservation?.('attempt-a', second.generation, SERVICE_ISSUED_ALLOW); // A は世代 2 で予約を再評価した
     const a = launchRequest('provider-a', 'model-a', 'low');
     const launchedA = await ctx.agentRunner.launch({ ...a, attemptId: 'attempt-a' });
     assert.equal(launchedA.routeCheck, 'matched', 'A は自分の評価した世代のまま起動できる');
@@ -1211,7 +1232,7 @@ describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の�
     const usageRuns = (): number => calls.filter((x) => x.args.includes('/usage')).length;
     assert.equal(usageRuns(), 1);
     const request = { ...launchRequest('provider-a', 'model-a', 'low'), attemptId: 'attempt-x' };
-    src.bindLaunchObservation?.('attempt-x', 99); // 実在しない世代（サービスが評価した世代と現在の観測が食い違う状況）
+    src.bindLaunchObservation?.('attempt-x', 99, SERVICE_ISSUED_ALLOW); // 実在しない世代（サービスが評価した世代と現在の観測が食い違う状況）
     const rejected = await launchError(ctx, request, { evaluate: false });
     assert.ok(rejected instanceof T3AdapterRejectedError);
     assert.deepEqual([rejected.reason, isPreLaunchRejection(rejected)], ['quota-observation-changed', true]);
@@ -1222,7 +1243,7 @@ describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の�
     assert.ok(unbound instanceof T3AdapterRejectedError);
     assert.deepEqual([unbound.reason, isPreLaunchRejection(unbound)], ['launch-not-evaluated', true], 'unbind 後は記録が残らない');
 
-    src.bindLaunchObservation?.('attempt-x', observed.generation); // サービスが評価した世代で記録し直せば起動できる
+    src.bindLaunchObservation?.('attempt-x', observed.generation, SERVICE_ISSUED_ALLOW); // サービスが評価した世代で記録し直せば起動できる
     const launched = await ctx.agentRunner.launch(request);
     assert.equal(launched.routeCheck, 'matched');
     assert.equal(usageRuns(), 1, '最終検証・起動区間でプローブしていない（最小間隔内のキャッシュを使う）');
@@ -1253,6 +1274,55 @@ describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の�
       assert.equal(calls.filter((x) => x.args.includes('/usage')).length, usageBefore, '/usage を実行しない');
     }
     assert.equal(calls.filter(isT3Start).length, 0);
+  });
+
+  it('R5-2 再現: 起動許可の無い手動の記録（launchQuotaSources の bind に許可を渡さない）は許可とみなさず、使用量が両窓 100% でも launch-not-evaluated で事前拒否する（プローブも t3 も 0 回）', async () => {
+    const { ctx, calls, c } = makeContext(withT3(providerHandler({ claudeUsedPercent: { session: 100, weekly: 100 } })));
+    submit(ctx, c);
+    const request = launchRequest('provider-a', 'model-a', 'low');
+    await evaluateLikeService(ctx, request, undefined); // 世代だけを記録し、サービスが発行する起動許可は渡さない
+    const before = calls.length;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const error = await launchError(ctx, request, { evaluate: false });
+      assert.ok(error instanceof T3AdapterRejectedError);
+      assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['launch-not-evaluated', true]);
+    }
+    assert.equal(calls.length, before, '拒否はプローブ・バイナリ起動（t3 を含む）を一切しない');
+    assert.equal(calls.filter(isT3Start).length, 0);
+  });
+
+  it('R5-2 再現: 起動トークンは一度きり。同じ記録・許可で 2 回目の launch は launch-not-evaluated で事前拒否し、t3 thread start は 1 回だけ', async () => {
+    const { ctx, calls, c } = makeContext(withT3(providerHandler({ claudeUsedPercent: { session: 100, weekly: 100 } })));
+    submit(ctx, c);
+    const request = launchRequest('provider-a', 'model-a', 'low');
+    await evaluateLikeService(ctx, request, SERVICE_ISSUED_ALLOW);
+    assert.equal((await ctx.agentRunner.launch(request)).routeCheck, 'matched');
+    assert.equal(calls.filter(isT3Start).length, 1);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const error = await launchError(ctx, request, { evaluate: false });
+      assert.ok(error instanceof T3AdapterRejectedError);
+      assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['launch-not-evaluated', true]);
+    }
+    assert.equal(calls.filter(isT3Start).length, 1, '消費済みのトークンでは起動しない');
+    // サービスが評価し直して新しいトークンを発行すれば、改めて起動できる
+    await evaluateLikeService(ctx, request, SERVICE_ISSUED_ALLOW);
+    assert.equal((await ctx.agentRunner.launch(request)).routeCheck, 'matched');
+    assert.equal(calls.filter(isT3Start).length, 2);
+  });
+
+  it('R5-2: 同じトークンでの並行する 2 回の launch は、外部プロセス起動直前の同期ガードで原子的に消費され、ちょうど 1 回だけ起動する', async () => {
+    const { ctx, calls, c } = makeContext(withT3(providerHandler()));
+    submit(ctx, c);
+    const request = launchRequest('provider-a', 'model-a', 'low');
+    await evaluateLikeService(ctx, request, SERVICE_ISSUED_ALLOW);
+    const settled = await Promise.allSettled([ctx.agentRunner.launch(request), ctx.agentRunner.launch(request)]);
+    const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    assert.equal(settled.filter((r) => r.status === 'fulfilled').length, 1);
+    assert.equal(rejected.length, 1);
+    const error: unknown = rejected[0]?.reason;
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['launch-not-evaluated', true]);
+    assert.equal(calls.filter(isT3Start).length, 1);
   });
 
   it('R4-1: サービスが渡した起動許可が撤回されていれば、最終検証・外部プロセス起動の直前の双方で事前拒否する（t3 は起動しない）', async () => {

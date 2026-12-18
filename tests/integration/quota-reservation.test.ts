@@ -9,16 +9,28 @@
  * 実行: node --test tests/integration/quota-reservation.test.ts
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { AntigravityQuotaSource, ClaudeQuotaSource, CodexQuotaSource } from '../../src/adapters/index.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
-import type { PolicyConfig, PoolSnapshot, QuotaWindow, RouteKey, UsagePoolBinding } from '../../src/core/contracts/schemas.ts';
+import type { ProcessRunner } from '../../src/core/contracts/ports.ts';
+import type {
+  BillingEvidence,
+  ExecutionPlanCandidate,
+  PolicyConfig,
+  PoolSnapshot,
+  QuotaWindow,
+  RouteKey,
+  UsagePoolBinding,
+} from '../../src/core/contracts/schemas.ts';
+import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
 import { QuotaReservationManager } from '../../src/core/quota/reservation.ts';
-import type { BillingEvidence } from '../../src/core/quota/reservation.ts';
+import { routeTask } from '../../src/core/router/router.ts';
+import type { RouterRoute } from '../../src/core/router/router.ts';
 import { SqliteStorage } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -101,7 +113,7 @@ function est(route: RouteKey, entries: Array<[windowId: string, upper: number, a
 }
 
 function billingAt(offsetSeconds: number): BillingEvidence {
-  return { class: 'subscription-verified', verifiedAt: iso(offsetSeconds) };
+  return { class: 'subscription-verified', verifiedAt: iso(offsetSeconds), evidence: ['auth-status:subscription'] };
 }
 
 interface Harness {
@@ -130,13 +142,15 @@ function reserveFor(h: Harness, taskId: string, entries: Array<[string, number, 
   });
 }
 
-function claim(h: Harness, reservationId: string, extra: { billing?: BillingEvidence; onClaimed?: () => void; route?: RouteKey } = {}) {
+function claim(h: Harness, reservationId: string, extra: { billing?: BillingEvidence; onClaimed?: () => unknown; route?: RouteKey; attemptId?: string | null } = {}) {
   return h.manager.claimLaunch({
     reservationId,
     route: extra.route ?? ROUTE,
     usagePool: BINDING,
     billing: extra.billing ?? billingAt((h.clock.t - T0) / 1000),
-    ...(extra.onClaimed === undefined ? {} : { onClaimed: extra.onClaimed }),
+    // 既定では dispatch intent の書込みに相当する同期コールバックを渡す（H7: 省略は明示許可が必要）
+    onClaimed: extra.onClaimed ?? (() => {}),
+    ...(extra.attemptId === undefined ? {} : { attemptId: extra.attemptId }),
   });
 }
 
@@ -234,11 +248,12 @@ describe('RG-HIGH-1b: 予約後の鮮度切れ・課金証拠喪失・他予約�
     const h = harness();
     h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)]));
     const id = okReservation(reserveFor(h, 't1', [['session', 8], ['weekly_all', 3]]));
+    const ev = ['auth-status:subscription'];
     const cases: Array<[BillingEvidence, string]> = [
-      [{ class: 'unknown', verifiedAt: iso(0) }, 'billing-unknown'],
-      [{ class: 'paid-api', verifiedAt: iso(0), budgetCapConfigured: true }, 'billing-paid-api-not-allowed'],
-      [{ class: 'subscription-verified', verifiedAt: null }, 'billing-evidence-stale'],
-      [{ class: 'subscription-verified', verifiedAt: iso(-301) }, 'billing-evidence-stale'],
+      [{ class: 'unknown', verifiedAt: iso(0), evidence: ev }, 'billing-unknown'],
+      [{ class: 'paid-api', verifiedAt: iso(0), evidence: ev, budgetCapConfigured: true }, 'billing-paid-api-not-allowed'],
+      [{ class: 'subscription-verified', verifiedAt: null, evidence: ev }, 'billing-evidence-stale'],
+      [{ class: 'subscription-verified', verifiedAt: iso(-301), evidence: ev }, 'billing-evidence-stale'],
     ];
     for (const [billing, reason] of cases) {
       const result = claim(h, id, { billing });
@@ -254,7 +269,7 @@ describe('RG-HIGH-1b: 予約後の鮮度切れ・課金証拠喪失・他予約�
       route: ROUTE,
       usagePool: BINDING,
       estimate: est(ROUTE, [['session', 1], ['weekly_all', 1]]),
-      billing: { class: 'unknown', verifiedAt: iso(0) },
+      billing: { class: 'unknown', verifiedAt: iso(0), evidence: ['auth-status:unknown'] },
     });
     assert.deepEqual(denied.ok ? [] : denied.reasons, ['billing-unknown']);
     h.storage.close();
@@ -302,21 +317,23 @@ describe('RG-HIGH-2: 負値・非有限・順序違反・単位異常・窓の�
     ...extra,
   });
   const weekly = entry('weekly_all', 0, 0.5, 1);
+  // 見出し（routeId・basis・sampleSize）は正しく、窓の値だけが不正な推定（M3: 見出しは必須）
+  const meta = { routeId: 'provider-a::model-o::high', basis: 'prior', sampleSize: 0 };
   const vectors: Array<[string, unknown, RegExp]> = [
-    ['負値 -7（PoC では残量 15→22 に増加）', { routeId: 'r', perWindow: [entry('session', -7, -7, -7), weekly] }, /^estimate-invalid/],
-    ['NaN', { routeId: 'r', perWindow: [entry('session', Number.NaN, Number.NaN, Number.NaN), weekly] }, /^estimate-invalid/],
-    ['+Infinity', { routeId: 'r', perWindow: [entry('session', 0, 1, Number.POSITIVE_INFINITY), weekly] }, /^estimate-invalid/],
-    ['-Infinity', { routeId: 'r', perWindow: [entry('session', Number.NEGATIVE_INFINITY, 0, 1), weekly] }, /^estimate-invalid/],
-    ['upper < expected', { routeId: 'r', perWindow: [entry('session', 1, 3, 2), weekly] }, /^estimate-invalid:order/],
-    ['100 超', { routeId: 'r', perWindow: [entry('session', 1, 2, 101), weekly] }, /^estimate-invalid/],
-    ['文字列の単位混入 "7%"', { routeId: 'r', perWindow: [entry('session', 1, 2, '7%'), weekly] }, /^estimate-invalid/],
-    ['単位異常 tokens', { routeId: 'r', perWindow: [entry('session', 1, 2, 3, { unit: 'tokens' }), weekly] }, /^estimate-invalid:unit/],
-    ['窓の不足', { routeId: 'r', perWindow: [entry('session', 1, 2, 3)] }, /^estimate-window-uncovered:weekly_all/],
-    ['窓の余剰', { routeId: 'r', perWindow: [entry('session', 1, 2, 3), weekly, entry('weekly_other', 0, 0, 1)] }, /^estimate-window-uncovered:extra/],
-    ['空の窓集合', { routeId: 'r', perWindow: [] }, /^estimate-window-uncovered:empty/],
-    ['重複窓', { routeId: 'r', perWindow: [entry('session', 1, 2, 3), entry('session', 1, 2, 3), weekly] }, /^estimate-invalid:duplicate/],
-    ['未知フィールド', { routeId: 'r', perWindow: [entry('session', 1, 2, 3, { costUsd: 1 }), weekly] }, /^estimate-invalid/],
-    ['構造不正', { routeId: 'r', perWindow: 'all' }, /^estimate-invalid:shape/],
+    ['負値 -7（PoC では残量 15→22 に増加）', { ...meta, perWindow: [entry('session', -7, -7, -7), weekly] }, /^estimate-invalid/],
+    ['NaN', { ...meta, perWindow: [entry('session', Number.NaN, Number.NaN, Number.NaN), weekly] }, /^estimate-invalid/],
+    ['+Infinity', { ...meta, perWindow: [entry('session', 0, 1, Number.POSITIVE_INFINITY), weekly] }, /^estimate-invalid/],
+    ['-Infinity', { ...meta, perWindow: [entry('session', Number.NEGATIVE_INFINITY, 0, 1), weekly] }, /^estimate-invalid/],
+    ['upper < expected', { ...meta, perWindow: [entry('session', 1, 3, 2), weekly] }, /^estimate-invalid:order/],
+    ['100 超', { ...meta, perWindow: [entry('session', 1, 2, 101), weekly] }, /^estimate-invalid/],
+    ['文字列の単位混入 "7%"', { ...meta, perWindow: [entry('session', 1, 2, '7%'), weekly] }, /^estimate-invalid/],
+    ['単位異常 tokens', { ...meta, perWindow: [entry('session', 1, 2, 3, { unit: 'tokens' }), weekly] }, /^estimate-invalid:unit/],
+    ['窓の不足', { ...meta, perWindow: [entry('session', 1, 2, 3)] }, /^estimate-window-uncovered:weekly_all/],
+    ['窓の余剰', { ...meta, perWindow: [entry('session', 1, 2, 3), weekly, entry('weekly_other', 0, 0, 1)] }, /^estimate-window-uncovered:extra/],
+    ['空の窓集合', { ...meta, perWindow: [] }, /^estimate-window-uncovered:empty/],
+    ['重複窓', { ...meta, perWindow: [entry('session', 1, 2, 3), entry('session', 1, 2, 3), weekly] }, /^estimate-invalid:duplicate/],
+    ['未知フィールド', { ...meta, perWindow: [entry('session', 1, 2, 3, { costUsd: 1 }), weekly] }, /^estimate-invalid/],
+    ['構造不正', { ...meta, perWindow: 'all' }, /^estimate-invalid:shape/],
   ];
   for (const [label, estimate, pattern] of vectors) {
     it(label, () => {
@@ -345,7 +362,7 @@ describe('RG-HIGH-3a: scoped のみの報告（account 窓欠落）は unknown�
     for (const route of [ROUTE, ROUTE_S]) {
       const a = h.manager.assessRoute(route, BINDING);
       assert.deepEqual([a.status, a.status === 'ok' ? '' : a.reason], ['unknown', 'required-window-missing:session']);
-      const result = h.manager.reserve({ runId: 'run-1', taskId: `t-${route.modelId}`, route, usagePool: BINDING, estimate: { routeId: 'r', perWindow: [] }, billing: billingAt(0) });
+      const result = h.manager.reserve({ runId: 'run-1', taskId: `t-${route.modelId}`, route, usagePool: BINDING, estimate: est(route, []), billing: billingAt(0) });
       assert.deepEqual(result.ok ? [] : result.reasons, ['required-window-missing:session']);
     }
     h.storage.close();
@@ -481,9 +498,15 @@ describe('RG-MED-2 / M2: 精算済み予約の保守的反映判定', () => {
     h.storage.close();
   });
 
-  it('窓期間をまたぐ（resetsAt が進む）観測では旧期間の精算済み予約を解消し、偽のドリフトを出さない', () => {
+  it('窓期間をまたぐ（旧期間のリセットが到来した後の観測で resetsAt が進む）と旧期間内に精算済みの予約を解消し、偽のドリフトを出さない', () => {
     const h = harness();
-    const id = settled(h, 20);
+    const reset1 = iso(20 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 80, { resetsAt: reset1 }), win('weekly_all', 90)]));
+    const id = okReservation(reserveFor(h, 't1', [['session', 20], ['weekly_all', 5]]));
+    assert.equal(claim(h, id).ok, true);
+    h.manager.markActive(id);
+    h.setTime(10 * MIN);
+    h.manager.settle(id);
     observe(h, 21 * MIN, 100, 90, iso(11 * 3600));
     assert.equal(unreflected(h, id, 'session'), 0);
     assert.deepEqual(h.manager.listDrift(POOL), []);
@@ -543,7 +566,7 @@ describe('RG-CONC: 残 20・バッファ 10 の共有プールに別接続 2 ワ
         route: ROUTE,
         usagePool: BINDING,
         estimate: est(ROUTE, [['session', 7], ['weekly_all', 1]]),
-        billing: { class: 'subscription-verified', verifiedAt: iso(0) },
+        billing: { class: 'subscription-verified', verifiedAt: iso(0), evidence: ['auth-status:subscription'] },
       });
       const results = await Promise.all([runWorker({ ...common, input: input('w1') }), runWorker({ ...common, input: input('w2') })]);
       const approved = results.filter((r) => r.ok);
@@ -644,7 +667,7 @@ describe('シナリオ C: プラン縮小・古い観測の無効化・未精算
       );
     };
     const reserve = (taskId: string, session: number, weekly: number) =>
-      h.manager.reserve({ runId: 'run-c', taskId, route: ROUTE, usagePool: BINDING, estimate: est(ROUTE, [['session', session], ['weekly_all', weekly]]), billing: { class: 'subscription-verified', verifiedAt: new Date(h.clock.t).toISOString() } });
+      h.manager.reserve({ runId: 'run-c', taskId, route: ROUTE, usagePool: BINDING, estimate: est(ROUTE, [['session', session], ['weekly_all', weekly]]), billing: { class: 'subscription-verified', verifiedAt: new Date(h.clock.t).toISOString(), evidence: ['auth-status:subscription'] } });
 
     // 09:58 epoch 0
     observe(at(9, 58), 60, 70, 'plan-large');
@@ -694,5 +717,818 @@ describe('シナリオ C: プラン縮小・古い観測の無効化・未精算
     assert.equal(unreflected(h, ra, 'session'), 0);
     assert.equal(unreflected(h, ra, 'weekly_all'), 3, 'weekly_all は無変化なので保持');
     h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-008 独立レビュー Wave 2B の回帰（H2〜H7・M1・M3〜M5）
+// ---------------------------------------------------------------------------
+
+const EVIDENCE = ['auth-status:subscription'];
+
+describe('独立レビュー回帰 H2 / M1: 予約・起動クレームは課金証拠を共通契約で実行時検証する', () => {
+  it('区分不正（"api"）・区分欠落・evidence 欠落は billing-invalid、未来の確認時刻は billing-evidence-future（予約・クレームとも）', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)]));
+    const bad: Array<[unknown, string]> = [
+      [{ class: 'api', verifiedAt: iso(0), evidence: EVIDENCE }, 'billing-invalid'],
+      [{ verifiedAt: iso(0), evidence: EVIDENCE }, 'billing-invalid'],
+      [{ class: 'subscription-verified', verifiedAt: iso(0) }, 'billing-invalid'],
+      [{ class: 'subscription-verified', verifiedAt: iso(86_400), evidence: EVIDENCE }, 'billing-evidence-future'],
+      [{ class: 'subscription-verified', verifiedAt: new Date(T0 + 1).toISOString(), evidence: EVIDENCE }, 'billing-evidence-future'],
+    ];
+    for (const [billing, reason] of bad) {
+      const r = h.manager.reserve({ runId: 'run-1', taskId: 't-bad', route: ROUTE, usagePool: BINDING, estimate: est(ROUTE, [['session', 1], ['weekly_all', 1]]), billing: billing as BillingEvidence });
+      assert.deepEqual(r.ok ? [] : r.reasons, [reason], JSON.stringify(billing));
+    }
+    const id = okReservation(reserveFor(h, 't1', [['session', 1], ['weekly_all', 1]]));
+    for (const [billing, reason] of bad) {
+      const c = claim(h, id, { billing: billing as BillingEvidence });
+      assert.deepEqual(c.ok ? [] : c.reasons, [reason], JSON.stringify(billing));
+    }
+    assert.equal(h.manager.getReservation(id)?.status, 'held');
+    assert.equal(h.manager.activeSlotCount(), 0);
+    h.storage.close();
+  });
+});
+
+describe('独立レビュー回帰 H3: 遅延到着・未来・epoch 開始前の観測でプラン縮小・providerBlocked 解除をしない', () => {
+  it('プラン識別子の変更後に旧識別子の古い観測が遅れて届いても epoch・識別子・残量を戻さない', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)], { identity: 'plan-large' }));
+    h.setTime(20);
+    const changed = h.manager.ingestSnapshot(
+      snap([win('session', 30, { observedAt: iso(20) }), win('weekly_all', 35, { observedAt: iso(20) })], { observedAt: iso(20), identity: 'plan-small' }),
+    );
+    assert.equal(changed.planChanged, true);
+    assert.equal(h.manager.getPool(POOL)?.planEpoch, 1);
+    // 新プランの次の full 観測で active に戻る
+    h.setTime(25);
+    h.manager.ingestSnapshot(snap([win('session', 30, { observedAt: iso(25) }), win('weekly_all', 35, { observedAt: iso(25) })], { observedAt: iso(25), identity: 'plan-small' }));
+    assert.equal(h.manager.getPool(POOL)?.lifecycle, 'active');
+    h.setTime(30);
+    const late = h.manager.ingestSnapshot(
+      snap([win('session', 90, { observedAt: iso(10) }), win('weekly_all', 90, { observedAt: iso(10) })], { observedAt: iso(10), identity: 'plan-large' }),
+    );
+    assert.deepEqual([late.accepted, late.errors], [false, ['stale-observation']]);
+    const pool = h.manager.getPool(POOL);
+    assert.equal(pool?.planEpoch, 1);
+    assert.equal(pool?.observedPlanIdentity, 'plan-small');
+    assert.equal(pool?.lifecycle, 'active');
+    assert.equal(effective(h, 'session'), 30);
+    h.storage.close();
+  });
+
+  it('reportPlanChange 後に届いた epoch 開始前の観測・未来時刻の観測は拒否し、epochStartedAt は巻き戻せない（SQLite でも拒否）', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)], { identity: 'plan-large' }));
+    h.setTime(100);
+    h.manager.reportPlanChange(POOL, { newPlanIdentity: 'plan-small' });
+    h.setTime(110);
+    const pre = h.manager.ingestSnapshot(snap([win('session', 90, { observedAt: iso(50) }), win('weekly_all', 90, { observedAt: iso(50) })], { observedAt: iso(50) }));
+    assert.deepEqual(pre.errors, ['pre-epoch-observation']);
+    const future = h.manager.ingestSnapshot(snap([win('session', 90, { observedAt: iso(200) }), win('weekly_all', 90, { observedAt: iso(200) })], { observedAt: iso(200) }));
+    assert.deepEqual(future.errors, ['observation-in-future']);
+    assert.equal(h.manager.getPool(POOL)?.lifecycle, 'plan-change-pending');
+    const pool = h.manager.getPool(POOL);
+    assert.ok(pool);
+    assert.throws(() => h.storage.quota.upsertPool({ ...pool, epochStartedAt: iso(1) }), /epoch_started_at cannot move backwards/);
+    assert.throws(() => h.storage.quota.upsertPool({ ...pool, epochStartedAt: null }), /epoch_started_at cannot move backwards/);
+    assert.equal(h.manager.getPool(POOL)?.epochStartedAt, iso(100));
+    h.storage.close();
+  });
+
+  it('providerBlocked はブロック記録より後に取得された有効な観測でのみ解除される（ブロック前の遅延観測では解除しない）', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)]));
+    h.setTime(100);
+    h.manager.reportProviderBlocked(POOL, null);
+    h.setTime(105);
+    // ブロック前（90 秒時点）に取得され、遅れて届いた観測（取り込み済みの最新よりは新しい）
+    const before = h.manager.ingestSnapshot(snap([win('session', 59, { observedAt: iso(90) }), win('weekly_all', 70, { observedAt: iso(90) })], { observedAt: iso(90) }));
+    assert.equal(before.accepted, true);
+    assert.equal(h.manager.getPool(POOL)?.providerBlocked, true);
+    assert.equal(h.manager.assessRoute(ROUTE, BINDING).status, 'blocked');
+    // 残量不明の観測でも解除しない
+    h.setTime(110);
+    h.manager.ingestSnapshot(snap([win('session', null, { observedAt: iso(110), confidence: 'unknown' })], { observedAt: iso(110), completeness: 'partial' }));
+    assert.equal(h.manager.getPool(POOL)?.providerBlocked, true);
+    // ブロック後に取得された有効な観測で解除
+    h.setTime(120);
+    h.manager.ingestSnapshot(snap([win('session', 58, { observedAt: iso(120) }), win('weekly_all', 70, { observedAt: iso(120) })], { observedAt: iso(120) }));
+    assert.equal(h.manager.getPool(POOL)?.providerBlocked, false);
+    assert.equal(h.manager.getPool(POOL)?.blockedAt, null);
+    h.storage.close();
+  });
+});
+
+describe('独立レビュー回帰 H4: 起動前に起きていた減少を後発予約へ流用しない', () => {
+  it('A 実行中に 80→73 を観測 → B（上側 7）起動・精算 → 73 のまま再観測: B の未反映量は 7 のまま、実効残量 59', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 80), win('weekly_all', 90)]));
+    const a = okReservation(reserveFor(h, 'tA', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, a).ok, true);
+    h.manager.markActive(a);
+    const observe = (seconds: number, session: number) => {
+      h.setTime(seconds);
+      h.manager.ingestSnapshot(snap([win('session', session, { observedAt: iso(seconds) }), win('weekly_all', 90, { observedAt: iso(seconds) })], { observedAt: iso(seconds) }));
+    };
+    observe(1 * MIN, 73);
+    h.setTime(2 * MIN);
+    const b = okReservation(reserveFor(h, 'tB', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, b).ok, true);
+    h.manager.markActive(b);
+    h.setTime(3 * MIN);
+    h.manager.settle(b);
+    observe(14 * MIN, 73); // B の精算 + reflectionLag 経過後、無変化
+    assert.equal(unreflected(h, b, 'session'), 7, 'decrease observed before B launched must not be credited to B');
+    assert.equal(effective(h, 'session'), 59);
+    assert.deepEqual(h.manager.listDrift(POOL), []);
+    // A を精算し lag 経過後に観測 → A 実行中の減少（7）は A に帰属
+    h.setTime(15 * MIN);
+    h.manager.settle(a);
+    observe(26 * MIN, 73);
+    assert.equal(unreflected(h, a, 'session'), 0);
+    assert.equal(unreflected(h, b, 'session'), 7);
+    assert.equal(effective(h, 'session'), 66);
+    h.storage.close();
+  });
+});
+
+describe('独立レビュー回帰 H5: 不可信観測・未到来リセット・リセット跨ぎ精算による過早解消をしない', () => {
+  function settled(h: Harness, resetsAt = iso(6 * 3600)): string {
+    h.manager.ingestSnapshot(snap([win('session', 80, { resetsAt }), win('weekly_all', 90)]));
+    const id = okReservation(reserveFor(h, 't1', [['session', 20], ['weekly_all', 5]]));
+    assert.equal(claim(h, id).ok, true);
+    h.manager.markActive(id);
+    h.setTime(10 * MIN);
+    h.manager.settle(id);
+    return id;
+  }
+
+  it('confidence unknown / estimated・手動入力（manual）の観測の減少では未反映残差を 1 も減らさない', () => {
+    const h = harness();
+    const id = settled(h);
+    const cases: Array<[number, Partial<QuotaWindow>]> = [
+      [21 * MIN, { confidence: 'estimated' }],
+      [22 * MIN, { source: 'manual', confidence: 'estimated' }],
+      [23 * MIN, { confidence: 'unknown' }],
+    ];
+    for (const [t, extra] of cases) {
+      h.setTime(t);
+      h.manager.ingestSnapshot(snap([{ ...win('session', 60, { observedAt: iso(t) }), ...extra }, win('weekly_all', 90, { observedAt: iso(t) })], { observedAt: iso(t) }));
+      assert.equal(unreflected(h, id, 'session'), 20, JSON.stringify(extra));
+    }
+    // 検証済みの観測でだけ反映する
+    h.setTime(24 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(24 * MIN) }), win('weekly_all', 90, { observedAt: iso(24 * MIN) })], { observedAt: iso(24 * MIN) }));
+    assert.equal(unreflected(h, id, 'session'), 10);
+    h.storage.close();
+  });
+
+  it('旧期間のリセット時刻が未到来のまま resetsAt だけが変わった観測ではロールオーバー扱いにせず解消しない', () => {
+    const h = harness();
+    const id = settled(h);
+    h.setTime(21 * MIN);
+    h.manager.ingestSnapshot(
+      snap([win('session', 100, { observedAt: iso(21 * MIN), resetsAt: iso(11 * 3600) }), win('weekly_all', 90, { observedAt: iso(21 * MIN) })], { observedAt: iso(21 * MIN) }),
+    );
+    assert.equal(unreflected(h, id, 'session'), 20);
+    assert.equal(effective(h, 'session'), 80);
+    h.storage.close();
+  });
+
+  it('リセットを跨いで実行し、リセット後に精算した予約は新期間の初回観測だけでは解消せず、新期間の減少でのみ反映する', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 80, { resetsAt: iso(20 * MIN) }), win('weekly_all', 90)]));
+    const id = okReservation(reserveFor(h, 't1', [['session', 20], ['weekly_all', 5]]));
+    assert.equal(claim(h, id).ok, true);
+    h.manager.markActive(id);
+    h.setTime(25 * MIN); // リセット（20 分）後に精算
+    h.manager.settle(id);
+    const observe = (seconds: number, session: number) => {
+      h.setTime(seconds);
+      h.manager.ingestSnapshot(
+        snap([win('session', session, { observedAt: iso(seconds), resetsAt: iso(5 * 3600) }), win('weekly_all', 90, { observedAt: iso(seconds) })], { observedAt: iso(seconds) }),
+      );
+    };
+    observe(26 * MIN, 100);
+    assert.equal(unreflected(h, id, 'session'), 20, 'first new-period observation must not resolve a reservation settled after the reset');
+    observe(36 * MIN, 90);
+    assert.equal(unreflected(h, id, 'session'), 10);
+    h.storage.close();
+  });
+});
+
+describe('独立レビュー回帰 H6: 空 appliesToModels・部分イベントのみ・別プール窓の上書き', () => {
+  it('空配列 appliesToModels の scoped 窓は全モデル（*）へ保守適用され、推定で網羅が必要', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70), win('weekly_scoped', 12, { scope: 'model', appliesToModels: [] })]));
+    const a = h.manager.assessRoute(ROUTE, BINDING);
+    assert.deepEqual(a.status === 'ok' ? a.windows.map((w) => [w.windowId, w.key.scopeKey]) : a, [['session', '*'], ['weekly_all', '*'], ['weekly_scoped', '*']]);
+    const r = reserveFor(h, 't1', [['session', 1], ['weekly_all', 1]]);
+    assert.deepEqual(r.ok ? [] : r.reasons, ['estimate-window-uncovered:weekly_scoped']);
+    h.storage.close();
+  });
+
+  it('部分イベント（partial）だけでは判定せず（no-full-snapshot）、必須と報告された account 窓は以後必須になる', () => {
+    const h = harness();
+    h.manager.registerPools([{ poolId: 'pool-new', requiredWindowIds: ['session'] }]);
+    const binding: UsagePoolBinding = { accountPoolId: 'pool-new', modelScopedPoolIds: [] };
+    h.manager.ingestSnapshot(snap([win('session', 60, { poolId: 'pool-new' })], { poolId: 'pool-new', completeness: 'partial' }));
+    const partial = h.manager.assessRoute(ROUTE, binding);
+    assert.deepEqual([partial.status, partial.status === 'ok' ? '' : partial.reason], ['unknown', 'required-window-missing:(no-full-snapshot)']);
+    h.manager.ingestSnapshot(snap([win('session', 60, { poolId: 'pool-new' }), { ...win('weekly_all', 70, { poolId: 'pool-new' }), required: true }], { poolId: 'pool-new' }));
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'ok');
+    assert.deepEqual(h.manager.getPool('pool-new')?.stickyScopedWindows, [{ poolId: 'pool-new', windowId: 'weekly_all' }]);
+    // 設定からの再登録でも学習した必須窓は消えない
+    h.manager.registerPools([{ poolId: 'pool-new', requiredWindowIds: ['session'] }]);
+    assert.deepEqual(h.manager.getPool('pool-new')?.stickyScopedWindows, [{ poolId: 'pool-new', windowId: 'weekly_all' }]);
+    // プラン変更後は新 epoch の full 取得まで再び判定しない
+    h.setTime(10);
+    h.manager.reportPlanChange('pool-new', { newPlanIdentity: 'plan-x' });
+    assert.equal(h.manager.getPool('pool-new')?.lastFullObservedAt, null);
+    h.storage.close();
+  });
+
+  it('スナップショットのプールとも子プールとも無関係な登録済みプールの窓を含むスナップショットは丸ごと拒否する', () => {
+    const h = harness();
+    h.manager.registerPools([{ poolId: 'pool-other', requiredWindowIds: ['session'] }]);
+    h.manager.ingestSnapshot(snap([win('session', 50, { poolId: 'pool-other' })], { poolId: 'pool-other' }));
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)]));
+    h.setTime(10);
+    const hostile = h.manager.ingestSnapshot(
+      snap([win('session', 61, { observedAt: iso(10) }), win('weekly_all', 70, { observedAt: iso(10) }), win('session', 100, { poolId: 'pool-other', observedAt: iso(10) })], { observedAt: iso(10) }),
+    );
+    assert.deepEqual([hostile.accepted, hostile.errors], [false, ['foreign-pool-window']]);
+    assert.equal(h.storage.quota.getWindow({ poolId: 'pool-other', windowId: 'session', scopeKey: '*' })?.remainingPercent, 50);
+    assert.equal(h.storage.quota.getWindow({ poolId: POOL, windowId: 'session', scopeKey: '*' })?.remainingPercent, 60);
+    // 子のモデル固有プール（未登録 → 子として登録、登録済みの子）の窓は受け付ける
+    const child = h.manager.ingestSnapshot(
+      snap([win('session', 61, { observedAt: iso(10) }), win('weekly_all', 70, { observedAt: iso(10) }), win('weekly_child', 40, { poolId: 'pool-child', observedAt: iso(10), appliesToModels: ['model-s'] })], { observedAt: iso(10) }),
+    );
+    assert.equal(child.accepted, true);
+    assert.equal(h.manager.getPool('pool-child')?.parentAccountPoolId, POOL);
+    h.storage.close();
+  });
+});
+
+describe('独立レビュー回帰 H7: 非同期 onClaimed・attemptId 差替え・起動意図なしクレーム', () => {
+  it('onClaimed が Promise を返したらクレーム全体をロールバックし、await 後の継続はストレージへ到達できない', async () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 90), win('weekly_all', 90)]));
+    const id = okReservation(reserveFor(h, 't1', [['session', 5], ['weekly_all', 1]]));
+    let continuation: Promise<string> | null = null;
+    assert.throws(
+      () =>
+        claim(h, id, {
+          onClaimed: () => {
+            continuation = (async () => {
+              await Promise.resolve();
+              try {
+                h.manager.release(id, 'late-write');
+                return 'wrote';
+              } catch {
+                return 'blocked';
+              }
+            })();
+            return continuation;
+          },
+        }),
+      /Async callbacks are not allowed/,
+    );
+    assert.equal(h.manager.getReservation(id)?.status, 'held');
+    assert.equal(h.manager.activeSlotCount(), 0);
+    assert.equal(await (continuation as unknown as Promise<string>), 'blocked');
+    assert.equal(h.manager.getReservation(id)?.status, 'held');
+    // thenable も同様
+    assert.throws(() => claim(h, id, { onClaimed: () => ({ then: () => {} }) }), /Async callbacks are not allowed/);
+    assert.equal(h.manager.activeSlotCount(), 0);
+    h.storage.close();
+  });
+
+  it('予約時の attemptId と異なる attemptId のクレームは attempt-id-mismatch。確定後の attemptId 変更は SQLite が拒否', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 90), win('weekly_all', 90)]));
+    const fixed = h.manager.reserve({ runId: 'run-1', taskId: 't1', attemptId: 'att-1', route: ROUTE, usagePool: BINDING, estimate: est(ROUTE, [['session', 5], ['weekly_all', 1]]), billing: billingAt(0) });
+    const id = okReservation(fixed);
+    const mismatch = claim(h, id, { attemptId: 'att-2' });
+    assert.deepEqual(mismatch.ok ? [] : mismatch.reasons, ['attempt-id-mismatch']);
+    assert.equal(h.manager.getReservation(id)?.status, 'held');
+    const ok = claim(h, id, { attemptId: 'att-1' });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.ok ? ok.slot.attemptId : '', 'att-1');
+    assert.throws(() => h.storage.quota.updateReservation(id, { attemptId: 'att-2', updatedAt: iso(1) }), /attempt_id is immutable/);
+    // 予約時に未指定 → クレームで確定 → 以後変更不可
+    const open = okReservation(reserveFor(h, 't2', [['session', 5], ['weekly_all', 1]]));
+    assert.equal(claim(h, open, { attemptId: 'att-9' }).ok, true);
+    assert.equal(h.manager.getReservation(open)?.attemptId, 'att-9');
+    assert.throws(() => h.storage.quota.updateReservation(open, { attemptId: null, updatedAt: iso(1) }), /attempt_id is immutable/);
+    h.storage.close();
+  });
+
+  it('onClaimed 省略は allowWithoutDispatchIntent: true の明示がない限り dispatch-intent-callback-required', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 90), win('weekly_all', 90)]));
+    const id = okReservation(reserveFor(h, 't1', [['session', 5], ['weekly_all', 1]]));
+    const base = { reservationId: id, route: ROUTE, usagePool: BINDING, billing: billingAt(0) };
+    const denied = h.manager.claimLaunch(base);
+    assert.deepEqual(denied.ok ? [] : denied.reasons, ['dispatch-intent-callback-required']);
+    assert.equal(h.manager.activeSlotCount(), 0);
+    assert.equal(h.manager.claimLaunch({ ...base, allowWithoutDispatchIntent: true }).ok, true);
+    h.storage.close();
+  });
+});
+
+describe('独立レビュー回帰 M3: 予約時の消費推定は routeId・basis・sampleSize を実行時検証する', () => {
+  it('別ルートの routeId・basis 欠落・sampleSize 不正は拒否', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)]));
+    const good = est(ROUTE, [['session', 1], ['weekly_all', 1]]) as Record<string, unknown>;
+    const cases: Array<[unknown, string]> = [
+      [{ ...good, routeId: 'provider-a::model-s::high' }, 'estimate-route-mismatch'],
+      [{ ...good, basis: undefined }, 'estimate-invalid:basis'],
+      [{ ...good, sampleSize: -1 }, 'estimate-invalid:sampleSize'],
+    ];
+    for (const [estimate, reason] of cases) {
+      const r = h.manager.reserve({ runId: 'run-1', taskId: 't1', route: ROUTE, usagePool: BINDING, estimate: JSON.parse(JSON.stringify(estimate)) as unknown, billing: billingAt(0) });
+      assert.deepEqual(r.ok ? [] : r.reasons, [reason]);
+    }
+    h.storage.close();
+  });
+});
+
+describe('独立レビュー回帰 M4: 予約なしの急減（管理外消費・プラン変更疑い）', () => {
+  it('予約なしの減少は unattributed_drift に記録し、40%pt 超の単一観測の急減は plan-change-pending に倒す', () => {
+    const h = harness();
+    const observe = (seconds: number, session: number, identity: string | null = 'plan-a') => {
+      h.setTime(seconds);
+      return h.manager.ingestSnapshot(
+        snap([win('session', session, { observedAt: iso(seconds) }), win('weekly_all', 90, { observedAt: iso(seconds) })], { observedAt: iso(seconds), identity }),
+      );
+    };
+    observe(0, 80);
+    observe(60, 70);
+    const small = h.manager.listDrift(POOL);
+    assert.deepEqual(small.map((d) => [d.windowId, d.kind, d.excessPercent]), [['session', 'unattributed-consumption', 10]]);
+    assert.equal(h.manager.getPool(POOL)?.lifecycle, 'active');
+    const sudden = observe(120, 16);
+    assert.ok(sudden.errors.includes('sudden-drop-suspected:session'), sudden.errors.join());
+    assert.equal(sudden.lifecycle, 'plan-change-pending');
+    assert.equal(h.manager.listDrift(POOL).at(-1)?.excessPercent, 54);
+    const blocked = reserveFor(h, 't1', [['session', 1], ['weekly_all', 1]]);
+    assert.deepEqual(blocked.ok ? [] : blocked.reasons, ['pool-plan-change-pending']);
+    // 同じプラン識別子の新しい full 観測で確認され、active に戻る（epoch は変えない）
+    const resumed = observe(180, 16);
+    assert.equal(resumed.lifecycle, 'active');
+    assert.equal(h.manager.getPool(POOL)?.planEpoch, 0);
+    h.storage.close();
+  });
+
+  it('識別子を観測できない経路ではユーザー確認まで plan-change-pending を維持する', () => {
+    const h = harness();
+    const observe = (seconds: number, session: number) => {
+      h.setTime(seconds);
+      return h.manager.ingestSnapshot(snap([win('session', session, { observedAt: iso(seconds) }), win('weekly_all', 90, { observedAt: iso(seconds) })], { observedAt: iso(seconds) }));
+    };
+    observe(0, 80);
+    assert.equal(observe(60, 20).lifecycle, 'plan-change-pending');
+    assert.equal(observe(120, 20).lifecycle, 'plan-change-pending');
+    assert.equal(h.manager.confirmPlan(POOL, 'plan-confirmed'), 'active');
+    h.storage.close();
+  });
+});
+
+describe('独立レビュー回帰 M5: execution_slots の上限は永続ポリシー slot_policy でも強制される', () => {
+  it('既定ポリシー 2: 直接 INSERT で slot_limit = 3 を渡しても 3 件目・index 2 は SQLite が拒否する', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 90), win('weekly_all', 90)]));
+    assert.equal(h.manager.getSlotPolicy(), 2);
+    const ids = ['t1', 't2', 't3'].map((t) => okReservation(reserveFor(h, t, [['session', 5], ['weekly_all', 1]])));
+    const [r1, r2, r3] = ids as [string, string, string];
+    assert.equal(claim(h, r1).ok, true);
+    const direct = (slotId: string, slotIndex: number, reservationId: string, taskId: string) =>
+      h.storage.quota.insertSlot({ slotId, slotIndex, slotLimit: 3, reservationId, taskId, attemptId: null, status: 'held', acquiredAt: iso(0), endedAt: null });
+    // 保持 1 件でも index 2（ポリシー上限外）は拒否
+    assert.throws(() => direct('slot-x', 2, r3, 't3'), /execution slot limit exceeded/);
+    assert.equal(claim(h, r2).ok, true);
+    // 保持 2 件 → slot_limit = 3 を渡しても拒否
+    assert.throws(() => direct('slot-y', 2, r3, 't3'), /execution slot limit exceeded/);
+    h.storage.close();
+  });
+
+  it('maxChildConcurrency 3 の設定でも永続ポリシーが 2 なら 3 件目は concurrency-exhausted。ポリシーを 3 にすれば通る（4 は拒否）', () => {
+    const h = harness(':memory:', { ...policy, maxChildConcurrency: 3 });
+    h.manager.ingestSnapshot(snap([win('session', 90), win('weekly_all', 90)]));
+    const ids = ['t1', 't2', 't3'].map((t) => okReservation(reserveFor(h, t, [['session', 5], ['weekly_all', 1]])));
+    const [r1, r2, r3] = ids as [string, string, string];
+    assert.equal(claim(h, r1).ok, true);
+    assert.equal(claim(h, r2).ok, true);
+    const third = claim(h, r3);
+    assert.deepEqual(third.ok ? [] : third.reasons, ['concurrency-exhausted']);
+    assert.throws(() => h.manager.setSlotPolicy(4));
+    assert.throws(() => h.manager.setSlotPolicy(0));
+    h.manager.setSlotPolicy(3);
+    assert.equal(claim(h, r3).ok, true);
+    assert.equal(h.manager.activeSlotCount(), 3);
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wave 1A ↔ Wave 1B 結合 E2E（M1・H1 実ファイル WAL・M2 複数アカウント）
+// ---------------------------------------------------------------------------
+
+describe('アダプター ↔ QuotaRefreshCoordinator ↔ QuotaReservationManager ↔ routeTask 結合 E2E', () => {
+  const okProc = (stdout: string) => ({
+    exitCode: 0,
+    signal: null,
+    stdout,
+    stderr: '',
+    timedOut: false,
+    truncated: false,
+    durationMs: 1,
+  });
+
+  it('3 アダプター（Antigravity / Codex / Claude）の BillingEvidence とスナップショットを無変換でルーティング・予約・起動クレームまで接続できる（M1）', async () => {
+    const dbPath = join(tempDir, 'e2e-three-adapters.sqlite');
+    const storage = new SqliteStorage({ dbPath });
+    const now = new Date(T0);
+    const clock = () => now;
+    const manager = new QuotaReservationManager({ storage, policy, now: clock });
+    manager.registerPools([
+      { poolId: 'pool-agy', requiredWindowIds: ['five_hour', 'weekly'] },
+      { poolId: 'pool-cdx', requiredWindowIds: ['primary', 'secondary'] },
+      { poolId: 'pool-cld', requiredWindowIds: ['session', 'weekly_all'] },
+    ]);
+
+    const agyRunner: ProcessRunner = {
+      async run() {
+        return okProc(
+          JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              data: {
+                groups: [
+                  {
+                    name: 'group-primary',
+                    buckets: [
+                      { window: '5h', remaining_fraction: 0.8, reset_time: iso(5 * 3600) },
+                      { window: 'weekly', remaining_fraction: 0.75, reset_time: iso(7 * 86400) },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+        );
+      },
+    };
+    const cdxRunner: ProcessRunner = {
+      async run() {
+        return okProc(
+          [
+            JSON.stringify({ id: 1, result: { userAgent: 'synthetic-codex' } }),
+            JSON.stringify({
+              id: 2,
+              result: {
+                ordinaryUsageAllowed: true,
+                rateLimits: {
+                  limitId: 'main',
+                  planType: 'plan-sub',
+                  credits: { hasCredits: false, unlimited: false, balance: '0' },
+                  primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: Math.floor((T0 + 5 * 3600 * 1000) / 1000) },
+                  secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: Math.floor((T0 + 7 * 86400 * 1000) / 1000) },
+                },
+              },
+            }),
+          ].join('\n') + '\n',
+        );
+      },
+    };
+    const cldRunner: ProcessRunner = {
+      async run(_cmd, args) {
+        if (args.includes('status')) {
+          return okProc(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'plan-tier' }));
+        }
+        return okProc(
+          [
+            JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none' }),
+            JSON.stringify({
+              type: 'result',
+              usage_report: {
+                rate_limits: {
+                  limits: [
+                    { kind: 'session', percent: 15, resets_at: iso(5 * 3600) },
+                    { kind: 'weekly_all', percent: 10, resets_at: iso(7 * 86400) },
+                  ],
+                },
+              },
+            }),
+          ].join('\n') + '\n',
+        );
+      },
+    };
+
+    const agy = new AntigravityQuotaSource({
+      runner: agyRunner,
+      groups: [{ groupName: 'group-primary', poolId: 'pool-agy' }],
+      authType: 'oauth-personal',
+      env: {},
+      now: clock,
+    });
+    const cdx = new CodexQuotaSource({
+      runner: cdxRunner,
+      poolId: 'pool-cdx',
+      authMethod: 'chatgpt',
+      env: {},
+      now: clock,
+    });
+    const cld = new ClaudeQuotaSource({
+      runner: cldRunner,
+      poolId: 'pool-cld',
+      checkAuthStatus: true,
+      env: {},
+      now: clock,
+    });
+
+    const coordinator = new QuotaRefreshCoordinator({
+      quota: policy.quota,
+      sink: (snapshots) => {
+        for (const s of snapshots) manager.ingestSnapshot(s);
+      },
+      now: clock,
+    });
+
+    const outcomes = await Promise.all([coordinator.ensureFresh(agy), coordinator.ensureFresh(cdx), coordinator.ensureFresh(cld)]);
+    assert.deepEqual(
+      outcomes.map((o) => o.status),
+      ['fetched', 'fetched', 'fetched'],
+    );
+
+    const billingAgy = agy.getBillingEvidence('pool-agy');
+    const billingCdx = cdx.getBillingEvidence();
+    const billingCld = cld.getBillingEvidence();
+    assert.ok(billingAgy && billingCdx && billingCld);
+    assert.deepEqual(
+      [billingAgy.class, billingCdx.class, billingCld.class],
+      ['subscription-verified', 'subscription-verified', 'subscription-verified'],
+    );
+
+    const makeRoute = (
+      providerInstanceId: string,
+      modelId: string,
+      poolId: string,
+      billing: BillingEvidence,
+      suitability: number,
+    ): RouterRoute => ({
+      providerInstanceId,
+      modelId,
+      reasoningEffort: 'medium',
+      routeId: `${providerInstanceId}::${modelId}::medium`,
+      providerOptions: { effort: 'medium' },
+      usagePool: { accountPoolId: poolId, modelScopedPoolIds: [] },
+      billing,
+      allowedInvocations: ['interactive'],
+      profile: {
+        tier: 3,
+        capabilities: ['coding', 'review'],
+        suitabilityPriors: { feature: suitability },
+        providerInstanceId,
+      },
+      catalogVersion: 'cat-e2e',
+      availability: { inLiveCatalog: true, providerEnabled: true, authenticated: true, optionValuesSupported: true },
+    });
+
+    const routes: RouterRoute[] = [
+      makeRoute('prov-agy', 'model-a', 'pool-agy', billingAgy, 70),
+      makeRoute('prov-cdx', 'model-b', 'pool-cdx', billingCdx, 75),
+      makeRoute('prov-cld', 'model-c', 'pool-cld', billingCld, 92),
+    ];
+
+    const quotaMap = new Map(routes.map((r) => [r.routeId, manager.assessRoute(r, r.usagePool)]));
+    for (const assessment of quotaMap.values()) assert.equal(assessment.status, 'ok');
+
+    const planFor = (planId: string, r: RouterRoute, windows: [string, number][]): ExecutionPlanCandidate => ({
+      planId,
+      mode: 'A',
+      maxConcurrentChildren: 0,
+      steps: [
+        {
+          stepId: `${planId}-s1`,
+          role: 'implement',
+          routeId: r.routeId,
+          estimate: {
+            routeId: r.routeId,
+            perWindow: windows.map(([windowId, upper]) => ({
+              poolId: r.usagePool.accountPoolId as string,
+              windowId,
+              lowerPercent: upper * 0.5,
+              expectedPercent: upper * 0.75,
+              upperPercent: upper,
+              unit: 'window-percent',
+            })),
+            basis: 'prior',
+            sampleSize: 0,
+          },
+          expectedMinutes: 10,
+          dependsOn: [],
+        },
+      ],
+    });
+
+    const plans: ExecutionPlanCandidate[] = [
+      planFor('plan-agy', routes[0]!, [['five_hour', 4], ['weekly', 2]]),
+      planFor('plan-cdx', routes[1]!, [['primary', 4], ['secondary', 2]]),
+      planFor('plan-cld', routes[2]!, [['session', 4], ['weekly_all', 2]]),
+    ];
+
+    const routed = routeTask({
+      runId: 'run-e2e',
+      taskId: 'task-e2e',
+      now,
+      policy,
+      catalogVersion: 'cat-e2e',
+      task: { kind: 'feature', risk: 'low', minTier: 2, requiredCapabilities: ['coding'], invocation: 'interactive' },
+      routes,
+      plans,
+      quota: quotaMap,
+      activeSlots: manager.activeSlotCount(),
+    });
+    assert.equal(routed.outcome, 'selected');
+    assert.equal(routed.selected?.plan.planId, 'plan-cld');
+
+    const chosenStep = routed.selected!.plan.steps[0]!;
+    const chosenRoute = routes.find((r) => r.routeId === chosenStep.routeId)!;
+    const reserved = manager.reserve({
+      runId: 'run-e2e',
+      taskId: 'task-e2e',
+      attemptId: 'att-e2e',
+      route: chosenRoute,
+      usagePool: chosenRoute.usagePool,
+      estimate: chosenStep.estimate,
+      billing: chosenRoute.billing,
+    });
+    assert.equal(reserved.ok, true);
+    if (!reserved.ok) throw new Error('unreachable');
+
+    const claimed = manager.claimLaunch({
+      reservationId: reserved.reservation.reservationId,
+      attemptId: 'att-e2e',
+      route: chosenRoute,
+      usagePool: chosenRoute.usagePool,
+      billing: chosenRoute.billing,
+      onClaimed: () => {
+        // outbox 相当の同期コールバック
+      },
+    });
+    assert.equal(claimed.ok, true);
+    storage.close();
+  });
+
+  it('Claude アダプターの display_name に秘密値 Bearer が含まれても、実ファイル SQLite と live -wal に 1 バイトも残留しない（H1 E2E）', async () => {
+    const secretToken = 'synthAdapterWalLeak999';
+    const dbPath = join(tempDir, 'e2e-claude-wal-secret.sqlite');
+    const storage = new SqliteStorage({ dbPath });
+    const now = new Date(T0);
+    const manager = new QuotaReservationManager({ storage, policy, now: () => now });
+    manager.registerPools([{ poolId: 'pool-cld-secret', requiredWindowIds: ['session', 'weekly_all'] }]);
+
+    const cld = new ClaudeQuotaSource({
+      runner: {
+        async run() {
+          return okProc(
+            [
+              JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none' }),
+              JSON.stringify({
+                type: 'result',
+                usage_report: {
+                  rate_limits: {
+                    limits: [
+                      { kind: 'session', percent: 25, resets_at: iso(5 * 3600) },
+                      { kind: 'weekly_all', percent: 15, resets_at: iso(7 * 86400) },
+                      {
+                        kind: 'weekly_scoped',
+                        percent: 40,
+                        resets_at: iso(7 * 86400),
+                        scope: { model: { display_name: `Authorization: Bearer ${secretToken}` } },
+                      },
+                    ],
+                  },
+                },
+              }),
+            ].join('\n') + '\n',
+          );
+        },
+      },
+      poolId: 'pool-cld-secret',
+      env: {},
+      now: () => now,
+    });
+
+    const coordinator = new QuotaRefreshCoordinator({
+      quota: policy.quota,
+      sink: (snapshots) => {
+        for (const s of snapshots) manager.ingestSnapshot(s);
+      },
+      now: () => now,
+    });
+
+    const out = await coordinator.ensureFresh(cld);
+    assert.equal(out.status, 'fetched');
+
+    const stored = storage.quota.listWindows(['pool-cld-secret']);
+    const scoped = stored.find((w) => w.scope === 'model');
+    assert.ok(scoped);
+    assert.match(scoped.windowId, /^weekly_scoped:h[0-9a-f]{16}$/);
+
+    // close 前の実ファイル（本体 + live -wal + -shm）に秘密値が 1 バイトも残留しないこと
+    for (const filePath of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (!existsSync(filePath)) continue;
+      const raw = readFileSync(filePath).toString('latin1');
+      assert.equal(raw.includes(secretToken), false, `secret leaked in live ${filePath}`);
+      assert.equal(raw.toLowerCase().includes('bearer'), false, `bearer leaked in live ${filePath}`);
+    }
+
+    storage.close();
+
+    // close 後の本体 DB にも残留しないこと
+    const closedRaw = readFileSync(dbPath).toString('latin1');
+    assert.equal(closedRaw.includes(secretToken), false, 'secret leaked in closed DB');
+    assert.equal(closedRaw.toLowerCase().includes('bearer'), false, 'bearer leaked in closed DB');
+  });
+
+  it('同一プロバイダー（Codex）の 2 アカウントが別 instanceKey で並列更新でき、鮮度キャッシュ・失敗バックオフが干渉しない（M2 E2E）', async () => {
+    const storage = new SqliteStorage({ dbPath: ':memory:' });
+    const now = new Date(T0);
+    const manager = new QuotaReservationManager({ storage, policy, now: () => now });
+    manager.registerPools([
+      { poolId: 'pool-cdx-acct-a', requiredWindowIds: ['primary', 'secondary'] },
+      { poolId: 'pool-cdx-acct-b', requiredWindowIds: ['primary', 'secondary'] },
+    ]);
+
+    let callsA = 0;
+    let callsB = 0;
+    const makeCodexStdout = (primaryUsed: number) =>
+      [
+        JSON.stringify({ id: 1, result: { userAgent: 'synthetic-codex' } }),
+        JSON.stringify({
+          id: 2,
+          result: {
+            ordinaryUsageAllowed: true,
+            rateLimits: {
+              limitId: 'main',
+              planType: 'plan-sub',
+              credits: { hasCredits: false, unlimited: false, balance: '0' },
+              primary: { usedPercent: primaryUsed, windowDurationMins: 300, resetsAt: Math.floor((T0 + 5 * 3600 * 1000) / 1000) },
+              secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: Math.floor((T0 + 7 * 86400 * 1000) / 1000) },
+            },
+          },
+        }),
+      ].join('\n') + '\n';
+
+    const acctA = new CodexQuotaSource({
+      runner: {
+        async run() {
+          callsA += 1;
+          return okProc(makeCodexStdout(20));
+        },
+      },
+      poolId: 'pool-cdx-acct-a',
+      authMethod: 'chatgpt',
+      env: {},
+      now: () => now,
+    });
+    const acctB = new CodexQuotaSource({
+      runner: {
+        async run() {
+          callsB += 1;
+          return okProc(makeCodexStdout(55));
+        },
+      },
+      poolId: 'pool-cdx-acct-b',
+      authMethod: 'chatgpt',
+      env: {},
+      now: () => now,
+    });
+
+    assert.equal(acctA.sourceId, acctB.sourceId);
+    assert.notEqual(acctA.instanceKey, acctB.instanceKey);
+
+    const coordinator = new QuotaRefreshCoordinator({
+      quota: policy.quota,
+      sink: (snapshots) => {
+        for (const s of snapshots) manager.ingestSnapshot(s);
+      },
+      now: () => now,
+    });
+
+    const [resA, resB] = await Promise.all([coordinator.ensureFresh(acctA), coordinator.ensureFresh(acctB)]);
+    assert.equal(resA.status, 'fetched');
+    assert.equal(resB.status, 'fetched');
+    assert.deepEqual([callsA, callsB], [1, 1]);
+    assert.equal(storage.quota.getWindow({ poolId: 'pool-cdx-acct-a', windowId: 'primary', scopeKey: '*' })?.remainingPercent, 80);
+    assert.equal(storage.quota.getWindow({ poolId: 'pool-cdx-acct-b', windowId: 'primary', scopeKey: '*' })?.remainingPercent, 45);
+    storage.close();
   });
 });

@@ -116,8 +116,13 @@ export interface AgentRunner {
 // ---------------------------------------------------------------------------
 
 export interface QuotaSource {
-  /** 取得経路の識別子（例: スナップショットの `source` に入る値）。 */
+  /** 取得経路の識別子（例: スナップショットの `source` に入る値）。同種プロバイダーでは同じ値になり得る。 */
   readonly sourceId: string;
+  /**
+   * 同じ `sourceId` を持つ別インスタンス・別アカウントを区別するキー（例: 対象プール ID）。秘密値・個人識別子を含めない。
+   * 鮮度キャッシュ・single-flight・バックオフはこのキーと `sourceId` の組で分離する（M2）。
+   */
+  readonly instanceKey?: string;
   /** 観測値を正規化して返す。取得・検証に失敗した場合は `schemaStatus: 'invalid'` のスナップショットを返す。 */
   fetchSnapshots(): Promise<PoolSnapshot[]>;
 }
@@ -229,6 +234,7 @@ export interface ReservationWindowPatch {
   unreflectedPercent?: number;
   baselineRemainingPercent?: number | null;
   periodResetsAt?: string | null;
+  baselineObservedAt?: string | null;
 }
 
 /**
@@ -260,6 +266,9 @@ export interface QuotaRepository {
   getSlotByReservation(reservationId: string): ExecutionSlotRecord | null;
   listSlots(status?: ExecutionSlotStatus): ExecutionSlotRecord[];
   endSlot(slotId: string, status: Exclude<ExecutionSlotStatus, 'held'>, endedAt: string): void;
+  /** 永続スロット上限ポリシー（1–3、既定 2）。SQLite トリガーが挿入時にも強制する（M5）。 */
+  getSlotPolicy(): number;
+  setSlotPolicy(maxSlots: number, updatedAt: string): void;
 
   getLedger(key: QuotaWindowKey): ReflectionLedgerRecord | null;
   upsertLedger(record: ReflectionLedgerRecord): void;

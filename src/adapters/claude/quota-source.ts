@@ -17,9 +17,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
-import type { PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
+import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
 import { redactText } from '../../core/redaction/redact.ts';
-import type { BillingEvidence } from '../index.ts';
 
 export const CLAUDE_USAGE_SOURCE_ID = 'claude-usage-cmd';
 export const CLAUDE_RATE_LIMIT_EVENT_SOURCE_ID = 'claude-rate-limit-event';
@@ -64,7 +63,11 @@ export interface ClaudeQuotaSourceOptions {
   /** `true` で `claude auth status --json` を実行して課金判定・プラン識別子に使う。既定 `false`。 */
   checkAuthStatus?: boolean;
   authStatusArgs?: readonly string[];
-  /** モデル固有の週次枠の表示名 → 適用モデル ID。未対応は全モデルへ保守適用（`appliesToModels` なし）。 */
+  /**
+   * モデル固有の週次枠の表示名 → 適用モデル ID。未対応・空配列は全モデルへ保守適用（`appliesToModels` なし）。
+   * 表示名が `^[A-Za-z0-9_-]{1,32}$` の安全な固定識別子でここに登録されている場合だけ `windowId` に使い、
+   * それ以外の外部表示名は不可逆ハッシュにする（秘密値の永続化残留を防ぐ）。
+   */
   scopeAliases?: Readonly<Record<string, readonly string[]>>;
   cwd?: string;
   timeoutMs?: number;
@@ -72,8 +75,13 @@ export interface ClaudeQuotaSourceOptions {
   env?: Record<string, string | undefined>;
   apiKeyEnvNames?: readonly string[];
   subscriptionAuthMethods?: readonly string[];
-  /** `true` なら、`init.apiKeySource === 'none'` を観測できない限り `subscription-verified` にしない（AO-005 §5.2 の厳格形）。 */
+  /**
+   * 既定 `true`: `init.apiKeySource === 'none'` を観測できない限り `subscription-verified` にしない（AO-005 §5.2）。
+   * `false` は観測不能な環境の利用者が明示的に緩和する場合だけ指定する。
+   */
   requireApiKeySourceNone?: boolean;
+  /** 同一プロバイダーの複数アカウント・複数インスタンスを分離するキー（M2）。省略時は `poolId` を使う。 */
+  instanceKey?: string;
   planEpoch?: number;
   now?: () => Date;
 }
@@ -91,19 +99,23 @@ export interface ClaudeAuthStatus {
 export interface ClaudeBillingInput {
   /** `claude auth status --json` の結果。取得・検証に失敗したら null。 */
   authStatus: ClaudeAuthStatus | null;
-  /** `system/init` イベントの `apiKeySource`。観測していなければ null。 */
+  /** `system/init` イベントの `apiKeySource`（単一観測）。観測していなければ null。 */
   initApiKeySource?: string | null;
+  /** 出力中のすべての `system/init` の `apiKeySource`。`none` と他の値が混在したら矛盾として API キー側へ倒す。 */
+  initApiKeySources?: readonly string[];
   env?: Record<string, string | undefined>;
   apiKeyEnvNames?: readonly string[];
   subscriptionAuthMethods?: readonly string[];
+  /** 既定 `true`（AO-005 §5.2）。`false` のときだけ `apiKeySource` 未観測でも他の根拠で判定する。 */
   requireApiKeySourceNone?: boolean;
   observedAt: string;
 }
 
 /**
  * 課金区分を安全側で判定する（AO-005 §5.2）。`subscription-verified` は、API キー環境が無く、init の
- * `apiKeySource` が API キー課金を示さず、`auth status` がログイン済みのサブスク認証方式かつ
- * `subscriptionType` を返した場合に限る。API キー系の証拠があれば `paid-api`、確認できなければ `unknown`。
+ * `apiKeySource` が `none` だけで観測され（既定）、`auth status` がログイン済みのサブスク認証方式かつ
+ * `subscriptionType` を返した場合に限る。API キー系の証拠が 1 つでもあれば（`none` との混在を含む）`paid-api`、
+ * 確認できなければ `unknown`。
  */
 export function classifyClaudeBilling(input: ClaudeBillingInput): BillingEvidence {
   const names = input.apiKeyEnvNames ?? DEFAULT_CLAUDE_API_KEY_ENV_NAMES;
@@ -112,15 +124,20 @@ export function classifyClaudeBilling(input: ClaudeBillingInput): BillingEvidenc
     const value = env[name];
     return value !== undefined && value !== '';
   });
-  const result = (cls: BillingEvidence['class'], labels: string[]): BillingEvidence => ({
+  const result = (cls: BillingEvidence['class'], evidence: string[]): BillingEvidence => ({
     class: cls,
-    labels,
-    observedAt: input.observedAt,
+    verifiedAt: input.observedAt,
+    evidence,
   });
 
+  const sources = [...(input.initApiKeySources ?? []), ...(input.initApiKeySource != null ? [input.initApiKeySource] : [])];
+  const sawNone = sources.includes('none');
+  const sawKeyed = sources.some((source) => source !== 'none');
+
   if (envHits.length > 0) return result('paid-api', envHits.map((name) => `api-key-env:${name}`));
-  const source = input.initApiKeySource ?? null;
-  if (source !== null && source !== 'none') return result('paid-api', ['api-key-source-not-none']);
+  if (sawKeyed) {
+    return result('paid-api', sawNone ? ['api-key-source-not-none', 'api-key-source-contradictory'] : ['api-key-source-not-none']);
+  }
 
   const auth = input.authStatus;
   if (auth === null) return result('unknown', ['auth-status-unavailable']);
@@ -133,12 +150,12 @@ export function classifyClaudeBilling(input: ClaudeBillingInput): BillingEvidenc
   const subscriptionMethods = (input.subscriptionAuthMethods ?? DEFAULT_CLAUDE_SUBSCRIPTION_AUTH_METHODS).map((m) => m.toLowerCase());
   if (!subscriptionMethods.includes(method)) return result('unknown', ['auth-method:unrecognized']);
   if ((auth.subscriptionType ?? '').trim() === '') return result('unknown', ['subscription-type-missing']);
-  if (input.requireApiKeySourceNone === true && source !== 'none') return result('unknown', ['api-key-source-not-observed']);
+  if ((input.requireApiKeySourceNone ?? true) && !sawNone) return result('unknown', ['api-key-source-not-observed']);
 
   return result('subscription-verified', [
     'auth-method:subscription',
     'subscription-type-reported',
-    source === 'none' ? 'api-key-source-none' : 'api-key-source-not-observed',
+    sawNone ? 'api-key-source-none' : 'api-key-source-not-observed',
   ]);
 }
 
@@ -167,7 +184,6 @@ interface RawLimit {
 
 interface ExtractedUsage {
   limits: RawLimit[];
-  initApiKeySource: string | null;
 }
 
 type ExtractResult = ({ ok: true } & ExtractedUsage) | { ok: false; error: string };
@@ -208,14 +224,10 @@ function extractUsage(stdout: string): ExtractResult {
   const documents = parseJsonDocuments(trimmed);
   if (documents === null) return extractFromText(trimmed);
 
-  let initApiKeySource: string | null = null;
   const candidates: unknown[] = [];
   for (const doc of documents) {
     for (const event of Array.isArray(doc) ? doc : [doc]) {
       if (!isRecord(event)) continue;
-      if (event.type === 'system' && event.subtype === 'init' && typeof event.apiKeySource === 'string') {
-        initApiKeySource = event.apiKeySource;
-      }
       const report = findReport(event);
       if (report !== undefined) candidates.push(report);
     }
@@ -243,7 +255,7 @@ function extractUsage(stdout: string): ExtractResult {
         return { ok: false, error: 'unrecognized limit kind' };
       }
     }
-    return { ok: true, limits, initApiKeySource };
+    return { ok: true, limits };
   }
 
   const keyed = KeyedReportSchema.safeParse(report);
@@ -251,12 +263,28 @@ function extractUsage(stdout: string): ExtractResult {
   const toIso = (value: string | null | undefined): string | null => (value == null ? null : new Date(value).toISOString());
   return {
     ok: true,
-    initApiKeySource,
     limits: [
       { kind: 'session', usedPercent: keyed.data['5h'].used, resetsAt: toIso(keyed.data['5h'].resets_at), modelLabel: null },
       { kind: 'weekly_all', usedPercent: keyed.data.weekly.used, resetsAt: toIso(keyed.data.weekly.resets_at), modelLabel: null },
     ],
   };
+}
+
+/**
+ * 出力中のすべての `system/init` イベントから `apiKeySource` を集める。使用量レポートの検証結果とは独立に実行する
+ * （数値異常・形式崩れでも API キー証拠を失わないため）。文字列以外の値は未知の API キー経路として扱う。
+ */
+function collectInitApiKeySources(stdout: string): string[] {
+  const documents = parseJsonDocuments(stripAnsi(stdout).trim());
+  if (documents === null) return [];
+  const sources: string[] = [];
+  for (const doc of documents) {
+    for (const event of Array.isArray(doc) ? doc : [doc]) {
+      if (!isRecord(event) || event.type !== 'system' || event.subtype !== 'init' || !('apiKeySource' in event)) continue;
+      sources.push(typeof event.apiKeySource === 'string' ? event.apiKeySource : 'unrecognized');
+    }
+  }
+  return sources;
 }
 
 /** イベント 1 件から使用量レポート候補（`limits` 配列または `5h` キー形式）を探す。 */
@@ -329,14 +357,15 @@ function extractFromText(text: string): ExtractResult {
     }
   }
   if (limits.length === 0) return { ok: false, error: 'usage report not found in text output' };
-  return { ok: true, limits, initApiKeySource: null };
+  return { ok: true, limits };
 }
 
 interface BuildContext {
   poolId: string;
   observedAt: string;
   planEpoch: number;
-  aliases: ReadonlyMap<string, readonly string[]>;
+  /** 表示名（小文字）→ 適用モデル。空配列・未設定は `undefined`（全モデルへ保守適用）。 */
+  aliases: ReadonlyMap<string, readonly string[] | undefined>;
 }
 
 /** 検証済みの生の枠を `QuotaWindow[]` にする。必須枠（session / weekly_all）の欠落・重複は失敗にする。 */
@@ -358,7 +387,7 @@ function buildUsageWindows(limits: readonly RawLimit[], ctx: BuildContext): { ok
       windowId = 'weekly_all';
     } else {
       const label = limit.modelLabel ?? '';
-      windowId = `weekly_scoped:${scopeSlug(label)}`;
+      windowId = `weekly_scoped:${scopeWindowSuffix(label, ctx.aliases)}`;
       scope = 'model';
       required = false;
       const models = ctx.aliases.get(label.trim().toLowerCase());
@@ -388,11 +417,16 @@ function buildUsageWindows(limits: readonly RawLimit[], ctx: BuildContext): { ok
   return { ok: true, windows };
 }
 
-/** 表示名から安定した `windowId` 接尾辞を作る。ASCII 英数字が取れなければ表示名のハッシュにする。 */
-function scopeSlug(label: string): string {
-  const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48);
-  if (slug !== '') return slug;
-  return `h${createHash('sha256').update(label).digest('hex').slice(0, 12)}`;
+const SAFE_SCOPE_ID = /^[A-Za-z0-9_-]{1,32}$/;
+
+/**
+ * モデル固有枠の `windowId` 接尾辞。外部の表示名は秘密値を含み得るため、生文字列を slug 化して永続化しない。
+ * 設定の `scopeAliases` に明示登録された安全な固定識別子（`redactText` で不変かつ `^[A-Za-z0-9_-]{1,32}$`）だけを
+ * 小文字で使い、それ以外はすべて不可逆 SHA-256 の先頭 16 桁（`h<hex>`）にする。
+ */
+function scopeWindowSuffix(label: string, aliases: ReadonlyMap<string, readonly string[] | undefined>): string {
+  if (SAFE_SCOPE_ID.test(label) && redactText(label) === label && aliases.has(label.toLowerCase())) return label.toLowerCase();
+  return `h${createHash('sha256').update(label).digest('hex').slice(0, 16)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,6 +461,8 @@ export interface ClaudeRateLimitEventOptions {
   poolId: string;
   /** `auth status` 等で観測済みのプラン識別子があれば渡す。 */
   observedPlanIdentity?: string | null;
+  /** 同一プロバイダーの複数アカウント・複数インスタンスを分離するキー（M2）。省略時は `poolId` を使う。 */
+  instanceKey?: string;
   planEpoch?: number;
   now?: () => Date;
 }
@@ -510,16 +546,25 @@ type RunResult = { ok: true; stdout: string } | { ok: false; error: string };
 
 export class ClaudeQuotaSource implements QuotaSource {
   readonly sourceId = CLAUDE_USAGE_SOURCE_ID;
+  readonly instanceKey: string;
 
   readonly #options: ClaudeQuotaSourceOptions;
-  readonly #aliases: ReadonlyMap<string, readonly string[]>;
+  readonly #aliases: ReadonlyMap<string, readonly string[] | undefined>;
   #billing: BillingEvidence | null = null;
 
   constructor(options: ClaudeQuotaSourceOptions) {
     if (options.poolId === '') throw new TypeError('ClaudeQuotaSource: poolId must be non-empty');
+    if (options.instanceKey !== undefined && options.instanceKey.trim() === '') {
+      throw new TypeError('ClaudeQuotaSource: instanceKey must be non-empty when provided');
+    }
     this.#options = options;
+    this.instanceKey = options.instanceKey !== undefined ? options.instanceKey.trim() : options.poolId;
     this.#aliases = new Map(
-      Object.entries(options.scopeAliases ?? {}).map(([label, models]) => [label.trim().toLowerCase(), models] as const),
+      Object.entries(options.scopeAliases ?? {}).map(([label, models]) => {
+        // 空配列・空文字のみは「対応モデル不明」。`appliesToModels: []`（全モデル対象外）にしない（AO-005 §3）。
+        const cleaned = models.filter((model) => model.trim() !== '');
+        return [label.trim().toLowerCase(), cleaned.length > 0 ? cleaned : undefined] as const;
+      }),
     );
   }
 
@@ -533,7 +578,7 @@ export class ClaudeQuotaSource implements QuotaSource {
     try {
       return [await this.#fetch(observedAt)];
     } catch {
-      this.#classify(observedAt, null, null);
+      this.#classify(observedAt, null, [], false);
       return [this.#invalid(observedAt, 'unexpected adapter failure')];
     }
   }
@@ -542,7 +587,7 @@ export class ClaudeQuotaSource implements QuotaSource {
     const o = this.#options;
     const usageRun = await this.#run(o.usageArgs ?? DEFAULT_USAGE_ARGS);
     if (!usageRun.ok) {
-      this.#classify(observedAt, null, null);
+      this.#classify(observedAt, null, [], false);
       return this.#invalid(observedAt, usageRun.error);
     }
 
@@ -554,8 +599,8 @@ export class ClaudeQuotaSource implements QuotaSource {
       if (auth.ok) authStatus = auth.status;
       else errors.push(auth.error);
     }
-    const initApiKeySource = extracted.ok ? extracted.initApiKeySource : null;
-    this.#classify(observedAt, authStatus, initApiKeySource);
+    // API キー証拠は使用量レポートの検証結果と独立に集める（数値異常でも失わない）。
+    this.#classify(observedAt, authStatus, collectInitApiKeySources(usageRun.stdout), extracted.ok);
 
     if (!extracted.ok) return this.#invalid(observedAt, extracted.error);
 
@@ -623,17 +668,22 @@ export class ClaudeQuotaSource implements QuotaSource {
     return { ok: true, stdout: result.stdout };
   }
 
-  #classify(observedAt: string, authStatus: ClaudeAuthStatus | null, initApiKeySource: string | null): void {
+  #classify(observedAt: string, authStatus: ClaudeAuthStatus | null, initApiKeySources: readonly string[], usageValid: boolean): void {
     const o = this.#options;
-    this.#billing = classifyClaudeBilling({
+    const evidence = classifyClaudeBilling({
       authStatus,
-      initApiKeySource,
+      initApiKeySources,
       observedAt,
       ...(o.env ? { env: o.env } : {}),
       ...(o.apiKeyEnvNames ? { apiKeyEnvNames: o.apiKeyEnvNames } : {}),
       ...(o.subscriptionAuthMethods ? { subscriptionAuthMethods: o.subscriptionAuthMethods } : {}),
       ...(o.requireApiKeySourceNone !== undefined ? { requireApiKeySourceNone: o.requireApiKeySourceNone } : {}),
     });
+    // 使用量レポートが検証できない取得はサブスク確認の根拠にしない。API キー証拠（paid-api）は保持する。
+    this.#billing =
+      !usageValid && evidence.class === 'subscription-verified'
+        ? { class: 'unknown', verifiedAt: observedAt, evidence: ['usage-report-invalid'] }
+        : evidence;
   }
 
   #invalid(observedAt: string, error: string): PoolSnapshot {

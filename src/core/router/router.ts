@@ -4,7 +4,11 @@
  * - ルートは `(providerInstanceId, modelId, reasoningEffort)` 単位で評価する。同じモデルが別プロバイダー経路に
  *   あっても、能力・課金・使用枠・失敗除外を経路ごとに独立に評価し、`modelId` だけで統合しない（R-1 / §2.3）。
  * - ハードフィルタ HF-1〜HF-7 を AO-005 §5.1 の順序で評価し、ソフトスコアは通過した計画にのみ適用する（R-4）。
- *   計画中の 1 ステップでも除外されれば計画全体を除外する。通過 0 件なら `paused`（R-6）。
+ *   計画単位でもルート単位の結果と計画単位の検査を HF 番号順に段階評価し、最初に不合格となった段の理由を記録する（M6）。
+ *   計画中の 1 ステップでも除外されれば計画全体を除外する。依存グラフが不正な計画は評価前に除外する（L1）。
+ *   通過 0 件なら `paused`（R-6）。
+ * - 高リスク（high / critical）は入力に関わらず独立レビュー必須（AO-004 I9 / H8）。ユーザー明示指定ルートは
+ *   有効なら他ルートへ乗り換えず、無効なら代替を自動確定せず `needs-approval`（AO-005 §6 / H8）。
  * - ソフトスコアは実行計画単位（親の分析・レビュー・切替・統合・再試行を含む）で比較し、重みは設定の
  *   `routing.weightPresets` から読む。直接実行優先・切替ヒステリシス・決定的タイブレークを適用する。
  * - 契約名・モデル ID・個人優先順位はすべて入力（設定・ライブカタログ・Quota Manager）から受け取る。
@@ -12,6 +16,7 @@
 import { randomBytes } from 'node:crypto';
 import { DecisionRecordSchema } from '../contracts/schemas.ts';
 import type {
+  BillingEvidence,
   DecisionRecord,
   ExecutionPlanCandidate,
   InvocationKind,
@@ -21,7 +26,7 @@ import type {
   RouteKey,
   TaskKind,
 } from '../contracts/schemas.ts';
-import { bandFactor, pressureBand, validateConsumptionEstimate, windowCapacityReason, windowKeyString } from '../quota/cache.ts';
+import { bandFactor, displayRouteId, pressureBand, validateConsumptionEstimate, windowCapacityReason, windowKeyString } from '../quota/cache.ts';
 import type { EffectiveWindow, RouteQuotaAssessment } from '../quota/cache.ts';
 import { billingRejectReason } from '../quota/reservation.ts';
 import { canonicalRouteId } from '../recovery/failure-classifier.ts';
@@ -33,9 +38,7 @@ import { canonicalRouteId } from '../recovery/failure-classifier.ts';
 export type HardFilterId = 'HF-1' | 'HF-2' | 'HF-3' | 'HF-4' | 'HF-5' | 'HF-6' | 'HF-7';
 
 /** 表示用ルート ID（`<providerInstanceId>::<modelId>::<reasoningEffort>`）。永続化の主キーには `canonicalRouteId` を使う。 */
-export function displayRouteId(route: RouteKey): string {
-  return `${route.providerInstanceId}::${route.modelId}::${route.reasoningEffort}`;
-}
+export { displayRouteId };
 
 /** ライブカタログ・認証の照合結果（HF-1）。 */
 export interface RouteAvailability {
@@ -47,9 +50,10 @@ export interface RouteAvailability {
 }
 
 export interface RouterRoute extends Omit<RouteCandidate, 'billing'> {
-  billing: RouteCandidate['billing'] & { budgetCapConfigured?: boolean };
+  /** 共通契約 `BillingEvidence`。実行時に `BillingEvidenceSchema` で検証する（H2）。 */
+  billing: BillingEvidence;
   availability: RouteAvailability;
-  /** 起動経路で指定可能な runtimeMode（未指定なら HF-4 の runtimeMode 照合を行わない）。 */
+  /** 起動経路で確認済みの runtimeMode。タスクが runtimeMode を要するのに未設定なら HF-4 で除外する（未知を許可しない: H8）。 */
   runtimeModes?: string[];
 }
 
@@ -63,7 +67,10 @@ export interface RouterTask {
   runtimeMode?: string;
   /** 子からの再委譲要求（常に拒否: HF-4）。 */
   nestedDelegation?: boolean;
-  /** 独立レビューを必須とするか。省略時は `policy.review.independentFor` にリスク区分が含まれるか。 */
+  /**
+   * 独立レビューを必須とするか。省略時は `policy.review.independentFor` にリスク区分が含まれるか。
+   * high / critical は false を渡しても必須（AO-004 I9: リスク由来の下限は入力で解除できない）。
+   */
   independentReviewRequired?: boolean;
 }
 
@@ -156,6 +163,7 @@ interface RouteEvaluation {
 }
 
 function isIndependentReviewRequired(task: RouterTask, policy: PolicyConfig): boolean {
+  if (task.risk === 'high' || task.risk === 'critical') return true;
   return task.independentReviewRequired ?? policy.review.independentFor.includes(task.risk);
 }
 
@@ -191,8 +199,9 @@ function evaluateRoute(route: RouterRoute, input: RouterInput, isRequested: bool
 
   // HF-4 権限・runtimeMode・再委譲禁止
   if (task.nestedDelegation === true) return exclude('HF-4', 'nested-delegation-forbidden', assessment);
-  if (task.runtimeMode !== undefined && route.runtimeModes !== undefined && !route.runtimeModes.includes(task.runtimeMode)) {
-    return exclude('HF-4', 'runtime-mode-incompatible', assessment);
+  if (task.runtimeMode !== undefined) {
+    if (route.runtimeModes === undefined) return exclude('HF-4', 'runtime-mode-unverified', assessment);
+    if (!route.runtimeModes.includes(task.runtimeMode)) return exclude('HF-4', 'runtime-mode-incompatible', assessment);
   }
 
   // HF-5 Tier・能力・品質下限
@@ -248,77 +257,108 @@ interface PlanEvaluation {
   limited: boolean;
 }
 
+const HF_ORDER: readonly HardFilterId[] = ['HF-1', 'HF-2', 'HF-3', 'HF-4', 'HF-5', 'HF-6', 'HF-7'];
+
+/**
+ * 計画の単位依存グラフの検査（L1）。重複ステップ ID・自己依存・存在しない依存先・循環のいずれかがあれば理由を返す。
+ * 不正な計画は所要時間を計算せず（`Infinity` で通さず）除外する。
+ */
+export function planGraphReason(plan: ExecutionPlanCandidate): string | null {
+  const byId = new Map<string, ExecutionPlanCandidate['steps'][number]>();
+  for (const s of plan.steps) {
+    if (byId.has(s.stepId)) return 'plan-invalid:duplicate-step';
+    byId.set(s.stepId, s);
+  }
+  for (const s of plan.steps) {
+    for (const dep of s.dependsOn) {
+      if (dep === s.stepId) return 'plan-invalid:self-dependency';
+      if (!byId.has(dep)) return 'plan-invalid:missing-dependency';
+    }
+  }
+  // 反復 DFS（白 = 未訪問 / 灰 = 探索中 / 黒 = 完了）で循環を検出する
+  const state = new Map<string, 'gray' | 'black'>();
+  for (const root of plan.steps) {
+    if (state.has(root.stepId)) continue;
+    const stack: Array<{ id: string; next: number }> = [{ id: root.stepId, next: 0 }];
+    state.set(root.stepId, 'gray');
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1] as { id: string; next: number };
+      const deps = byId.get(top.id)?.dependsOn ?? [];
+      if (top.next >= deps.length) {
+        state.set(top.id, 'black');
+        stack.pop();
+        continue;
+      }
+      const dep = deps[top.next] as string;
+      top.next += 1;
+      const seen = state.get(dep);
+      if (seen === 'gray') return 'plan-invalid:cycle';
+      if (seen === undefined) {
+        state.set(dep, 'gray');
+        stack.push({ id: dep, next: 0 });
+      }
+    }
+  }
+  return null;
+}
+
+/** 依存グラフ検査済み（非循環）の計画のクリティカルパス所要時間。 */
 function criticalPathMinutes(plan: ExecutionPlanCandidate): number {
   const byId = new Map(plan.steps.map((s) => [s.stepId, s]));
   const memo = new Map<string, number>();
-  const visit = (stepId: string, stack: Set<string>): number => {
+  const visit = (stepId: string): number => {
     const cached = memo.get(stepId);
     if (cached !== undefined) return cached;
     const step = byId.get(stepId);
     if (step === undefined) return 0;
-    if (stack.has(stepId)) return Number.POSITIVE_INFINITY; // 循環は計画不正として扱う
-    stack.add(stepId);
     let before = 0;
-    for (const dep of step.dependsOn) before = Math.max(before, visit(dep, stack));
-    stack.delete(stepId);
+    for (const dep of step.dependsOn) before = Math.max(before, visit(dep));
     const total = before + step.expectedMinutes;
     memo.set(stepId, total);
     return total;
   };
   let max = 0;
-  for (const s of plan.steps) max = Math.max(max, visit(s.stepId, new Set()));
+  for (const s of plan.steps) max = Math.max(max, visit(s.stepId));
   return max;
 }
 
+/**
+ * 計画単位のハードフィルタ。ルート単位の除外と計画単位の検査を HF-1 → HF-7 の順に段階評価し、
+ * 最初に不合格となった段の除外理由だけを記録する（前段の不合格を後段の理由で隠さない: M6）。
+ * - HF-5: ルート単位（Tier・能力・品質下限）+ 計画単位（独立レビューの有無）
+ * - HF-6: ルート単位（プール状態・U-1〜U-8）+ 推定の検証（routeId 一致を含む）+ 同一窓への合算上側推定の容量検査
+ * - HF-7: ルート単位（失敗除外・試行上限）+ 計画単位（並列上限・永続スロット・切替上限）
+ */
 function evaluatePlan(plan: ExecutionPlanCandidate, routes: ReadonlyMap<string, RouteEvaluation>, input: RouterInput): PlanEvaluation {
-  const exclusions: RouteExclusion[] = [];
-  const loads = new Map<string, PlanWindowLoad>();
-  let expectedTotal = 0;
-  let limited = false;
   const { policy, task } = input;
+  const firstRoute = plan.steps[0]?.routeId ?? plan.planId;
+  const excluded = (exclusions: RouteExclusion[]): PlanEvaluation => ({ plan, exclusions, loads: [], expectedTotal: 0, minutes: 0, limited: false });
 
+  // L1: 依存グラフが不正な計画は評価しない
+  const graph = planGraphReason(plan);
+  if (graph !== null) return excluded([{ routeId: firstRoute, filter: 'HF-1', reason: graph }]);
+
+  const byFilter = new Map<HardFilterId, RouteExclusion[]>();
+  const add = (e: RouteExclusion): void => {
+    const list = byFilter.get(e.filter) ?? [];
+    list.push(e);
+    byFilter.set(e.filter, list);
+  };
   for (const step of plan.steps) {
     const ev = routes.get(step.routeId);
-    if (ev === undefined) {
-      exclusions.push({ routeId: step.routeId, filter: 'HF-1', reason: 'catalog-missing' });
-      continue;
-    }
-    if (ev.exclusion !== null) {
-      exclusions.push(ev.exclusion);
-      continue;
-    }
-    if (ev.assessment.status !== 'ok') continue;
-    limited ||= ev.limited;
-    const check = validateConsumptionEstimate(step.estimate, ev.assessment.windows.map((w) => w.key));
-    if (!check.ok) {
-      for (const reason of check.reasons) exclusions.push({ routeId: step.routeId, filter: 'HF-6', reason });
-      continue;
-    }
-    const byKey = new Map(ev.assessment.windows.map((w) => [windowKeyString(w.key), w]));
-    for (const e of check.perWindow) {
-      const k = windowKeyString(e.key);
-      const w = byKey.get(k);
-      if (w === undefined) continue;
-      const load = loads.get(k) ?? { window: w, upper: 0, expected: 0, routeIds: new Set<string>() };
-      load.upper += e.upperPercent;
-      load.expected += e.expectedPercent;
-      load.routeIds.add(step.routeId);
-      loads.set(k, load);
-      expectedTotal += e.expectedPercent;
-    }
+    if (ev === undefined) add({ routeId: step.routeId, filter: 'HF-1', reason: 'catalog-missing' });
+    else if (ev.exclusion !== null) add(ev.exclusion);
+  }
+  const stage = (filter: HardFilterId): RouteExclusion[] => [...(byFilter.get(filter) ?? [])];
+
+  for (const filter of HF_ORDER.slice(0, 4)) {
+    const list = stage(filter);
+    if (list.length > 0) return excluded(list);
   }
 
-  // HF-6（計画単位）: 同じ窓に掛かる全ステップの上側推定を合算して、全窓で安全バッファ・stop バンドを検査する
-  if (exclusions.length === 0) {
-    for (const load of loads.values()) {
-      const reason = windowCapacityReason(load.window, load.upper, policy.quota);
-      if (reason !== null) for (const r of [...load.routeIds].sort()) exclusions.push({ routeId: r, filter: 'HF-6', reason });
-    }
-  }
-
-  // HF-5（計画単位）: 高リスクは独立レビュー（実装とは別モデル）を含む
-  const firstRoute = plan.steps[0]?.routeId ?? plan.planId;
-  if (exclusions.length === 0 && isIndependentReviewRequired(task, policy)) {
+  // HF-5（計画単位）: 独立レビュー必須なら、実装・設計とは別モデルのレビューを含む
+  const hf5 = stage('HF-5');
+  if (isIndependentReviewRequired(task, policy)) {
     const implementers = new Set(
       plan.steps
         .filter((s) => s.role === 'implement' || s.role === 'design')
@@ -330,25 +370,65 @@ function evaluatePlan(plan: ExecutionPlanCandidate, routes: ReadonlyMap<string, 
       const m = routes.get(s.routeId)?.route.modelId;
       return m !== undefined && !implementers.has(m);
     });
-    if (!independent) exclusions.push({ routeId: firstRoute, filter: 'HF-5', reason: 'below-quality-floor:independent-review-missing' });
+    if (!independent) hf5.push({ routeId: firstRoute, filter: 'HF-5', reason: 'below-quality-floor:independent-review-missing' });
   }
+  if (hf5.length > 0) return excluded(hf5);
 
-  // HF-7（計画単位）: 並列上限・永続スロットの空き・切替上限
-  if (exclusions.length === 0) {
-    const limit = Math.min(policy.maxChildConcurrency, 3);
-    if (plan.maxConcurrentChildren > limit || input.activeSlots + plan.maxConcurrentChildren > limit) {
-      exclusions.push({ routeId: firstRoute, filter: 'HF-7', reason: 'concurrency-exhausted' });
-    } else if (input.retryBudget?.switchesExhausted === true && input.current !== undefined) {
-      const same = plan.steps.every((s) => input.current?.routeIds.includes(s.routeId) === true);
-      if (!same) exclusions.push({ routeId: firstRoute, filter: 'HF-7', reason: 'switches-exhausted' });
+  // HF-6: 推定の検証と、同じ窓に掛かる全ステップの上側推定の合算による安全バッファ・stop バンド検査
+  const hf6 = stage('HF-6');
+  const loads = new Map<string, PlanWindowLoad>();
+  let expectedTotal = 0;
+  let limited = false;
+  if (hf6.length === 0) {
+    for (const step of plan.steps) {
+      const ev = routes.get(step.routeId);
+      if (ev === undefined || ev.assessment.status !== 'ok') continue;
+      limited ||= ev.limited;
+      const check = validateConsumptionEstimate(step.estimate, ev.assessment.windows.map((w) => w.key), step.routeId);
+      if (!check.ok) {
+        for (const reason of check.reasons) hf6.push({ routeId: step.routeId, filter: 'HF-6', reason });
+        continue;
+      }
+      const byKey = new Map(ev.assessment.windows.map((w) => [windowKeyString(w.key), w]));
+      for (const e of check.perWindow) {
+        const k = windowKeyString(e.key);
+        const w = byKey.get(k);
+        if (w === undefined) continue;
+        const load = loads.get(k) ?? { window: w, upper: 0, expected: 0, routeIds: new Set<string>() };
+        load.upper += e.upperPercent;
+        load.expected += e.expectedPercent;
+        load.routeIds.add(step.routeId);
+        loads.set(k, load);
+        expectedTotal += e.expectedPercent;
+      }
+    }
+    if (hf6.length === 0) {
+      for (const load of loads.values()) {
+        const reason = windowCapacityReason(load.window, load.upper, policy.quota);
+        if (reason !== null) for (const r of [...load.routeIds].sort()) hf6.push({ routeId: r, filter: 'HF-6', reason });
+      }
+    }
+    if (limited && new Set(plan.steps.map((s) => s.routeId)).size > 1) {
+      // 限定実行は 1 タスク・単一ルートのみ（AO-005 §5.3）
+      hf6.push({ routeId: firstRoute, filter: 'HF-6', reason: 'limited-execution-single-route-only' });
     }
   }
-  if (limited && plan.steps.length > 0 && new Set(plan.steps.map((s) => s.routeId)).size > 1) {
-    // 限定実行は 1 タスク・単一ルートのみ（AO-005 §5.3）
-    exclusions.push({ routeId: firstRoute, filter: 'HF-6', reason: 'limited-execution-single-route-only' });
-  }
+  if (hf6.length > 0) return excluded(hf6);
 
-  return { plan, exclusions, loads: [...loads.values()], expectedTotal, minutes: criticalPathMinutes(plan), limited };
+  // HF-7: 失敗除外（ルート単位）→ 並列上限・永続スロットの空き・切替上限（計画単位）
+  const hf7 = stage('HF-7');
+  if (hf7.length === 0) {
+    const limit = Math.min(policy.maxChildConcurrency, 3);
+    if (plan.maxConcurrentChildren > limit || input.activeSlots + plan.maxConcurrentChildren > limit) {
+      hf7.push({ routeId: firstRoute, filter: 'HF-7', reason: 'concurrency-exhausted' });
+    } else if (input.retryBudget?.switchesExhausted === true && input.current !== undefined) {
+      const same = plan.steps.every((s) => input.current?.routeIds.includes(s.routeId) === true);
+      if (!same) hf7.push({ routeId: firstRoute, filter: 'HF-7', reason: 'switches-exhausted' });
+    }
+  }
+  if (hf7.length > 0) return excluded(hf7);
+
+  return { plan, exclusions: [], loads: [...loads.values()], expectedTotal, minutes: criticalPathMinutes(plan), limited };
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -495,18 +575,38 @@ export function routeTask(input: RouterInput): RouterResult {
   };
   for (const ev of routeEvals.values()) if (ev.exclusion !== null) pushExclusion(ev.exclusion);
   for (const ev of planEvals) for (const e of ev.exclusions) pushExclusion(e);
+  // 記録も HF 番号順（同じ段の中は評価順）にする（M6）
+  exclusions.sort((a, b) => HF_ORDER.indexOf(a.filter) - HF_ORDER.indexOf(b.filter));
 
-  // 3) 選定
+  // 3) 選定。ユーザー明示指定ルートがあれば、それを含む通過計画の中からだけ選ぶ（有効なら別ルートへ乗り換えない）。
+  // 未登録・ハードフィルタ不合格・通過計画なしの場合は代替を自動確定しない（AO-005 §6 / H8）
+  const requestedId = input.requested?.routeId;
+  const requestedEval = requestedId === undefined ? undefined : routeEvals.get(requestedId);
+  let requestedProblem: string | null = null;
+  let candidates = scored;
+  if (requestedId !== undefined) {
+    if (requestedEval === undefined) requestedProblem = 'requested-route-unregistered';
+    else if (requestedEval.exclusion !== null) requestedProblem = `requested-route-excluded: ${requestedEval.exclusion.filter} ${requestedEval.exclusion.reason}`;
+    else {
+      candidates = scored.filter((p) => p.routeIds.includes(requestedId));
+      if (candidates.length === 0) {
+        const planReasons = planEvals
+          .filter((ev) => ev.plan.steps.some((st) => st.routeId === requestedId) && ev.exclusions.length > 0)
+          .map((ev) => `${ev.exclusions[0]?.filter ?? ''} ${ev.exclusions[0]?.reason ?? ''}`.trim());
+        requestedProblem = `requested-route-no-passing-plan${planReasons.length > 0 ? `: ${planReasons[0]}` : ''}`;
+      }
+    }
+  }
   const eps = policy.routing.tieEpsilon;
-  let selected = pickBest(scored, eps, input.current);
+  let selected = requestedProblem === null ? pickBest(candidates, eps, input.current) : null;
   if (selected !== null && selected.plan.mode !== 'A') {
-    const direct = pickBest(scored.filter((p) => p.plan.mode === 'A'), eps, input.current);
+    const direct = pickBest(candidates.filter((p) => p.plan.mode === 'A'), eps, input.current);
     if (direct !== null && selected.score < direct.score + policy.routing.directPreferenceMargin) {
       notes.push(`direct-preferred: ${selected.plan.planId} +${round(selected.score - direct.score)} < margin ${policy.routing.directPreferenceMargin}`);
       selected = direct;
     }
   }
-  const current = input.current === undefined ? undefined : scored.find((p) => p.plan.planId === input.current?.planId);
+  const current = input.current === undefined ? undefined : candidates.find((p) => p.plan.planId === input.current?.planId);
   if (selected !== null && current !== undefined && selected.plan.planId !== current.plan.planId) {
     const since = input.current?.lastSwitchAt === null || input.current?.lastSwitchAt === undefined ? null : Date.parse(input.current.lastSwitchAt);
     const cooling = since !== null && now.getTime() - since < policy.routing.switching.cooldownSeconds * 1000;
@@ -522,12 +622,13 @@ export function routeTask(input: RouterInput): RouterResult {
   }
 
   // 4) 結果
-  const requestedEval = input.requested === undefined ? undefined : routeEvals.get(input.requested.routeId);
   const needsManualApproval = [...routeEvals.values()].some((e) => e.needsApproval);
   let outcome: DecisionRecord['outcome'] = selected === null ? 'paused' : 'selected';
-  if (requestedEval !== undefined && requestedEval.exclusion !== null) {
-    // ユーザー明示指定が不合格: 黙って置換せず、代替案を提示して確認を求める（AO-005 §6.5）
-    notes.push(`requested-route-excluded: ${requestedEval.exclusion.filter} ${requestedEval.exclusion.reason}`);
+  if (requestedProblem !== null) {
+    // ユーザー明示指定が使えない: 黙って置換せず、代替案（scored）を提示して確認を求める（AO-005 §6.5）
+    notes.push(requestedProblem);
+    const alternative = pickBest(scored, eps, input.current);
+    if (alternative !== null) notes.push(`alternative-proposed: ${alternative.plan.planId}`);
     outcome = 'needs-approval';
   } else if (selected === null && needsManualApproval) {
     outcome = 'needs-approval';

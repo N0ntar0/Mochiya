@@ -36,13 +36,15 @@ import {
   mergeSnapshotWindows,
   pressureBand,
   scopeKeyOf,
+  quotaSourceKey,
   validateConsumptionEstimate,
+  windowAppliesToModel,
   windowInvalidReason,
   windowKeyOf,
 } from '../../src/core/quota/cache.ts';
 import type { EffectiveWindow, RouteQuotaAssessment } from '../../src/core/quota/cache.ts';
-import { QuotaReservationManager, poolRegistrationsFromConfig } from '../../src/core/quota/reservation.ts';
-import { detectDuplicatePoolRisk, displayRouteId, routeTask } from '../../src/core/router/router.ts';
+import { QuotaReservationManager, billingRejectReason, poolRegistrationsFromConfig } from '../../src/core/quota/reservation.ts';
+import { detectDuplicatePoolRisk, displayRouteId, planGraphReason, routeTask } from '../../src/core/router/router.ts';
 import type { RouterInput, RouterRoute, RouterTask } from '../../src/core/router/router.ts';
 import { loadModelsConfig } from '../../src/core/config/loader.ts';
 import { SqliteStorage } from '../../src/storage/index.ts';
@@ -83,6 +85,7 @@ function poolState(poolId: string, requiredWindowIds: string[], patch: Partial<U
     lifecycle: 'active',
     providerBlocked: false,
     blockedUntil: null,
+    blockedAt: null,
     planEpoch: 0,
     observedPlanIdentity: null,
     requiredWindowIds,
@@ -92,6 +95,8 @@ function poolState(poolId: string, requiredWindowIds: string[], patch: Partial<U
     planConfirmed: true,
     latestSnapshotId: null,
     latestSchemaStatus: 'ok',
+    latestObservedAt: iso(0),
+    lastFullObservedAt: iso(0),
     updatedAt: iso(0),
     ...patch,
   };
@@ -410,7 +415,8 @@ describe('U-1〜U-8: 判定に使えない窓は unknown（100% 仮定・補間�
     const a = assess(pool, [stored('p', 'weekly_scoped', 80, { appliesToModels: ['model-s'] })]);
     assert.deepEqual([a.status, a.status === 'ok' ? '' : a.reason], ['unknown', 'required-window-missing:session']);
     const noRequired = assess(poolState('p', []), [stored('p', 'weekly_scoped', 80, { appliesToModels: ['model-s'] })]);
-    assert.deepEqual([noRequired.status, noRequired.status === 'ok' ? '' : noRequired.reason], ['unknown', 'required-window-missing:(no-applicable-window)']);
+    // H6: 必須窓の構成が空の契約共有プールは「全必須窓完備」とみなさない
+    assert.deepEqual([noRequired.status, noRequired.status === 'ok' ? '' : noRequired.reason], ['unknown', 'required-window-missing:(unconfigured)']);
   });
 
   it('U-2 (c): 一度観測されたモデル固有窓はそのモデルについて以後必須', () => {
@@ -460,7 +466,8 @@ describe('圧力バンド（設定値の境界: normal 50 / conserve 25 / preser
 
 describe('消費推定の厳格検証（RG-HIGH-2 純粋関数）', () => {
   const keys = [windowKeyOf({ poolId: 'p', windowId: 'session' }), windowKeyOf({ poolId: 'p', windowId: 'weekly_all' })];
-  const e = (s: unknown, wk: unknown = 1) => ({ routeId: 'r', perWindow: [{ poolId: 'p', windowId: 'session', lowerPercent: 0, expectedPercent: 0, upperPercent: s }, { poolId: 'p', windowId: 'weekly_all', lowerPercent: 0, expectedPercent: 0, upperPercent: wk }] });
+  const meta = { routeId: 'prov-a::model-a::high', basis: 'prior', sampleSize: 0 };
+  const e = (s: unknown, wk: unknown = 1) => ({ ...meta, perWindow: [{ poolId: 'p', windowId: 'session', lowerPercent: 0, expectedPercent: 0, upperPercent: s }, { poolId: 'p', windowId: 'weekly_all', lowerPercent: 0, expectedPercent: 0, upperPercent: wk }] });
   it('有効値は通り、-7 / NaN / ±Infinity / 文字列は拒否', () => {
     assert.equal(validateConsumptionEstimate(e(5), keys).ok, true);
     for (const bad of [-7, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '5', 100.5]) {
@@ -468,8 +475,8 @@ describe('消費推定の厳格検証（RG-HIGH-2 純粋関数）', () => {
     }
   });
   it('適用窓 0 件・推定 0 件は拒否（ok: true, windows: [] を通さない）', () => {
-    assert.deepEqual(validateConsumptionEstimate({ perWindow: [] }, []), { ok: false, reasons: ['estimate-window-uncovered:no-applicable-window'] });
-    assert.deepEqual(validateConsumptionEstimate({ perWindow: [] }, keys), { ok: false, reasons: ['estimate-window-uncovered:empty'] });
+    assert.deepEqual(validateConsumptionEstimate({ ...meta, perWindow: [] }, []), { ok: false, reasons: ['estimate-window-uncovered:no-applicable-window'] });
+    assert.deepEqual(validateConsumptionEstimate({ ...meta, perWindow: [] }, keys), { ok: false, reasons: ['estimate-window-uncovered:empty'] });
   });
 });
 
@@ -527,7 +534,11 @@ describe('ハードフィルタ HF-1〜HF-7', () => {
     assert.deepEqual(reasonOf(run(route('prov-a', 'model-a', 'high', 'pool-a', { tier: 1 }))), ['HF-5:below-min-tier']);
     assert.deepEqual(reasonOf(run(good, { task: { ...NORMAL_TASK, requiredCapabilities: ['browser'] } })), ['HF-5:capability-missing:browser']);
     const high: RouterTask = { ...NORMAL_TASK, risk: 'high', minTier: 2 };
-    assert.deepEqual(reasonOf(run(route('prov-a', 'model-a', 'high', 'pool-a', { tier: 2 }), { task: high })), ['HF-5:below-quality-floor']);
+    // 同じ HF-5 段のルート単位（品質下限）と計画単位（独立レビュー欠落）の理由をともに記録する
+    assert.deepEqual(reasonOf(run(route('prov-a', 'model-a', 'high', 'pool-a', { tier: 2 }), { task: high })), [
+      'HF-5:below-quality-floor',
+      'HF-5:below-quality-floor:independent-review-missing',
+    ]);
     // 独立レビュー（別モデル）を含まない計画は除外、含めば通過
     assert.deepEqual(reasonOf(run(good, { task: high })), ['HF-5:below-quality-floor:independent-review-missing']);
     const reviewer = route('prov-b', 'model-r', 'high', 'pool-b');
@@ -956,5 +967,243 @@ describe('設定からのプール登録・重複警告フック', () => {
     assert.deepEqual(warnings[0]?.poolIds, ['pool-1', 'pool-2']);
     assert.deepEqual(warnings[0]?.matchingWindows, ['session']);
     assert.deepEqual(detectDuplicatePoolRisk([]), []);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-008 独立レビュー Wave 2B の回帰（H2 / H6 / H8 / M1 / M2 / M3 / M6 / L1）
+// ---------------------------------------------------------------------------
+
+describe('独立レビュー回帰: 課金証拠の共通契約（H2 / M1）', () => {
+  const ev = ['auth-status:subscription'];
+  it('区分の欠落・未知の区分・evidence 欠落・未知フィールドは billing-invalid、未来の確認時刻は billing-evidence-future', () => {
+    const cases: Array<[unknown, string | null]> = [
+      [{ class: 'subscription-verified', verifiedAt: iso(0), evidence: ev }, null],
+      [{ class: 'api', verifiedAt: iso(0), evidence: ev }, 'billing-invalid'],
+      [{ verifiedAt: iso(0), evidence: ev }, 'billing-invalid'],
+      [{ class: 'subscription-verified', verifiedAt: iso(0) }, 'billing-invalid'],
+      [{ class: 'subscription-verified', verifiedAt: iso(0), evidence: ev, extra: 'x' }, 'billing-invalid'],
+      [{ class: 'subscription-verified', verifiedAt: 'yesterday', evidence: ev }, 'billing-invalid'],
+      [null, 'billing-invalid'],
+      [{ class: 'subscription-verified', verifiedAt: iso(86_400), evidence: ev }, 'billing-evidence-future'],
+      [{ class: 'subscription-verified', verifiedAt: new Date(T0 + 1).toISOString(), evidence: ev }, 'billing-evidence-future'],
+    ];
+    for (const [billing, reason] of cases) assert.equal(billingRejectReason(billing, policy, NOW), reason, JSON.stringify(billing));
+  });
+
+  it('Router も同じ契約で検証する（不正区分は HF-2 billing-invalid、未来時刻は HF-2 billing-evidence-future）', () => {
+    const bad = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'api', evidence: ev, verifiedAt: iso(0) } as unknown as RouterRoute['billing'] });
+    const future = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'subscription-verified', evidence: ev, verifiedAt: iso(86_400) } });
+    for (const [r, reason] of [[bad, 'billing-invalid'], [future, 'billing-evidence-future']] as const) {
+      const res = routeTask(input({ routes: [r], plans: [plan('p', 'A', [{ role: 'implement', route: r, est: [['session', 4]] }])], quota: new Map([[r.routeId, okAssessment('pool-a', [['session', 80]])]]) }));
+      assert.equal(res.outcome, 'paused');
+      assert.deepEqual(res.exclusions.map((e) => `${e.filter}:${e.reason}`), [`HF-2:${reason}`]);
+    }
+  });
+});
+
+describe('独立レビュー回帰: 空 appliesToModels は全モデルへ保守適用（H6）', () => {
+  it('scopeKeyOf([]) は全モデル（*）、空配列の scoped 窓はどのモデルにも適用される', () => {
+    assert.equal(scopeKeyOf([]), '*');
+    assert.equal(windowAppliesToModel({ scope: 'model', appliesToModels: [] }, 'model-o'), true);
+    const a = assessRouteQuota({
+      modelId: 'model-o',
+      usagePool: { accountPoolId: 'p', modelScopedPoolIds: [] },
+      pools: new Map([['p', poolState('p', ['session'])]]),
+      windows: [stored('p', 'session', 60), stored('p', 'weekly_scoped', 5, { scope: 'model', appliesToModels: [] })],
+      now: NOW,
+      quota: policy.quota,
+    });
+    assert.equal(a.status, 'ok');
+    assert.deepEqual(a.status === 'ok' ? a.windows.map((w) => [w.windowId, w.key.scopeKey]) : [], [['session', '*'], ['weekly_scoped', '*']]);
+  });
+
+  it('現在の epoch で full スナップショットを一度も取り込んでいない契約共有プールは判定しない（部分イベントのみ）', () => {
+    const a = assessRouteQuota({
+      modelId: 'model-o',
+      usagePool: { accountPoolId: 'p', modelScopedPoolIds: [] },
+      pools: new Map([['p', poolState('p', ['session'], { lastFullObservedAt: null })]]),
+      windows: [stored('p', 'session', 60)],
+      now: NOW,
+      quota: policy.quota,
+    });
+    assert.deepEqual([a.status, a.status === 'ok' ? '' : a.reason], ['unknown', 'required-window-missing:(no-full-snapshot)']);
+  });
+});
+
+describe('独立レビュー回帰: 消費推定の実行時スキーマと routeId 一致（M3）', () => {
+  const keys = [windowKeyOf({ poolId: 'p', windowId: 'session' })];
+  const entry = { poolId: 'p', windowId: 'session', lowerPercent: 1, expectedPercent: 2, upperPercent: 3 };
+  const base = { routeId: 'prov-a::model-a::high', basis: 'prior', sampleSize: 0, perWindow: [entry] };
+  it('basis・sampleSize・routeId の欠落や不正型・未知語彙を拒否し、予約ルートと異なる routeId を拒否する', () => {
+    assert.equal(validateConsumptionEstimate(base, keys, 'prov-a::model-a::high').ok, true);
+    const cases: Array<[unknown, string]> = [
+      [{ ...base, basis: undefined }, 'estimate-invalid:basis'],
+      [{ ...base, basis: 'guess' }, 'estimate-invalid:basis'],
+      [{ ...base, basis: ['prior'] }, 'estimate-invalid:basis'],
+      [{ ...base, sampleSize: -1 }, 'estimate-invalid:sampleSize'],
+      [{ ...base, sampleSize: 1.5 }, 'estimate-invalid:sampleSize'],
+      [{ ...base, sampleSize: '3' }, 'estimate-invalid:sampleSize'],
+      [{ ...base, routeId: undefined }, 'estimate-invalid:routeId'],
+      [{ ...base, routeId: 42 }, 'estimate-invalid:routeId'],
+      [{ ...base, routeId: 'prov-b::model-a::high' }, 'estimate-route-mismatch'],
+    ];
+    for (const [raw, reason] of cases) {
+      const r = validateConsumptionEstimate(JSON.parse(JSON.stringify(raw)) as unknown, keys, 'prov-a::model-a::high');
+      assert.deepEqual(r, { ok: false, reasons: [reason] }, JSON.stringify(raw));
+    }
+  });
+
+  it('Router: ステップの推定 routeId がステップのルートと異なれば HF-6 estimate-route-mismatch', () => {
+    const r = route('prov-a', 'model-a', 'high', 'pool-a');
+    const other = route('prov-b', 'model-a', 'high', 'pool-a');
+    const p = plan('p', 'A', [{ role: 'implement', route: r, est: [['session', 4]] }]);
+    const step = p.steps[0] as ExecutionPlanCandidate['steps'][number];
+    const wrong: ExecutionPlanCandidate = { ...p, steps: [{ ...step, estimate: { ...step.estimate, routeId: other.routeId } }] };
+    const res = routeTask(input({ routes: [r], plans: [wrong], quota: new Map([[r.routeId, okAssessment('pool-a', [['session', 80]])]]) }));
+    assert.deepEqual(res.exclusions.map((e) => `${e.filter}:${e.reason}`), ['HF-6:estimate-route-mismatch']);
+  });
+});
+
+describe('独立レビュー回帰: QuotaRefreshCoordinator のインスタンス・アカウント単位分離（M2）', () => {
+  const quota = policy.quota;
+  it('同じ sourceId の別アカウント 2 件は同時取得しても single-flight・TTL・バックオフが混線しない', async () => {
+    const clock = { t: T0 };
+    const sunk: Array<[string, string]> = [];
+    const coordinator = new QuotaRefreshCoordinator({ quota, sink: (snaps, key) => sunk.push([key, snaps[0]?.poolId ?? '']), now: () => new Date(clock.t) });
+    let releaseA: (v: PoolSnapshot[]) => void = () => {};
+    let callsB = 0;
+    const a: QuotaSource = { sourceId: 'same-provider', instanceKey: 'pool-a', fetchSnapshots: () => new Promise((r) => (releaseA = r)) };
+    const b: QuotaSource = {
+      sourceId: 'same-provider',
+      instanceKey: 'pool-b',
+      fetchSnapshots: () => {
+        callsB += 1;
+        return Promise.reject(new Error('account b failed'));
+      },
+    };
+    const pa = coordinator.refresh(a);
+    const pb = coordinator.refresh(b);
+    assert.notEqual(pa, pb, 'different accounts must not share the in-flight fetch');
+    releaseA([snapshot('pool-a', [w('session', 50)])]);
+    const [ra, rb] = await Promise.all([pa, pb]);
+    assert.equal(ra.status, 'fetched');
+    assert.equal(ra.status === 'fetched' ? ra.snapshots[0]?.poolId : '', 'pool-a');
+    assert.equal(rb.status, 'failed');
+    assert.equal(callsB, 1);
+    assert.equal(coordinator.isFresh(a), true);
+    assert.equal(coordinator.isFresh(b), false);
+    assert.equal(coordinator.state(a).consecutiveFailures, 0);
+    assert.equal(coordinator.state(b).consecutiveFailures, 1);
+    // sink にはインスタンス単位のソースキーが渡る（B は例外なので sink に到達しない）
+    assert.notEqual(quotaSourceKey(a), quotaSourceKey(b));
+    assert.deepEqual(sunk, [[quotaSourceKey(a), 'pool-a']]);
+    // A は TTL 内 → cached、B はバックオフ中 → 取得しない（他方の状態に引きずられない）
+    clock.t = T0 + 30_000;
+    assert.equal((await coordinator.ensureFresh(a)).status, 'cached');
+    assert.equal((await coordinator.refresh(b)).status, 'skipped-min-interval');
+  });
+
+  it('同じソースキーを別オブジェクトが使うと、他方の取得結果を流用せず QuotaSourceKeyConflict で失敗する', async () => {
+    const coordinator = new QuotaRefreshCoordinator({ quota, sink: () => {}, now: () => NOW });
+    let release: (v: PoolSnapshot[]) => void = () => {};
+    const first: QuotaSource = { sourceId: 'same-provider', fetchSnapshots: () => new Promise((r) => (release = r)) };
+    const impostor: QuotaSource = { sourceId: 'same-provider', fetchSnapshots: () => Promise.resolve([snapshot('pool-x', [w('session', 99)])]) };
+    const pending = coordinator.refresh(first);
+    const conflict = await coordinator.refresh(impostor);
+    assert.equal(conflict.status, 'failed');
+    assert.equal(conflict.status === 'failed' ? conflict.error.name : '', 'QuotaSourceKeyConflict');
+    release([snapshot('pool-a', [w('session', 50)])]);
+    assert.equal((await pending).status, 'fetched');
+  });
+});
+
+describe('独立レビュー回帰: Router の品質下限・明示指定・runtimeMode・HF 順序・循環計画（H8 / M6 / L1）', () => {
+  const impl = route('prov-a', 'model-a', 'high', 'pool-a');
+  const reviewer = route('prov-b', 'model-r', 'high', 'pool-b');
+  const alt = route('prov-c', 'model-c', 'high', 'pool-c', { suitability: 95 });
+  const quotaFor = (...rs: RouterRoute[]) => new Map(rs.map((r) => [r.routeId, okAssessment(r.usagePool.accountPoolId ?? 'none', [['session', 80], ['weekly_all', 80]])]));
+  const direct = (r: RouterRoute, id = `plan-${r.routeId}`) => plan(id, 'A', [{ role: 'implement', route: r, est: [['session', 4], ['weekly_all', 1]] }]);
+  const reasonOf = (res: ReturnType<typeof routeTask>) => res.exclusions.map((x) => `${x.filter}:${x.reason}`);
+
+  it('H8-1: high / critical は independentReviewRequired: false でも独立レビュー必須（Mode A 単独計画は選定不可）', () => {
+    for (const risk of ['high', 'critical'] as const) {
+      const res = routeTask(input({ task: { ...NORMAL_TASK, risk, independentReviewRequired: false }, routes: [impl], plans: [direct(impl)], quota: quotaFor(impl) }));
+      assert.equal(res.outcome, 'paused', risk);
+      assert.deepEqual(reasonOf(res), ['HF-5:below-quality-floor:independent-review-missing']);
+    }
+    const withReview = plan('rev', 'A', [
+      { role: 'implement', route: impl, est: [['session', 4], ['weekly_all', 1]] },
+      { role: 'review', route: reviewer, est: [['session', 1], ['weekly_all', 1]] },
+    ]);
+    const ok = routeTask(input({ task: { ...NORMAL_TASK, risk: 'high', independentReviewRequired: false }, routes: [impl, reviewer], plans: [withReview], quota: quotaFor(impl, reviewer) }));
+    assert.equal(ok.outcome, 'selected');
+  });
+
+  it('H8-2: 有効な明示指定ルートは、より高スコアの別ルートへ乗り換えずに採用する', () => {
+    const base = routeTask(input({ routes: [impl, alt], plans: [direct(impl), direct(alt)], quota: quotaFor(impl, alt) }));
+    assert.equal(base.selected?.routeIds[0], alt.routeId, 'without a request the higher-scoring route wins');
+    const res = routeTask(input({ routes: [impl, alt], plans: [direct(impl), direct(alt)], quota: quotaFor(impl, alt), requested: { routeId: impl.routeId } }));
+    assert.equal(res.outcome, 'selected');
+    assert.deepEqual(res.selected?.routeIds, [impl.routeId]);
+  });
+
+  it('H8-2: 未登録・残量不足の明示指定は代替を自動確定せず needs-approval（代替は提案のみ）', () => {
+    const unregistered = routeTask(input({ routes: [impl], plans: [direct(impl)], quota: quotaFor(impl), requested: { routeId: 'prov-z::model-z::high' } }));
+    assert.equal(unregistered.outcome, 'needs-approval');
+    assert.equal(unregistered.decision.selected, null);
+    assert.ok(unregistered.notes.includes('requested-route-unregistered'));
+    assert.ok(unregistered.notes.includes(`alternative-proposed: plan-${impl.routeId}`));
+
+    const tight = new Map([...quotaFor(alt), [impl.routeId, okAssessment('pool-a', [['session', 12], ['weekly_all', 80]])]]);
+    const insufficient = routeTask(input({ routes: [impl, alt], plans: [direct(impl), direct(alt)], quota: tight, requested: { routeId: impl.routeId } }));
+    assert.equal(insufficient.outcome, 'needs-approval');
+    assert.equal(insufficient.selected, null);
+    assert.ok(insufficient.notes.some((n) => n.startsWith('requested-route-no-passing-plan: HF-6 insufficient:session')), insufficient.notes.join());
+  });
+
+  it('H8-3: runtimeMode を要するタスクで対応 runtimeMode が未設定（未確認）のルートは HF-4 で除外', () => {
+    const res = routeTask(input({ task: { ...NORMAL_TASK, runtimeMode: 'workspace-write' }, routes: [impl], plans: [direct(impl)], quota: quotaFor(impl) }));
+    assert.deepEqual(reasonOf(res), ['HF-4:runtime-mode-unverified']);
+    const declared = route('prov-a', 'model-a', 'high', 'pool-a', { runtimeModes: ['workspace-write'] });
+    assert.equal(routeTask(input({ task: { ...NORMAL_TASK, runtimeMode: 'workspace-write' }, routes: [declared], plans: [direct(declared)], quota: quotaFor(declared) })).outcome, 'selected');
+  });
+
+  it('M6: 前段（HF-5 独立レビュー・HF-6 残量不足）は後段（HF-7 失敗除外）より先に評価・記録される', () => {
+    const high = { ...NORMAL_TASK, risk: 'high' as const };
+    // ルート単位では HF-7（失敗除外）でも、計画は HF-5（独立レビュー欠落）で先に不合格として記録される
+    const failed = routeTask(input({ task: high, routes: [impl], plans: [direct(impl)], quota: quotaFor(impl), failureExclusions: { routeIds: [impl.routeId] } }));
+    assert.deepEqual(reasonOf(failed), ['HF-5:below-quality-floor:independent-review-missing', 'HF-7:route-failure-excluded']);
+
+    // HF-6（同一窓への合算上側推定の不足）も HF-7（試行上限）より先
+    const twoSteps = plan('two', 'A', [
+      { role: 'implement', route: impl, est: [['session', 40], ['weekly_all', 1]] },
+      { role: 'review', route: impl, est: [['session', 40], ['weekly_all', 1]] },
+    ]);
+    const res = routeTask(input({ routes: [impl], plans: [twoSteps], quota: quotaFor(impl), retryBudget: { attemptsExhausted: true } }));
+    assert.deepEqual(reasonOf(res), ['HF-6:insufficient:session', 'HF-7:attempts-exhausted']);
+  });
+
+  it('L1: 自己依存・循環・存在しない依存先・重複ステップを含む計画は Infinity で通さず計画不正として除外', () => {
+    const good = direct(impl, 'good');
+    const s0 = good.steps[0] as ExecutionPlanCandidate['steps'][number];
+    const mk = (id: string, steps: ExecutionPlanCandidate['steps']): ExecutionPlanCandidate => ({ ...good, planId: id, steps });
+    const cases: Array<[ExecutionPlanCandidate, string]> = [
+      [mk('self', [{ ...s0, dependsOn: [s0.stepId] }]), 'plan-invalid:self-dependency'],
+      [mk('missing', [{ ...s0, dependsOn: ['nope'] }]), 'plan-invalid:missing-dependency'],
+      [mk('dup', [s0, { ...s0 }]), 'plan-invalid:duplicate-step'],
+      [mk('cycle', [{ ...s0, stepId: 'x', dependsOn: ['y'] }, { ...s0, stepId: 'y', dependsOn: ['z'] }, { ...s0, stepId: 'z', dependsOn: ['x'] }]), 'plan-invalid:cycle'],
+    ];
+    assert.equal(planGraphReason(good), null);
+    for (const [p, reason] of cases) {
+      assert.equal(planGraphReason(p), reason, p.planId);
+      const res = routeTask(input({ routes: [impl], plans: [p], quota: quotaFor(impl) }));
+      assert.equal(res.outcome, 'paused', p.planId);
+      assert.deepEqual(reasonOf(res), [`HF-1:${reason}`]);
+    }
+    // 正常な計画と並べても不正な計画は候補に残らない
+    const mixed = routeTask(input({ routes: [impl], plans: [cases[3]?.[0] as ExecutionPlanCandidate, good], quota: quotaFor(impl) }));
+    assert.equal(mixed.selected?.plan.planId, 'good');
+    assert.deepEqual(mixed.decision.candidates.find((c) => c.planId === 'cycle')?.score, null);
   });
 });

@@ -2,8 +2,8 @@
  * AO-007 Wave 2 / AO-008: 全永続テーブルの秘密値非残留テスト（Phase 0 HIGH-6 / Phase 1 H1–H3）
  *
  * 全ドメインテーブル（runs / tasks / attempts / dispatch_intents / decisions / checkpoints / approvals、
- * schema v6 の quota_pools / quota_snapshots / quota_windows / quota_reservations / quota_reservation_windows /
- * execution_slots / quota_reflection_ledger / unattributed_drift）のすべてに 1 行以上の実データを入れ、
+ * schema v7 の quota_pools / quota_snapshots / quota_windows / quota_reservations / quota_reservation_windows /
+ * execution_slots / quota_reflection_ledger / unattributed_drift / slot_policy）のすべてに 1 行以上の実データを入れ、
  * すべての書込み経路へ書込み経路ごとに異なる合成秘密値を注入する。
  * その後、全テーブルの全行と DB ファイル（WAL を含む）の生バイトに、合成秘密値が 1 つも残っていないことを検証する。
  * WAL は close 前（チェックポイント前）にも走査する（M5）。H1 の合成ベクター（引用符内の改行・ログ行中の Cookie・
@@ -477,7 +477,7 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
   storage.approvals.insert(withUnlisted(directApproval, 'approval'));
   storage.approvals.decide('approval-direct', 'rejected', NOW, blob('approvaldecide2'));
 
-  // --- quota tables（AO-008 schema v6）---------------------------------------
+  // --- quota tables（AO-008 schema v7）---------------------------------------
   const quotaClock = { t: Date.parse(NOW) };
   const quotaAt = (offsetSeconds: number) => new Date(Date.parse(NOW) + offsetSeconds * 1000).toISOString();
   const quota = new QuotaReservationManager({ storage, policy, now: () => new Date(quotaClock.t) });
@@ -535,14 +535,14 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
       upperPercent: upper,
     })),
   });
-  const quotaBilling = () => ({ class: 'subscription-verified' as const, verifiedAt: new Date(quotaClock.t).toISOString() });
+  const quotaBilling = () => ({ class: 'subscription-verified' as const, verifiedAt: new Date(quotaClock.t).toISOString(), evidence: ['auth-status:subscription'] });
   const reserveQuota = (taskId: string, upper: number) => {
     const result = quota.reserve({ runId: run.runId, taskId, route: ROUTE, usagePool: quotaBinding, estimate: quotaEstimate(upper), billing: quotaBilling() });
     if (!result.ok) throw new Error(`reserve failed: ${result.reasons.join()}`);
     return result.reservation.reservationId;
   };
   const claimQuota = (reservationId: string) => {
-    const result = quota.claimLaunch({ reservationId, route: ROUTE, usagePool: quotaBinding, billing: quotaBilling() });
+    const result = quota.claimLaunch({ reservationId, route: ROUTE, usagePool: quotaBinding, billing: quotaBilling(), onClaimed: () => {} });
     if (!result.ok) throw new Error(`claim failed: ${result.reasons.join()}`);
   };
   // 予約 → クレーム（スロット・反映台帳）→ 起動 → 精算 → 大きな観測減少（未帰属ドリフト）
@@ -700,7 +700,7 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     assert.ok(!('stderr' in (storage.quota.getSnapshot('snap-direct') ?? {})));
   });
 
-  it('全ドメインテーブル（schema v6 の使用枠テーブルを含む）すべてに 1 行以上の実データがあり、合成秘密値が 1 つも残らない', () => {
+  it('全ドメインテーブル（schema v7 の使用枠テーブル・slot_policy を含む）すべてに 1 行以上の実データがあり、合成秘密値が 1 つも残らない', () => {
     const tables = storage.inspectPersistedTablesForTest();
     assert.deepEqual(Object.keys(tables).sort(), [...DOMAIN_TABLES].sort());
     for (const table of DOMAIN_TABLES) {

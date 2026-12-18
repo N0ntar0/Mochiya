@@ -15,9 +15,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
-import type { PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
+import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
 import { redactText } from '../../core/redaction/redact.ts';
-import type { BillingEvidence } from '../index.ts';
 
 export const ANTIGRAVITY_SOURCE_ID = 'agy-usage';
 
@@ -57,9 +56,11 @@ export interface AntigravityQuotaSourceOptions {
   maxOutputBytes?: number;
   /** API キー検出と子プロセスへの環境変数。未指定なら検出は `process.env`、子プロセスは runner の方針に従う。 */
   env?: Record<string, string | undefined>;
-  /** 認証方式（例: `oauth-personal`）。利用者設定・doctor の観測値を渡す。認証ファイルは読まない。 */
+  /** 認証方式（例: `oauth-personal`）。利用者設定・doctor の観測値を渡す。認証ファイルは読まない。未指定では `subscription-verified` にならない。 */
   authType?: string | null;
   apiKeyEnvNames?: readonly string[];
+  /** 同一プロバイダーの複数アカウント・複数インスタンスを分離するキー（M2）。省略時は対象プール ID 群から自動生成する。 */
+  instanceKey?: string;
   planEpoch?: number;
   now?: () => Date;
 }
@@ -81,31 +82,27 @@ export interface AntigravityBillingInput {
 
 /**
  * 課金区分を安全側で判定する（AO-005 §5.2）。`subscription-verified` は、API キー環境が無く、認証方式が
- * 従量課金でなく、`agy usage` が成功して対象グループが報告された場合に限る。
+ * サブスク方式（`oauth-personal`）と明示確認でき、`agy usage` が成功して対象グループが報告された場合に限る。
+ * API キー環境と認証方式の矛盾（例: `oauth-personal` + `GEMINI_API_KEY`）は `paid-api` に倒す。
+ * 認証方式が未確認・未知なら `unknown`。
  */
 export function classifyAntigravityBilling(input: AntigravityBillingInput): BillingEvidence {
   const names = input.apiKeyEnvNames ?? DEFAULT_ANTIGRAVITY_API_KEY_ENV_NAMES;
   const envHits = detectApiKeyEnv(input.env ?? process.env, names);
   const authType = normalizeAuthType(input.authType);
+  const result = (cls: BillingEvidence['class'], evidence: string[]): BillingEvidence => ({
+    class: cls,
+    verifiedAt: input.observedAt,
+    evidence,
+  });
 
-  if (envHits.length > 0) {
-    return { class: 'paid-api', labels: envHits.map((name) => `api-key-env:${name}`), observedAt: input.observedAt };
-  }
-  if (authType !== null && PAID_AUTH_TYPES.has(authType)) {
-    return { class: 'paid-api', labels: ['auth-type:paid-api'], observedAt: input.observedAt };
-  }
-  if (authType !== null && authType !== SUBSCRIPTION_AUTH_TYPE) {
-    return { class: 'unknown', labels: ['auth-type:unrecognized'], observedAt: input.observedAt };
-  }
-  if (!input.usageSucceeded) {
-    return { class: 'unknown', labels: ['usage-unavailable'], observedAt: input.observedAt };
-  }
-  if (!input.groupReported) {
-    return { class: 'unknown', labels: ['group-not-reported'], observedAt: input.observedAt };
-  }
-  const labels = ['agy-usage-succeeded', 'group-reported'];
-  if (authType === SUBSCRIPTION_AUTH_TYPE) labels.push('auth-type:oauth-personal');
-  return { class: 'subscription-verified', labels, observedAt: input.observedAt };
+  if (envHits.length > 0) return result('paid-api', envHits.map((name) => `api-key-env:${name}`));
+  if (authType !== null && PAID_AUTH_TYPES.has(authType)) return result('paid-api', ['auth-type:paid-api']);
+  if (authType === null) return result('unknown', ['auth-type-unconfirmed']);
+  if (authType !== SUBSCRIPTION_AUTH_TYPE) return result('unknown', ['auth-type:unrecognized']);
+  if (!input.usageSucceeded) return result('unknown', ['usage-unavailable']);
+  if (!input.groupReported) return result('unknown', ['group-not-reported']);
+  return result('subscription-verified', ['agy-usage-succeeded', 'group-reported', 'auth-type:oauth-personal']);
 }
 
 // ---------------------------------------------------------------------------
@@ -159,12 +156,16 @@ type Fetched = { ok: true; value: unknown } | { ok: false; error: string };
 
 export class AntigravityQuotaSource implements QuotaSource {
   readonly sourceId = ANTIGRAVITY_SOURCE_ID;
+  readonly instanceKey: string | undefined;
 
   readonly #options: AntigravityQuotaSourceOptions;
   readonly #groups: readonly AntigravityGroupBinding[];
   readonly #billing = new Map<string, BillingEvidence>();
 
   constructor(options: AntigravityQuotaSourceOptions) {
+    if (options.instanceKey !== undefined && options.instanceKey.trim() === '') {
+      throw new TypeError('AntigravityQuotaSource: instanceKey must be non-empty when provided');
+    }
     const groupNames = new Set<string>();
     const poolIds = new Set<string>();
     for (const binding of options.groups) {
@@ -179,6 +180,12 @@ export class AntigravityQuotaSource implements QuotaSource {
     }
     this.#options = options;
     this.#groups = [...options.groups];
+    this.instanceKey =
+      options.instanceKey !== undefined
+        ? options.instanceKey.trim()
+        : poolIds.size > 0
+          ? [...poolIds].sort().join(',')
+          : undefined;
   }
 
   /** 直近の取得で判定した課金根拠。未取得なら null。 */

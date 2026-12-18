@@ -521,6 +521,52 @@ CREATE TABLE IF NOT EXISTS unattributed_drift (
 ) STRICT;
 `;
 
+/**
+ * v7（AO-008 独立レビュー H3 / H4 / H7 / M5）:
+ * - プールにブロック時刻・最新観測時刻・最新 full 観測時刻を持たせ、`epoch_started_at` の巻き戻しを拒否する。
+ * - 予約の窓別内訳に基準観測時刻を持たせ、反映台帳は観測区間ごとの未帰属減少（JSON: 数値と時刻のみ）を保持する。
+ * - 予約の attempt_id は一度確定したら変更できない。
+ * - 永続スロット上限は挿入行の `slot_limit` だけでなく、永続ポリシー `slot_policy`（既定 2、1–3）でも強制する。
+ */
+const SCHEMA_V7 = `
+ALTER TABLE quota_pools ADD COLUMN blocked_at TEXT;
+ALTER TABLE quota_pools ADD COLUMN latest_observed_at TEXT;
+ALTER TABLE quota_pools ADD COLUMN last_full_observed_at TEXT;
+
+CREATE TRIGGER IF NOT EXISTS quota_pools_epoch_started_at_monotonic
+BEFORE UPDATE OF epoch_started_at ON quota_pools
+WHEN OLD.epoch_started_at IS NOT NULL
+  AND (NEW.epoch_started_at IS NULL OR julianday(NEW.epoch_started_at) < julianday(OLD.epoch_started_at))
+BEGIN SELECT RAISE(ABORT, 'epoch_started_at cannot move backwards'); END;
+
+ALTER TABLE quota_reservation_windows ADD COLUMN baseline_observed_at TEXT;
+
+CREATE TRIGGER IF NOT EXISTS quota_reservations_attempt_id_immutable
+BEFORE UPDATE OF attempt_id ON quota_reservations
+WHEN OLD.attempt_id IS NOT NULL AND NEW.attempt_id IS NOT OLD.attempt_id
+BEGIN SELECT RAISE(ABORT, 'reservation attempt_id is immutable once set'); END;
+
+ALTER TABLE quota_reflection_ledger ADD COLUMN pending_events_json TEXT NOT NULL DEFAULT '[]';
+
+CREATE TABLE IF NOT EXISTS slot_policy (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  max_slots  INTEGER NOT NULL CHECK (max_slots BETWEEN 1 AND 3),
+  updated_at TEXT NOT NULL
+) STRICT;
+INSERT OR IGNORE INTO slot_policy (id, max_slots, updated_at) VALUES (1, 2, '1970-01-01T00:00:00.000Z');
+
+-- ポリシー行が欠けた場合は最も保守的な 1 とみなす
+DROP TRIGGER IF EXISTS execution_slots_limit;
+CREATE TRIGGER execution_slots_limit
+BEFORE INSERT ON execution_slots
+WHEN NEW.status = 'held' AND (
+  (SELECT count(*) FROM execution_slots WHERE status = 'held')
+    >= MIN(NEW.slot_limit, COALESCE((SELECT max_slots FROM slot_policy WHERE id = 1), 1))
+  OR NEW.slot_index >= COALESCE((SELECT max_slots FROM slot_policy WHERE id = 1), 1)
+)
+BEGIN SELECT RAISE(ABORT, 'execution slot limit exceeded'); END;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
@@ -528,6 +574,7 @@ const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 4, sql: SCHEMA_V4 },
   { version: 5, sql: SCHEMA_V5 },
   { version: 6, sql: SCHEMA_V6 },
+  { version: 7, sql: SCHEMA_V7 },
 ];
 
 interface TransactionAsyncContext {
@@ -555,6 +602,7 @@ export const DOMAIN_TABLES = [
   'execution_slots',
   'quota_reflection_ledger',
   'unattributed_drift',
+  'slot_policy',
 ] as const;
 export type DomainTable = (typeof DOMAIN_TABLES)[number];
 
@@ -838,6 +886,7 @@ function toPool(row: Row): UsagePoolState {
     lifecycle: str(row, 'lifecycle') as UsagePoolState['lifecycle'],
     providerBlocked: int(row, 'provider_blocked') === 1,
     blockedUntil: strOrNull(row, 'blocked_until'),
+    blockedAt: strOrNull(row, 'blocked_at'),
     planEpoch: int(row, 'plan_epoch'),
     observedPlanIdentity: strOrNull(row, 'observed_plan_identity'),
     requiredWindowIds: stringArray(parseJson(row, 'required_window_ids_json'), 'required_window_ids_json'),
@@ -847,6 +896,8 @@ function toPool(row: Row): UsagePoolState {
     planConfirmed: int(row, 'plan_confirmed') === 1,
     latestSnapshotId: strOrNull(row, 'latest_snapshot_id'),
     latestSchemaStatus: strOrNull(row, 'latest_schema_status') as UsagePoolState['latestSchemaStatus'],
+    latestObservedAt: strOrNull(row, 'latest_observed_at'),
+    lastFullObservedAt: strOrNull(row, 'last_full_observed_at'),
     updatedAt: str(row, 'updated_at'),
   };
 }
@@ -900,6 +951,7 @@ function toReservationWindow(row: Row): ReservationWindow {
     unreflectedPercent: num(row, 'unreflected_percent'),
     baselineRemainingPercent: numOrNull(row, 'baseline_remaining_percent'),
     periodResetsAt: strOrNull(row, 'period_resets_at'),
+    baselineObservedAt: strOrNull(row, 'baseline_observed_at'),
   };
 }
 
@@ -950,6 +1002,7 @@ function toLedger(row: Row): ReflectionLedgerRecord {
     creditedPercent: num(row, 'credited_percent'),
     baselineObservedAt: str(row, 'baseline_observed_at'),
     planEpoch: int(row, 'plan_epoch'),
+    pendingEvents: validate(ReflectionLedgerRecordSchema.shape.pendingEvents, parseJson(row, 'pending_events_json'), 'pending_events_json'),
   };
 }
 
@@ -1668,6 +1721,7 @@ export class SqliteStorage implements QuotaStorage {
           lifecycle: pool.lifecycle,
           providerBlocked: pool.providerBlocked,
           blockedUntil: pool.blockedUntil,
+          blockedAt: pool.blockedAt,
           planEpoch: pool.planEpoch,
           observedPlanIdentity: pool.observedPlanIdentity,
           requiredWindowIds: pool.requiredWindowIds,
@@ -1681,6 +1735,8 @@ export class SqliteStorage implements QuotaStorage {
           planConfirmed: pool.planConfirmed,
           latestSnapshotId: safeIdOrNull(pool.latestSnapshotId, 'latestSnapshotId'),
           latestSchemaStatus: pool.latestSchemaStatus,
+          latestObservedAt: pool.latestObservedAt,
+          lastFullObservedAt: pool.lastFullObservedAt,
           updatedAt: pool.updatedAt,
         }, 'usage pool');
         const sticky = JSON.stringify(
@@ -1691,17 +1747,20 @@ export class SqliteStorage implements QuotaStorage {
           })),
         );
         this.#run(
-          `INSERT INTO quota_pools (pool_id, layer, parent_account_pool_id, lifecycle, provider_blocked, blocked_until, plan_epoch,
+          `INSERT INTO quota_pools (pool_id, layer, parent_account_pool_id, lifecycle, provider_blocked, blocked_until, blocked_at, plan_epoch,
                                     observed_plan_identity, required_window_ids_json, sticky_scoped_windows_json, epoch_started_at,
-                                    plan_change_detected_at, plan_confirmed, latest_snapshot_id, latest_schema_status, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    plan_change_detected_at, plan_confirmed, latest_snapshot_id, latest_schema_status,
+                                    latest_observed_at, last_full_observed_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(pool_id) DO UPDATE SET
              layer = excluded.layer, parent_account_pool_id = excluded.parent_account_pool_id, lifecycle = excluded.lifecycle,
-             provider_blocked = excluded.provider_blocked, blocked_until = excluded.blocked_until, plan_epoch = excluded.plan_epoch,
+             provider_blocked = excluded.provider_blocked, blocked_until = excluded.blocked_until, blocked_at = excluded.blocked_at,
+             plan_epoch = excluded.plan_epoch,
              observed_plan_identity = excluded.observed_plan_identity, required_window_ids_json = excluded.required_window_ids_json,
              sticky_scoped_windows_json = excluded.sticky_scoped_windows_json, epoch_started_at = excluded.epoch_started_at,
              plan_change_detected_at = excluded.plan_change_detected_at, plan_confirmed = excluded.plan_confirmed,
              latest_snapshot_id = excluded.latest_snapshot_id, latest_schema_status = excluded.latest_schema_status,
+             latest_observed_at = excluded.latest_observed_at, last_full_observed_at = excluded.last_full_observed_at,
              updated_at = excluded.updated_at`,
           p.poolId,
           p.layer,
@@ -1709,6 +1768,7 @@ export class SqliteStorage implements QuotaStorage {
           p.lifecycle,
           p.providerBlocked ? 1 : 0,
           p.blockedUntil,
+          p.blockedAt,
           p.planEpoch,
           safeTextOrNull(p.observedPlanIdentity),
           safeIdList(p.requiredWindowIds, 'requiredWindowIds'),
@@ -1718,6 +1778,8 @@ export class SqliteStorage implements QuotaStorage {
           p.planConfirmed ? 1 : 0,
           p.latestSnapshotId,
           p.latestSchemaStatus,
+          p.latestObservedAt,
+          p.lastFullObservedAt,
           p.updatedAt,
         );
       },
@@ -1839,6 +1901,7 @@ export class SqliteStorage implements QuotaStorage {
             unreflectedPercent: w.unreflectedPercent,
             baselineRemainingPercent: w.baselineRemainingPercent,
             periodResetsAt: w.periodResetsAt,
+            baselineObservedAt: w.baselineObservedAt,
           })),
           createdAt: record.createdAt,
           updatedAt: record.updatedAt,
@@ -1885,8 +1948,8 @@ export class SqliteStorage implements QuotaStorage {
             this.#run(
               `INSERT INTO quota_reservation_windows (reservation_id, pool_id, window_id, scope_key, applies_to_models_json, lower_percent,
                                                       expected_percent, upper_percent, unreflected_percent, baseline_remaining_percent,
-                                                      period_resets_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                                      period_resets_at, baseline_observed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               r.reservationId,
               safeId(w.poolId, 'poolId'),
               safeId(w.windowId, 'windowId'),
@@ -1898,6 +1961,7 @@ export class SqliteStorage implements QuotaStorage {
               w.unreflectedPercent,
               w.baselineRemainingPercent,
               w.periodResetsAt,
+              w.baselineObservedAt,
             );
           }
         });
@@ -1968,6 +2032,10 @@ export class SqliteStorage implements QuotaStorage {
         if (patch.periodResetsAt !== undefined) {
           sets.push('period_resets_at = ?');
           params.push(validate(ReservationWindowSchema.innerType().shape.periodResetsAt, patch.periodResetsAt, 'periodResetsAt'));
+        }
+        if (patch.baselineObservedAt !== undefined) {
+          sets.push('baseline_observed_at = ?');
+          params.push(validate(ReservationWindowSchema.innerType().shape.baselineObservedAt, patch.baselineObservedAt, 'baselineObservedAt'));
         }
         if (sets.length === 0) return;
         this.#requireChanged(
@@ -2046,6 +2114,20 @@ export class SqliteStorage implements QuotaStorage {
           'held execution slot',
         );
       },
+      getSlotPolicy: () => {
+        const row = this.#get('SELECT max_slots FROM slot_policy WHERE id = 1');
+        return row === undefined ? 1 : int(row, 'max_slots');
+      },
+      setSlotPolicy: (maxSlots, updatedAt) => {
+        const n = validate(ExecutionSlotRecordSchema.innerType().shape.slotLimit, maxSlots, 'maxSlots');
+        const at = validate(ExecutionSlotRecordSchema.innerType().shape.acquiredAt, updatedAt, 'updatedAt');
+        this.#run(
+          `INSERT INTO slot_policy (id, max_slots, updated_at) VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET max_slots = excluded.max_slots, updated_at = excluded.updated_at`,
+          n,
+          at,
+        );
+      },
 
       getLedger: (key) => {
         const row = this.#get(
@@ -2064,15 +2146,20 @@ export class SqliteStorage implements QuotaStorage {
           creditedPercent: record.creditedPercent,
           baselineObservedAt: record.baselineObservedAt,
           planEpoch: record.planEpoch,
+          pendingEvents: record.pendingEvents.map((e) => ({
+            amountPercent: e.amountPercent,
+            fromObservedAt: e.fromObservedAt,
+            toObservedAt: e.toObservedAt,
+          })),
         }, 'reflection ledger');
         this.#run(
           `INSERT INTO quota_reflection_ledger (pool_id, window_id, scope_key, period_resets_at, baseline_remaining_percent,
-                                                credited_percent, baseline_observed_at, plan_epoch)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                                credited_percent, baseline_observed_at, plan_epoch, pending_events_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(pool_id, window_id, scope_key) DO UPDATE SET
              period_resets_at = excluded.period_resets_at, baseline_remaining_percent = excluded.baseline_remaining_percent,
              credited_percent = excluded.credited_percent, baseline_observed_at = excluded.baseline_observed_at,
-             plan_epoch = excluded.plan_epoch`,
+             plan_epoch = excluded.plan_epoch, pending_events_json = excluded.pending_events_json`,
           r.poolId,
           r.windowId,
           r.scopeKey,
@@ -2081,6 +2168,7 @@ export class SqliteStorage implements QuotaStorage {
           r.creditedPercent,
           r.baselineObservedAt,
           r.planEpoch,
+          JSON.stringify(r.pendingEvents),
         );
       },
       deleteLedger: (key) => {

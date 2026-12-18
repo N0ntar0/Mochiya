@@ -16,9 +16,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
-import type { PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
+import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
 import { redactText } from '../../core/redaction/redact.ts';
-import type { BillingEvidence } from '../index.ts';
 
 export const CODEX_SOURCE_ID = 'codex-app-server';
 
@@ -33,6 +32,11 @@ const RATE_LIMITS_ID = 2;
 
 /** API キー経路を示す環境変数名（値は読まず、設定の有無だけを見る）。設定で差し替えできる。 */
 export const DEFAULT_CODEX_API_KEY_ENV_NAMES: readonly string[] = ['OPENAI_API_KEY', 'CODEX_API_KEY'];
+
+/** サブスクリプション（ChatGPT ログイン）とみなす `authMethod`（正規化後の小文字）。 */
+export const DEFAULT_CODEX_SUBSCRIPTION_AUTH_METHODS: readonly string[] = ['chatgpt', 'oauth'];
+
+const PAID_AUTH_METHOD = /api|key/i;
 
 /** `limitId` / `planType` に許す文字（永続化する識別子として安全な範囲）。 */
 const SAFE_IDENTIFIER = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -51,6 +55,15 @@ export interface CodexQuotaSourceOptions {
   maxOutputBytes?: number;
   env?: Record<string, string | undefined>;
   apiKeyEnvNames?: readonly string[];
+  /**
+   * ログイン方式（例: `chatgpt`）。利用者設定・doctor の観測値を渡す（認証ファイルは読まない）。
+   * 未指定・未知の値では `subscription-verified` にならない（AO-005 §5.2）。
+   */
+  authMethod?: string | null;
+  /** サブスクとみなす `authMethod`。既定 `['chatgpt', 'oauth']`。 */
+  subscriptionAuthMethods?: readonly string[];
+  /** 同一プロバイダーの複数アカウント・複数インスタンスを分離するキー（M2）。省略時は `poolId` を使う。 */
+  instanceKey?: string;
   planEpoch?: number;
   now?: () => Date;
 }
@@ -65,15 +78,19 @@ export interface CodexBillingInput {
   ordinaryUsageAllowed?: boolean | null;
   credits?: { hasCredits?: boolean | null; unlimited?: boolean | null; balance?: string | null } | null;
   planType?: string | null;
+  /** 確認済みのログイン方式。未確認なら null / 省略。 */
+  authMethod?: string | null;
+  subscriptionAuthMethods?: readonly string[];
   env?: Record<string, string | undefined>;
   apiKeyEnvNames?: readonly string[];
   observedAt: string;
 }
 
 /**
- * 課金区分を安全側で判定する（AO-005 §5.2）。`subscription-verified` は、API キー環境が無く、`planType` が
- * 報告され、通常利用が許可され（`ordinaryUsageAllowed === true`）、クレジット残高ゼロが確認できた場合に限る。
- * クレジットが使える状態は従量課金経路とみなして `paid-api`、確認できない・矛盾する場合は `unknown`。
+ * 課金区分を安全側で判定する（AO-005 §5.2）。`subscription-verified` は、API キー環境が無く、ログイン方式が
+ * サブスク方式（`authMethod`）と明示確認でき、`planType` が報告され、通常利用が許可され
+ * （`ordinaryUsageAllowed === true`）、クレジット残高ゼロが確認できた場合に限る。
+ * クレジットが使える状態・API キー系ログイン方式は従量課金経路とみなして `paid-api`、確認できない・矛盾する場合は `unknown`。
  */
 export function classifyCodexBilling(input: CodexBillingInput): BillingEvidence {
   const names = input.apiKeyEnvNames ?? DEFAULT_CODEX_API_KEY_ENV_NAMES;
@@ -81,13 +98,15 @@ export function classifyCodexBilling(input: CodexBillingInput): BillingEvidence 
     const value = (input.env ?? process.env)[name];
     return value !== undefined && value !== '';
   });
-  const result = (cls: BillingEvidence['class'], labels: string[]): BillingEvidence => ({
+  const result = (cls: BillingEvidence['class'], evidence: string[]): BillingEvidence => ({
     class: cls,
-    labels,
-    observedAt: input.observedAt,
+    verifiedAt: input.observedAt,
+    evidence,
   });
+  const authMethod = (input.authMethod ?? '').trim().toLowerCase();
 
   if (envHits.length > 0) return result('paid-api', envHits.map((name) => `api-key-env:${name}`));
+  if (authMethod !== '' && PAID_AUTH_METHOD.test(authMethod)) return result('paid-api', ['auth-method:api']);
   if (!input.parsed) return result('unknown', ['rate-limits-unavailable']);
   if (input.planType == null || input.planType === '') return result('unknown', ['plan-type-missing']);
 
@@ -100,8 +119,11 @@ export function classifyCodexBilling(input: CodexBillingInput): BillingEvidence 
   if (positive && zero) return result('unknown', ['credits-contradictory']);
   if (positive) return result('paid-api', ['credits-available']);
   if (!zero) return result('unknown', ['credits-unconfirmed']);
+  if (authMethod === '') return result('unknown', ['auth-method-unconfirmed']);
+  const subscriptionMethods = (input.subscriptionAuthMethods ?? DEFAULT_CODEX_SUBSCRIPTION_AUTH_METHODS).map((m) => m.toLowerCase());
+  if (!subscriptionMethods.includes(authMethod)) return result('unknown', ['auth-method:unrecognized']);
   if (input.ordinaryUsageAllowed !== true) return result('unknown', ['ordinary-usage-not-confirmed']);
-  return result('subscription-verified', ['plan-type-reported', 'ordinary-usage-allowed', 'credits-zero']);
+  return result('subscription-verified', ['auth-method:subscription', 'plan-type-reported', 'ordinary-usage-allowed', 'credits-zero']);
 }
 
 /** `"0"` / `"12.50"` のような 10 進文字列だけを数値にする。それ以外は null（不明）。 */
@@ -162,13 +184,18 @@ const SLOTS = [
 
 export class CodexQuotaSource implements QuotaSource {
   readonly sourceId = CODEX_SOURCE_ID;
+  readonly instanceKey: string;
 
   readonly #options: CodexQuotaSourceOptions;
   #billing: BillingEvidence | null = null;
 
   constructor(options: CodexQuotaSourceOptions) {
     if (options.poolId === '') throw new TypeError('CodexQuotaSource: poolId must be non-empty');
+    if (options.instanceKey !== undefined && options.instanceKey.trim() === '') {
+      throw new TypeError('CodexQuotaSource: instanceKey must be non-empty when provided');
+    }
     this.#options = options;
+    this.instanceKey = options.instanceKey !== undefined ? options.instanceKey.trim() : options.poolId;
   }
 
   /** 直近の取得で判定した課金根拠。未取得なら null。 */
@@ -213,7 +240,8 @@ export class CodexQuotaSource implements QuotaSource {
     for (const [limitId, limit] of Object.entries(result.rateLimitsByLimitId ?? {})) {
       if (mainLimitId !== null && limitId === mainLimitId) continue;
       if (!SAFE_IDENTIFIER.test(limitId)) return this.#failParsed(observedAt, 'unsafe limit identifier');
-      const models = this.#options.limitModelIds?.[limitId];
+      const rawModels = this.#options.limitModelIds?.[limitId];
+      const models = rawModels?.filter((model) => model.trim() !== '');
       for (const { slot, fallbackKind } of SLOTS) {
         const extra = limit[slot];
         if (extra === null) continue; // 追加枠の未報告は「その枠なし」。不明窓は作らない。
@@ -223,7 +251,7 @@ export class CodexQuotaSource implements QuotaSource {
           fallbackKind,
           scope: 'model',
           required: false,
-          ...(models ? { appliesToModels: [...models] } : {}),
+          ...(models && models.length > 0 ? { appliesToModels: [...models] } : {}),
         });
         if (built === null) return this.#failParsed(observedAt, 'invalid reset timestamp');
         windows.push(built);
@@ -309,9 +337,11 @@ export class CodexQuotaSource implements QuotaSource {
     return { ok: true, value: read.result };
   }
 
-  #setBilling(partial: Omit<CodexBillingInput, 'env' | 'apiKeyEnvNames'>): void {
+  #setBilling(partial: Omit<CodexBillingInput, 'env' | 'apiKeyEnvNames' | 'authMethod' | 'subscriptionAuthMethods'>): void {
     this.#billing = classifyCodexBilling({
       ...partial,
+      authMethod: this.#options.authMethod ?? null,
+      ...(this.#options.subscriptionAuthMethods ? { subscriptionAuthMethods: this.#options.subscriptionAuthMethods } : {}),
       ...(this.#options.env ? { env: this.#options.env } : {}),
       ...(this.#options.apiKeyEnvNames ? { apiKeyEnvNames: this.#options.apiKeyEnvNames } : {}),
     });

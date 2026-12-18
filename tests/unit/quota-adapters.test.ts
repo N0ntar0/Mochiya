@@ -8,9 +8,10 @@
  * 実行: node --test tests/unit/quota-adapters.test.ts
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import type { ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
-import { PoolSnapshotSchema } from '../../src/core/contracts/schemas.ts';
+import { BillingEvidenceSchema, PoolSnapshotSchema } from '../../src/core/contracts/schemas.ts';
 import type { PoolSnapshot } from '../../src/core/contracts/schemas.ts';
 import { redactText } from '../../src/core/redaction/redact.ts';
 import * as adapters from '../../src/adapters/index.ts';
@@ -283,11 +284,12 @@ describe('AntigravityQuotaSource', () => {
     await ok.fetchSnapshots();
     const evidence = ok.getBillingEvidence('pool_alpha');
     assert.equal(evidence?.class, 'subscription-verified');
-    assert.ok(evidence?.labels.includes('auth-type:oauth-personal'));
-    assert.equal(evidence?.observedAt, OBSERVED_AT);
+    assert.ok(evidence?.evidence.includes('auth-type:oauth-personal'));
+    assert.equal(evidence?.verifiedAt, OBSERVED_AT);
+    assert.ok(BillingEvidenceSchema.safeParse(evidence).success, '共通契約 BillingEvidence を満たす');
     assert.equal(ok.getBillingEvidence('pool_unknown'), null);
 
-    const paid = agySource(scriptedRunner(stdoutOf(agyFixture([GROUP_ALPHA, GROUP_BETA]))).runner, { env: { GEMINI_API_KEY: 'synthetic' } });
+    const paid = agySource(scriptedRunner(stdoutOf(agyFixture([GROUP_ALPHA, GROUP_BETA]))).runner, { authType: 'oauth-personal', env: { GEMINI_API_KEY: 'synthetic' } });
     await paid.fetchSnapshots();
     assert.equal(paid.getBillingEvidence('pool_alpha')?.class, 'paid-api');
     assert.ok(!JSON.stringify(paid.getBillingEvidence('pool_alpha')).includes('synthetic'), '値は根拠ラベルに含めない');
@@ -298,19 +300,28 @@ describe('AntigravityQuotaSource', () => {
   });
 
   it('classifyAntigravityBilling: API キー・Vertex・未確認は安全側に分類する', () => {
-    const base = { usageSucceeded: true, groupReported: true, env: {}, observedAt: OBSERVED_AT };
+    const base = { usageSucceeded: true, groupReported: true, authType: 'oauth-personal', env: {}, observedAt: OBSERVED_AT };
     assert.equal(classifyAntigravityBilling(base).class, 'subscription-verified');
-    assert.equal(classifyAntigravityBilling({ ...base, authType: 'oauth-personal' }).class, 'subscription-verified');
+    assert.ok(BillingEvidenceSchema.safeParse(classifyAntigravityBilling(base)).success);
+    // 認証方式が未確認（証拠の欠落）では subscription-verified にしない。
+    assert.equal(classifyAntigravityBilling({ ...base, authType: null }).class, 'unknown');
+    assert.equal(classifyAntigravityBilling({ ...base, authType: '  ' }).class, 'unknown');
+    assert.equal(classifyAntigravityBilling({ ...base, authType: undefined }).class, 'unknown');
     assert.equal(classifyAntigravityBilling({ ...base, authType: 'gemini-api-key' }).class, 'paid-api');
     assert.equal(classifyAntigravityBilling({ ...base, authType: 'VERTEX-AI' }).class, 'paid-api');
     assert.equal(classifyAntigravityBilling({ ...base, authType: 'cloud-shell' }).class, 'unknown');
     assert.equal(classifyAntigravityBilling({ ...base, env: { GOOGLE_GENAI_USE_VERTEXAI: 'true' } }).class, 'paid-api');
     assert.equal(classifyAntigravityBilling({ ...base, env: { GEMINI_API_KEY: '' } }).class, 'subscription-verified', '空文字は未設定扱い');
+    assert.equal(classifyAntigravityBilling({ ...base, env: { GEMINI_API_KEY: '' }, authType: 'gemini-api-key' }).class, 'paid-api');
     assert.equal(classifyAntigravityBilling({ ...base, env: { CUSTOM_KEY: 'x' }, apiKeyEnvNames: ['CUSTOM_KEY'] }).class, 'paid-api');
     assert.equal(classifyAntigravityBilling({ ...base, usageSucceeded: false }).class, 'unknown');
     assert.equal(classifyAntigravityBilling({ ...base, groupReported: false }).class, 'unknown');
-    // 矛盾（API キー＋成功）は API キー側（より制限の強い経路）に倒す。
-    assert.equal(classifyAntigravityBilling({ ...base, authType: 'oauth-personal', env: { GOOGLE_API_KEY: 'x' } }).class, 'paid-api');
+    // 矛盾（oauth-personal ＋ API キー環境変数）は API キー側（より制限の強い経路）に倒し、verified にしない。
+    for (const name of ['GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI']) {
+      const contradictory = classifyAntigravityBilling({ ...base, authType: 'oauth-personal', env: { [name]: 'x' } });
+      assert.equal(contradictory.class, 'paid-api');
+      assert.ok(!JSON.stringify(contradictory).includes('"x"'));
+    }
   });
 
   it('設定の重複・空文字はコンストラクタで拒否する', () => {
@@ -356,7 +367,7 @@ function codexStdout(readResult: unknown, opts: { initOk?: boolean; readError?: 
 }
 
 function codexSource(runner: ProcessRunner, overrides: Partial<ConstructorParameters<typeof CodexQuotaSource>[0]> = {}) {
-  return new CodexQuotaSource({ runner, poolId: 'pool_codex', now, env: {}, ...overrides });
+  return new CodexQuotaSource({ runner, poolId: 'pool_codex', now, env: {}, authMethod: 'chatgpt', ...overrides });
 }
 
 describe('CodexQuotaSource', () => {
@@ -387,6 +398,8 @@ describe('CodexQuotaSource', () => {
     assert.equal(secondary.durationMinutes, 10080);
 
     assert.equal(source.getBillingEvidence()?.class, 'subscription-verified');
+    assert.ok(BillingEvidenceSchema.safeParse(source.getBillingEvidence()).success, '共通契約 BillingEvidence を満たす');
+    assert.equal(source.getBillingEvidence()?.verifiedAt, OBSERVED_AT);
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.command, 'codex');
     assert.deepEqual(calls[0]?.args, ['app-server']);
@@ -544,9 +557,23 @@ describe('CodexQuotaSource', () => {
     assert.ok(!JSON.stringify(source.getBillingEvidence()).includes('synthetic'));
   });
 
+  it('課金判定: ログイン方式が未設定・未知なら subscription-verified にしない（ordinaryUsageAllowed + 残高 0 だけでは不十分）', async () => {
+    for (const authMethod of [undefined, null, '', 'sso-new-method']) {
+      const { runner } = scriptedRunner({ stdout: codexStdout(codexReadResult()) });
+      const source = codexSource(runner, { authMethod: authMethod as string | null | undefined });
+      assertValid(only(await source.fetchSnapshots()));
+      assert.equal(source.getBillingEvidence()?.class, 'unknown', String(authMethod));
+    }
+    const { runner } = scriptedRunner({ stdout: codexStdout(codexReadResult()) });
+    const custom = codexSource(runner, { authMethod: 'custom-sso', subscriptionAuthMethods: ['custom-sso'] });
+    await custom.fetchSnapshots();
+    assert.equal(custom.getBillingEvidence()?.class, 'subscription-verified');
+  });
+
   it('classifyCodexBilling: subscription / paid-api / unknown を安全側に分類する', () => {
     const base = {
       parsed: true,
+      authMethod: 'chatgpt',
       ordinaryUsageAllowed: true,
       credits: { hasCredits: false, unlimited: false, balance: '0' },
       planType: 'plus',
@@ -554,6 +581,9 @@ describe('CodexQuotaSource', () => {
       observedAt: OBSERVED_AT,
     };
     assert.equal(classifyCodexBilling(base).class, 'subscription-verified');
+    assert.ok(BillingEvidenceSchema.safeParse(classifyCodexBilling(base)).success);
+    assert.equal(classifyCodexBilling({ ...base, authMethod: 'ChatGPT' }).class, 'subscription-verified');
+    assert.equal(classifyCodexBilling({ ...base, authMethod: 'oauth' }).class, 'subscription-verified');
     assert.equal(classifyCodexBilling({ ...base, credits: { hasCredits: null, balance: '0.00' } }).class, 'subscription-verified');
     assert.equal(classifyCodexBilling({ ...base, credits: { hasCredits: false, balance: null } }).class, 'subscription-verified');
 
@@ -565,6 +595,15 @@ describe('CodexQuotaSource', () => {
     assert.equal(classifyCodexBilling({ ...base, credits: { unlimited: true, balance: '0' } }).class, 'unknown', '無制限と残高ゼロが矛盾');
     assert.equal(classifyCodexBilling({ ...base, credits: { unlimited: true } }).class, 'paid-api');
     assert.equal(classifyCodexBilling({ ...base, ordinaryUsageAllowed: false, credits: { hasCredits: true, balance: '5' } }).class, 'paid-api');
+
+    // 課金元（ログイン方式）の確認: 未確認は unknown、API キー系のログイン方式は paid-api
+    assert.equal(classifyCodexBilling({ ...base, authMethod: null }).class, 'unknown');
+    assert.equal(classifyCodexBilling({ ...base, authMethod: '' }).class, 'unknown');
+    assert.equal(classifyCodexBilling({ ...base, authMethod: undefined }).class, 'unknown');
+    assert.equal(classifyCodexBilling({ ...base, authMethod: 'mystery' }).class, 'unknown');
+    assert.equal(classifyCodexBilling({ ...base, authMethod: 'apikey' }).class, 'paid-api');
+    assert.equal(classifyCodexBilling({ ...base, authMethod: 'api_key' }).class, 'paid-api');
+    assert.equal(classifyCodexBilling({ ...base, authMethod: 'chatgpt', env: { OPENAI_API_KEY: 'x' } }).class, 'paid-api');
 
     // unknown: 確認できない・検証できていない
     assert.equal(classifyCodexBilling({ ...base, parsed: false }).class, 'unknown');
@@ -594,7 +633,12 @@ describe('CodexQuotaSource', () => {
 // Claude
 // ---------------------------------------------------------------------------
 
-const SCOPED_LABEL = 'Synthetic Scoped';
+const SCOPED_LABEL = 'Synthetic-Scoped';
+
+/** 外部表示名の不可逆ハッシュ `windowId`（実装と同一の定義: SHA-256 先頭 16 桁）。 */
+function hashedScopeId(label: string): string {
+  return `weekly_scoped:h${createHash('sha256').update(label).digest('hex').slice(0, 16)}`;
+}
 
 function usageLimits(overrides: { session?: number; weeklyAll?: number; scoped?: number | null } = {}) {
   const limits: Array<Record<string, unknown>> = [
@@ -667,7 +711,7 @@ describe('ClaudeQuotaSource /usage 解析', () => {
     assert.equal(weekly.remainingPercent, 89);
     assert.equal(weekly.required, true);
 
-    const scoped = windowOf(snapshot, 'weekly_scoped:synthetic_scoped');
+    const scoped = windowOf(snapshot, 'weekly_scoped:synthetic-scoped');
     assert.equal(scoped.scope, 'model');
     assert.equal(scoped.remainingPercent, 100);
     assert.deepEqual(scoped.appliesToModels, ['model-x']);
@@ -677,28 +721,93 @@ describe('ClaudeQuotaSource /usage 解析', () => {
   it('scopeAliases に無いモデル固有窓は appliesToModels なし（全モデルへ保守適用）', async () => {
     const { runner } = scriptedRunner({ stdout: streamJson(usageEvent(usageLimits())) });
     const snapshot = only(await claudeSource(runner).fetchSnapshots());
-    assert.equal(windowOf(snapshot, 'weekly_scoped:synthetic_scoped').appliesToModels, undefined);
+    assert.equal(windowOf(snapshot, hashedScopeId(SCOPED_LABEL)).appliesToModels, undefined);
   });
 
   it('scopeAliases の表示名は大文字小文字を区別しない', async () => {
     const { runner } = scriptedRunner({ stdout: streamJson(usageEvent(usageLimits())) });
     const snapshot = only(await claudeSource(runner, { scopeAliases: { [SCOPED_LABEL.toUpperCase()]: ['model-y'] } }).fetchSnapshots());
-    assert.deepEqual(windowOf(snapshot, 'weekly_scoped:synthetic_scoped').appliesToModels, ['model-y']);
+    assert.deepEqual(windowOf(snapshot, 'weekly_scoped:synthetic-scoped').appliesToModels, ['model-y']);
   });
 
-  it('モデル固有窓が複数あっても windowId が衝突しない。ASCII 化できない表示名はハッシュ接尾辞', async () => {
+  it('モデル固有窓が複数あっても windowId が衝突しない。aliases 未登録・安全でない表示名は不可逆ハッシュ', async () => {
     const limits = [
-      ...usageLimits({ scoped: null }),
+      ...usageLimits(),
       { kind: 'weekly_scoped', percent: 10, resets_at: null, scope: { model: { display_name: 'Model One' } } },
       { kind: 'weekly_scoped', percent: 20, resets_at: null, scope: { model: { display_name: '日本語モデル' } } },
+      { kind: 'weekly_scoped', percent: 30, resets_at: null, scope: { model: { display_name: 'Safe_Id' } } },
     ];
     const { runner } = scriptedRunner({ stdout: streamJson(usageEvent(limits)) });
-    const snapshot = only(await claudeSource(runner).fetchSnapshots());
+    const snapshot = only(await claudeSource(runner, { scopeAliases: { safe_id: ['m1'], 'Model One': ['m2'] } }).fetchSnapshots());
     assertValid(snapshot);
     const ids = snapshot.windows.map((w) => w.windowId);
-    assert.equal(new Set(ids).size, 4);
-    assert.ok(ids.includes('weekly_scoped:model_one'));
-    assert.ok(ids.some((id) => /^weekly_scoped:h[0-9a-f]{12}$/.test(id)));
+    assert.equal(new Set(ids).size, 6);
+    assert.ok(ids.includes('weekly_scoped:safe_id'), 'aliases に明示登録された安全な固定識別子だけが小文字でそのまま使われる');
+    assert.deepEqual(windowOf(snapshot, 'weekly_scoped:safe_id').appliesToModels, ['m1']);
+    assert.ok(ids.includes(hashedScopeId('Model One')), '空白を含む表示名は aliases 登録済みでもハッシュ');
+    assert.deepEqual(windowOf(snapshot, hashedScopeId('Model One')).appliesToModels, ['m2']);
+    assert.ok(ids.includes(hashedScopeId('日本語モデル')));
+    assert.ok(ids.includes(hashedScopeId(SCOPED_LABEL)), 'aliases 未登録の安全な表示名もハッシュ');
+    assert.equal(ids.filter((id) => /^weekly_scoped:h[0-9a-f]{16}$/.test(id)).length, 3);
+  });
+
+  it('H1: 秘密値入りの外部 display_name を windowId へ残さない（不可逆ハッシュに置換）', async () => {
+    const secrets = [
+      'Authorization: Bearer synthDisplaySecret999',
+      'Bearer synthDisplaySecret999',
+      'token=synthDisplaySecret999',
+      'synthDisplaySecret999',
+      'sk-synthDisplaySecret999-abcdefghijklmnop',
+      'x'.repeat(33),
+      '',
+    ].filter((label) => label !== '');
+    for (const [label, registered] of secrets.flatMap((l) => [[l, false], [l, true]] as const)) {
+      // aliases 未登録は常にハッシュ。登録済みでも安全な固定識別子と証明できなければハッシュにする
+      // （安全な識別子そのものを利用者が明示登録した場合だけ slug を使うため、単語 1 つの値は登録ケースから除く）。
+      if (registered && /^[A-Za-z0-9_-]{1,32}$/.test(label)) continue;
+      const limits = [...usageLimits({ scoped: null }), { kind: 'weekly_scoped', percent: 10, resets_at: null, scope: { model: { display_name: label } } }];
+      const { runner } = scriptedRunner({ stdout: streamJson(usageEvent(limits)) });
+      const snapshots = await claudeSource(runner, registered ? { scopeAliases: { [label]: ['model-x'] } } : {}).fetchSnapshots();
+      const snapshot = only(snapshots);
+      assertValid(snapshot);
+      const scoped = snapshot.windows.filter((w) => w.scope === 'model');
+      assert.equal(scoped.length, 1);
+      assert.match(scoped[0]?.windowId ?? '', /^weekly_scoped:h[0-9a-f]{16}$/);
+      const text = JSON.stringify(snapshots).toLowerCase();
+      assert.ok(!text.includes('synthdisplaysecret999'), `leaked in ${label}`);
+      assert.ok(!text.includes('bearer'), `leaked bearer in ${label}`);
+    }
+  });
+
+  it('H1: テキスト出力のモデル別表示名も同様にハッシュ（秘密値入り・aliases 未登録の安全な名前を含む）', async () => {
+    const stdout = [
+      'Current session: 5% used',
+      'Current week (all models): 10% used',
+      'Current week (token=synthDisplaySecret999): 3% used',
+      'Current week (Plain-Name): 4% used',
+      '',
+    ].join('\n');
+    const snapshots = await claudeSource(scriptedRunner({ stdout }).runner).fetchSnapshots();
+    const snapshot = only(snapshots);
+    assertValid(snapshot);
+    assert.ok(!JSON.stringify(snapshots).includes('synthDisplaySecret999'));
+    assert.ok(snapshot.windows.some((w) => w.windowId === hashedScopeId('Plain-Name')));
+  });
+
+  it('H6: scopeAliases の空配列・空文字のみは appliesToModels を付けない（全モデルへ保守適用）', async () => {
+    for (const models of [[], [''], ['  ', '']]) {
+      const { runner } = scriptedRunner({ stdout: streamJson(usageEvent(usageLimits())) });
+      const snapshot = only(await claudeSource(runner, { scopeAliases: { [SCOPED_LABEL]: models } }).fetchSnapshots());
+      assertValid(snapshot);
+      const scoped = windowOf(snapshot, 'weekly_scoped:synthetic-scoped');
+      assert.equal(scoped.scope, 'model');
+      assert.equal(scoped.appliesToModels, undefined, JSON.stringify(models));
+      assert.ok(!('appliesToModels' in scoped));
+    }
+    // 空文字を除いた有効なモデルだけが残る。
+    const { runner } = scriptedRunner({ stdout: streamJson(usageEvent(usageLimits())) });
+    const snapshot = only(await claudeSource(runner, { scopeAliases: { [SCOPED_LABEL]: ['', 'model-x'] } }).fetchSnapshots());
+    assert.deepEqual(windowOf(snapshot, 'weekly_scoped:synthetic-scoped').appliesToModels, ['model-x']);
   });
 
   it('単一 JSON ドキュメント・イベント配列・キー形式（5h / weekly の used）にも対応する', async () => {
@@ -743,7 +852,7 @@ describe('ClaudeQuotaSource /usage 解析', () => {
     assert.equal(windowOf(snapshot, 'session').resetsAt, '2026-12-18T03:00:00.000Z');
     assert.equal(windowOf(snapshot, 'weekly_all').remainingPercent, 87.5);
     assert.equal(windowOf(snapshot, 'weekly_all').resetsAt, '2026-12-19T22:00:00.000Z');
-    const scoped = windowOf(snapshot, 'weekly_scoped:synthetic_scoped');
+    const scoped = windowOf(snapshot, 'weekly_scoped:synthetic-scoped');
     assert.equal(scoped.remainingPercent, 100);
     assert.equal(scoped.resetsAt, null, '機械可読なリセット時刻が無ければ null（推測しない）');
     assert.deepEqual(scoped.appliesToModels, ['model-x']);
@@ -841,8 +950,9 @@ describe('ClaudeQuotaSource auth status・課金判定', () => {
 
     const billing = source.getBillingEvidence();
     assert.equal(billing?.class, 'subscription-verified');
-    assert.ok(billing?.labels.includes('api-key-source-none'));
-    assert.equal(billing?.observedAt, OBSERVED_AT);
+    assert.ok(billing?.evidence.includes('api-key-source-none'));
+    assert.equal(billing?.verifiedAt, OBSERVED_AT);
+    assert.ok(BillingEvidenceSchema.safeParse(billing).success, '共通契約 BillingEvidence を満たす');
   });
 
   it('既定では auth status を実行しない（課金は unknown のまま）', async () => {
@@ -889,11 +999,84 @@ describe('ClaudeQuotaSource auth status・課金判定', () => {
     assert.equal(viaInit.getBillingEvidence()?.class, 'paid-api');
   });
 
+  it('H2: init の apiKeySource 未観測（テキスト出力等）は subscription-verified にしない', async () => {
+    const { runner } = scriptedRunner({ stdout: TEXT_USAGE }, stdoutOf(AUTH_STATUS_OK));
+    const source = claudeSource(runner, { checkAuthStatus: true });
+    assertValid(only(await source.fetchSnapshots()));
+    assert.equal(source.getBillingEvidence()?.class, 'unknown');
+    assert.ok(source.getBillingEvidence()?.evidence.includes('api-key-source-not-observed'));
+  });
+
+  it('H2: init に none と API キー系が混在したら paid-api（none で上書きしない）', async () => {
+    for (const events of [
+      [INIT_NONE, { ...INIT_NONE, apiKeySource: 'env' }],
+      [{ ...INIT_NONE, apiKeySource: 'env' }, INIT_NONE],
+    ]) {
+      const { runner } = scriptedRunner({ stdout: streamJson(...events, usageEvent(usageLimits())) }, stdoutOf(AUTH_STATUS_OK));
+      const source = claudeSource(runner, { checkAuthStatus: true });
+      assertValid(only(await source.fetchSnapshots()));
+      assert.equal(source.getBillingEvidence()?.class, 'paid-api');
+    }
+  });
+
+  it('H2: /usage の数値異常（invalid）でも API キー証拠を失わず、サブスク確認にもならない', async () => {
+    const badLimits = usageLimits({ scoped: null });
+    badLimits[0] = { ...badLimits[0], percent: 105 };
+
+    // API キー系の init 証拠 + 数値異常 → paid-api を保持。
+    const keyed = scriptedRunner({ stdout: streamJson({ ...INIT_NONE, apiKeySource: 'ANTHROPIC_API_KEY' }, usageEvent(badLimits)) }, stdoutOf(AUTH_STATUS_OK));
+    const keyedSource = claudeSource(keyed.runner, { checkAuthStatus: true });
+    assertInvalid(only(await keyedSource.fetchSnapshots()));
+    assert.equal(keyedSource.getBillingEvidence()?.class, 'paid-api');
+
+    // none + 矛盾する API キー証拠 + 数値異常 → paid-api。
+    const mixed = scriptedRunner({ stdout: streamJson(INIT_NONE, { ...INIT_NONE, apiKeySource: 'config' }, usageEvent(badLimits)) }, stdoutOf(AUTH_STATUS_OK));
+    const mixedSource = claudeSource(mixed.runner, { checkAuthStatus: true });
+    assertInvalid(only(await mixedSource.fetchSnapshots()));
+    assert.equal(mixedSource.getBillingEvidence()?.class, 'paid-api');
+
+    // 証拠がサブスクのみ + 数値異常 → verified にしない（unknown）。
+    const clean = scriptedRunner({ stdout: streamJson(INIT_NONE, usageEvent(badLimits)) }, stdoutOf(AUTH_STATUS_OK));
+    const cleanSource = claudeSource(clean.runner, { checkAuthStatus: true });
+    assertInvalid(only(await cleanSource.fetchSnapshots()));
+    assert.equal(cleanSource.getBillingEvidence()?.class, 'unknown');
+
+    // 環境変数の API キー + 数値異常 → paid-api。
+    const envRun = scriptedRunner({ stdout: streamJson(INIT_NONE, usageEvent(badLimits)) }, stdoutOf(AUTH_STATUS_OK));
+    const envSource = claudeSource(envRun.runner, { checkAuthStatus: true, env: { ANTHROPIC_API_KEY: 'synthetic' } });
+    assertInvalid(only(await envSource.fetchSnapshots()));
+    assert.equal(envSource.getBillingEvidence()?.class, 'paid-api');
+  });
+
+  it('H2: 使用量レポートの形式崩れ（レポートなし）でも init の API キー証拠は paid-api として残る', async () => {
+    const { runner } = scriptedRunner({ stdout: streamJson({ ...INIT_NONE, apiKeySource: 'env' }, { type: 'result', subtype: 'success' }) });
+    const source = claudeSource(runner);
+    assertInvalid(only(await source.fetchSnapshots()));
+    assert.equal(source.getBillingEvidence()?.class, 'paid-api');
+  });
+
   it('classifyClaudeBilling: subscription / paid-api / unknown を安全側に分類する', () => {
     const base = { authStatus: { loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max' }, initApiKeySource: 'none', env: {}, observedAt: OBSERVED_AT };
     assert.equal(classifyClaudeBilling(base).class, 'subscription-verified');
-    assert.equal(classifyClaudeBilling({ ...base, initApiKeySource: null }).class, 'subscription-verified');
-    assert.ok(classifyClaudeBilling({ ...base, initApiKeySource: null }).labels.includes('api-key-source-not-observed'));
+    assert.ok(BillingEvidenceSchema.safeParse(classifyClaudeBilling(base)).success);
+    // 既定は requireApiKeySourceNone: true。apiKeySource 未観測は subscription-verified にしない。
+    assert.equal(classifyClaudeBilling({ ...base, initApiKeySource: null }).class, 'unknown');
+    assert.deepEqual(classifyClaudeBilling({ ...base, initApiKeySource: null }).evidence, ['api-key-source-not-observed']);
+    assert.equal(classifyClaudeBilling({ ...base, initApiKeySource: undefined }).class, 'unknown');
+    assert.equal(classifyClaudeBilling({ ...base, initApiKeySource: null, initApiKeySources: [] }).class, 'unknown');
+    // 明示的な緩和（false）でのみ未観測を許容する。
+    const relaxed = classifyClaudeBilling({ ...base, initApiKeySource: null, requireApiKeySourceNone: false });
+    assert.equal(relaxed.class, 'subscription-verified');
+    assert.ok(relaxed.evidence.includes('api-key-source-not-observed'));
+    // none と API キー系の混在（矛盾）・API キー系のみは paid-api。none を後勝ちにして verified にしない。
+    for (const sources of [['none', 'ANTHROPIC_API_KEY'], ['ANTHROPIC_API_KEY', 'none'], ['env'], ['config', 'none', 'none'], ['unrecognized']]) {
+      for (const requireApiKeySourceNone of [true, false]) {
+        const evidence = classifyClaudeBilling({ ...base, initApiKeySource: null, initApiKeySources: sources, requireApiKeySourceNone });
+        assert.equal(evidence.class, 'paid-api', JSON.stringify(sources));
+      }
+    }
+    assert.ok(classifyClaudeBilling({ ...base, initApiKeySource: null, initApiKeySources: ['none', 'env'] }).evidence.includes('api-key-source-contradictory'));
+    assert.equal(classifyClaudeBilling({ ...base, initApiKeySource: null, initApiKeySources: ['none', 'none'] }).class, 'subscription-verified');
     assert.equal(classifyClaudeBilling({ ...base, authStatus: { ...base.authStatus, authMethod: 'CLAUDE.AI' } }).class, 'subscription-verified');
 
     // paid-api
@@ -912,7 +1095,6 @@ describe('ClaudeQuotaSource auth status・課金判定', () => {
     assert.equal(classifyClaudeBilling({ ...base, authStatus: { ...base.authStatus, authMethod: 'sso-new-method' } }).class, 'unknown');
     assert.equal(classifyClaudeBilling({ ...base, authStatus: { ...base.authStatus, subscriptionType: '' } }).class, 'unknown');
     assert.equal(classifyClaudeBilling({ ...base, authStatus: { ...base.authStatus, subscriptionType: null } }).class, 'unknown');
-    assert.equal(classifyClaudeBilling({ ...base, initApiKeySource: null, requireApiKeySourceNone: true }).class, 'unknown');
     assert.equal(classifyClaudeBilling({ ...base, requireApiKeySourceNone: true }).class, 'subscription-verified');
     assert.equal(
       classifyClaudeBilling({ ...base, authStatus: { ...base.authStatus, authMethod: 'custom-sso' }, subscriptionAuthMethods: ['custom-sso'] }).class,

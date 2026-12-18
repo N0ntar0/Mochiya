@@ -431,6 +431,9 @@ interface LaunchPermit {
   readonly intentId: string;
   readonly reservationId: string;
   readonly idempotencyKeyHash: string;
+  /** 予約したルートと使用枠の束縛。外部起動の直前に永続状態の観測で予約を再評価する（R6-2）。 */
+  readonly route: RouteKey;
+  readonly usagePool: UsagePoolBinding;
   /** `pre-launch`: 外部起動の呼出し前（撤回すれば確実に起動しない）。`launching`: ランナーの呼出し中（撤回しても起動済みかは確定できない）。 */
   phase: 'pre-launch' | 'launching';
   revoked: string | null;
@@ -1466,7 +1469,18 @@ export class MochiyaOrchestratorService {
     // R4-1: この起動の「起動許可」。await をまたいで Run の停止・取消・計画の失効・プールの plan 変更・意図の取消が起きたら、
     // 取消・停止の側が同期で撤回する（または検査が現在の状態から拒否する）。外部起動の直前の同期検査と、ライブ構成では
     // 外部プロセス起動直前の同期ガード（ソースへ渡す `permission`）が、この許可だけを見て起動の可否を決める。
-    const permit: LaunchPermit = { runId: input.runId, taskId: input.taskId, attemptId, intentId, reservationId, idempotencyKeyHash, phase: 'pre-launch', revoked: null };
+    const permit: LaunchPermit = {
+      runId: input.runId,
+      taskId: input.taskId,
+      attemptId,
+      intentId,
+      reservationId,
+      idempotencyKeyHash,
+      route: step.route,
+      usagePool: step.usagePool,
+      phase: 'pre-launch',
+      revoked: null,
+    };
     const permission: LaunchPermission = () => this.#launchDenied(permit, plan);
     this.#launchPermits.set(attemptId, permit);
     this.#inflight.add(intentId);
@@ -1832,7 +1846,8 @@ export class MochiyaOrchestratorService {
    * 起動許可の確認（R4-1・同期）。起動してよくなければ固定の理由コード、よければ null。
    * 撤回（取消・不一致停止）に加え、現在の永続状態からも判定する（撤回の取りこぼしがあっても fail-closed）:
    * Run の停止・取消・終端 / 計画の失効 / 意図が `INTENT_RECORDED` でない / 予約が `claimed` でない /
-   * プールの plan 変更（lifecycle・planEpoch の不一致）。
+   * プールの plan 変更（lifecycle・planEpoch の不一致）/ 最新の永続観測が不正 / 永続化された最新の観測で予約を再評価して
+   * 満たさない（必須窓の欠落・鮮度切れ・プールの停止・安全バッファ。R6-2）/ 起動可能ライターのリースの喪失（R6）。
    */
   #launchDenied(permit: LaunchPermit, plan: PlanSnapshot): string | null {
     if (permit.revoked !== null) return permit.revoked;
@@ -1852,7 +1867,20 @@ export class MochiyaOrchestratorService {
       if (pool === null) return 'pool-unbound';
       if (pool.lifecycle === 'plan-change-pending' || pool.lifecycle === 'disabled') return 'pool-plan-change-pending';
       if (pool.planEpoch !== epoch) return 'epoch-mismatch';
+      // R6-2: 最新の永続観測が不正（schemaStatus invalid）なら、残っている古い窓があっても起動しない
+      if (pool.latestSchemaStatus === 'invalid') return 'quota-schema-invalid';
     }
+    // R6-2: 予約を、いまの**永続化された**観測（このプロセスのキャッシュではなく DB の最新の窓・プール状態）で再評価する。
+    // 同じ DB を開く別の接続が、予約後・起動前に新しい（残量不足・窓なし・不正な）観測を書いていても、その世代を自分は取り込んで
+    // いない（ソースのキャッシュが同じ世代を返す）場合の最後の防御。必須窓の欠落・鮮度切れ・プールの停止・安全バッファ
+    // （他の予約の控除後）を満たさない、または再評価できなければ起動しない。
+    let unmet: string[] | null;
+    try {
+      unmet = this.#reassessReservation(permit.route, permit.usagePool, permit.reservationId);
+    } catch {
+      return 'quota-reassessment-error'; // 評価できなければ起動しない（fail-closed）
+    }
+    if (unmet !== null) return `quota-reassessment-failed:${unmet.join(',')}`;
     return null;
   }
 

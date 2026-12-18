@@ -5,6 +5,8 @@
  *   取れなかったサービスは、読み取りツールだけ動き、状態変更ツールを固定コード `writer-lease-held` で拒否する（DB を一切書かない）。
  * - R6-1（取消と起動の交錯）/ R6-2（別サービスの使用量再取得が起動中の観測を書き換える）/ R6-4（別サービスの再起動照合が
  *   起動の途中の意図を UNKNOWN_OUTCOME に固定する）の再現を、2 つのサービス・別々の接続・同じ一時 SQLite ファイルで確認する。
+ * - R6-2 の多層防御: 外部起動の直前の同期ガードは、キャッシュではなく**永続化された**最新の観測で予約を再評価する
+ *   （リースの外・DB へ直接書かれた不正・残量不足・鮮度切れの観測でも起動しない）。
  *
  * 実 LLM・実 CLI・プロバイダー認証は使わない（モックの AgentRunner / QuotaSource と匿名 fixture のみ）。
  * 実行: node --test tests/integration/writer-lease.test.ts
@@ -26,6 +28,7 @@ import { level5 } from '../../src/core/mode-planner/planner.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL, WriterLeaseHeldError } from '../../src/mcp/service.ts';
 import type { MochiyaToolResult, ObservingQuotaSource, QuotaObservation, WriterLeaseGuard } from '../../src/mcp/service.ts';
+import { QuotaReservationManager } from '../../src/core/quota/reservation.ts';
 import { SqliteStorage, acquireWriterLease, writerLeasePath } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -85,7 +88,7 @@ function win(windowId: string, remaining: number, kind: QuotaWindow['kind']): Qu
   };
 }
 
-function okSnapshot(id: string): PoolSnapshot {
+function okSnapshot(id: string, session = 90, weekly = 90): PoolSnapshot {
   return {
     snapshotId: id,
     poolId: POOL,
@@ -95,7 +98,7 @@ function okSnapshot(id: string): PoolSnapshot {
     source: 'synthetic-source',
     completeness: 'full',
     schemaStatus: 'ok',
-    windows: [win('session', 90, 'session'), win('weekly_all', 90, 'weekly')],
+    windows: [win('session', session, 'session'), win('weekly_all', weekly, 'weekly')],
     errors: [],
   };
 }
@@ -193,18 +196,26 @@ class ScriptedSource implements ObservingQuotaSource {
   readonly instanceKey = POOL;
   observes = 0;
   readonly hooks = new Map<number, () => Promise<void>>();
+  /** 返す残量（%）。 */
+  session = 90;
+  weekly = 90;
+  /** 起動の記録（bind）の直後に呼ぶフック（再検証の後・外部起動の直前の同期区間で状態を変える）。 */
+  onBind: (() => void) | null = null;
   async observe(): Promise<QuotaObservation> {
     this.observes += 1;
     const hook = this.hooks.get(this.observes);
     if (hook !== undefined) await hook();
-    return { generation: 1, snapshots: [okSnapshot(`snap-r6-${this.observes}`)] };
+    return { generation: 1, snapshots: [okSnapshot(`snap-r6-${this.observes}`, this.session, this.weekly)] };
   }
 
   fetchSnapshots(): Promise<PoolSnapshot[]> {
     return this.observe().then((o) => o.snapshots);
   }
 
-  bindLaunchObservation(): void {}
+  bindLaunchObservation(): void {
+    this.onBind?.();
+  }
+
   unbindLaunchObservation(): void {}
 }
 
@@ -242,6 +253,8 @@ interface Node {
   source: ScriptedSource;
   runner: ScriptedRunner;
   service: MochiyaOrchestratorService;
+  /** サービスの時計を進める（ミリ秒）。 */
+  clock: { offsetMs: number };
   /** リースを取得できたか。 */
   isWriter: boolean;
   release(): void;
@@ -254,6 +267,7 @@ function node(dbPath: string): Node {
   const storage = new SqliteStorage({ dbPath });
   const source = new ScriptedSource();
   const runner = new ScriptedRunner();
+  const clock = { offsetMs: 0 };
   const service = new MochiyaOrchestratorService({
     storage,
     policy,
@@ -263,13 +277,14 @@ function node(dbPath: string): Node {
     launchQuotaSources: () => [source],
     catalog: { getCatalog: () => ({ catalogVersion: 'cat-1', routes: [ROUTER_ROUTE], runtimeModes: ['full-access'] }) },
     writerLease: guard,
-    now: () => new Date(Date.parse(T0) + 2000),
+    now: () => new Date(Date.parse(T0) + 2000 + clock.offsetMs),
   });
   return {
     storage,
     source,
     runner,
     service,
+    clock,
     isWriter: acquired.ok,
     release: () => {
       storage.close();
@@ -497,6 +512,131 @@ describe('R6-2 / R6-4: 別サービスの使用量再取得・再起動照合は
     assert.equal(s1.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 0);
     assert.ok(s1.storage.attempts.listByTask('task-a').every((x) => x.reservationStatus === 'active'));
     s2.release();
+    s1.release();
+  });
+});
+
+describe('R6-2（多層防御）: 外部起動の直前の同期ガードは、永続化された最新の観測で予約を再評価する', () => {
+  /** リースの外（別の接続・サービスを介さない）で、同じ DB へ観測を直接書く。 */
+  function writeObservationOutside(dbPath: string, snap: PoolSnapshot): void {
+    const outside = new SqliteStorage({ dbPath });
+    try {
+      const manager = new QuotaReservationManager({ storage: outside, policy, now: () => new Date(Date.parse(T0) + 2000) });
+      manager.ingestSnapshot(snap);
+    } finally {
+      outside.close();
+    }
+  }
+
+  const rejected = (d: MochiyaToolResult): string => {
+    assert.equal(d.launched, false, JSON.stringify(d));
+    assert.equal(d.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(d));
+    assert.equal(rec(d.error).name, 'LaunchPermissionRevoked');
+    return str(rec(d.error).message);
+  };
+
+  const nothingLeft = (n: Node): void => {
+    assert.equal(n.runner.launches.length, 0, '外部起動しない');
+    assert.deepEqual(openReservations(n), [], '予約を解放する');
+    assert.deepEqual(n.storage.quota.listSlots('held'), [], 'スロットを解放する');
+    assert.deepEqual(n.storage.dispatchIntents.listByStatus('INTENT_RECORDED'), [], '意図は取消済み');
+    assert.ok(n.storage.attempts.listByTask('task-a').every((a) => a.endedAt === null || a.reservationStatus === 'released'));
+  };
+
+  it('R6-2 再現: 再検証の await 中に別の接続が「窓なし・schemaStatus invalid」の新しい観測を永続化しても（S1 のソースは同じ世代のキャッシュを返す）、起動せず PRE_LAUNCH_REJECTED で解放する', async () => {
+    const dbPath = join(tempDir('r6-2-invalid'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+
+    const gate = deferred();
+    s1.source.hooks.set(s1.source.observes + 2, () => gate.promise);
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    assert.equal(dP.done(), false, '再検証の途中（予約・クレーム済み）');
+
+    writeObservationOutside(dbPath, {
+      snapshotId: 'snap-invalid-outside',
+      poolId: POOL,
+      planEpoch: 0,
+      observedPlanIdentity: null,
+      observedAt: new Date(Date.parse(T0) + 1000).toISOString(),
+      source: 'synthetic-source',
+      completeness: 'partial',
+      schemaStatus: 'invalid',
+      windows: [],
+      errors: ['schema'],
+    });
+    assert.equal(s1.storage.quota.getPool(POOL)?.latestSchemaStatus, 'invalid', '前提: 不正な観測が永続化された');
+
+    gate.resolve();
+    const message = rejected(await dP.promise);
+    assert.equal(message, 'quota-schema-invalid');
+    nothingLeft(s1);
+    s1.release();
+  });
+
+  it('同じ状況で、再検証の後・外部起動の直前の同期区間（bind の直後）に不正な観測が書かれても、最終確認が拒否する', async () => {
+    const dbPath = join(tempDir('r6-2-invalid-sync'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    s1.source.onBind = () =>
+      writeObservationOutside(dbPath, {
+        snapshotId: 'snap-invalid-outside-2',
+        poolId: POOL,
+        planEpoch: 0,
+        observedPlanIdentity: null,
+        observedAt: new Date(Date.parse(T0) + 1000).toISOString(),
+        source: 'synthetic-source',
+        completeness: 'partial',
+        schemaStatus: 'invalid',
+        windows: [],
+        errors: ['schema'],
+      });
+    assert.equal(rejected(await dispatchOf(s1, 'task-a', pa)), 'quota-schema-invalid');
+    nothingLeft(s1);
+    s1.release();
+  });
+
+  it('別の接続が書いた新しい観測で残量が安全バッファを割り込んだ場合（急落ではない）も、キャッシュの世代が同じでも拒否する', async () => {
+    const dbPath = join(tempDir('r6-2-low'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.source.session = 50;
+    s1.source.weekly = 50;
+    const pa = await planOf(s1, 'task-a'); // 50% の観測を取り込んで選択される
+    const gate = deferred();
+    s1.source.hooks.set(s1.source.observes + 2, () => gate.promise);
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    writeObservationOutside(dbPath, { ...okSnapshot('snap-low-outside', 11, 50), observedAt: new Date(Date.parse(T0) + 1000).toISOString(), windows: [{ ...win('session', 11, 'session'), observedAt: new Date(Date.parse(T0) + 1000).toISOString() }, { ...win('weekly_all', 50, 'weekly'), observedAt: new Date(Date.parse(T0) + 1000).toISOString() }] });
+    gate.resolve();
+    const message = rejected(await dP.promise);
+    assert.match(message, /^quota-reassessment-failed:(insufficient|band-stop):session/, message);
+    nothingLeft(s1);
+    s1.release();
+  });
+
+  it('外部起動の直前の同期区間で窓の鮮度が切れたら（永続化された窓が maxAgeSeconds より古くなった）拒否する', async () => {
+    const dbPath = join(tempDir('r6-2-stale'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    s1.source.onBind = () => {
+      s1.clock.offsetMs += (policy.quota.maxAgeSeconds + 5) * 1000;
+    };
+    assert.match(rejected(await dispatchOf(s1, 'task-a', pa)), /^quota-reassessment-failed:.*stale:session/);
+    nothingLeft(s1);
+    s1.release();
+  });
+
+  it('対照: 永続化された観測が有効なままなら、再評価を通って起動する', async () => {
+    const dbPath = join(tempDir('r6-2-control'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const d = await dispatchOf(s1, 'task-a', pa);
+    assert.equal(d.launched, true, JSON.stringify(d));
     s1.release();
   });
 });

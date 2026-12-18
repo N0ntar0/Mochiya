@@ -1177,6 +1177,24 @@ export const ModelsConfigSchema = z
         });
       }
     });
+    // 同じプロバイダー・同じプールで、quotaGroup を持つ binding と持たない binding を混在させない（R2-1）。
+    // グループの無い binding は課金申告の集約・グループ単位の使用量取得の対象外なので、混在すると、グループ側の報告と申告だけで
+    // グループの無い binding のモデルにも確認済みの課金と残量が適用されてしまう。
+    const poolGrouping = new Map<string, boolean>();
+    m.bindings.forEach((b, i) => {
+      const key = `${b.match.providerInstanceId}\u0000${b.accountPoolId}`;
+      const grouped = b.match.quotaGroup !== undefined;
+      const seen = poolGrouping.get(key);
+      if (seen === undefined) {
+        poolGrouping.set(key, grouped);
+      } else if (seen !== grouped) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['bindings', i, 'accountPoolId'],
+          message: `accountPoolId '${b.accountPoolId}' of provider '${b.match.providerInstanceId}' mixes bindings with and without match.quotaGroup`,
+        });
+      }
+    });
     // 同じプロバイダーのモデル ID が複数の binding に載ると、ルートのプールが一意に決まらない（設定ミス）
     const boundModels = new Map<string, number>();
     m.bindings.forEach((b, i) => {

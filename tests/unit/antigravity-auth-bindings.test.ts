@@ -338,6 +338,22 @@ describe('AO-024 R1-1: 同じプロバイダーで quotaGroup と accountPoolId 
     if (!split.success) assert.ok(split.error.issues.some((i) => i.path.join('.') === 'bindings.1.accountPoolId' && /more than one accountPoolId/.test(i.message)));
   });
 
+  it('R2-1: 同じプロバイダー・同じプールで quotaGroup のある binding と無い binding（モデル明示・既定のどちらも）の混在を拒否する', () => {
+    const grouped = { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group-A', modelIds: ['model-a'] }, accountPoolId: 'pool-gem', billingAttestation: 'subscription-no-overflow' as const };
+    for (const ungrouped of [
+      { match: { providerInstanceId: 'provider-g', modelIds: ['model-b'] }, accountPoolId: 'pool-gem' },
+      { match: { providerInstanceId: 'provider-g' }, accountPoolId: 'pool-gem' },
+    ]) {
+      for (const bindings of [[grouped, ungrouped], [ungrouped, grouped]]) {
+        const result = parse(bindings as ModelsConfig['bindings']);
+        assert.equal(result.success, false, JSON.stringify(bindings));
+        if (!result.success) assert.ok(result.error.issues.some((i) => i.path.join('.') === 'bindings.1.accountPoolId' && /mixes bindings with and without match\.quotaGroup/.test(i.message)), JSON.stringify(result.error.issues));
+      }
+    }
+    // 別プールなら、グループのある binding と無い binding が同じプロバイダーにあってもよい
+    assert.equal(parse([grouped, { match: { providerInstanceId: 'provider-g', modelIds: ['model-b'] }, accountPoolId: 'pool-3p' }] as ModelsConfig['bindings']).success, true);
+  });
+
   it('グループごとに別プール・同じグループの重複記述（同じ組）・別プロバイダーの同名プールは受け付ける', () => {
     assert.equal(parse([binding('Group-A', 'pool-gem', ['model-a']), binding('Group-B', 'pool-3p', ['model-b'])]).success, true);
     assert.equal(parse([binding('Group-A', 'pool-gem', ['model-a']), binding('Group-A', 'pool-gem', ['model-a2'])]).success, true);

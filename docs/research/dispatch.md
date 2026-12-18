@@ -125,3 +125,29 @@
 | Round 5 | **R5-MED-1** | 大文字小文字不問化により親 `allowedPaths: ['src']` に対して子 `['SRC/a']` が許可される退行 | **採用・即時修正**（`bcfa4d7`）。許可判定（`isPathWithin`）を大文字小文字厳密区別に戻し、禁止・重複判定（`isPathWithinInsensitive` / `pathsOverlap`）のみ大文字小文字不問＋Unicode NFC 正規化へ分離（双方フェイルクローズ） |
 | Round 5 | **INFO** | 生 SQL の単一 UPDATE で終了と新規予約を同時実行した場合のトリガー補強 | **採用・即時対応**（`bcfa4d7`）。schema v5 で `attempts_no_new_reservation_after_end` が `OLD.*` と `NEW.*` の双方を検査するよう拡張し、生 SQL 回帰テストを追加 |
 | **Round 6** (`bcfa4d7`, Claude 代替) | **R6-HIGH-1 / R6-LOW-1** | `\` 直後の `t`/`r`/`n` 始まり秘密キー（`\token=` / `C:\app\token=` / `\refresh_token=` / `"\token":`）の取りこぼし、および秘密キー値中の大量連続 `\` での 2 乗時間 | **採用・即時修正**（`ad951df`）。`redactKeyValues` でエスケープ空白スキップ前に `\` 直後の秘密キーを優先検査し、`readValueEnd` 内の連続 `\` を一括スキップ（O(N) 保証）。全 7 テーブル・WAL・DB 回帰テストおよび 20 万文字値中 `\` ベンチマーク（< 10ms）で条件充足 |
+
+---
+
+## Phase 2B（AO-008 / Issue #8 / PR #19）委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠の確認可否 | 判定と制約 |
+|---|---|---|---|---|
+| 親（設計統括・Wave 統合・E2E 結合・Round 2〜5 修正・PR 管理） | Antigravity 親モデル | 0 トークン残量確認の上で Wave 分割・契約統一・Round 2〜5 全指摘の修正と 3 環境検証を実施 | `agy usage --json`（0 トークン） | **PASS**。マージせず PR #19 で保留 |
+| AO-008 Wave 1A（0 トークン `QuotaSource` アダプター 3 種） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task` 完了後、`src/adapters/{antigravity,codex,claude}/quota-source.ts` と単体テスト 73 件 PASS を再検証 | Claude Max サブスク共有枠（0 トークン確認済み） | **PASS**。コミット `c07d97c` |
+| AO-008 Wave 1B（Quota Manager・SQLite 原子予約/永続スロット・6 軸 Router） | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | `delegate_task` 完了後、schema v6・`poc/` 非参照・567/567 PASS（3 環境）を再検証 | Claude Max サブスク共有枠 | **PASS**。コミット `b0d0a67` |
+| Phase 2B 独立レビュー Round 1（`b0d0a67`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: high`) | リポジトリ無変更（0 行）・独自境界再現を実施（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠（事前 5h 残 100% / 7d 残 82%） | **No-go（HIGH 8 件 H1–H8 / MEDIUM 6 件 M1–M6 / LOW 1 件 L1）** |
+| AO-008 Wave 2A / 2B（Round 1 全 15 件修正） | Wave 2A: `claude-sonnet-5-5` / Wave 2B: `claude-opus-5-5` | 親で共通 `BillingEvidenceSchema` 追加・`instanceKey` 配線・Wave 1A↔1B E2E 結合テスト（実ファイル WAL 非残留含む）を追加し 3 環境 611/611 PASS | Claude Max サブスク共有枠 | **PASS**。コミット `29f6565`・PR #19 CI PASS |
+| Phase 2B 独立再レビュー Round 2（`29f6565`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`、ユーザー指定により燃費最適化) | リポジトリ無変更（0 行）・`git archive` 複製 611/611 PASS＋独自境界再現（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠（事前 5h 残 87% / 7d 残 80%） | **No-go（前回 15 件中 10 解消・5 部分解消／R2-1〜R2-5 HIGH 5 件）** |
+| Phase 2B 独立再レビュー Round 3（`06ceb20`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・616/616 PASS＋独自境界再現（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠（事前 5h 残 83% / 7d 残 80%） | **No-go（R2-1 解消・4 部分解消／R3-1〜R3-4 HIGH 4 件）** |
+| Phase 2B 独立再レビュー Round 4（`6e3962d`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・620/620 PASS＋独自境界再現（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠（事前 5h 残 80% / 7d 残 79%） | **No-go（R3-1/R3-3/R3-4 解消・R3-2 部分解消／R4-1 HIGH 1 件・R4-2 MEDIUM 1 件）** |
+| Phase 2B 独立再レビュー Round 5（`8e582fc`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・622/622 PASS＋独自境界再現（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠（事前 5h 残 78% / 7d 残 79%） | **Conditional Go（R4-1 HIGH 解消・HIGH 0 件／R5-1・R5-2 MEDIUM 2 件の修正＋回帰テスト追加で Go）** |
+
+### Phase 2B 独立レビュー指摘事項と親の裁定（Rounds 1〜5 全件）
+
+| ラウンド | 重大度・ID | 指摘内容と根拠 | 親の裁定・根本対応と固定コミット |
+|---|---|---|---|
+| **Round 1** (`b0d0a67`) | **H1–H8 / M1–M6 / L1** | Claude `display_name` 秘密値残留（H1）、課金証拠欠落・矛盾（H2）、遅延/未来/epoch 開始前観測・`providerBlocked` 解除・`epochStartedAt` 後退（H3）、起動前減少誤帰属（H4）、不可信観測・未到来リセット・リセット跨ぎ精算の過早解消（H5）、空 `appliesToModels`/空必須窓/部分のみ/他プール窓注入（H6）、非同期 `onClaimed`/不変 `attemptId`/省略クレーム（H7）、高リスク独立レビュー/明示ルート/`runtimeMode`（H8）、共通 `BillingEvidence`（M1）、`instanceKey` 分離（M2）、推定見出し検証（M3）、予約なし急減停止（M4）、DB 側スロット上限強制 schema v7（M5）、計画単位 HF 順評価（M6）、循環依存計画除外（L1） | **全 15 件採用・Wave 2A/2B 修正＋結合 E2E 追加**（`29f6565`）。H1/H5/H7/M1–M6/L1 は Round 2 で完全解消 |
+| **Round 2** (`29f6565`) | **R2-1〜R2-5 (HIGH 5)** | 空 `evidence` 配列通過（R2-1）、手動・推定・無関係窓での `providerBlocked` 解除（R2-2）、`estimated` を挟む起動前減少の後発予約誤帰属（R2-3）、空・全窓不正 `full` での `lastFullObservedAt` 更新（R2-4）、実装前/無依存レビューによる HF-5 通過（R2-5） | **全 5 件採用・即時修正＋回帰テスト追加**（`06ceb20`）。R2-1 は Round 3 で完全解消 |
+| **Round 3** (`06ceb20`) | **R3-1〜R3-4 (HIGH 4)** | 同一 `windowId` の別モデル固有窓によるブロック解除（R3-1）と `full` 迂回（R3-3）、複数後発予約への起動後減少の重複帰属（R3-2）、独立二系列の分割レビューによる HF-5 通過（R3-4） | **全 4 件採用・即時修正＋回帰テスト追加**（`6e3962d`）。垂直残量区間 `[toRemainingPercent, fromRemainingPercent]` による共有帰属上限、アカウント必須窓の `scope === 'account'` 照合、単一最終独立レビュー必須化。R3-1/R3-3/R3-4 は Round 4 で完全解消 |
+| **Round 4** (`6e3962d`) | **R4-1 (HIGH) / R4-2 (MEDIUM)** | 両端点欠落の旧形式永続台帳からの再開時に消費済み区間が復活し重複控除（R4-1）、先発予約を先に精算すると下端消費により後発予約の帰属領域が消失し不要ドリフト（R4-2） | **全 2 件採用・即時修正＋回帰テスト追加**（`8e582fc`）。旧形式イベントのフェイルクローズ化、予約ごとの許容区間上端 `[highAllowed - c, highAllowed]` からの消費＋断片保持。R4-1 HIGH は Round 5 で完全解消 |
+| **Round 5** (`8e582fc`) | **R5-1 / R5-2 (MEDIUM 2)** | 同一観測時刻の保留断片（`[70,73]`・`[75,80]`）が下端側から消費される誤ドリフト（R5-1）、`explainable` 照合で古い観測時刻より新しい区間を先に照合し起動時刻制約を取り逃がす誤ドリフト（R5-2） | **全 2 件採用・即時修正＋回帰テスト追加**（本 PR 最終コミット）。同一観測時刻断片の上端優先ソート、`explainable` の観測時刻昇順ソートへ修正し 3 環境（通常・空白パス・CRLF）で 624/624 PASS・Conditional Go 条件充足 |

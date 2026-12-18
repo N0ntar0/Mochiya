@@ -11,12 +11,22 @@ import type {
   DecisionRecord,
   DispatchIntentRecord,
   DispatchIntentStatus,
+  ExecutionSlotRecord,
+  ExecutionSlotStatus,
   PoolSnapshot,
+  QuotaReservationRecord,
+  QuotaSnapshotRecord,
+  ReflectionLedgerRecord,
+  ReservationStatus,
+  ReservationWindow,
   RouteKey,
   RunRecord,
   RunStatus,
+  StoredQuotaWindow,
   TaskPacket,
   TaskRecord,
+  UnattributedDriftRecord,
+  UsagePoolState,
 } from './schemas.ts';
 
 // ---------------------------------------------------------------------------
@@ -106,8 +116,13 @@ export interface AgentRunner {
 // ---------------------------------------------------------------------------
 
 export interface QuotaSource {
-  /** 取得経路の識別子（例: スナップショットの `source` に入る値）。 */
+  /** 取得経路の識別子（例: スナップショットの `source` に入る値）。同種プロバイダーでは同じ値になり得る。 */
   readonly sourceId: string;
+  /**
+   * 同じ `sourceId` を持つ別インスタンス・別アカウントを区別するキー（例: 対象プール ID）。秘密値・個人識別子を含めない。
+   * 鮮度キャッシュ・single-flight・バックオフはこのキーと `sourceId` の組で分離する（M2）。
+   */
+  readonly instanceKey?: string;
   /** 観測値を正規化して返す。取得・検証に失敗した場合は `schemaStatus: 'invalid'` のスナップショットを返す。 */
   fetchSnapshots(): Promise<PoolSnapshot[]>;
 }
@@ -181,4 +196,89 @@ export interface Storage {
   readonly checkpoints: CheckpointRepository;
   readonly approvals: ApprovalRepository;
   close(): void;
+}
+
+// ---------------------------------------------------------------------------
+// 使用枠・予約・永続スロット（AO-008）
+// ---------------------------------------------------------------------------
+
+/** 窓の同一性キー。`scopeKey` は `appliesToModels` から導出した不可逆キー（未指定 = `*`）。 */
+export interface QuotaWindowKey {
+  poolId: string;
+  windowId: string;
+  scopeKey: string;
+}
+
+/** 予約の窓別内訳に、所属予約の状態を付けた読み出し専用ビュー（控除量・反映判定の計算用）。 */
+export interface ReservationWindowView extends ReservationWindow {
+  reservationId: string;
+  taskId: string;
+  status: ReservationStatus;
+  scopeKey: string;
+  claimedAt: string | null;
+  settledAt: string | null;
+}
+
+export interface ReservationPatch {
+  status?: ReservationStatus;
+  attemptId?: string | null;
+  updatedAt: string;
+  claimedAt?: string | null;
+  activeAt?: string | null;
+  settledAt?: string | null;
+  releasedAt?: string | null;
+  releaseReason?: string | null;
+}
+
+export interface ReservationWindowPatch {
+  unreflectedPercent?: number;
+  baselineRemainingPercent?: number | null;
+  periodResetsAt?: string | null;
+  baselineObservedAt?: string | null;
+}
+
+/**
+ * 使用枠の永続化ポート。すべての検査と書込みは呼び出し側が `Storage.transaction`（`BEGIN IMMEDIATE`）の
+ * 内側で行う。実装はホワイトリスト保存と伏せ字化を担い、判定ロジックは持たない。
+ */
+export interface QuotaRepository {
+  upsertPool(pool: UsagePoolState): void;
+  getPool(poolId: string): UsagePoolState | null;
+  listPools(): UsagePoolState[];
+
+  insertSnapshot(record: QuotaSnapshotRecord): void;
+  getSnapshot(snapshotId: string): QuotaSnapshotRecord | null;
+
+  getWindow(key: QuotaWindowKey): StoredQuotaWindow | null;
+  listWindows(poolIds: readonly string[]): StoredQuotaWindow[];
+  upsertWindow(window: StoredQuotaWindow): void;
+
+  insertReservation(record: QuotaReservationRecord): void;
+  getReservation(reservationId: string): QuotaReservationRecord | null;
+  hasUnresolvedReservation(taskId: string): boolean;
+  listReservationsByStatus(statuses: readonly ReservationStatus[]): QuotaReservationRecord[];
+  updateReservation(reservationId: string, patch: ReservationPatch): void;
+  updateReservationWindow(reservationId: string, key: QuotaWindowKey, patch: ReservationWindowPatch): void;
+  /** 解放済み以外の予約の窓別内訳（控除・反映判定の対象）。 */
+  listReservationWindows(poolIds: readonly string[]): ReservationWindowView[];
+
+  insertSlot(record: ExecutionSlotRecord): void;
+  getSlotByReservation(reservationId: string): ExecutionSlotRecord | null;
+  listSlots(status?: ExecutionSlotStatus): ExecutionSlotRecord[];
+  endSlot(slotId: string, status: Exclude<ExecutionSlotStatus, 'held'>, endedAt: string): void;
+  /** 永続スロット上限ポリシー（1–3、既定 2）。SQLite トリガーが挿入時にも強制する（M5）。 */
+  getSlotPolicy(): number;
+  setSlotPolicy(maxSlots: number, updatedAt: string): void;
+
+  getLedger(key: QuotaWindowKey): ReflectionLedgerRecord | null;
+  upsertLedger(record: ReflectionLedgerRecord): void;
+  deleteLedger(key: QuotaWindowKey): void;
+
+  insertDrift(record: UnattributedDriftRecord): void;
+  listDrift(poolId?: string): UnattributedDriftRecord[];
+}
+
+/** 使用枠リポジトリを持つストレージ（SQLite 実装が提供する）。 */
+export interface QuotaStorage extends Storage {
+  readonly quota: QuotaRepository;
 }

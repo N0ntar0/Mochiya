@@ -645,6 +645,26 @@ export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 export const BillingClassSchema = z.enum(['subscription-verified', 'paid-api', 'unknown']);
 export type BillingClass = z.infer<typeof BillingClassSchema>;
 
+/**
+ * 課金判定の共通契約（AO-005 §5.2 / M1）。アダプター・QuotaReservationManager・Router の三者が共通利用する。
+ * `evidence` は固定語彙ラベル（秘密値・個人識別子・実パスを含まない）。
+ */
+export const BillingEvidenceSchema = z
+  .object({
+    class: BillingClassSchema,
+    verifiedAt: IsoTimestamp.nullable(),
+    evidence: z.array(NonEmptyString),
+    budgetCapConfigured: z.boolean().optional(),
+  })
+  .strict()
+  .superRefine((v, ctx) => {
+    // R2-1 / AO-005 §5.2: unknown 以外（subscription-verified / paid-api）は 1 件以上の根拠ラベルを必須にする
+    if (v.class !== 'unknown' && v.evidence.length === 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['evidence'], message: 'verified billing class requires non-empty evidence' });
+    }
+  });
+export type BillingEvidence = z.infer<typeof BillingEvidenceSchema>;
+
 export const InvocationKindSchema = z.enum(['interactive', 'unattended']);
 export type InvocationKind = z.infer<typeof InvocationKindSchema>;
 
@@ -1149,3 +1169,264 @@ export const ApprovalRecordSchema = z
   })
   .strict();
 export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// AO-005 §2.2 / §3.1 / §6.1 / §7 / §9 — Quota Manager・Router の永続化・入力契約（AO-008）
+// ---------------------------------------------------------------------------
+
+/** モデルプロファイル（AO-005 §2.2）。同名モデルでも経路（providerInstanceId）ごとに別プロファイル。 */
+export const ModelProfileSchema = z
+  .object({
+    tier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+    capabilities: z.array(NonEmptyString),
+    suitabilityPriors: z.record(Percent),
+    providerInstanceId: NonEmptyString,
+  })
+  .strict();
+export type ModelProfile = z.infer<typeof ModelProfileSchema>;
+
+/** 使用量プールのバインディング（契約共有枠 + モデル固有枠）。未バインドは `accountPoolId: null`。 */
+export const UsagePoolBindingSchema = z
+  .object({ accountPoolId: NonEmptyString.nullable(), modelScopedPoolIds: z.array(NonEmptyString) })
+  .strict();
+export type UsagePoolBinding = z.infer<typeof UsagePoolBindingSchema>;
+
+/** 候補ルート（AO-005 §2.2）。`routeId` は `<providerInstanceId>::<modelId>::<reasoningEffort>`。 */
+export const RouteCandidateSchema = RouteKeySchema.extend({
+  routeId: NonEmptyString,
+  providerOptions: z.record(z.union([z.string(), z.boolean()])),
+  usagePool: UsagePoolBindingSchema,
+  billing: BillingEvidenceSchema,
+  allowedInvocations: z.array(InvocationKindSchema),
+  profile: ModelProfileSchema.nullable(),
+  modelFamilyKey: NonEmptyString.optional(),
+  catalogVersion: z.string(),
+}).strict();
+export type RouteCandidate = z.infer<typeof RouteCandidateSchema>;
+
+export const StepRoleSchema = z.enum([
+  'parent-analysis',
+  'implement',
+  'design',
+  'review',
+  'integrate',
+  'switch-overhead',
+  'retry-reserve',
+]);
+export type StepRole = z.infer<typeof StepRoleSchema>;
+
+export const PlanStepSchema = z
+  .object({
+    stepId: NonEmptyString,
+    role: StepRoleSchema,
+    routeId: NonEmptyString,
+    estimate: ConsumptionEstimateSchema,
+    expectedMinutes: FiniteNonNegative,
+    dependsOn: z.array(NonEmptyString),
+  })
+  .strict();
+export type PlanStep = z.infer<typeof PlanStepSchema>;
+
+/** 実行計画候補（AO-005 §6.1）。ルーターの比較単位。 */
+export const ExecutionPlanCandidateSchema = z
+  .object({
+    planId: NonEmptyString,
+    mode: ExecutionModeSchema,
+    steps: z.array(PlanStepSchema).min(1),
+    maxConcurrentChildren: z.number().int().min(0).max(3),
+    /** 文脈継続性（既存スレッド継続 = 100 / パケット引継ぎ = 50 / 全文脈再説明 = 0）。省略時は Mode A = 100、他 = 50。 */
+    contextContinuity: Percent.optional(),
+  })
+  .strict();
+export type ExecutionPlanCandidate = z.infer<typeof ExecutionPlanCandidateSchema>;
+
+export const PoolLifecycleSchema = z.enum(['active', 'plan-change-pending', 'disabled']);
+export type PoolLifecycle = z.infer<typeof PoolLifecycleSchema>;
+
+/** 一度でも観測されたモデル固有窓（以後そのモデルについて必須: AO-005 §4.3 (c)）。 */
+export const StickyScopedWindowSchema = z
+  .object({ poolId: NonEmptyString, windowId: NonEmptyString, appliesToModels: z.array(NonEmptyString).optional() })
+  .strict();
+export type StickyScopedWindow = z.infer<typeof StickyScopedWindowSchema>;
+
+/** 使用量プールの永続状態（AO-005 §3.1 の UsagePool + 判定用の付帯情報）。 */
+export const UsagePoolStateSchema = z
+  .object({
+    poolId: NonEmptyString,
+    layer: z.enum(['account', 'model-scoped']),
+    parentAccountPoolId: NonEmptyString.nullable(),
+    lifecycle: PoolLifecycleSchema,
+    providerBlocked: z.boolean(),
+    blockedUntil: IsoTimestamp.nullable(),
+    /** ブロックを記録した時刻。解除はこれより後に取得された有効な観測に限る（H3）。 */
+    blockedAt: IsoTimestamp.nullable(),
+    planEpoch: z.number().int().min(0),
+    /** 観測されたプラン識別子（個人識別子は含めない）。 */
+    observedPlanIdentity: z.string().nullable(),
+    requiredWindowIds: z.array(NonEmptyString),
+    stickyScopedWindows: z.array(StickyScopedWindowSchema),
+    /** 現在の planEpoch の開始時刻。これより前の観測は新 epoch の窓として採用しない。 */
+    epochStartedAt: IsoTimestamp.nullable(),
+    planChangeDetectedAt: IsoTimestamp.nullable(),
+    /** 新プランの識別が観測またはユーザー確認で確定したか（`plan-change-pending` 解除条件の 1 つ）。 */
+    planConfirmed: z.boolean(),
+    latestSnapshotId: z.string().nullable(),
+    latestSchemaStatus: z.enum(['ok', 'invalid']).nullable(),
+    /** 取り込んだ最新スナップショットの観測時刻。これより古い観測（遅延到着）は取り込まない（H3）。 */
+    latestObservedAt: IsoTimestamp.nullable(),
+    /** 現在の planEpoch で最後に取り込んだ full スナップショットの観測時刻。null の間は判定不可（H6）。 */
+    lastFullObservedAt: IsoTimestamp.nullable(),
+    updatedAt: IsoTimestamp,
+  })
+  .strict();
+export type UsagePoolState = z.infer<typeof UsagePoolStateSchema>;
+
+/** マージ済みの現在窓（どのスナップショット由来かを保持する）。 */
+export const StoredQuotaWindowSchema = QuotaWindowSchema.extend({ snapshotId: z.string().nullable() }).strict();
+export type StoredQuotaWindow = z.infer<typeof StoredQuotaWindowSchema>;
+
+/** 取り込んだスナップショットの監査記録（窓の値は `quota_windows` 側に保持する）。 */
+export const QuotaSnapshotRecordSchema = z
+  .object({
+    snapshotId: NonEmptyString,
+    poolId: NonEmptyString,
+    planEpoch: z.number().int().min(0),
+    observedPlanIdentity: z.string().nullable(),
+    observedAt: IsoTimestamp,
+    source: NonEmptyString,
+    completeness: z.enum(['full', 'partial']),
+    schemaStatus: z.enum(['ok', 'invalid']),
+    windowCount: z.number().int().min(0),
+    errors: z.array(z.string()),
+    ingestedAt: IsoTimestamp,
+  })
+  .strict();
+export type QuotaSnapshotRecord = z.infer<typeof QuotaSnapshotRecordSchema>;
+
+/** 予約の窓別内訳。`unreflectedPercent` は控除中の量（精算後は観測で裏付けられた分だけ減る）。 */
+export const ReservationWindowSchema = z
+  .object({
+    poolId: NonEmptyString,
+    windowId: NonEmptyString,
+    appliesToModels: z.array(NonEmptyString).optional(),
+    lowerPercent: Percent,
+    expectedPercent: Percent,
+    upperPercent: Percent,
+    unreflectedPercent: Percent,
+    /** 起動直前（予約・クレーム時）の観測残量。反映判定の基準。 */
+    baselineRemainingPercent: Percent.nullable(),
+    /** 予約が属する窓期間（`resetsAt`）。不明なら null。 */
+    periodResetsAt: IsoTimestamp.nullable(),
+    /** 基準残量の観測時刻（起動クレーム時に確定）。これ以前に発生した減少はこの予約へ帰属させない（H4）。 */
+    baselineObservedAt: IsoTimestamp.nullable(),
+  })
+  .strict()
+  .refine(
+    (w) =>
+      w.lowerPercent <= w.expectedPercent &&
+      w.expectedPercent <= w.upperPercent &&
+      w.unreflectedPercent <= w.upperPercent,
+    { message: 'require lower <= expected <= upper and unreflected <= upper' },
+  );
+export type ReservationWindow = z.infer<typeof ReservationWindowSchema>;
+
+export const QuotaReservationRecordSchema = z
+  .object({
+    reservationId: NonEmptyString,
+    runId: NonEmptyString,
+    taskId: NonEmptyString,
+    attemptId: z.string().nullable(),
+    /** `canonicalRouteId(route)`（`rt_<32 hex>`）。表示用ルート ID は永続化しない。 */
+    routeId: NonEmptyString,
+    status: ReservationStatusSchema,
+    poolIds: z.array(NonEmptyString).min(1),
+    planEpochs: z.record(z.number().int().min(0)),
+    snapshotIds: z.array(z.string()),
+    windows: z.array(ReservationWindowSchema).min(1),
+    createdAt: IsoTimestamp,
+    updatedAt: IsoTimestamp,
+    expiresAt: IsoTimestamp.nullable(),
+    claimedAt: IsoTimestamp.nullable(),
+    activeAt: IsoTimestamp.nullable(),
+    settledAt: IsoTimestamp.nullable(),
+    releasedAt: IsoTimestamp.nullable(),
+    releaseReason: z.string().nullable(),
+  })
+  .strict();
+export type QuotaReservationRecord = z.infer<typeof QuotaReservationRecordSchema>;
+
+export const ExecutionSlotStatusSchema = z.enum(['held', 'settled', 'released']);
+export type ExecutionSlotStatus = z.infer<typeof ExecutionSlotStatusSchema>;
+
+/** 永続同時実行スロット（HF-7 / RG-SLOT）。起動クレームで取得し、精算または明示解放まで保持する。 */
+export const ExecutionSlotRecordSchema = z
+  .object({
+    slotId: NonEmptyString,
+    slotIndex: z.number().int().min(0).max(2),
+    slotLimit: z.number().int().min(1).max(3),
+    reservationId: NonEmptyString,
+    taskId: NonEmptyString,
+    attemptId: z.string().nullable(),
+    status: ExecutionSlotStatusSchema,
+    acquiredAt: IsoTimestamp,
+    endedAt: IsoTimestamp.nullable(),
+  })
+  .strict()
+  .refine((s) => s.slotIndex < s.slotLimit, { message: 'slotIndex must be < slotLimit' });
+export type ExecutionSlotRecord = z.infer<typeof ExecutionSlotRecordSchema>;
+
+/**
+ * 観測区間で検出された未帰属の減少（AO-005 §9.2 / H4）。`fromObservedAt`〜`toObservedAt` の間に起きた減少で、
+ * `toObservedAt` より前に起動（基準観測）していた予約にだけ帰属できる。
+ */
+export const ReflectionEventSchema = z
+  .object({
+    amountPercent: z.number().finite().positive().max(100),
+    fromObservedAt: IsoTimestamp,
+    toObservedAt: IsoTimestamp,
+    /** この減少区間の開始・終了残量（`fromRemainingPercent - toRemainingPercent = amountPercent`）。複数予約への重複帰属を防ぐ共有上限に使う（R3-2）。 */
+    fromRemainingPercent: Percent.optional(),
+    toRemainingPercent: Percent.optional(),
+  })
+  .strict();
+export type ReflectionEvent = z.infer<typeof ReflectionEventSchema>;
+
+/**
+ * 窓ごとの反映判定台帳（AO-005 §9.2）。`baselineRemainingPercent` / `baselineObservedAt` は直近の検証済み観測
+ * （次の区間差分の起点）、`pendingEvents` はまだ予約へ割り当てられていない観測区間ごとの減少、
+ * `creditedPercent` は割り当て済みの累積量。
+ */
+export const ReflectionLedgerRecordSchema = z
+  .object({
+    poolId: NonEmptyString,
+    windowId: NonEmptyString,
+    scopeKey: NonEmptyString,
+    periodResetsAt: IsoTimestamp.nullable(),
+    baselineRemainingPercent: Percent,
+    creditedPercent: FiniteNonNegative,
+    baselineObservedAt: IsoTimestamp,
+    planEpoch: z.number().int().min(0),
+    pendingEvents: z.array(ReflectionEventSchema),
+  })
+  .strict();
+export type ReflectionLedgerRecord = z.infer<typeof ReflectionLedgerRecordSchema>;
+
+/** 未帰属ドリフト（管理外消費の可能性・観測増加の異常）。観測に含まれるため二重には控除しない。 */
+export const UnattributedDriftRecordSchema = z
+  .object({
+    driftId: NonEmptyString,
+    poolId: NonEmptyString,
+    windowId: NonEmptyString,
+    scopeKey: NonEmptyString,
+    kind: z.enum(['unattributed-consumption', 'observed-increase']),
+    periodResetsAt: IsoTimestamp.nullable(),
+    observedAt: IsoTimestamp,
+    observedDeltaPercent: z.number().finite(),
+    attributedPercent: FiniteNonNegative,
+    excessPercent: z.number().finite(),
+    snapshotId: z.string().nullable(),
+    note: z.string().nullable(),
+    recordedAt: IsoTimestamp,
+  })
+  .strict();
+export type UnattributedDriftRecord = z.infer<typeof UnattributedDriftRecordSchema>;

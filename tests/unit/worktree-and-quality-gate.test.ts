@@ -1037,7 +1037,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
       }
     }
 
-    // ケース 2 (R4-1): merge --ff-only 実行直前に利用者が衝突する未コミット編集を加えても、編集を消去せず失敗する
+    // ケース 2 (R4-1): read-tree 実行直前に利用者が衝突する未コミット編集を加えても、編集を消去せず ref をロールバックして失敗する
     const fx2 = await makeRepo();
     const wt2 = await makeWorktree(fx2, 'r4-user-edit');
     write(wt2.dir, 'app/index.ts', `${body('app-index')}// child change\n`);
@@ -1045,11 +1045,11 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     await integrationBranch(fx2);
     const head2 = await g(fx2.repo, 'rev-parse', 'HEAD');
     const userContent = `${body('app-index')}// precious uncommitted user edit\n`;
-    let injectedBeforeFf = false;
+    let injectedBeforeSync = false;
     const raceRunner: ProcessRunner = {
       async run(command, args, opts) {
-        if (!injectedBeforeFf && args[0] === 'merge' && args.includes('--ff-only')) {
-          injectedBeforeFf = true;
+        if (!injectedBeforeSync && args[0] === 'read-tree') {
+          injectedBeforeSync = true;
           write(fx2.repo, 'app/index.ts', userContent);
         }
         return runner.run(command, args, opts);
@@ -1089,7 +1089,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(await g(fxA.repo, 'rev-parse', 'HEAD'), headA);
     assert.equal(readFileSync(join(fxA.repo, 'app/shared.ts'), 'utf8').replace(/\r\n/g, '\n'), unreviewedEdit);
 
-    // 経路 B: 反映前検査を通過した直後（merge --ff-only 直前）にステージされても、commit-tree は隔離ツリーのみをコミットするため
+    // 経路 B: 反映前検査を通過した直後（read-tree 直前）にステージされても、commit-tree は隔離ツリーのみをコミットするため
     // 統合コミットに app/shared.ts は混入せず、利用者のステージ済み編集も保全される
     const fxB = await makeRepo();
     const wtB = await makeWorktree(fxB, 'r62-b');
@@ -1100,7 +1100,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     let injectedB = false;
     const runnerB: ProcessRunner = {
       async run(command, args, opts) {
-        if (!injectedB && args[0] === 'merge' && args.includes('--ff-only')) {
+        if (!injectedB && args[0] === 'read-tree') {
           injectedB = true;
           write(fxB.repo, 'app/shared.ts', unreviewedEdit);
           await g(fxB.repo, 'add', 'app/shared.ts');
@@ -1113,6 +1113,71 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const committedFiles = (await g(fxB.repo, 'diff', '--name-only', `${headB}..HEAD`)).split(/\r?\n/).filter(Boolean);
     assert.deepEqual(committedFiles, ['app/new-b.ts'], '未レビューの app/shared.ts は統合コミットに混入しない');
     assert.equal(readFileSync(join(fxB.repo, 'app/shared.ts'), 'utf8').replace(/\r\n/g, '\n'), unreviewedEdit, '利用者のステージ済み編集は保全されている');
+  });
+
+  it('R7-1: 最終ブランチ検査直後に git switch main が割り込んでも、main を一切更新せず統合 ref もロールバックして拒否する', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'r71-switch');
+    write(wt.dir, 'app/new-r71.ts', body('new-r71'));
+    const sha = await commitAll(wt.dir, 'add app/new-r71.ts');
+    await integrationBranch(fx);
+    const mainBefore = await g(fx.repo, 'rev-parse', 'main');
+    const integrationBefore = await g(fx.repo, 'rev-parse', 'integration/run-1');
+
+    let switched = false;
+    const switchRunner: ProcessRunner = {
+      async run(command, args, opts) {
+        if (!switched && args[0] === 'update-ref') {
+          switched = true;
+          await g(fx.repo, 'switch', '-q', 'main');
+        }
+        return runner.run(command, args, opts);
+      },
+    };
+    const res = await integrateSequentially({ runner: switchRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    assert.equal(await g(fx.repo, 'rev-parse', 'main'), mainBefore, 'main は 1 ナノ秒も更新されていない');
+    assert.equal(await g(fx.repo, 'rev-parse', 'integration/run-1'), integrationBefore, '統合ブランチ ref もロールバック済み');
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
+  });
+
+  it('R7-2: .git/info/exclude で ignore された利用者ファイルと衝突する統合を拒否し、利用者ファイルを保全する', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'r72-ignored');
+    write(wt.dir, 'app/new-r72.ts', body('reviewed-new'));
+    const sha = await commitAll(wt.dir, 'add app/new-r72.ts');
+    await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+
+    const excludeFile = join(fx.repo, '.git', 'info', 'exclude');
+    writeFileSync(excludeFile, `${readFileSync(excludeFile, 'utf8')}\napp/new-r72.ts\n`);
+    const preciousIgnored = '// precious user ignored file\n';
+    write(fx.repo, 'app/new-r72.ts', preciousIgnored);
+
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'GIT_COMMAND_FAILED');
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, 'HEAD は更新されない');
+    assert.equal(readFileSync(join(fx.repo, 'app/new-r72.ts'), 'utf8').replace(/\r\n/g, '\n'), preciousIgnored, 'ignore 対象ファイルが上書きされていない');
+  });
+
+  it('R7-3: branch.<integration>.mergeOptions=--squash が設定されていても squash にならず、ref と HEAD の両方が構築済みコミット SHA へ更新される', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'r73-squash');
+    write(wt.dir, 'app/new-r73.ts', body('new-r73'));
+    const sha = await commitAll(wt.dir, 'add app/new-r73.ts');
+    await integrationBranch(fx);
+    const headBefore = await g(fx.repo, 'rev-parse', 'HEAD');
+    await g(fx.repo, 'config', 'branch.integration/run-1.mergeOptions', '--squash');
+
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, true, JSON.stringify(res.rejections));
+    assert.deepEqual(res.integrated, ['a']);
+    assert.notEqual(res.headAfter, headBefore);
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), res.headAfter);
+    assert.equal(await g(fx.repo, 'rev-parse', 'refs/heads/integration/run-1'), res.headAfter);
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '', 'ステージ残留なし');
   });
 
   it('マージ衝突時は git merge --abort でベースをクリーンに戻して失敗を返す', async () => {

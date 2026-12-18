@@ -12,7 +12,7 @@
  * - dirty な worktree は `--force` で壊さず、保全して報告する。
  * - 返却値・詳細文字列に生 stderr・実機絶対パス・秘密値を含めない（終了コードと固定文言のみ。名前は `redactText`）。
  */
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, sep } from 'node:path';
 import type { ProcessRunner } from '../contracts/ports.ts';
 import { isPathWithin, isPathWithinInsensitive, normalizeRepoRelPath, pathsOverlap } from '../contracts/schemas.ts';
@@ -796,7 +796,8 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
     return rejected([{ code: 'DETACHED_HEAD', unitId: null, detail: 'HEAD is detached; refusing to integrate' }], { headBefore: state.headSha });
   }
   const integrationBranch = headRef.slice('refs/heads/'.length);
-  if (matchesProtectedBranch(integrationBranch, [...DEFAULT_PROTECTED_BRANCHES, ...(input.protectedBranches ?? [])])) {
+  const protectedBranches = [...DEFAULT_PROTECTED_BRANCHES, ...(input.protectedBranches ?? [])];
+  if (matchesProtectedBranch(integrationBranch, protectedBranches)) {
     return rejected(
       [{ code: 'PROTECTED_BRANCH_BLOCKED', unitId: null, detail: `refusing to integrate directly into protected branch ${redactText(integrationBranch)}` }],
       { integrationBranch, headBefore: state.headSha },
@@ -896,21 +897,88 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
       return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'commit-tree did not produce a valid commit SHA' }]);
     }
 
-    // 5. 反映直前にブランチ・HEAD・クリーン状態・進行中操作を再検証（並行編集や状態取得不能時は書込みせず保全: R2-2・R4-1・R5-1・R6-1）
+    // 5. 反映直前にブランチ・HEAD・クリーン状態・進行中操作・ignored/未追跡衝突を再検証（R2-2・R4-1・R5-1・R6-1・R7-1・R7-2）
     const preApply = await inspectBaseRepo(input, repoDir);
     const preBranch = await git(input, repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
     if (!preApply.isGitRepo || !preApply.inProgress.ok || preApply.headSha !== currentHead || !preBranch.ok || preBranch.stdout.trim() !== integrationBranch) {
-      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'base repository state changed or became unreadable before applying merge' }]);
+      const switched = preBranch.ok ? preBranch.stdout.trim() : null;
+      const code: IntegrationRejectionCode =
+        switched !== null && matchesProtectedBranch(switched, protectedBranches) ? 'PROTECTED_BRANCH_BLOCKED' : 'GIT_COMMAND_FAILED';
+      return fail([{ code, unitId, detail: 'base repository state changed or became unreadable before applying merge' }]);
     }
     if (preApply.dirtyLines.length > 0 || preApply.inProgress.op !== null) {
       return fail([{ code: 'DIRTY_BASE_REPO', unitId, detail: 'base repository became dirty before applying merge; concurrent edits preserved' }]);
     }
-
-    // 6. 構築済みマージコミットを --ff-only で反映する（MERGE_HEAD を作らず、競合する並行編集があれば非破壊で失敗）
-    const applied = await git(input, repoDir, ['merge', '--ff-only', mergeCommitSha]);
-    if (!applied.ok) {
-      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('merge --ff-only', applied) }]);
+    const preCollision = await detectUntrackedOrIgnoredCollision(input, repoDir, resultEntries);
+    if (!preCollision.ok) return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: preCollision.detail }]);
+    if (preCollision.collidedPath !== null) {
+      return fail([
+        {
+          code: 'GIT_COMMAND_FAILED',
+          unitId,
+          detail: `untracked or ignored file would be overwritten: ${preCollision.collidedPath}`,
+        },
+      ]);
     }
+
+    // 6. R7-1・R7-3: HEAD ではなく統合先 ref（refs/heads/<integrationBranch>）を旧 SHA 照合付きで原子的に更新する。
+    // これにより、直前に `git switch main` が割り込んでも保護ブランチは一切更新されず、`branch.*.mergeOptions=--squash` の影響も受けない。
+    const targetRef = `refs/heads/${integrationBranch}`;
+    const updated = await git(input, repoDir, ['update-ref', '--no-deref', targetRef, mergeCommitSha, currentHead]);
+    if (!updated.ok) {
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('update-ref', updated) }]);
+    }
+    const rollbackRef = async (): Promise<void> => {
+      await git(input, repoDir, ['update-ref', '--no-deref', targetRef, currentHead, mergeCommitSha]);
+    };
+
+    // ref 更新直後に HEAD が依然として統合先ブランチを指していることを再確認（競合して main 等へ切替済みなら即ロールバック）
+    const postRefBranch = await git(input, repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    if (!postRefBranch.ok || postRefBranch.stdout.trim() !== integrationBranch) {
+      await rollbackRef();
+      const switched = postRefBranch.ok ? postRefBranch.stdout.trim() : null;
+      const code: IntegrationRejectionCode =
+        switched !== null && matchesProtectedBranch(switched, protectedBranches) ? 'PROTECTED_BRANCH_BLOCKED' : 'GIT_COMMAND_FAILED';
+      return fail([{ code, unitId, detail: 'integration branch is no longer checked out; ref update rolled back' }]);
+    }
+
+    // R7-2: 作業ツリー反映直前にも ignored / 未追跡ファイル衝突を再検査（衝突時は ref を戻してファイルを保全）
+    const postCollision = await detectUntrackedOrIgnoredCollision(input, repoDir, resultEntries);
+    if (!postCollision.ok || postCollision.collidedPath !== null) {
+      await rollbackRef();
+      return fail([
+        {
+          code: 'GIT_COMMAND_FAILED',
+          unitId,
+          detail: !postCollision.ok
+            ? postCollision.detail
+            : `untracked or ignored file would be overwritten: ${postCollision.collidedPath}`,
+        },
+      ]);
+    }
+
+    // 作業ツリー・インデックスを検証済みツリーへ反映（競合する並行編集・未追跡ファイルがあれば非破壊で失敗し ref をロールバック）
+    const synced = await git(input, repoDir, ['read-tree', '-u', '-m', currentHead, mergeCommitSha]);
+    if (!synced.ok) {
+      await rollbackRef();
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('read-tree', synced) }]);
+    }
+
+    // R7-3: 対象 ref・HEAD・現在ブランチのすべてが構築済みコミット SHA と一致することを成功判定前に検証
+    const refAfter = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
+    const headAfter = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+    const branchAfter = await git(input, repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    if (
+      !refAfter.ok ||
+      refAfter.stdout.trim() !== mergeCommitSha ||
+      !headAfter.ok ||
+      headAfter.stdout.trim() !== mergeCommitSha ||
+      !branchAfter.ok ||
+      branchAfter.stdout.trim() !== integrationBranch
+    ) {
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'integration ref or HEAD did not match the merged commit SHA after apply' }]);
+    }
+
     currentHead = mergeCommitSha;
     integrated.push(unitId);
   }
@@ -925,6 +993,60 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
     lockfileChanges,
     rejections: [],
   };
+}
+
+/**
+ * 変更対象パスと作業ツリー上の未追跡・ignore 対象ファイル（`.gitignore` / `.git/info/exclude` 等）の衝突を検知する（R7-2）。
+ * `git ls-files --others -z -- <paths>` により巨大 ignore ディレクトリ（`node_modules/` 等）全体を走査せず高速に検査する。
+ */
+async function detectUntrackedOrIgnoredCollision(
+  ctx: GitContext,
+  repoDir: string,
+  entries: readonly NameStatusEntry[],
+): Promise<{ ok: true; collidedPath: string | null } | { ok: false; detail: string }> {
+  const targets = new Set<string>();
+  const addedPaths = new Set<string>();
+  const ancestorPrefixes = new Set<string>();
+
+  for (const e of entries) {
+    targets.add(e.newPath);
+    if (e.oldPath !== null) targets.add(e.oldPath);
+    if (e.status === 'A' || e.status === 'C' || (e.status === 'R' && e.oldPath?.toLowerCase() !== e.newPath.toLowerCase())) {
+      addedPaths.add(e.newPath);
+    }
+    const parts = e.newPath.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      ancestorPrefixes.add(parts.slice(0, i).join('/'));
+    }
+  }
+  if (targets.size === 0) return { ok: true, collidedPath: null };
+
+  // 1. 親ディレクトリ位置に既存の通常ファイル・symlink がある（file-vs-dir 衝突）
+  for (const prefix of ancestorPrefixes) {
+    try {
+      const st = lstatSync(join(repoDir, prefix));
+      if (!st.isDirectory()) return { ok: true, collidedPath: redactText(prefix) };
+    } catch {
+      // 存在しないディレクトリは正常
+    }
+  }
+
+  // 2. 新規追加先（A / C / R の newPath）に未追跡・ignore ファイルが既に存在するか（大文字小文字非区別 FS を含む）
+  for (const added of addedPaths) {
+    try {
+      lstatSync(join(repoDir, added));
+      return { ok: true, collidedPath: redactText(added) };
+    } catch {
+      // 存在しないのが正常
+    }
+  }
+
+  // 3. Git の ls-files --others（未追跡 + ignore 両方）で対象パスおよびその配下の衝突を検知
+  const listed = await git(ctx, repoDir, ['ls-files', '--others', '-z', '--', ...targets]);
+  if (!listed.ok) return { ok: false, detail: gitFailureDetail('ls-files --others', listed) };
+  const others = listed.stdout.split('\0').filter((s) => s.length > 0);
+  if (others.length > 0) return { ok: true, collidedPath: redactText(others[0]!) };
+  return { ok: true, collidedPath: null };
 }
 
 /** 単位 1 件を検証し、拒否理由を `rejections` へ追加する。検査に通れば差分レポートを返す。 */

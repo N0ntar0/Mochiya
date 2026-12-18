@@ -2466,19 +2466,31 @@ export class MochiyaOrchestratorService {
     if (this.#latestSettledAttempt(input.runId, task.taskId)?.attemptId !== attempt.attemptId) return reject({ notLatestAttempt: true });
     const applied = this.#replanApplied(attempt);
     if (!applied && isTerminalTaskStatus(task.status)) return reject();
-    const res = this.#controller.evaluateFinalizedFailure(input.taskId, input.attemptId, {
-      ...(input.internalRetryCount === undefined ? {} : { internalRetryCount: input.internalRetryCount }),
-      ...(input.nextRoute === undefined ? {} : { nextRoute: input.nextRoute }),
+    // 評価（失敗チェックポイントの新規作成を含む）と適用（遷移・印）は 1 つのトランザクションにする。途中で止まると、印が無いのに
+    // 失敗チェックポイントだけが残り、旧版の適用済みデータと見分けが付かなくなる（R1-1）。
+    return this.#storage.transaction(() => {
+      const res = this.#controller.evaluateFinalizedFailure(input.taskId, input.attemptId, {
+        ...(input.internalRetryCount === undefined ? {} : { internalRetryCount: input.internalRetryCount }),
+        ...(input.nextRoute === undefined ? {} : { nextRoute: input.nextRoute }),
+      });
+      return this.#applyReplanDecision(input, res, applied);
     });
-    return this.#applyReplanDecision(input, res, applied);
   }
 
-  /** この attempt の失敗に対する再計画の判断を、既に適用済みか（適用時に残すチェックポイントで判定する。冪等性の根拠）。 */
+  /**
+   * この attempt の失敗に対する再計画の判断を、既に適用済みか（冪等性の根拠）。次のどちらかなら適用済みとみなす。
+   * - 適用時に残す印（`replan-applied`）がある。
+   * - 印の無い旧版のデータ（R1-1）: 旧版の `replan_task` は、確認済みの失敗で attempt を終了させ、`finalized=true` の失敗チェックポイントだけを残して
+   *   Run を遷移させていた（印は無い）。一方 `report_result(failed)` は同じ失敗チェックポイントに加えて `result-reported` を残すが、遷移はしない。
+   *   よって「確定済みの失敗チェックポイントがあり、`result-reported` が無い」attempt は旧版の再計画で処理済みとみなす。
+   *   迷う場合は、二重計数より再適用の拒否（印の無い冪等応答）を選ぶ。
+   */
   #replanApplied(attempt: AttemptRecord): boolean {
     const prefix = `attempt ${attempt.ordinal} `;
-    return this.#storage.checkpoints
-      .listByRun(attempt.runId)
-      .some((c) => c.taskId === attempt.taskId && c.reason === REPLAN_APPLIED_REASON && c.summary.startsWith(prefix));
+    const own = this.#storage.checkpoints.listByRun(attempt.runId).filter((c) => c.taskId === attempt.taskId && c.summary.startsWith(prefix));
+    if (own.some((c) => c.reason === REPLAN_APPLIED_REASON)) return true;
+    const legacyReplan = own.some((c) => c.reason.startsWith('failure:') && c.summary.includes('finalized=true'));
+    return legacyReplan && !own.some((c) => c.reason === 'result-reported');
   }
 
   /**
@@ -2515,11 +2527,16 @@ export class MochiyaOrchestratorService {
             runId: input.runId,
             taskId: input.taskId,
             reason: REPLAN_APPLIED_REASON,
-            summary: `attempt ${res.attempt.ordinal} ${res.classification.kind}; next=${res.nextAction}; runTransition=${runTransition ?? 'none'}`,
+            // 適用した時点の上限評価（再利用する失敗チェックポイントは報告時点の評価のまま残るので、ここで実際の判定を残す）。固定語彙のみ。
+            summary: `attempt ${res.attempt.ordinal} ${res.classification.kind}; next=${res.nextAction}; runTransition=${runTransition ?? 'none'}; budget=${res.budget.allowed ? 'allowed' : 'exceeded'}; exceeded=${res.budget.exceededLimit ?? 'none'}`,
           });
         }
       });
-      if (runTransition === 'REPLAN' || runTransition === 'FAILED') this.#invalidatePlans((p) => p.taskId === input.taskId, `replan:${res.classification.kind}`);
+      // 再計画・別ルート・上限超過の判断は、Run の遷移が起きたか（既に REPLAN 等で遷移できない場合を含む）に関わらず、この Task の古い計画を無効にする（R1-2）
+      const pausing = res.nextAction === 'pause_for_user' || res.nextAction === 'inspect';
+      if (!pausing && res.finalized && (!res.budget.allowed || res.nextAction === 'replan' || res.nextAction === 'reroute')) {
+        this.#invalidatePlans((p) => p.taskId === input.taskId, `replan:${res.classification.kind}`);
+      }
     }
     return this.#result('replan_task', true, {
       classification: res.classification,

@@ -8,6 +8,7 @@
  *   mochiya task show <file> [--json] [--repo <dir>] [--policy <path>] [--models <path>]
  *   mochiya report --input <file> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
  *   mochiya status --run <runId> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+ *   mochiya stats [--json] [--db <path>] [--kind <taskKind>] [--route <routeId>] [--min-sample <n>] [--policies] [--repo <dir>] [--policy <path>]
  *
  * - `plan --dry-run` / `run` は `--input <file>`（plan / run の既存形式）のかわりに `--task <file>`（タスク 1 件分の最小入力、AO-019）を
  *   取れる。`--task` は目的・taskId・基準コミット・パス境界を 1 か所から生成し、計画とパケットを必ず一致させる（`task-input.ts`）。
@@ -19,6 +20,9 @@
  * - `report` / `status`（AO-023）は、子の完了を CLI から確定するための入口。`report --input` は `report_result` の引数（YAML / JSON）を
  *   そのままサービスへ渡し、`status --run` は `get_run_status` の要約（Run・Task・attempt・検証待ち `awaitingVerification`）を出す。
  *   引数の検証・伏せ字・書込みリース（`--live` のファイル DB）はサービスと `openLiveRuntime` の既存の仕組みをそのまま使う。
+ * - `stats`（AO-012）は、確定した試行の実績記録を「タスク種別 × 複雑さの帯 × ルート」へ層別した統計（母数・成功率の Wilson 区間・消費の
+ *   平均/中央値/散らばり・`insufficient-sample` / `inseparable-consumption`）を出す。`--policies` はポリシー調整履歴（版・ハッシュ・変更セクション）。
+ *   読み取り専用（書込みリースを取らず、ポリシー履歴も追記しない）。DB ファイルが無ければ作らずに終了コード 1。
  * - 実行時の依存（ライブカタログ・AgentRunner・QuotaSource）は `createRuntime` で注入する。既定の構成はライブカタログを
  *   持たないため全ルートが catalog-missing となり、何も起動しない（安全側）。
  * - `--live`（明示 opt-in、AO-016）を付けたときだけ `createLiveRuntime`（`live-runtime.ts`）で、T3 `orchestrator_capabilities`
@@ -29,13 +33,14 @@
  * 終了コード: 0 = 成功 / 1 = 実行時エラー / 2 = 使い方の誤り / 3 = 安全停止・承認待ち・拒否。
  */
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { parseDocument, parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { SafeProcessRunner } from '../adapters/platform/process-runner.ts';
 import type { BinaryResolver, ProcessRunner } from '../core/contracts/ports.ts';
+import { TaskKindSchema } from '../core/contracts/schemas.ts';
 import type { AttemptRecord, DispatchIntentRecord, ModelsConfig, PolicyConfig, RunRecord, TaskRecord } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
 import { redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
@@ -62,6 +67,7 @@ export const USAGE = `usage:
   mochiya mcp [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya report --input <file> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya status --run <runId> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya stats [--json] [--db <path>] [--kind <taskKind>] [--route <routeId>] [--min-sample <n>] [--policies] [--repo <dir>] [--policy <path>]
   mochiya --help
 
   --live     明示 opt-in。T3 のライブカタログ・0 トークンの課金/使用量確認・T3 起動を接続する（既定は何も起動しない）
@@ -70,6 +76,7 @@ export const USAGE = `usage:
   --task     タスク 1 件分の最小入力。plan と packet を 1 か所から生成する（--input とは同時に使えない）
   report の --input は report_result の引数（runId / taskId / attemptId / outcome / externalTerminationConfirmed / evidence? / failure?）
   --run      status 用。get_run_status で要約する Run の ID
+  stats      確定した試行の実績を、種別 × 複雑さの帯 × ルートへ層別して表示する（読み取り専用）。--policies はポリシー調整履歴
 `;
 
 /** `--live` で、同じ DB の起動可能ライターのリースを別のプロセスが保持しているときに stderr へ出す案内（R6）。 */
@@ -107,6 +114,8 @@ export interface CliRuntimeOptions {
   dbPath: string;
   policyPath: string;
   modelsPath: string;
+  /** 読み取り専用の利用（`stats`）。モデル設定を読まず、プール登録・ポリシー履歴の追記など DB への書込みを行わない。 */
+  readOnly?: boolean;
 }
 
 export interface CliDeps {
@@ -144,7 +153,7 @@ class UsageError extends Error {
 }
 
 interface ParsedArgs {
-  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'task' | 'report' | 'status' | 'help';
+  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'task' | 'report' | 'status' | 'stats' | 'help';
   json: boolean;
   dryRun: boolean;
   input: string | null;
@@ -158,6 +167,14 @@ interface ParsedArgs {
   db: string | null;
   live: boolean;
   catalog: string | null;
+  /** `stats --kind <taskKind>`。 */
+  kind: string | null;
+  /** `stats --route <routeId>`（正規ルート ID または `<provider>::<model>::<effort>`）。 */
+  route: string | null;
+  /** `stats --min-sample <n>`（既定は設定のポリシー側 `minStatisticsSample`）。 */
+  minSample: string | null;
+  /** `stats --policies`: ポリシー調整履歴を表示する。 */
+  policies: boolean;
 }
 
 const VALUE_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
@@ -168,6 +185,7 @@ const VALUE_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
   task: ['--repo', '--policy', '--models'],
   report: ['--input', '--db', '--repo', '--policy', '--models', '--catalog'],
   status: ['--run', '--db', '--repo', '--policy', '--models', '--catalog'],
+  stats: ['--db', '--repo', '--policy', '--kind', '--route', '--min-sample'],
   help: [],
 };
 const BOOL_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
@@ -178,18 +196,19 @@ const BOOL_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
   task: ['--json'],
   report: ['--json', '--live'],
   status: ['--json', '--live'],
+  stats: ['--json', '--policies'],
   help: [],
 };
 
 function blankArgs(command: ParsedArgs['command']): ParsedArgs {
-  return { command, json: false, dryRun: false, input: null, task: null, run: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null };
+  return { command, json: false, dryRun: false, input: null, task: null, run: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null, kind: null, route: null, minSample: null, policies: false };
 }
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (argv.length === 0) throw new UsageError('missing command');
   if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') return blankArgs('help');
   const command = argv[0];
-  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp' && command !== 'task' && command !== 'report' && command !== 'status') {
+  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp' && command !== 'task' && command !== 'report' && command !== 'status' && command !== 'stats') {
     throw new UsageError('unknown command');
   }
   const out = blankArgs(command);
@@ -210,6 +229,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       if (flag === '--json') out.json = true;
       if (flag === '--dry-run') out.dryRun = true;
       if (flag === '--live') out.live = true;
+      if (flag === '--policies') out.policies = true;
       continue;
     }
     if (VALUE_FLAGS[command].includes(flag)) {
@@ -220,8 +240,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         i += 1;
       }
       if (value === undefined || value === '' || (eq < 0 && value.startsWith('--'))) throw new UsageError(`missing value for ${flag}`);
-      const key = flag.slice(2) as 'input' | 'task' | 'run' | 'repo' | 'policy' | 'models' | 'db' | 'catalog';
-      out[key] = value;
+      if (flag === '--min-sample') out.minSample = value;
+      else {
+        const key = flag.slice(2) as 'input' | 'task' | 'run' | 'repo' | 'policy' | 'models' | 'db' | 'catalog' | 'kind' | 'route';
+        out[key] = value;
+      }
       continue;
     }
     throw new UsageError(arg.startsWith('-') ? `unknown flag ${flag}` : 'unexpected argument');
@@ -232,6 +255,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if ((command === 'plan' || command === 'run') && out.input === null && out.task === null) throw new UsageError('missing --input <file> or --task <file>');
   if (command === 'report' && out.input === null) throw new UsageError('missing --input <file> (report_result arguments)');
   if (command === 'status' && out.run === null) throw new UsageError('missing --run <runId>');
+  if (out.kind !== null && !TaskKindSchema.safeParse(out.kind).success) throw new UsageError(`--kind must be one of: ${TaskKindSchema.options.join(', ')}`);
+  if (out.minSample !== null && !/^[1-9][0-9]{0,3}$/.test(out.minSample)) throw new UsageError('--min-sample must be an integer between 1 and 1000');
+  if (out.minSample !== null && Number(out.minSample) > 1000) throw new UsageError('--min-sample must be an integer between 1 and 1000');
   return out;
 }
 
@@ -268,9 +294,15 @@ export function offlineCatalog(models: ModelsConfig, policy: PolicyConfig): Rout
 /** 既定の構成: ファイル（または `:memory:`）SQLite + ライブカタログなし + AgentRunner なし。 */
 export function createDefaultRuntime(options: CliRuntimeOptions): CliRuntime {
   const policy = loadPolicyConfig(options.policyPath);
-  const models = loadModelsConfig(options.modelsPath);
+  // 読み取り専用（`stats`）はモデル設定を読まず、プール登録とポリシー履歴の追記を行わない
+  const models = options.readOnly === true ? null : loadModelsConfig(options.modelsPath);
   const storage = new SqliteStorage({ dbPath: options.dbPath });
-  const service = new MochiyaOrchestratorService({ storage, policy, models, catalog: { getCatalog: () => offlineCatalog(models, policy) } });
+  const service = new MochiyaOrchestratorService({
+    storage,
+    policy,
+    ...(models === null ? { recordPolicyHistory: false } : { models }),
+    catalog: { getCatalog: () => (models === null ? { catalogVersion: 'offline', routes: [], runtimeModes: [] } : offlineCatalog(models, policy)) },
+  });
   return { service, close: () => storage.close() };
 }
 
@@ -355,6 +387,7 @@ async function withRuntime<T>(deps: CliDeps, args: ParsedArgs, fn: (runtime: Cli
     dbPath: args.db === null ? (env.MOCHIYA_DB_PATH ?? ':memory:') : args.db === ':memory:' ? ':memory:' : resolve(cwd, args.db),
     policyPath,
     modelsPath,
+    ...(args.command === 'stats' ? { readOnly: true } : {}),
   };
   const runtime = args.live ? await openLiveRuntime(deps, args, runtimeOptions, cwd, env, recoverOnStartup) : await (deps.createRuntime ?? createDefaultRuntime)(runtimeOptions);
   try {
@@ -528,7 +561,7 @@ function readReportInput(path: string): Record<string, unknown> {
  * `report` / `status` からツールを呼ぶ。引数の検証失敗（`ToolInputError`。`path:code` だけで入力値を含まない）は使い方の誤り
  * （終了コード 2）にする。
  */
-async function callToolForCli(runtime: CliRuntime, tool: 'report_result' | 'get_run_status', args: Record<string, unknown>): Promise<MochiyaToolResult> {
+async function callToolForCli(runtime: CliRuntime, tool: 'report_result' | 'get_run_status' | 'get_model_statistics', args: Record<string, unknown>): Promise<MochiyaToolResult> {
   try {
     return await runtime.service.callTool(tool, args);
   } catch (error) {
@@ -639,6 +672,123 @@ async function cmdStatus(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promi
   });
 }
 
+// ---------------------------------------------------------------------------
+// stats（AO-012）
+// ---------------------------------------------------------------------------
+
+const pct = (v: number): string => `${(v * 100).toFixed(1)}%`;
+const pp = (v: number): string => `${v.toFixed(1)}pp`;
+
+interface IntervalView {
+  rate: number;
+  lower: number;
+  upper: number;
+}
+interface SpreadView {
+  n: number;
+  mean: number;
+  median: number;
+  stdDev: number | null;
+  min: number;
+  max: number;
+}
+
+function intervalText(sampleSize: number, interval: IntervalView | null): string {
+  return interval === null ? 'success n/a (sampleSize 0)' : `success ${pct(interval.rate)} (95% CI ${pct(interval.lower)}–${pct(interval.upper)}, sampleSize ${sampleSize})`;
+}
+
+function spreadText(spread: SpreadView): string {
+  return `n=${spread.n} mean ${pp(spread.mean)} median ${pp(spread.median)} sd ${spread.stdDev === null ? 'n/a' : pp(spread.stdDev)} range ${pp(spread.min)}–${pp(spread.max)}`;
+}
+
+function flagsText(flags: unknown): string {
+  const list = listOf<string>(flags);
+  return list.length === 0 ? '' : `  [${list.join(', ')}]`;
+}
+
+/** 層別統計をテキストにする（サブスクの % ポイントと API 定価換算（USD）は別の行・別の単位で出し、混ぜない）。 */
+function statsTextLines(result: MochiyaToolResult): string[] {
+  const records = isRecord(result.records) ? result.records : {};
+  const lines = [`stats: ${String(records.total ?? 0)} execution record(s), minSampleSize ${String(result.minSampleSize)}`];
+  const strata = listOf<Record<string, unknown>>(result.strata);
+  if (strata.length === 0) lines.push('(no finalized attempts recorded yet)');
+  for (const stratum of strata) {
+    const counts = isRecord(stratum.counts) ? stratum.counts : {};
+    lines.push(
+      `[${String(stratum.kind)} × complexity ${String(stratum.complexityBand)}] ${intervalText(Number(stratum.sampleSize), (stratum.successRate as IntervalView | null) ?? null)}` +
+        ` — succeeded ${String(counts.succeeded)} / failed ${String(counts.failed)} / unverified ${String(counts.unverified)} / cancelled ${String(counts.cancelled)}${flagsText(stratum.flags)}`,
+    );
+    for (const route of listOf<Record<string, unknown>>(stratum.routes)) {
+      const label = route.providerInstanceId === null || route.modelId === null ? '' : ` (${String(route.providerInstanceId)}::${String(route.modelId)}::${String(route.reasoningEffort)})`;
+      lines.push(`  route ${String(route.routeId)}${label}: ${intervalText(Number(route.sampleSize), (route.successRate as IntervalView | null) ?? null)}${flagsText(route.flags)}`);
+      const duration = route.durationSeconds as SpreadView | null;
+      if (duration !== null) lines.push(`    duration: n=${duration.n} mean ${duration.mean.toFixed(1)}s median ${duration.median.toFixed(1)}s`);
+      const attribution = isRecord(route.attributionCounts) ? route.attributionCounts : {};
+      lines.push(
+        `    consumption attribution: exact ${String(attribution.exact)} / aggregate-delta ${String(attribution['aggregate-delta'])} (個別消費は分離不能な集計差分) / unknown ${String(attribution.unknown)}` +
+          `; contaminated by concurrent/external use ${String(route.contaminatedObservations)}`,
+      );
+      for (const w of listOf<Record<string, unknown>>(route.consumption)) {
+        const predicted = isRecord(w.predicted) ? w.predicted : {};
+        const observed = w.observed as SpreadView | null;
+        lines.push(
+          `    ${String(w.poolId)}/${String(w.windowId)}: predicted expected ${pp(Number(predicted.expectedMean))} upper ${pp(Number(predicted.upperMean))} (n=${String(predicted.n)}); ` +
+            (observed === null ? 'observed: none yet' : `observed ${spreadText(observed)}`),
+        );
+      }
+      const price = route.apiListPriceUsd as SpreadView | null;
+      if (price !== null) lines.push(`    API list price (USD, separate from subscription %): n=${price.n} mean $${price.mean.toFixed(4)} median $${price.median.toFixed(4)}`);
+    }
+  }
+  lines.push('legend: insufficient-sample = sampleSize < minSampleSize / inseparable-consumption = 集計差分を含み、個別の消費として分離できない');
+  return lines;
+}
+
+function policyTextLines(history: Array<Record<string, unknown>>): string[] {
+  if (history.length === 0) return ['policy history: (none recorded yet)'];
+  return [
+    `policy history: ${history.length} version(s), newest first`,
+    ...history.map((h) => {
+      const changed = h.changedSections === null ? 'initial' : listOf<string>(h.changedSections).join(',') || '-';
+      return `  v${String(h.version)} ${String(h.recordedAt)} policyVersion ${String(h.policyVersion)} policy ${String(h.policyHash)} tuning ${h.tuningHash === null ? '-' : String(h.tuningHash)} changed: ${changed}${h.tuningChanged === true ? ' +tuning' : ''}`;
+    }),
+  ];
+}
+
+/**
+ * `stats`（AO-012）: `get_model_statistics` を呼んで、実績の層別統計（母数・成功率の信頼区間・消費・フラグ）または `--policies` のポリシー調整履歴を出す。
+ * 読み取り専用。DB ファイルが存在しなければ作らずに終了コード 1。引数の検証失敗は使い方の誤り（終了コード 2）。
+ */
+async function cmdStats(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
+  const cwd = deps.cwd ?? process.cwd();
+  const env = deps.env ?? process.env;
+  const dbPath = args.db === null ? (env.MOCHIYA_DB_PATH ?? ':memory:') : args.db === ':memory:' ? ':memory:' : resolve(cwd, args.db);
+  if (dbPath !== ':memory:' && !existsSync(dbPath)) {
+    (deps.stderr ?? process.stderr).write('mochiya: stats: the database file does not exist (check --db / MOCHIYA_DB_PATH)\n');
+    return EXIT.error;
+  }
+  return withRuntime(deps, args, async (runtime) => {
+    const result = await callToolForCli(runtime, 'get_model_statistics', {
+      ...(args.kind === null ? {} : { kind: args.kind }),
+      ...(args.route === null ? {} : { routeId: args.route }),
+      ...(args.minSample === null ? {} : { minSampleSize: Number(args.minSample) }),
+      ...(args.policies ? { includePolicyHistory: true } : {}),
+    });
+    if (!result.ok) {
+      emit(out, args.json, { status: 'error', result }, [`stats: error (${String(result.reason ?? 'error')})`]);
+      return result.error !== undefined ? EXIT.error : EXIT.halted;
+    }
+    const filters = { kind: args.kind, route: args.route };
+    if (args.policies) {
+      const policyHistory = listOf<Record<string, unknown>>(result.policyHistory);
+      emit(out, args.json, { status: 'ok', policyHistory }, policyTextLines(policyHistory));
+      return EXIT.ok;
+    }
+    emit(out, args.json, { status: 'ok', filters, minSampleSize: result.minSampleSize, records: result.records, strata: result.strata, statisticsMethod: result.statisticsMethod }, statsTextLines(result));
+    return EXIT.ok;
+  });
+}
+
 async function cmdMcp(args: ParsedArgs, deps: CliDeps, err: CliWriter): Promise<number> {
   return withRuntime(deps, args, async (runtime) => {
     const server = new MochiyaStdioMcpServer({
@@ -683,6 +833,8 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
         return await cmdReport(args, deps, out);
       case 'status':
         return await cmdStatus(args, deps, out);
+      case 'stats':
+        return await cmdStats(args, deps, out);
     }
   } catch (error) {
     if (error instanceof TaskInputError) {

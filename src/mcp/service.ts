@@ -395,6 +395,25 @@ function canonicalProviderModelId(providerInstanceId: string, modelId: string): 
   return `pm_${createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 32)}`;
 }
 
+/**
+ * 旧形式チェックポイント（`pm=` 欠落）から信頼できるプロバイダー/モデル指紋を復元する（R3-2）。
+ * `routeLabel` を `::` で分割した 3 要素から再計算した `canonicalRouteId` が永続化済み `expectedRouteId` と
+ * 暗号学的に一致する場合に限り復元を許可する（改ざん・`::` 曖昧性を防ぐ）。
+ */
+function deriveProviderModelFromVerifiedLabel(routeLabel: string | null, expectedRouteId: string): string | null {
+  if (routeLabel === null) return null;
+  const parts = routeLabel.split('::');
+  if (parts.length !== 3) return null;
+  const parsed = RouteKeySchema.safeParse({
+    providerInstanceId: parts[0],
+    modelId: parts[1],
+    reasoningEffort: parts[2],
+  });
+  if (!parsed.success) return null;
+  if (canonicalRouteId(parsed.data) !== expectedRouteId) return null;
+  return canonicalProviderModelId(parsed.data.providerInstanceId, parsed.data.modelId);
+}
+
 /** 冪等キー衝突検出用の不可逆フィンガープリント（`fp_<32 hex>`）。秘密値を含めない。 */
 function computeDispatchFingerprint(input: ToolInput<'dispatch_task'>): string {
   const payload = canonicalJson({
@@ -1887,8 +1906,9 @@ export class MochiyaOrchestratorService {
         : null;
     const partialModelMismatch =
       partialModel !== null &&
-      params.expectedProviderModelId !== null &&
-      canonicalProviderModelId(partialModel.providerInstanceId, partialModel.modelId) !== params.expectedProviderModelId;
+      (params.expectedProviderModelId === null
+        ? parsedObserved === null
+        : canonicalProviderModelId(partialModel.providerInstanceId, partialModel.modelId) !== params.expectedProviderModelId);
     const routeMismatch =
       params.routeCheck === 'mismatched' ||
       malformedObserved ||
@@ -1946,9 +1966,11 @@ export class MochiyaOrchestratorService {
     observedVia: 'recovery-lookup' | 'cancel-lookup';
   }): boolean {
     const expectation = this.#readDispatchExpectation(params.runId, params.attemptId);
+    const expectedProviderModelId =
+      expectation.providerModelId ?? deriveProviderModelFromVerifiedLabel(expectation.routeLabel, params.expectedRouteId);
     const check = this.#evaluateObservedExecution({
       expectedRouteId: params.expectedRouteId,
-      expectedProviderModelId: expectation.providerModelId,
+      expectedProviderModelId,
       expectedRuntimeMode: expectation.runtimeMode,
       observedRoute: params.observedRoute,
       observedModel: params.observedModel,

@@ -1880,4 +1880,91 @@ describe('Round 1 独立レビュー回帰（R1-1〜R1-11 結合テスト）', (
     assert.ok(!rawOut.includes('"id":22'), 'malformed prefix header body must NEVER execute');
     h.storage.close();
   });
+
+  it('R3-2: pm= を持たない旧形式 dispatch-expectation（およびチェックポイント欠落）からの復旧でも部分観測の別モデルを検知・停止する', async () => {
+    // 1) pm= が欠落しているが routeLabel が残る旧形式チェックポイントからの復旧
+    const runner = new MockRunner('throw');
+    const h = harness({ runner });
+    const planned = await h.service.planTask(planArgs('task-r32-legacy'));
+    const lost = await h.service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-r32-legacy',
+      planId: planned.planId,
+      idempotencyKey: 'r32-legacy-key',
+      packet: packet('task-r32-legacy'),
+    });
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    const keyHash = str(rec(lost.intent).idempotencyKeyHash);
+    // 旧形式を模擬: checkpoints.listByRun が pm=... を除いた summary を返す委譲ラッパーで再起動サービスを構築
+    const wrapStorage = (base: SqliteStorage, transform: (rows: ReturnType<SqliteStorage['checkpoints']['listByRun']>) => ReturnType<SqliteStorage['checkpoints']['listByRun']>) => ({
+      transaction: <T>(fn: () => T) => base.transaction(fn),
+      isInTransaction: () => base.isInTransaction(),
+      runs: base.runs,
+      tasks: base.tasks,
+      attempts: base.attempts,
+      dispatchIntents: base.dispatchIntents,
+      decisions: base.decisions,
+      approvals: base.approvals,
+      quota: base.quota,
+      close: () => base.close(),
+      checkpoints: {
+        insert: base.checkpoints.insert.bind(base.checkpoints),
+        listByRun: (runId: string) => transform(base.checkpoints.listByRun(runId)),
+      },
+    });
+    const legacyStorage = wrapStorage(h.storage, (rows) =>
+      rows.map((c) => (c.reason === 'dispatch-expectation' ? { ...c, summary: c.summary.replace(/\s+pm=pm_[0-9a-f]+/, '') } : c)),
+    );
+    runner.lookupResults.set(keyHash, {
+      found: true,
+      externalRunId: 'ext-r32',
+      state: 'completed',
+      observedRoute: null,
+      observedModel: { providerInstanceId: 'provider-a', modelId: 'model-b' },
+    });
+    const restarted = new MochiyaOrchestratorService({
+      storage: legacyStorage,
+      policy,
+      models: MODELS,
+      runner,
+      catalog: catalogOf([routerRoute(ROUTE_A), routerRoute(ROUTE_B)]),
+      now: () => new Date(T0),
+    });
+    const recov = await restarted.recoverOnRestart();
+    assert.deepEqual(recov.haltedRuns, [str(planned.runId)], 'legacy checkpoint without pm= must still halt on partial model mismatch');
+    assert.equal(restarted.getRunStatus({ runId: planned.runId }).halted, true);
+
+    // 2) dispatch-expectation チェックポイント自体が欠落したさらに古いデータでも、部分観測のみ（検証不能）ならフェイルクローズで停止する
+    const runner2 = new MockRunner('throw');
+    const h2 = harness({ runner: runner2 });
+    const planned2 = await h2.service.planTask(planArgs('task-r32-no-cp'));
+    const lost2 = await h2.service.dispatchTask({
+      runId: planned2.runId,
+      taskId: 'task-r32-no-cp',
+      planId: planned2.planId,
+      idempotencyKey: 'r32-nocp-key',
+      packet: packet('task-r32-no-cp'),
+    });
+    const keyHash2 = str(rec(lost2.intent).idempotencyKeyHash);
+    const noCpStorage = wrapStorage(h2.storage, (rows) => rows.filter((c) => c.reason !== 'dispatch-expectation'));
+    runner2.lookupResults.set(keyHash2, {
+      found: true,
+      externalRunId: 'ext-r32-2',
+      state: 'completed',
+      observedRoute: null,
+      observedModel: { providerInstanceId: 'provider-a', modelId: 'model-b' },
+    });
+    const restarted2 = new MochiyaOrchestratorService({
+      storage: noCpStorage,
+      policy,
+      models: MODELS,
+      runner: runner2,
+      catalog: catalogOf([routerRoute(ROUTE_A), routerRoute(ROUTE_B)]),
+      now: () => new Date(T0),
+    });
+    const recov2 = await restarted2.recoverOnRestart();
+    assert.deepEqual(recov2.haltedRuns, [str(planned2.runId)], 'missing expectation checkpoint must fail-closed on unverifiable partial model');
+    h.storage.close();
+    h2.storage.close();
+  });
 });

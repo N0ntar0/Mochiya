@@ -1753,5 +1753,51 @@ describe('Round 1 独立レビュー回帰（R1-2 / R1-3 / R1-4 / R1-11 / R1-12 
     assert.equal(err2.reason, 'external-response-invalid');
     assert.equal(err2.preLaunchRejected, false);
     assert.equal(isPreLaunchRejection(err2), false);
+
+    // 3) R3-1: launchThread 成功後に readThread が preLaunchRejected: true な例外を投げても false に正規化する
+    const throwPreLaunchOnRead: ExternalT3McpClient = {
+      async listCapabilities() {
+        return CATALOG;
+      },
+      async launchThread() {
+        return { threadId: 'mcp:ext-r31' };
+      },
+      async interruptThread() {},
+      async readThread() {
+        throw new T3AdapterRejectedError('read-before-send', true);
+      },
+    };
+    const ext3 = new ExternalT3McpAdapter({ client: throwPreLaunchOnRead, approved: true, policy: POLICY, now: () => NOW });
+    let err3: unknown;
+    try {
+      await ext3.launchThread({ project: 'proj', prompt: 'hi', ...BASE });
+    } catch (e) {
+      err3 = e;
+    }
+    assert.ok(err3 instanceof T3AdapterRejectedError);
+    assert.equal(err3.preLaunchRejected, false);
+    assert.equal(isPreLaunchRejection(err3), false);
+
+    // 4) R3-1: client.launchThread 自体が preLaunchRejected: true な例外を投げた場合も false に正規化する
+    const throwPreLaunchOnLaunch: ExternalT3McpClient = {
+      async listCapabilities() {
+        return CATALOG;
+      },
+      async launchThread() {
+        throw new UnsafeProcessArgumentError(0);
+      },
+      async interruptThread() {},
+      async readThread() {
+        return {};
+      },
+    };
+    const ext4 = new ExternalT3McpAdapter({ client: throwPreLaunchOnLaunch, approved: true, policy: POLICY, now: () => NOW });
+    let err4: unknown;
+    try {
+      await ext4.launchThread({ project: 'proj', prompt: 'hi', ...BASE });
+    } catch (e) {
+      err4 = e;
+    }
+    assert.equal(isPreLaunchRejection(err4), false);
   });
 });

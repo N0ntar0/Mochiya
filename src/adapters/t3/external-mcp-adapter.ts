@@ -14,7 +14,7 @@ import { z } from 'zod';
 import type { RouteKey } from '../../core/contracts/schemas.ts';
 import { LiveCatalogSchema } from './catalog.ts';
 import type { LiveCatalog } from './catalog.ts';
-import { DEFAULT_EFFORT_OPTION_IDS, T3AdapterRejectedError, admitRoute, runtimeModeRank, runtimeModeViolation } from './thread-adapter.ts';
+import { DEFAULT_EFFORT_OPTION_IDS, T3AdapterRejectedError, admitRoute, isPreLaunchRejection, runtimeModeRank, runtimeModeViolation } from './thread-adapter.ts';
 import type { ProviderOptions, RouteRequest, T3AdapterPolicy, T3InterruptPort, ThreadState } from './thread-adapter.ts';
 
 /** 外部 MCP の利用が未承認であることを示す。クライアントは呼ばれていない。 */
@@ -141,8 +141,10 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
       throw new T3AdapterRejectedError('unsafe-argument', true);
     }
 
-    const launched = LaunchResponseSchema.safeParse(
-      await this.client.launchThread({
+    // R2-3 / R3-1: 外部起動要求の送出以降はクライアント由来の例外も含め、未起動確定（preLaunchRejected: true）として伝播させない。
+    let rawLaunch: unknown;
+    try {
+      rawLaunch = await this.client.launchThread({
         project: input.project,
         prompt: input.prompt,
         providerInstanceId: route.providerInstanceId,
@@ -150,13 +152,20 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
         options: providerOptions,
         ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
         ...(input.title === undefined ? {} : { title: input.title }),
-      }),
-    );
-    // R2-3: 外部起動要求の送出以降は未起動を証明できないため、すべて preLaunchRejected=false（fail-closed）とする。
+      });
+    } catch (error) {
+      throw normalizePostLaunchError(error);
+    }
+    const launched = LaunchResponseSchema.safeParse(rawLaunch);
     if (!launched.success) throw new T3AdapterRejectedError('external-response-invalid', false);
     const threadId = launched.data.threadId;
 
-    const state = await this.readThread(threadId);
+    let state: ThreadState;
+    try {
+      state = await this.readThread(threadId);
+    } catch (error) {
+      throw normalizePostLaunchError(error);
+    }
     const violation = runtimeModeViolation({ actual: state.runtimeMode, requested: input.runtimeMode, max: ceiling });
     if (violation !== null) {
       await this.client.interruptThread(threadId).catch(() => undefined);
@@ -194,4 +203,11 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
 
 function stateMatchesRoute(state: Pick<ThreadState, 'providerInstanceId' | 'model'>, route: RouteKey): boolean {
   return state.providerInstanceId === route.providerInstanceId && state.model === route.modelId;
+}
+
+/** 外部起動送出以降の例外から `preLaunchRejected: true` を剥がし、応答喪失（照合対象）として正規化する（R3-1）。 */
+function normalizePostLaunchError(error: unknown): unknown {
+  if (!isPreLaunchRejection(error)) return error;
+  if (error instanceof T3AdapterRejectedError) return new T3AdapterRejectedError(error.reason, false);
+  return new T3AdapterRejectedError('external-launch-post-error', false);
 }

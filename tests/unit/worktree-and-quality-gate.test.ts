@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -1786,6 +1786,50 @@ describe('cleanupWorktree', () => {
           assert.equal(symRes.code, 'RESTORE_CONFLICT');
           assert.equal(readFileSync(join(wSym.dir, 'app/link.ts'), 'utf8'), 'REGULAR_SECOND\n', '既存の REGULAR_SECOND は symlinkSync で上書きされない');
         }
+      }
+
+      // R17-2: 非 UTF-8 シンボリックリンク（0xff）と UTF-8 置換文字（EF BF BD）を Buffer 厳密比較し、
+      //        退避直前に EF BF BD → 0xff へ変更されたリンクを誤削除せず生バイト 0xff のまま保全する（Linux）
+      if (process.platform === 'linux') {
+        const fxRawSym = await makeRepo();
+        const replBuf = Buffer.from([0xef, 0xbf, 0xbd]);
+        const ffBuf = Buffer.from([0xff]);
+        symlinkSync(replBuf, join(fxRawSym.repo, 'app/rawlink'));
+        fxRawSym.base = await commitAll(fxRawSym.repo, 'add replacement-char symlink');
+
+        const wRaw = await makeWorktree(fxRawSym, 'r172-non-utf8-sym');
+        let rawStaging = '';
+        let swappedToFf = false;
+        const rawSymRunner: ProcessRunner = {
+          async run(command, args, opts) {
+            if (gitSubcommand(args) === 'worktree' && args.includes('move') && rawStaging === '') {
+              rawStaging = args[args.length - 1] ?? '';
+            }
+            const out = await runner.run(command, args, opts);
+            if (!swappedToFf && gitSubcommand(args) === 'ls-tree' && rawStaging !== '') {
+              swappedToFf = true;
+              unlinkSync(join(rawStaging, 'app/rawlink'));
+              symlinkSync(ffBuf, join(rawStaging, 'app/rawlink'));
+            }
+            return out;
+          },
+        };
+        const keptRaw = await cleanupWorktree({ runner: rawSymRunner, repoDir: fxRawSym.repo, worktreeDir: wRaw.dir, writerStopped: true });
+        assert.equal(swappedToFf, true);
+        assert.equal(keptRaw.removed, false, 'EF BF BD → 0xff への変更は照合不一致で必ず保全される');
+        assert.equal(keptRaw.preservedDirty, true);
+        assert.deepEqual(
+          readlinkSync(join(wRaw.dir, 'app/rawlink'), { encoding: 'buffer' }),
+          ffBuf,
+          '復元されたリンク先の生バイト列 0xff が EF BF BD へ壊れずに保持されている',
+        );
+
+        // 逆に、0xff 自身がコミット済みのクリーン worktree なら正しく削除できる
+        await g(wRaw.dir, 'add', 'app/rawlink');
+        await g(wRaw.dir, 'commit', '-q', '-m', 'commit 0xff symlink');
+        const removedRaw = await cleanupWorktree({ ...ctx, repoDir: fxRawSym.repo, worktreeDir: wRaw.dir, writerStopped: true });
+        assert.equal(removedRaw.removed, true, JSON.stringify(removedRaw));
+        assert.equal(existsSync(wRaw.dir), false);
       }
     }
   });

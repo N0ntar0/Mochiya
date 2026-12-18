@@ -1360,7 +1360,8 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
   if (!commonRes.ok || rawCommon === '') {
     return restoreStagedWorktree({ preservedDirty: false, dirtyCount: 0, code: 'GIT_COMMAND_FAILED', detail: gitFailureDetail('rev-parse --git-common-dir', commonRes) });
   }
-  const commonWorktreesDir = canonicalizePath(join(resolve(root, rawCommon), 'worktrees'));
+  const commonGitDir = canonicalizePath(resolve(root, rawCommon));
+  const commonWorktreesDir = canonicalizePath(join(commonGitDir, 'worktrees'));
 
   const dotGitPath = join(stagingDir, '.git');
   let dotGitRaw: string;
@@ -1403,13 +1404,27 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
   const releaseWorktreeLockIfOwned = (): void => {
     if (!acquiredWorktreeLock) return;
     acquiredWorktreeLock = false;
+    // R17-1: 読取りと unlink の競合窓を排除するため、先に同一ディレクトリ内の別名へ原子的に rename して隔離してから
+    // 所有トークンを照合する。外部ロックだった場合は削除せず `linkSync`（上書き禁止）で元の `locked` へ復元する。
+    const isolatedLockPath = join(linkedGitDir, `.mochiya-lock-release-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     try {
-      // 所有トークンが一致するときだけ解除する（外部ロックは絶対に消さない）
-      if (readFileSync(worktreeLockPath, 'utf8') === worktreeLockToken) {
-        unlinkSync(worktreeLockPath);
+      renameSync(worktreeLockPath, isolatedLockPath);
+    } catch {
+      return;
+    }
+    try {
+      if (readFileSync(isolatedLockPath, 'utf8') === worktreeLockToken) {
+        unlinkSync(isolatedLockPath);
+      } else {
+        try {
+          linkSync(isolatedLockPath, worktreeLockPath);
+          unlinkSync(isolatedLockPath);
+        } catch {
+          // 既に別の外部ロックが存在する場合は isolatedLockPath も破壊削除せず残す
+        }
       }
     } catch {
-      // 既に削除済み・外部書換え時は触らない
+      // 読取り失敗時は破壊削除しない
     }
   };
 
@@ -1523,7 +1538,8 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
       const st = lstatSync(vaultPath);
       if (entry.mode === '120000') {
         if (!st.isSymbolicLink()) return { matched: false };
-        const targetBuf = Buffer.from(readlinkSync(vaultPath), 'utf8');
+        // R17-2: 非 UTF-8 リンク先バイト列を損なわないよう Buffer で生のリンク先を取得する
+        const targetBuf = readlinkSync(vaultPath, { encoding: 'buffer' });
         if (computeBlobSha(targetBuf, entry.expectedSha.length) !== entry.expectedSha) return { matched: false };
         return { matched: true, rawDigest: computeRawDigest(targetBuf), statMode: st.mode };
       }
@@ -1554,7 +1570,8 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
       try {
         const st = lstatSync(item.vaultPath);
         if (st.mode !== item.statMode) return false;
-        const buf = item.entry.mode === '120000' ? Buffer.from(readlinkSync(item.vaultPath), 'utf8') : readFileSync(item.vaultPath);
+        // R17-2: 最終再検証も Buffer で生バイト列を比較する
+        const buf = item.entry.mode === '120000' ? readlinkSync(item.vaultPath, { encoding: 'buffer' }) : readFileSync(item.vaultPath);
         if (computeRawDigest(buf) !== item.rawDigest) return false;
       } catch {
         return false;
@@ -1599,7 +1616,8 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
     try {
       const st = lstatSync(vaultPath);
       if (st.isSymbolicLink()) {
-        const linkTarget = readlinkSync(vaultPath);
+        // R17-2: 非 UTF-8 リンク先バイト列をそのまま復元する
+        const linkTarget = readlinkSync(vaultPath, { encoding: 'buffer' });
         symlinkSync(linkTarget, fullPath);
         unlinkSync(vaultPath);
         return true;
@@ -1729,22 +1747,73 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
     return restoreVaultAndWorktree('late untracked or ignored file appeared during cleanup; preserved without deletion');
   }
 
-  // R14-3 / R15-2 / R16-2: 最終削除直前に同期再検証（オープン FD・vault 遅延変更・index/HEAD/worktree lock 改変をすべて遮断）
+  // R14-3 / R15-2 / R16-2 / R17-1:
+  // 所有トークン確認と管理ディレクトリ削除の競合窓を完全に排除するため、先に `<linkedGitDir>` を同一 FS 上の
+  // 隔離ディレクトリへ `renameSync` で原子的に切り離してから、隔離先で `locked` 所有権・`index`/`HEAD` ダイジェスト・
+  // vault 同期ハッシュ・オープン FD を一括検証する。1 つでも不一致があれば `<linkedGitDir>` を元へ戻して保全する。
+  let gitQuarantineParent: string;
+  try {
+    gitQuarantineParent = mkdtempSync(join(commonGitDir, '.mochiya-wt-quarantine-'));
+  } catch {
+    return restoreVaultAndWorktree('failed to create gitdir quarantine directory; preserved without deletion');
+  }
+  const quarantinedGitDir = join(gitQuarantineParent, 'gitdir');
+  const cleanupEmptyGitQuarantineParent = (): void => {
+    try {
+      rmdirSync(gitQuarantineParent);
+    } catch {
+      // 空でない場合は破壊削除しない
+    }
+  };
+
+  try {
+    renameSync(linkedGitDir, quarantinedGitDir);
+  } catch {
+    cleanupEmptyGitQuarantineParent();
+    return restoreVaultAndWorktree('failed to atomically isolate linked worktree gitdir; preserved without deletion');
+  }
+
   let gitMetaUnchanged = true;
   try {
-    const curIdx = existsSync(indexFilePath) ? computeRawDigest(readFileSync(indexFilePath)) : null;
-    const curHead = computeRawDigest(readFileSync(headFilePath));
-    const curLock = readFileSync(worktreeLockPath, 'utf8');
+    const qIdxPath = join(quarantinedGitDir, 'index');
+    const qHeadPath = join(quarantinedGitDir, 'HEAD');
+    const qLockPath = join(quarantinedGitDir, 'locked');
+    const curIdx = existsSync(qIdxPath) ? computeRawDigest(readFileSync(qIdxPath)) : null;
+    const curHead = computeRawDigest(readFileSync(qHeadPath));
+    const curLock = readFileSync(qLockPath, 'utf8');
     gitMetaUnchanged = curIdx === lockedIndexDigest && curHead === lockedHeadDigest && curLock === worktreeLockToken;
   } catch {
     gitMetaUnchanged = false;
   }
-  if (hasOpenHandleInDirs([stagingCanon, vaultCanon, linkedGitDir]) || !reverifyVaultSynchronously() || !gitMetaUnchanged) {
-    return restoreVaultAndWorktree('open handle or late modification detected before final unlink; preserved without deletion');
+
+  if (
+    hasOpenHandleInDirs([stagingCanon, vaultCanon, quarantinedGitDir]) ||
+    !reverifyVaultSynchronously() ||
+    !gitMetaUnchanged
+  ) {
+    // 外部ロック差し替え・遅延変更・オープン FD 検知: 隔離した管理ディレクトリを元位置へ戻してから安全復元する
+    let restoredGitDir = false;
+    try {
+      if (!existsSync(linkedGitDir)) {
+        renameSync(quarantinedGitDir, linkedGitDir);
+        restoredGitDir = true;
+      }
+    } catch {
+      restoredGitDir = false;
+    }
+    cleanupEmptyGitQuarantineParent();
+    if (!restoredGitDir) {
+      // 管理ディレクトリを元位置へ戻せなかった場合は外部ロック保護のため削除せずそのまま保全する
+      acquiredIndexLock = false;
+      acquiredHeadLock = false;
+      acquiredWorktreeLock = false;
+    }
+    return restoreVaultAndWorktree('open handle, external lock replacement, or late modification detected after atomic gitdir isolation; preserved without deletion');
   }
 
-  // ここまで到達した時点で全追跡ファイルの種別・権限・blob 一致、排他ロック下での index/HEAD/worktree lock 無変更、
-  // オープン FD 無し、および OS カーネルの空ディレクトリ除去がすべて完了している。ロックを保持したまま管理ディレクトリごと削除する。
+  // ここまで到達した時点で `<linkedGitDir>` は既に `.git/worktrees/` から原子的に切り離された上で、
+  // 全追跡ファイルの種別・権限・blob 一致、排他ロック所有権、index/HEAD 無変更、オープン FD 無し、
+  // および OS カーネルの空ディレクトリ除去がすべて完了している。
   for (const { vaultPath } of movedToVault) {
     try {
       unlinkSync(vaultPath);
@@ -1758,13 +1827,14 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
     // 空でない場合は破壊削除しない
   }
   try {
-    rmSync(linkedGitDir, { recursive: true, force: true });
+    rmSync(quarantinedGitDir, { recursive: true, force: true });
     acquiredIndexLock = false;
     acquiredHeadLock = false;
     acquiredWorktreeLock = false;
   } catch {
-    releaseGitLocks();
+    // 隔離先削除失敗時も worktree 本体は削除済み
   }
+  cleanupEmptyGitQuarantineParent();
   cleanupEmptyStagingParent();
   return cleanupResult({ removed: true });
 }

@@ -238,3 +238,20 @@
 - 脅威モデル（Round 10 以降に明示）: 単一ライターのリースは、複数プロセス・パスの別名・異常終了・引き継ぎ・通常の SQLite / OS の挙動による誤用を防ぐ。動作中の SQLite ファイルを手作業で意図的に操作する行為は対象外（LOW）。
 - 既知の制約（ガイドに記載）: `--live` の DB は `--live` のプロセスだけが書く／書込みプロセス以外からの取消は不可／既定構成では実行中スレッドを中断できない／壊れた・他ホストのリース記録は手動で解消。
 - 3-OS CI（`4469192`、[run 50299490053](https://github.com/N0ntar0/Mochiya/actions/runs/50299490053)）: Linux / Windows / macOS すべて成功し、Round 12 の条件を満たして **Go**。Windows では使用中サイドカーの rename を OS が `EBUSY` で拒否したため、R9-1 の 2 テストは理由付きの `not-run`（入れ替え自体が起きない）。それ以外のハードリンク・シンボリックリンクのテストは Windows でも実行・成功。
+
+---
+
+## AO-017（Issue #26）Codex 実機 CLI 互換修正 委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（実機測定・G-PLAN 記録・統合・R1 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | 実機 `codex login status`・`codex app-server` の出力形式を 0 トークンで測定。修正後に実機で `CodexQuotaSource`（`schemaStatus: ok`）と `doctor --live`（codex `subscription-verified`・`chatgpt_plus: fresh`）を確認 | Claude Max | **PASS** |
+| Wave 1（実装） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。実行先一致を確認。親が範囲照合・全テスト再実行 | Claude Max | **PASS**（`d8d35f1`） |
+| 独立レビュー Round 1（`d8d35f1`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり（`reviewIndependence: independent`） | ChatGPT Plus | **Conditional Go**（HIGH 0 / MEDIUM 0 / LOW 2） |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (LOW) | stdout が出力上限とちょうど同じ長さのとき stdin が閉じず、タイムアウトまで待つ | **採用・親が修正**。上限到達（`>=`）で閉じる。境界値テストを追加し、修正を外すと失敗することを確認 |
+| R1-2 (LOW) | 細かいチャンクごとに出力全体を連結・再解析して処理量が二次的に増える | **採用・親が修正**。`StringDecoder` による差分復号と、判定済みの行を記録する検出器。マルチバイト分割・伸びる出力のテストを追加 |
+
+- レビュアーの条件（R1-1 の修正と境界値テスト）を満たし **Go**。

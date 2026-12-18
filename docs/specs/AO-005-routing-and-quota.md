@@ -131,7 +131,11 @@ interface RouteCandidate extends RouteKey {
 interface ModelProfile {
   tier: 0 | 1 | 2 | 3 | 4;
   capabilities: string[];
-  /** タスク種別ごとの適性事前値 (0–100)。未知は中立 50 + 不確実性。 */
+  /**
+   * タスク種別ごとの適性事前値 (0–100)。未記載の種別は中立 50 + 不確実性。
+   * キーは `TaskKind`（research / documentation / ui / feature / bugfix / refactor / migration / review / ops）のみ。
+   * 未知のキーは設定検証（`check:config` / `doctor` / 設定読込）でエラーにする（AO-022: 誤字で全経路が既定 50 になるのを防ぐ）。
+   */
   suitabilityPriors: Partial<Record<string, number>>;
   /** このプロファイルが適用される providerInstanceId（同名モデルでも経路ごとに別プロファイル可）。 */
   providerInstanceId: string;
@@ -510,9 +514,26 @@ score = 0.35 * suitability
 |---|---|
 | `suitability` | 主要ステップ（implement / design）のルート適性の消費加重平均。適性 = プロファイルのタスク種別事前値を実績で更新（サンプル不足時は中立 50 + 不確実性） |
 | `quotaOpportunity` | 計画が触れる全プール・全窓の **最小値**（ボトルネック）。窓ごとに `headroomNorm = clamp((effectiveRemaining − estimate − buffer) / (100 − buffer), 0, 1)`、`resetProximity = clamp(1 − 残り時間 / 窓長, 0, 1)`（`resetsAt` 不明なら 0）、`futureDemandShare` = 同プールの予定需要比。`opp_w = clamp(100 × headroomNorm × (1 + 0.5 × resetProximity) × (1 − 0.5 × futureDemandShare), 0, 100) × バンド係数` |
-| `consumptionEfficiency` | 再試行込み期待消費（全ステップの窓別 `expected` 合計、親含む）を候補間で相対化: `100 × minExpected / expected`。API 定価換算は使わない |
+| `consumptionEfficiency` | 再試行込み期待消費（全ステップの窓別 `expected` 合計、親含む。§6.2.1 の相対コスト係数適用後）を候補間で相対化: `100 × minExpected / expected`。API 定価換算は使わない |
 | `latencyScore` | 依存関係を考慮した期待壁時計時間を候補間で相対化: `100 × minMinutes / minutes` |
 | `contextContinuity` | 既存スレッドで文脈を保持したまま実行 = 100、タスクパケットで引継ぎ = 50、全文脈の再説明が必要 = 0 |
+
+#### 6.2.1 相対コスト係数（AO-022）
+
+事前見積り（`estimatePriors`、§12）は作業量（`implementationLoad`）だけで決まるため、そのままでは同じ作業量なら tier・推論強度によらず同一になり、`consumptionEfficiency` が全候補 100 で並ぶ。そこで計画生成時に、各ステップの経路（tier・抽象推論強度）の **相対コスト係数** を窓別の見積りへ掛ける。
+
+```text
+multiplier(route) = tierMultiplier[tier] × effortMultiplier[reasoningEffort]    # 未設定のキー・表は 1.0
+expected' = min(100, expected × multiplier)       lower' = min(100, lower × multiplier)
+upper'    = min(100, upper × max(1, multiplier))
+```
+
+- 係数は設定 `routing.costMultipliers`（`tier`: `0`〜`4`、`effort`: `low`〜`max`）。キーは tier と抽象推論強度のみで、モデル ID・契約名・プロバイダー名は使わない。値は正の有限値で、**高い tier・高い推論強度ほど小さくならない**（単調非減少。逆転は設定検証エラー）。
+- 表・キーが未設定なら係数は 1.0 で、見積りは係数導入前と値が完全に一致する（後方互換）。
+- **ハードフィルタは係数で緩まない**: HF-6・予約・`quotaOpportunity` が使う上側推定 `upper` は `max(1, 係数)` を掛けるため、係数 < 1（低 tier・低推論強度）でも **縮まない**。係数 > 1 では `upper` が増え、使用枠の検査はより厳しくなる方向にだけ働く。したがって「係数なしで HF-6 に不合格の計画は、どの係数でも不合格」が成り立つ。`expected` のみが係数どおりに縮み、ソフトスコア（`consumptionEfficiency` と §6.4 のタイブレーク③）にだけ効く。品質下限（HF-5）・課金（HF-2）は係数と無関係に評価する。
+- 係数はこの見積りの生成側（計画生成）で掛け、検証（§7.2）の不変条件 `0 ≤ lower ≤ expected ≤ upper ≤ 100` は係数適用後も保たれる。予約（§7.3）も係数適用後の見積りで行う。
+- `suitability` の消費加重平均の重みは係数適用後の `expected` を使う（ステップ間の相対比のみに影響する）。
+- 同梱の既定値（`config/policies.yaml`）は **初期仮説**: `tier: {0: 0.25, 1: 0.5, 2: 0.75, 3: 1.0, 4: 1.5}`、`effort: {low: 0.7, medium: 1.0, high: 1.3, xhigh: 1.6, max: 2.0}`（tier 3 / medium を基準 1.0）。実績（AO-012）で調整する。
 
 - `quotaOpportunity` の「リセット間近ボーナス」は **使い切られる枠の有効活用** を促すためのもので、ハードフィルタ（安全バッファ・`stop`）を緩めない。
 - **直接実行の優先**: 委譲・並列計画が Direct 計画を `directPreferenceMargin`（既定 5 点）以上上回らない限り Direct を採用する（REQUIREMENTS §7.2「明確な利益がなければ直接実行」）。
@@ -538,7 +559,17 @@ score = 0.35 * suitability
 | 上限 | `maxModelSwitches: 2` | 永続カウンタで累積管理（AO-007） |
 | 強制再計画 | — | 現行ルートがハードフィルタに不合格になった場合（quota 失敗、`plan-change-pending`、課金証拠喪失）はヒステリシスを適用しない。ただし切替は安全点（スレッドアイドル・チェックポイント保存後）でのみ行う |
 
-タイブレーク（スコア差が `tieEpsilon` = 0.5 点以内）: ① `contextContinuity` が高い方 → ② 既存の実行中ルートと同じ方 → ③ `routeId`（計画なら `planId`）の辞書順。乱数は使わない。
+タイブレーク（スコア差が `tieEpsilon` = 0.5 点以内。上から順に評価し、最初に差が付いた段で決める）:
+
+| 順 | 基準 | 内容 |
+|---|---|---|
+| ① | `contextContinuity` | 高い方 |
+| ② | 現行ルート | 既存の実行中ルート／計画と同じ方 |
+| ③ | 期待消費 | 再試行込み期待消費（全ステップの窓別 `expected` 合計。§6.2.1 の係数適用後）が少ない方。小数 6 桁で比べ、浮動小数の誤差は同値とみなす |
+| ④ | tier | 主要ステップ（`implement` / `design`。なければ全ステップ）の最大 tier が低い方 |
+| ⑤ | 識別子 | `planId` の辞書順 |
+
+乱数は使わない。③④は「同点なら安く・低い tier の経路」を選ぶための規則で、品質下限（HF-5）などのハードフィルタは評価済み（通過した計画だけがここに来る）。④は品質を犠牲にして選ぶものではなく、適性が同点（`tieEpsilon` 内）の計画に限った最終的な傾斜である。辞書順（⑤）はモデル名の並びで決まるため、期待消費・tier が同じ場合の最後の決定的な割り当てにだけ使う。
 
 ### 6.5 ユーザー明示指定（MUST-4）
 
@@ -640,6 +671,8 @@ interface ConsumptionEstimate {
 1. 全値が `Number.isFinite` かつ `0 ≤ lower ≤ expected ≤ upper ≤ 100`（負値・`NaN`・`Infinity`・文字列単位の混入を拒否）。
 2. `perWindow` のキー集合が、ルートの **適用ウィンドウ集合と完全一致**（不足は拒否、余剰も拒否）。
 3. 適用ウィンドウ集合が空でない（`ok: true, windows: []` の通過を禁止）。
+
+§6.2.1 の相対コスト係数は見積りの生成時に適用済みで、上記の検証は係数適用後の値に対して行う（上側推定は係数で縮まないため、検証・予約が緩むことはない）。
 
 ### 7.3 予約トランザクション
 
@@ -843,6 +876,9 @@ routing:
   tieEpsilon: 0.5
   switching: { minImprovementMargin: 10, cooldownSeconds: 900 }
   autoEffortLevels: [low, medium, high, xhigh, max]   # プロバイダー固有値は自動選定しない
+  costMultipliers:                # 相対コスト係数（§6.2.1。初期仮説。単調非減少。省略時は 1.0）
+    tier: { 0: 0.25, 1: 0.5, 2: 0.75, 3: 1.0, 4: 1.5 }
+    effort: { low: 0.7, medium: 1.0, high: 1.3, xhigh: 1.6, max: 2.0 }
 
 # ---- ここから下は利用者固有（例）。公開テンプレートでは匿名値のみ ----
 pools:                            # accountPoolId（例）
@@ -873,7 +909,7 @@ scopeAliases:                     # Quota Source のスコープ表示 → model
 routes:                           # 起動形態の許可（既定は interactive のみ）
   defaults: { allowedInvocations: [interactive] }
 
-profiles:                         # providerInstanceId + modelId 単位（同名モデルでも経路別）
+profiles:                         # providerInstanceId + modelId 単位（同名モデルでも経路別）。suitabilityPriors のキーは TaskKind のみ（未知キーは設定検証エラー）
   - providerInstanceId: claudeAgent
     modelId: "<model-id-a>"
     tier: 3

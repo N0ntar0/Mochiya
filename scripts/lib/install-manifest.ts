@@ -5,6 +5,8 @@
  *   作ったディレクトリを記録する。アンインストールはこの台帳にあって内容が変わっていないものだけを削除する。
  * - 台帳はデータとして信用しない。パスは配置先の許可リスト（Skill 配置先 2 か所・`.mochiya/models.yaml`）に限定し、
  *   `..`・絶対パス・バックスラッシュ・ドライブ指定・空要素を拒否する（改ざんされた台帳で任意のファイルが消えない）。
+ *   ただしこの許可リストは「形」の検査にすぎない。自動削除・退避なし上書きは、インストーラー自身が配布するファイル一覧
+ *   （`installer.ts` の信頼する配布リスト）に含まれ、かつ現在の SHA-256 が台帳と一致するものに限る（台帳だけを根拠にしない）。
  * - `scripts/` と `src/cli/doctor.ts` が共有するため、`node:` 組み込みと `zod` だけに依存する。ホーム配下には触れない。
  */
 import { createHash } from 'node:crypto';
@@ -102,13 +104,15 @@ export function symlinkOnPath(root: string, rel: string): string | null {
 /** マニフェストを読む。無い → absent、壊れている・許可リスト外・シンボリックリンク → invalid（内容は報告に含めない）。 */
 export function readManifest(root: string): ManifestRead {
   const file = toNativePath(root, MANIFEST_REL);
+  // 親（`.mochiya`）がリンクなら、先に拒否する（リンク先に台帳が無くても「未導入」とは扱わない）
+  if (symlinkOnPath(root, MANIFEST_REL) !== null) return { state: 'invalid', reason: 'manifest path is a link or not a regular file' };
   let st;
   try {
     st = lstatSync(file);
   } catch {
     return { state: 'absent' };
   }
-  if (symlinkOnPath(root, MANIFEST_REL) !== null || !st.isFile()) return { state: 'invalid', reason: 'manifest path is a link or not a regular file' };
+  if (!st.isFile()) return { state: 'invalid', reason: 'manifest path is a link or not a regular file' };
   if (st.size > MAX_MANIFEST_BYTES) return { state: 'invalid', reason: 'manifest is too large' };
   let raw: unknown;
   try {

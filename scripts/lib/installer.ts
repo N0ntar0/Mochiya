@@ -5,9 +5,13 @@
  *   （シンボリックリンクは使わず通常ファイルとして複製。`scripts/sync-skills.ts` と同じ規則）。プロジェクト内配置では
  *   さらに `<root>/.mochiya/models.yaml`（`config/models.example.yaml` の複製）を、存在しない場合だけ作る。
  * - 既存の別内容のファイルは、差分サマリを示して `yes`（`--yes`）が無ければ上書きせずスキップする。上書きするときは
- *   必ず先に `<file>.bak-<timestamp>` へ退避する。例外: インストーラー自身が書いた内容のまま（台帳の SHA-256 と一致）の
- *   ファイルを新版へ更新するときは、利用者のデータが失われないため退避しない（退避ファイルが Skill ディレクトリに
- *   溜まって doctor の同期検査が「余分なファイル」と報告するのを防ぐ）。
+ *   必ず先に `<root>/.mochiya/backups/<timestamp>/<相対パス>` へ退避する（Skill 配置先の外なので、doctor の同期検査が
+ *   退避ファイルを「余分なファイル」と報告しない）。例外: インストーラー自身が配布するファイルで、現在の内容が台帳の
+ *   SHA-256 と一致するもの（= 利用者のデータが失われない）を新版へ更新するときは退避しない。
+ * - 台帳はデータとして信用しない。自動削除・退避なし上書きは「信頼する配布リスト（今回の正本から作るファイル一覧）に
+ *   含まれ、かつ現在の SHA-256 が台帳と一致する」ものだけ。配布リストに無い台帳のエントリ（旧版の残骸・改ざんされた台帳が
+ *   主張する利用者のファイル）は、アンインストールでは削除せず報告し、再インストールでは `--yes` があるときだけ、
+ *   退避してから削除する。破壊的操作の直前には、必ず内容ハッシュとリンクでないことを再確認する（TOCTOU 対策）。
  * - `.mochiya/models.yaml` は利用者の個人設定なので、存在すれば `yes` でも上書きしない。
  * - 台帳 `.mochiya/install-manifest.json` にインストーラーが作ったファイル（SHA-256）とディレクトリを記録し、
  *   アンインストールは台帳にあり内容が変わっていないものだけを削除する。変更済みのファイルは残して報告する。
@@ -15,10 +19,11 @@
  *   ホームを自分では解決しない）。パスは `node:path` で組み立て、シェルは使わない。空白を含むパス・CRLF のファイルでも
  *   バイト単位で複製・比較する。`dryRun` では何も書かない。
  */
-import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync } from 'node:fs';
+import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync } from 'node:fs';
 import type { Stats } from 'node:fs';
-import { join, relative, sep } from 'node:path';
-import { backupFile, writeFileAtomic } from '../../src/core/config/migrate.ts';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { backupTimestamp, writeFileAtomic } from '../../src/core/config/migrate.ts';
 import {
   MANIFEST_REL,
   MANIFEST_VERSION,
@@ -32,6 +37,12 @@ import {
   toNativePath,
 } from './install-manifest.ts';
 import type { InstallManifest, InstallScope, ManifestEntry } from './install-manifest.ts';
+
+/** 退避ファイルの置き場（配置先ルートからの相対）。Skill 配置先の外に置き、アンインストールでも消さない。 */
+export const BACKUP_DIR_REL = '.mochiya/backups';
+
+/** 既定の Mochiya ルート（このファイルの 2 つ上）。 */
+const DEFAULT_MOCHIYA_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 /** 利用者へそのまま見せてよい、固定文言のエラー（値・絶対パスを含めない）。 */
 export class InstallError extends Error {
@@ -52,6 +63,8 @@ export interface InstallerOptions {
   /** `true` なら何も書かず、計画だけを返す。 */
   dryRun: boolean;
   now?: () => Date;
+  /** テスト用: 計画の確定後・各ファイルの破壊的操作の直前に呼ばれる（TOCTOU の再現用）。引数は配置先からの相対パス。 */
+  hooks?: { beforeMutate?: (path: string) => void };
 }
 
 export interface DiffSummary {
@@ -73,7 +86,7 @@ export interface InstallAction {
   path: string;
   /** `conflict` / `overwrite` の差分サマリ。 */
   diff?: DiffSummary;
-  /** `overwrite` で退避したファイル名（ディレクトリを含まない）。 */
+  /** 退避したファイルの、配置先ルートからの `/` 区切りの相対パス（`.mochiya/backups/<timestamp>/<元の相対パス>`）。 */
   backup?: string;
 }
 
@@ -86,7 +99,7 @@ export interface InstallResult {
   manifestWritten: boolean;
 }
 
-export type UninstallActionKind = 'remove' | 'keep-modified' | 'keep-unsafe' | 'already-absent' | 'remove-dir' | 'keep-dir' | 'remove-manifest';
+export type UninstallActionKind = 'remove' | 'keep-modified' | 'keep-unsafe' | 'keep-unknown' | 'already-absent' | 'remove-dir' | 'keep-dir' | 'remove-manifest';
 
 export interface UninstallAction {
   kind: UninstallActionKind;
@@ -99,7 +112,7 @@ export interface UninstallResult {
   /** `false` ならマニフェストが無い（何も入っていない・既に削除済み）。 */
   installed: boolean;
   actions: UninstallAction[];
-  /** 変更済み・安全でないため残したファイル数。 */
+  /** 変更済み・安全でない・現行の配布ファイルではないため残したファイル数。 */
   kept: number;
 }
 
@@ -263,6 +276,46 @@ function ensureDir(root: string, rel: string, created: Set<string>): void {
   }
 }
 
+function assertNoLink(root: string, rel: string): void {
+  const link = symlinkOnPath(root, rel);
+  if (link !== null) throw new InstallError(`配置先の経路にシンボリックリンクがあります: ${link}`);
+}
+
+/**
+ * 破壊的操作の直前の再確認: 経路にリンクが無く、通常ファイルで、現在の内容が期待のハッシュと一致するか。
+ * 計画時の検査から実行までの間に利用者が編集した・リンクへ差し替えた場合は `false`（触らない）。
+ */
+function stillMatches(root: string, rel: string, sha256: string): boolean {
+  if (symlinkOnPath(root, rel) !== null) return false;
+  const native = toNativePath(root, rel);
+  const st = lstatOrNull(native);
+  if (st === null || !st.isFile()) return false;
+  try {
+    return sha256Hex(readFileSync(native)) === sha256;
+  } catch {
+    return false;
+  }
+}
+
+/** 現在のファイルを `.mochiya/backups/<timestamp>[-n]/<相対パス>` へコピーして退避し、その相対パスを返す（既存の退避は上書きしない）。 */
+function backupInto(root: string, rel: string, now: Date, created: Set<string>): string {
+  const stamp = backupTimestamp(now);
+  const src = toNativePath(root, rel);
+  for (let n = 0; ; n += 1) {
+    const destRel = `${BACKUP_DIR_REL}/${n === 0 ? stamp : `${stamp}-${n}`}/${rel}`;
+    assertNoLink(root, destRel);
+    ensureDir(root, '.mochiya', created);
+    const dest = toNativePath(root, destRel);
+    mkdirSync(dirname(dest), { recursive: true });
+    try {
+      copyFileSync(src, dest, constants.COPYFILE_EXCL);
+      return destRel;
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'EEXIST') throw error;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // install
 // ---------------------------------------------------------------------------
@@ -270,6 +323,10 @@ function ensureDir(root: string, rel: string, created: Set<string>): void {
 interface PlannedWrite extends InstallAction {
   desired?: DesiredFile;
   owned: boolean;
+  /** `update` / `remove-stale` の前提: 現在の内容がこのハッシュ（台帳の記録）のままであること。 */
+  expectedSha?: string;
+  /** `keep-stale` でも台帳の記録を残す（未確認で削除しなかったとき。`--yes` で後から削除できるように）。 */
+  retain?: boolean;
 }
 
 function planInstall(opts: InstallerOptions, prev: InstallManifest | null): PlannedWrite[] {
@@ -294,18 +351,20 @@ function planInstall(opts: InstallerOptions, prev: InstallManifest | null): Plan
     } else if (existing.equals(file.bytes)) {
       plan.push({ kind: 'unchanged', path: file.path, desired: file, owned });
     } else if (prevByPath.get(file.path)?.sha256 === sha256Hex(existing)) {
-      plan.push({ kind: 'update', path: file.path, desired: file, owned });
+      plan.push({ kind: 'update', path: file.path, desired: file, owned, expectedSha: sha256Hex(existing) });
     } else {
       plan.push({ kind: opts.yes ? 'overwrite' : 'conflict', path: file.path, desired: file, owned, diff: summarizeDiff(existing, file.bytes) });
     }
   }
-  // 正本から無くなったファイル（以前のインストールが作ったもの）
+  // 現行の配布リストに無いエントリ（旧版の残骸、または改ざんされた台帳が主張する利用者のファイル）。
+  // 台帳だけを根拠に自動削除しない: 未変更でも `--yes` があるときだけ、退避してから削除する
   const wanted = new Set(desired.map((d) => d.path));
   for (const entry of prev?.entries ?? []) {
     if (wanted.has(entry.path)) continue;
     const state = entryState(opts.targetRoot, entry);
     if (state === 'missing') continue;
-    plan.push({ kind: state === 'ok' ? 'remove-stale' : 'keep-stale', path: entry.path, owned: true });
+    if (state === 'ok' && opts.yes) plan.push({ kind: 'remove-stale', path: entry.path, owned: true, expectedSha: entry.sha256 });
+    else plan.push({ kind: 'keep-stale', path: entry.path, owned: true, retain: state === 'ok' });
   }
   return plan;
 }
@@ -333,6 +392,7 @@ export function install(opts: InstallerOptions): InstallResult {
   let manifestWritten = false;
   const writeManifest = (): void => {
     if (entries.size === 0 && prev === null) return;
+    assertNoLink(opts.targetRoot, MANIFEST_REL);
     const directories = [...created].filter((d) => lstatOrNull(toNativePath(opts.targetRoot, d)) !== null).sort();
     const manifest: InstallManifest = {
       manifestVersion: MANIFEST_VERSION,
@@ -345,6 +405,7 @@ export function install(opts: InstallerOptions): InstallResult {
     };
     ensureDir(opts.targetRoot, '.mochiya', created);
     manifest.directories = [...created].filter((d) => lstatOrNull(toNativePath(opts.targetRoot, d)) !== null).sort();
+    assertNoLink(opts.targetRoot, MANIFEST_REL);
     writeFileAtomic(toNativePath(opts.targetRoot, MANIFEST_REL), `${JSON.stringify(manifest, null, 2)}\n`);
     manifestWritten = true;
   };
@@ -358,8 +419,19 @@ export function install(opts: InstallerOptions): InstallResult {
         case 'update':
         case 'overwrite': {
           if (file === undefined) break;
-          if (item.kind === 'overwrite') item.backup = backupFile(dest, now);
+          opts.hooks?.beforeMutate?.(item.path);
+          assertNoLink(opts.targetRoot, item.path);
+          if (item.kind === 'create' && lstatOrNull(dest) !== null) {
+            item.kind = 'conflict'; // 計画後に同名のファイルが現れた。上書きしない
+            break;
+          }
+          if (item.kind === 'update' && !stillMatches(opts.targetRoot, item.path, item.expectedSha ?? '')) {
+            item.kind = 'conflict'; // 計画後に利用者が編集した（またはリンクへ差し替えた）。上書きしない
+            break;
+          }
+          if (item.kind === 'overwrite') item.backup = backupInto(opts.targetRoot, item.path, now, created);
           ensureDir(opts.targetRoot, item.path.slice(0, item.path.lastIndexOf('/')), created);
+          assertNoLink(opts.targetRoot, item.path);
           writeFileAtomic(dest, file.bytes);
           entries.set(item.path, { path: item.path, sha256: file.sha256, role: file.role });
           break;
@@ -368,12 +440,26 @@ export function install(opts: InstallerOptions): InstallResult {
           // インストーラーが以前作ったものだけ台帳に残す（元からあった同一ファイルは所有しない）
           if (file !== undefined && item.owned) entries.set(item.path, { path: item.path, sha256: file.sha256, role: file.role });
           break;
-        case 'remove-stale':
+        case 'remove-stale': {
+          const expected = item.expectedSha ?? '';
+          opts.hooks?.beforeMutate?.(item.path);
+          if (!stillMatches(opts.targetRoot, item.path, expected)) {
+            item.kind = 'keep-stale'; // 計画後に変更された。残す
+            entries.delete(item.path);
+            break;
+          }
+          item.backup = backupInto(opts.targetRoot, item.path, now, created);
+          if (!stillMatches(opts.targetRoot, item.path, expected)) {
+            item.kind = 'keep-stale'; // 退避の間に変更された。残す（退避は無害な複製として残る）
+            entries.delete(item.path);
+            break;
+          }
           rmSync(dest);
           entries.delete(item.path);
           break;
+        }
         case 'keep-stale':
-          entries.delete(item.path);
+          if (item.retain !== true) entries.delete(item.path);
           break;
         default:
           break; // conflict / keep: 何もしない（台帳は以前の記録のまま）
@@ -382,15 +468,25 @@ export function install(opts: InstallerOptions): InstallResult {
   } finally {
     writeManifest();
   }
-  return { scope: opts.scope, dryRun: false, actions: plan.map(publicAction), conflicts, manifestWritten };
+  const conflictsAfter = plan.filter((p) => p.kind === 'conflict').length;
+  return { scope: opts.scope, dryRun: false, actions: plan.map(publicAction), conflicts: conflictsAfter, manifestWritten };
 }
 
 // ---------------------------------------------------------------------------
 // uninstall
 // ---------------------------------------------------------------------------
 
-/** アンインストールする（`dryRun` なら計画だけ）。台帳にあり内容が変わっていないファイルだけを削除する。 */
-export function uninstall(opts: Pick<InstallerOptions, 'targetRoot' | 'scope' | 'dryRun'>): UninstallResult {
+export interface UninstallerOptions extends Pick<InstallerOptions, 'targetRoot' | 'scope' | 'dryRun' | 'hooks'> {
+  /** 信頼する配布リストの元になる Mochiya ルート（省略時はこのインストーラーのあるリポジトリ）。 */
+  mochiyaRoot?: string;
+}
+
+/**
+ * アンインストールする（`dryRun` なら計画だけ）。削除するのは、台帳にあり、現行の配布リストに含まれ、かつ内容が
+ * 台帳の SHA-256 から変わっていないファイルだけ。配布リストに無いエントリ（旧版の残骸・改ざんされた台帳が主張する
+ * 利用者のファイル）は削除せず `keep-unknown` として報告する。
+ */
+export function uninstall(opts: UninstallerOptions): UninstallResult {
   assertRoot(opts.targetRoot);
   const read = readManifest(opts.targetRoot);
   if (read.state === 'absent') return { scope: opts.scope, dryRun: opts.dryRun, installed: false, actions: [], kept: 0 };
@@ -399,17 +495,23 @@ export function uninstall(opts: Pick<InstallerOptions, 'targetRoot' | 'scope' | 
     throw new InstallError(`インストール台帳は別の範囲（${read.manifest.scope}）のものです。--${read.manifest.scope === 'global' ? 'global' : 'project'} を指定してください`);
   }
   const manifest = read.manifest;
+  const trusted = new Set(
+    desiredFiles({ mochiyaRoot: opts.mochiyaRoot ?? DEFAULT_MOCHIYA_ROOT, targetRoot: opts.targetRoot, scope: opts.scope, yes: false, dryRun: true }).map((d) => d.path),
+  );
+  const shaOf = new Map(manifest.entries.map((e) => [e.path, e.sha256] as const));
 
   const actions: UninstallAction[] = [];
   const removed = new Set<string>();
   for (const entry of manifest.entries) {
     const state = entryState(opts.targetRoot, entry);
-    if (state === 'ok') {
+    if (state === 'missing') actions.push({ kind: 'already-absent', path: entry.path });
+    else if (state === 'unsafe') actions.push({ kind: 'keep-unsafe', path: entry.path });
+    else if (state === 'modified') actions.push({ kind: 'keep-modified', path: entry.path });
+    else if (!trusted.has(entry.path)) actions.push({ kind: 'keep-unknown', path: entry.path });
+    else {
       actions.push({ kind: 'remove', path: entry.path });
       removed.add(entry.path);
-    } else if (state === 'modified') actions.push({ kind: 'keep-modified', path: entry.path });
-    else if (state === 'unsafe') actions.push({ kind: 'keep-unsafe', path: entry.path });
-    else actions.push({ kind: 'already-absent', path: entry.path });
+    }
   }
   actions.push({ kind: 'remove-manifest', path: MANIFEST_REL });
   removed.add(MANIFEST_REL);
@@ -430,13 +532,19 @@ export function uninstall(opts: Pick<InstallerOptions, 'targetRoot' | 'scope' | 
       removed.add(dir);
     } else actions.push({ kind: 'keep-dir', path: dir });
   }
-  const kept = actions.filter((a) => a.kind === 'keep-modified' || a.kind === 'keep-unsafe').length;
-  if (opts.dryRun) return { scope: opts.scope, dryRun: true, installed: true, actions, kept };
+  const countKept = (): number => actions.filter((a) => a.kind === 'keep-modified' || a.kind === 'keep-unsafe' || a.kind === 'keep-unknown').length;
+  if (opts.dryRun) return { scope: opts.scope, dryRun: true, installed: true, actions, kept: countKept() };
 
   for (const action of actions) {
     const native = toNativePath(opts.targetRoot, action.path);
-    if (action.kind === 'remove' || action.kind === 'remove-manifest') rmSync(native, { force: true });
-    else if (action.kind === 'remove-dir') {
+    if (action.kind === 'remove') {
+      // 計画の後に編集・リンクへ差し替えられていないかを、削除の直前に再確認する
+      opts.hooks?.beforeMutate?.(action.path);
+      if (stillMatches(opts.targetRoot, action.path, shaOf.get(action.path) ?? '')) rmSync(native);
+      else action.kind = lstatOrNull(native)?.isFile() === true && symlinkOnPath(opts.targetRoot, action.path) === null ? 'keep-modified' : 'keep-unsafe';
+    } else if (action.kind === 'remove-manifest') {
+      if (symlinkOnPath(opts.targetRoot, action.path) === null) rmSync(native, { force: true });
+    } else if (action.kind === 'remove-dir') {
       try {
         rmdirSync(native);
       } catch {
@@ -444,7 +552,7 @@ export function uninstall(opts: Pick<InstallerOptions, 'targetRoot' | 'scope' | 
       }
     }
   }
-  return { scope: opts.scope, dryRun: false, installed: true, actions, kept };
+  return { scope: opts.scope, dryRun: false, installed: true, actions, kept: countKept() };
 }
 
 // ---------------------------------------------------------------------------

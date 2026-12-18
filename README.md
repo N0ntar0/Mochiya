@@ -63,7 +63,7 @@ node <mochiya>/scripts/install.ts status --project <project>
 node <mochiya>/scripts/install.ts uninstall --project <project>
 ```
 
-別内容の既存ファイルは `--yes` を付けるまで上書きせず（差分サマリを表示。上書き時は必ず `<file>.bak-<timestamp>` へ退避）、アンインストールは台帳に記録した未変更のファイルだけを削除します。グローバル導入（`--global --yes`）は利用者自身が明示したときだけの任意機能で、エージェントは代行しません。
+別内容の既存ファイルは `--yes` を付けるまで上書きせず（差分サマリを表示。上書き時は必ず `.mochiya/backups/<timestamp>/` へ退避）、アンインストールは台帳に記録され現行の配布ファイルに含まれる未変更のファイルだけを削除します。配置先がホームディレクトリ自身のプロジェクト内導入は拒否します。グローバル導入（`--global --yes`）は利用者自身が明示したときだけの任意機能で、エージェントは代行しません。
 
 T3 Code 上で **Restart agent session** 後、以下のように明示起動します（単体 CLI では Claude / Antigravity は `/mochiya`、Codex は `$mochiya`）。詳細は **[Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md)** を参照してください。
 

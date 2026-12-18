@@ -14,12 +14,12 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { runInstallCli } from '../../scripts/install.ts';
+import { isSameDirectory, runInstallCli } from '../../scripts/install.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const installScript = join(repoRoot, 'scripts', 'install.ts');
@@ -145,8 +145,9 @@ describe('install.ts: プロジェクト内導入の一連の流れ（空白を�
     assert.equal(overwrite.code, 0, overwrite.err);
     const parsed = JSON.parse(overwrite.out) as { actions: Array<{ kind: string; backup?: string }> };
     const backup = parsed.actions.find((a) => a.kind === 'overwrite')?.backup;
-    assert.equal(backup, 'SKILL.md.bak-20261219T031500Z');
-    assert.equal(readFileSync(join(project, '.claude', 'skills', 'mochiya', backup as string), 'utf8'), 'local edit\n');
+    assert.equal(backup, '.mochiya/backups/20261219T031500Z/.claude/skills/mochiya/SKILL.md', '退避は Skill 配置先の外（.mochiya/backups）');
+    assert.equal(readFileSync(join(project, ...(backup as string).split('/')), 'utf8'), 'local edit\n');
+    assert.ok(!readdirSync(join(project, '.claude', 'skills', 'mochiya')).some((n) => n.includes('.bak-')), 'Skill 配置先に退避ファイルを置かない');
 
     const byCwd = run(['status'], { cwd: project });
     assert.equal(byCwd.code, 0, 'カレントディレクトリが既定の配置先');
@@ -156,10 +157,90 @@ describe('install.ts: プロジェクト内導入の一連の流れ（空白を�
     assert.ok(existsSync(join(project, '.mochiya', 'install-manifest.json')));
     const un = run(['uninstall', '--project', project]);
     assert.equal(un.code, 0, un.err);
-    assert.match(un.out, /keep-dir\s+\.claude\/skills\/mochiya/, '退避ファイルが残るディレクトリは残す');
-    assert.deepEqual(readdirSync(join(project, '.claude', 'skills', 'mochiya')), [backup]);
+    assert.match(un.out, /keep-dir\s+\.mochiya/, '退避ファイルが残るディレクトリは残す');
+    assert.ok(!existsSync(join(project, '.claude', 'skills', 'mochiya')), '退避は配置先の外なので、配置先は空になって消える');
+    assert.deepEqual(readdirSync(join(project, '.mochiya')), ['backups'], '退避だけが残る');
+    assert.equal(readFileSync(join(project, ...(backup as string).split('/')), 'utf8'), 'local edit\n');
     assert.equal(run(['status', '--project', project]).code, 1);
     assert.match(run(['uninstall', '--project', project]).out, /見つかりません/);
+  });
+});
+
+describe('R1-1: プロジェクト内導入の配置先がホームディレクトリ自身なら拒否する', () => {
+  const REFUSED = /ホームディレクトリ.*--global --yes/;
+
+  it('既定の cwd がホーム／--project にホームを指定: install / uninstall は（--dry-run も）拒否して何も作らない。status は読み取り専用なので可', () => {
+    const home = tempDir('home r1-1');
+    for (const argv of [
+      ['install'],
+      ['install', '--dry-run'],
+      ['install', '--yes'],
+      ['uninstall'],
+      ['install', '--project', '.'],
+      ['install', '--project', home],
+    ]) {
+      const r = run(argv, { cwd: home, home });
+      assert.equal(r.code, 1, `${argv.join(' ')}: ${r.out}${r.err}`);
+      assert.match(r.err, REFUSED);
+      assert.ok(!r.err.includes(home), '絶対パスを出さない');
+      assert.deepEqual(readdirSync(home), [], argv.join(' '));
+    }
+    assert.notEqual(run(['status'], { cwd: home, home }).code, 2, 'status は拒否しない（読み取りのみ）');
+    assert.deepEqual(readdirSync(home), []);
+  });
+
+  it('ホームへのシンボリックリンク経由（realpath が一致）でも拒否する', (t) => {
+    const home = tempDir('home r1-1 link');
+    const link = join(tempDir('link dir'), 'home-link');
+    try {
+      symlinkSync(home, link, 'junction');
+    } catch {
+      t.skip('シンボリックリンクを作れない環境');
+      return;
+    }
+    const r = run(['install', '--project', link], { home });
+    assert.equal(r.code, 1);
+    assert.match(r.err, REFUSED);
+    assert.deepEqual(readdirSync(home), []);
+  });
+
+  it('ホームの下のプロジェクト（サブディレクトリ）への導入は従来どおり可能。--global --yes の明示導入も可能', () => {
+    const home = tempDir('home r1-1 sub');
+    const sub = join(home, 'work', 'app');
+    mkdirSync(sub, { recursive: true });
+    const r = run(['install', '--project', sub], { cwd: home, home });
+    assert.equal(r.code, 0, r.err);
+    assert.ok(existsSync(join(sub, '.claude', 'skills', 'mochiya', 'SKILL.md')));
+    assert.ok(!existsSync(join(home, '.claude')));
+    const g = run(['install', '--global', '--yes'], { cwd: sub, home });
+    assert.equal(g.code, 0, g.err);
+    assert.ok(existsSync(join(home, '.claude', 'skills', 'mochiya', 'SKILL.md')), '明示同意のグローバル導入はホームへ導入できる');
+  });
+
+  it('実プロセス: HOME を一時ディレクトリにして cwd をそこへ置くと、何も書かずに拒否する（書込み記録が空）', () => {
+    const home = tempDir('home r1-1 spawn');
+    const r = spawnSpied(installScript, ['install'], { home, cwd: home });
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.deepEqual(r.writes, []);
+    assert.deepEqual(readdirSync(home), []);
+  });
+
+  it('isSameDirectory: 大文字小文字は win32 / darwin でだけ畳む。存在しないパスは文字列で比較する', () => {
+    assert.equal(isSameDirectory('/Nope/Home', '/nope/home', 'win32'), true);
+    assert.equal(isSameDirectory('/Nope/Home', '/nope/home', 'darwin'), true);
+    assert.equal(isSameDirectory('/Nope/Home', '/nope/home', 'linux'), false);
+    assert.equal(isSameDirectory('/nope/home/', '/nope/home', 'linux'), true);
+    assert.equal(isSameDirectory('/nope/home/sub', '/nope/home', 'win32'), false);
+  });
+
+  it('platform を win32 にすると、大文字小文字だけ違うホームも拒否する（CLI 経由）', () => {
+    const home = tempDir('home r1-1 case');
+    const out = new Capture();
+    const err = new Capture();
+    // Linux では大文字小文字違いのパスは別物なので、同じ文字列のまま folding 経路（win32）が壊れていないことだけを確認する
+    const code = runInstallCli(['install', '--project', home], { stdout: out, stderr: err, home, platform: 'win32' });
+    assert.equal(code, 1);
+    assert.deepEqual(readdirSync(home), []);
   });
 });
 
@@ -260,7 +341,9 @@ describe('静的検査: インストーラー・移行ツールのコードが�
     const c = code('scripts/install.ts');
     assert.equal((c.match(/homedir\s*\(/g) ?? []).length, 1);
     assert.ok(!/process\.env/.test(c));
-    assert.ok(/args\.global \? resolve\(cwd, args\.home \?\? deps\.home \?\? homedir\(\)\)/.test(c), '--global のときだけホームを使う');
+    assert.ok(/const home = deps\.home \?\? homedir\(\)/.test(c));
+    assert.ok(/args\.global \? resolve\(cwd, args\.home \?\? home\)/.test(c), '--global の配置先の既定だけがホーム');
+    assert.ok(/isSameDirectory\(targetRoot, home,/.test(c), 'プロジェクト内導入ではホームとの一致を拒否するためだけに使う');
   });
 
   it('子プロセス（エージェント CLI を含む）を一切起動しない', () => {

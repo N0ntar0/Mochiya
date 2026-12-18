@@ -10,15 +10,16 @@
  * 実行: node --test tests/unit/config-migrate.test.ts
  */
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parseDocument } from 'yaml';
 import { runCli } from '../../src/cli/index.ts';
 import type { CliWriter } from '../../src/cli/index.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../../src/core/config/loader.ts';
-import { backupFile, migrateConfigFile, migrateConfigText, summarizeMigration, SUITABILITY_PRIOR_RENAMES } from '../../src/core/config/migrate.ts';
+import { backupFile, migrateConfigFile, migrateConfigText, summarizeMigration, writeFileAtomic, SUITABILITY_PRIOR_RENAMES } from '../../src/core/config/migrate.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const fixture = (name: string): string => join(repoRoot, 'tests', 'fixtures', 'config', name);
@@ -387,5 +388,94 @@ describe('ModelsConfigSchema.schemaVersion（加算的な任意項目）', () =>
       assert.throws(() => loadModelsConfig(file), bad);
     }
     assert.equal(loadModelsConfig(template('models.example.yaml')).schemaVersion, undefined);
+  });
+});
+
+describe('R1-3: ルートのマッピング全体が字下げされた有効な YAML', () => {
+  /** 版の行を除き、全行を 2 桁字下げした（有効な）YAML にする。 */
+  const indented = (name: string, versionKey: string): string =>
+    readFileSync(template(name), 'utf8')
+      .split('\n')
+      .filter((l) => !l.startsWith(`${versionKey}:`))
+      .map((l) => (l === '' ? l : `  ${l}`))
+      .join('\n');
+
+  for (const [kind, name, key] of [
+    ['policy', 'policies.yaml', 'policyVersion'],
+    ['models', 'models.example.yaml', 'schemaVersion'],
+  ] as const) {
+    it(`${kind}: 字下げされたルートでも、版を同じ字下げで挿入し、構文を壊さず意味も変えない`, () => {
+      const text = indented(name, key);
+      assert.equal(parseDocument(text).errors.length, 0, '入力は有効な YAML');
+      const report = migrateConfigText(kind, text);
+      assert.equal(report.changes.some((c) => c.rule === (kind === 'policy' ? 'add-policy-version' : 'add-schema-version')), true);
+      assert.equal(parseDocument(report.output).errors.length, 0, '出力も有効な YAML（桁 0 に挿入して BAD_INDENT にならない）');
+      assert.ok(report.output.split('\n').some((l) => l === `  ${key}: 1`), '最初のキーと同じ字下げ');
+      assert.equal(report.valid, true, report.issues.join(','));
+      const before = parseDocument(text).toJS() as Record<string, unknown>;
+      const after = parseDocument(report.output).toJS() as Record<string, unknown>;
+      assert.deepEqual({ ...after, [key]: undefined }, { ...before, [key]: undefined }, '版のキー以外の意味は同一');
+      assert.equal(after[key], 1);
+    });
+  }
+
+  it('--write でも、字下げされたルートの移行結果が有効な YAML として書かれる', () => {
+    const file = join(tempDir('indented write'), 'policies.yaml');
+    writeFileSync(file, indented('policies.yaml', 'policyVersion'));
+    const result = migrateConfigFile('policy', file, { write: true, now: NOW });
+    assert.equal(result.written, true);
+    assert.equal(parseDocument(readFileSync(file, 'utf8')).errors.length, 0);
+    assert.equal(loadPolicyConfig(file).policyVersion, 1);
+  });
+
+  it('版の挿入位置が特殊な書き方（文書マーカー・アンカー・複合キー・先頭コメント）でも、出力は常に有効な YAML', () => {
+    for (const text of ['--- # c\nstrategy: x\n', '&r\nstrategy: x\n', '? strategy\n: x\nallowPaidApi: false\n', '  # head\n  strategy: x\n', '%YAML 1.2\n---\nstrategy: x\n']) {
+      const report = migrateConfigText('policy', text);
+      assert.equal(parseDocument(report.output).errors.length, 0, JSON.stringify(text));
+      assert.equal(report.unresolved.some((u) => u.blocking), false, JSON.stringify(text));
+    }
+  });
+});
+
+describe('R1-3: BOM 付きのファイル', () => {
+  it('版は BOM の後ろへ入れる（BOM がキー名の一部にならない。先頭コメントがあっても有効な YAML）', () => {
+    for (const text of ['\ufeffstrategy: utilization-aware\nallowPaidApi: false\n', '\ufeff# head\nstrategy: utilization-aware\n']) {
+      const report = migrateConfigText('policy', text);
+      assert.equal(report.output.startsWith('\ufeff'), true, 'BOM は先頭のまま');
+      assert.equal(parseDocument(report.output).errors.length, 0, JSON.stringify(text));
+      assert.equal(report.unresolved.some((u) => u.blocking), false);
+      const js = parseDocument(report.output).toJS() as Record<string, unknown>;
+      assert.equal(js.policyVersion, 1);
+      assert.equal(js.strategy, 'utilization-aware', 'キー名が BOM で壊れていない');
+      assert.deepEqual(Object.keys(js).filter((k) => k.includes('\ufeff')), []);
+    }
+  });
+});
+
+describe('R1-4: 原子的置換でパーミッションを広げない（POSIX）', { skip: process.platform === 'win32' ? 'Windows には POSIX パーミッションが無い' : false }, () => {
+  it('0600 の個人設定は --write 後も 0600（0644 に広がらない）。退避ファイルも同じ', () => {
+    const file = join(tempDir('mode 600'), 'models.yaml');
+    copyFileSync(fixture('legacy-models.yaml'), file);
+    chmodSync(file, 0o600);
+    const result = migrateConfigFile('models', file, { write: true, now: NOW });
+    assert.equal(result.written, true);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(join(dirname(file), result.backup as string)).mode & 0o777, 0o600);
+  });
+
+  it('元のパーミッション（0640 / 0755）をそのまま保つ。新規ファイルは通常の既定（0600 に絞らない）', () => {
+    const dir = tempDir('mode keep');
+    const file = join(dir, 'a.txt');
+    for (const mode of [0o640, 0o755]) {
+      writeFileSync(file, 'old');
+      chmodSync(file, mode);
+      writeFileAtomic(file, 'new');
+      assert.equal(readFileSync(file, 'utf8'), 'new');
+      assert.equal(statSync(file).mode & 0o777, mode);
+    }
+    const fresh = join(dir, 'fresh.txt');
+    writeFileAtomic(fresh, 'x');
+    assert.equal(statSync(fresh).mode & 0o777, 0o666 & ~process.umask(), '新規ファイルは umask 既定どおり');
+    assert.deepEqual(readdirSync(dir).filter((n) => n.includes('.tmp-')), []);
   });
 });

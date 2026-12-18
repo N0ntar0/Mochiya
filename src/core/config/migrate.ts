@@ -10,7 +10,7 @@
  * - 報告には設定値を含めない（パス・規則名・Zod の issue コードだけ）。秘密値を設定に書いてしまった場合も出力へ漏らさない。
  * - ホーム配下には触れない。対象ファイルは呼び出し側が明示したものだけ。
  */
-import { copyFileSync, constants, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, constants, existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { parseDocument, isMap, isScalar, isSeq } from 'yaml';
 import type { YAMLMap } from 'yaml';
@@ -135,14 +135,17 @@ function versionInsertion(text: string, root: YAMLMap, kind: MigratableConfigKin
   const first = root.items[0];
   const keyStart = first !== undefined && isScalar(first.key) ? first.key.range?.[0] : undefined;
   if (keyStart === undefined) return null;
+  // ルートのマッピング全体が字下げされていても、最初のキーと同じ字下げで挿入する（桁 0 に入れると構文エラーになる）
+  const indent = text.slice(text.lastIndexOf('\n', keyStart - 1) + 1).match(/^ */)?.[0] ?? '';
   let lineStart = text.lastIndexOf('\n', keyStart - 1) + 1;
   while (lineStart > 0) {
     const prevStart = text.lastIndexOf('\n', lineStart - 2) + 1;
     if (!/^\s*#/.test(text.slice(prevStart, lineStart))) break;
     lineStart = prevStart;
   }
+  if (lineStart === 0 && text.charCodeAt(0) === 0xfeff) lineStart = 1; // BOM の前へ入れない（キー名の一部になってしまう）
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
-  return { start: lineStart, end: lineStart, text: `${VERSION_KEY[kind]}: ${CURRENT_VERSION[kind]}${eol}` };
+  return { start: lineStart, end: lineStart, text: `${indent}${VERSION_KEY[kind]}: ${CURRENT_VERSION[kind]}${eol}` };
 }
 
 function collectModelsRenames(text: string, root: YAMLMap, changes: MigrationChange[], unresolved: MigrationFinding[], edits: TextEdit[]): void {
@@ -254,9 +257,20 @@ export function migrateConfigText(kind: MigratableConfigKind, text: string): Mig
     output = `${output.slice(0, edit.start)}${edit.text}${output.slice(edit.end)}`;
   }
 
-  // 移行後の内容で検証する（ブロック時は元の内容で検証し、読めないことを示す）
-  const parsed = blocked ? null : parseDocument(output).toJS();
-  const result = blocked
+  // 移行後の内容で検証する（ブロック時は元の内容で検証し、読めないことを示す）。
+  // 位置情報に基づくテキスト編集の結果が YAML として壊れていたら、書き込めないよう blocking にする
+  const outDoc = blocked ? null : parseDocument(output, { prettyErrors: false });
+  if (outDoc !== null && outDoc.errors.length > 0) {
+    unresolved.push({
+      rule: 'invalid-yaml',
+      path: '(root)',
+      detail: `the migrated text is not valid YAML (${outDoc.errors[0]?.code ?? 'unknown'}); nothing is written`,
+      blocking: true,
+    });
+    output = text;
+  }
+  const parsed = blocked || outDoc === null || outDoc.errors.length > 0 ? null : outDoc.toJS();
+  const result = blocked || (outDoc?.errors.length ?? 0) > 0
     ? { valid: false, issues: [] as string[] }
     : (() => {
         const r = (kind === 'models' ? ModelsConfigSchema : PolicyConfigSchema).safeParse(parsed);
@@ -304,11 +318,26 @@ export function backupFile(file: string, now: Date): string {
   }
 }
 
-/** 一時ファイルへ書いてから rename する（途中で落ちても元ファイルを壊さない。ハードリンクも共有 inode を書き換えない）。 */
+/**
+ * 一時ファイルへ書いてから rename する（途中で落ちても元ファイルを壊さない。ハードリンクも共有 inode を書き換えない）。
+ * 既存ファイルを置き換えるときは、一時ファイルを 0600 で作り、元のパーミッションへ合わせてから rename する
+ * （0600 の個人設定が 0644 に広がらない）。新規ファイルは通常の既定（umask 適用）。
+ */
 export function writeFileAtomic(file: string, data: string | Uint8Array): void {
   const temp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    writeFileSync(temp, data, { flag: 'wx' });
+    let originalMode: number | null = null;
+    try {
+      const st = lstatSync(file);
+      if (st.isFile()) originalMode = st.mode & 0o7777;
+    } catch {
+      originalMode = null;
+    }
+    if (originalMode === null) writeFileSync(temp, data, { flag: 'wx' });
+    else {
+      writeFileSync(temp, data, { flag: 'wx', mode: 0o600 });
+      if (process.platform !== 'win32') chmodSync(temp, originalMode);
+    }
     renameSync(temp, file);
   } catch (error) {
     if (existsSync(temp)) rmSync(temp, { force: true });

@@ -549,10 +549,14 @@ function checkConfigVersion(paths: ConfigPaths, repoRoot: string): DoctorCheck {
     const key = t.kind === 'models' ? 'schemaVersion' : 'policyVersion';
     const shown = report.fromVersion === null ? (report.versionSource === 'invalid' ? 'invalid' : 'absent (treated as current)') : String(report.fromVersion);
     details.push(`${t.label}: ${key} ${shown}, supported ${report.toVersion} (${displayPath(repoRoot, t.path)})`);
+    // 未知のキー名は利用者（または共有された設定）が決めた文字列なので、出力へは載せず規則名と件数だけを示す
+    const keyed = new Map<string, number>();
     for (const u of report.unresolved) {
-      details.push(`${t.label}: ${u.rule} ${u.path}`);
+      if (u.rule === 'unknown-key' || u.rule === 'unknown-task-kind') keyed.set(u.rule, (keyed.get(u.rule) ?? 0) + 1);
+      else details.push(`${t.label}: ${u.rule} ${u.path}`);
       raise(u.blocking ? 'fail' : 'warn');
     }
+    for (const [rule, count] of keyed) details.push(`${t.label}: ${rule} x${count} (key names not shown; see config migrate)`);
     // models の schemaVersion 追加は任意（省略でも読める）。それ以外の変更は移行が必要
     const needed = report.changes.filter((c) => c.rule !== 'add-schema-version');
     if (needed.length > 0) {
@@ -574,8 +578,10 @@ function checkInstall(repoRoot: string): DoctorCheck {
   if (read.state === 'invalid') return check('install', 'fail', 'install manifest is invalid', [read.reason]);
   const states = read.manifest.entries.map((e) => ({ path: e.path, state: entryState(repoRoot, e) }));
   const count = (s: string): number => states.filter((e) => e.state === s).length;
+  // 台帳の文字列はデータとして信用しない（版は semver 風の形だけ表示し、それ以外は invalid）
+  const version = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.-]{1,32})?(?:\+[0-9A-Za-z.-]{1,32})?$/.test(read.manifest.mochiyaVersion) || read.manifest.mochiyaVersion === 'unknown' ? read.manifest.mochiyaVersion : 'invalid';
   const details = [
-    `scope=${read.manifest.scope} mochiya=${read.manifest.mochiyaVersion} files=${states.length}`,
+    `scope=${read.manifest.scope} mochiya=${version} files=${states.length}`,
     `ok=${count('ok')} modified=${count('modified')} missing=${count('missing')} unsafe=${count('unsafe')}`,
     ...states.filter((e) => e.state !== 'ok').slice(0, 10).map((e) => `${e.state}: ${e.path}`),
   ];

@@ -12,7 +12,8 @@
  * - 既定はプロジェクト内導入（`--project` 省略時はカレントディレクトリ）: Skill を `.agents/skills/mochiya/` と
  *   `.claude/skills/mochiya/` へ、`.mochiya/models.yaml` を（無ければ）作る。台帳は `.mochiya/install-manifest.json`。
  * - 別内容の既存ファイルは上書きせず差分サマリを出してスキップする（終了コード 3）。`--yes` を付けたときだけ、
- *   `<file>.bak-<timestamp>` へ退避してから上書きする。`--dry-run` は何も書かない。
+ *   `.mochiya/backups/<timestamp>/<相対パス>` へ退避してから上書きする。
+ * - プロジェクト内導入の配置先がホームディレクトリ自身（cwd がホームのまま等）のときは拒否する（ホームへは `--global --yes` のみ）。`--dry-run` は何も書かない。
  * - グローバル導入は `--global --yes` を明示したときだけ（配置先はホームの `.agents/skills/mochiya/` と
  *   `.claude/skills/mochiya/`。`--home` で差し替え可）。★ エージェントは、利用者の代わりにこのコマンドを実行しません。
  *   `~/.claude` 等へ書くのは利用者自身が実行したときだけです。
@@ -20,7 +21,7 @@
  *
  * 終了コード: 0 = 成功 / 1 = エラー（未導入の status・不正な台帳・書込み不可等） / 2 = 使い方の誤り / 3 = 確認待ち（`--yes` で解消）
  */
-import { lstatSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -44,6 +45,19 @@ export const USAGE = `usage:
 
 export const EXIT = { ok: 0, error: 1, usage: 2, pending: 3 } as const;
 
+/** 実体（realpath）が同じディレクトリか。Windows / macOS の既定のファイルシステムは大文字小文字を区別しないので畳んで比較する。 */
+export function isSameDirectory(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  const real = (p: string): string => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  const fold = (p: string): string => (platform === 'win32' || platform === 'darwin' ? p.toLowerCase() : p);
+  return fold(real(a)) === fold(real(b));
+}
+
 export interface InstallCliWriter {
   write(chunk: string): boolean;
 }
@@ -54,6 +68,8 @@ export interface InstallCliDeps {
   cwd?: string;
   /** グローバル導入の既定のルート（省略時 `os.homedir()`。`HOME` / `USERPROFILE` を尊重する）。 */
   home?: string;
+  /** `process.platform` の差し替え（ホーム判定の大文字小文字の扱いを試すため）。 */
+  platform?: NodeJS.Platform;
   /** Mochiya リポジトリのルート（省略時はこのファイルの 1 つ上）。 */
   mochiyaRoot?: string;
   now?: () => Date;
@@ -119,9 +135,9 @@ function describeInstallAction(a: InstallAction): string {
     case 'update':
       return `update     ${a.path} — インストール済みの旧版を新版へ`;
     case 'remove-stale':
-      return `remove     ${a.path} — 正本から無くなった旧ファイル`;
+      return `remove     ${a.path} — 正本から無くなった旧ファイル（退避: ${a.backup ?? ''}）`;
     case 'keep-stale':
-      return `keep       ${a.path} — 正本から無くなったが、変更済みのため残します`;
+      return `keep       ${a.path} — 正本から無くなった（または変更済みの）ため残します。不要なら --yes（退避付きで削除。変更済みは手動で削除）`;
     default:
       return `${a.kind.padEnd(10)} ${a.path}`;
   }
@@ -157,12 +173,14 @@ function formatUninstall(r: UninstallResult): string[] {
         ? ' — 変更済みのため残しました'
         : a.kind === 'keep-unsafe'
           ? ' — 通常ファイルではない／リンクのため残しました'
-          : a.kind === 'keep-dir'
-            ? ' — 空でないため残しました（退避ファイル等）'
-            : '';
+          : a.kind === 'keep-unknown'
+            ? ' — 現行の配布ファイルではないため残しました（台帳だけを根拠に削除しません）'
+            : a.kind === 'keep-dir'
+              ? ' — 空でないため残しました（退避ファイル等）'
+              : '';
     lines.push(`  ${a.kind.padEnd(15)} ${a.path}${note}`);
   }
-  if (r.kept > 0) lines.push(`${r.kept} 件のファイルは変更済み（または安全でない）ため削除していません。不要なら手動で削除してください。`);
+  if (r.kept > 0) lines.push(`${r.kept} 件のファイルは変更済み・安全でない・現行の配布ファイルではないため削除していません。不要なら手動で削除してください。`);
   return lines;
 }
 
@@ -194,11 +212,18 @@ export function runInstallCli(argv: readonly string[], deps: InstallCliDeps = {}
   const scope: InstallScope = args.global ? 'global' : 'project';
   const cwd = deps.cwd ?? process.cwd();
   const mochiyaRoot = deps.mochiyaRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  const targetRoot = args.global ? resolve(cwd, args.home ?? deps.home ?? homedir()) : resolve(cwd, args.project ?? '.');
+  const home = deps.home ?? homedir();
+  const targetRoot = args.global ? resolve(cwd, args.home ?? home) : resolve(cwd, args.project ?? '.');
   try {
     lstatSync(targetRoot);
   } catch {
     err.write('install: 配置先のディレクトリが存在しません\n');
+    return EXIT.error;
+  }
+  // プロジェクト内導入の配置先がホームディレクトリ自身なら拒否する（既定の cwd がホームのまま ~/.claude 等を作らせない）。
+  // ホームへの導入は --global --yes という明示同意の経路だけ
+  if (scope === 'project' && args.command !== 'status' && isSameDirectory(targetRoot, home, deps.platform)) {
+    err.write('install: プロジェクトの配置先がホームディレクトリです。ホーム直下へのプロジェクト内導入は行いません（プロジェクトのディレクトリを --project で指定するか、ホームへ導入するなら --global --yes を明示してください）\n');
     return EXIT.error;
   }
   const base = { targetRoot, scope, dryRun: args.dryRun, ...(deps.now === undefined ? {} : { now: deps.now }) };
@@ -209,7 +234,7 @@ export function runInstallCli(argv: readonly string[], deps: InstallCliDeps = {}
       return result.conflicts > 0 ? EXIT.pending : EXIT.ok;
     }
     if (args.command === 'uninstall') {
-      const result = uninstall(base);
+      const result = uninstall({ ...base, mochiyaRoot });
       out.write(args.json ? `${JSON.stringify(result, null, 2)}\n` : `${formatUninstall(result).join('\n')}\n`);
       return EXIT.ok;
     }

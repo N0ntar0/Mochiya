@@ -45,7 +45,7 @@
 | 軸 | 型・値 | 意味 | 主な用途 |
 |---|---|---|---|
 | `kind` | `research` / `documentation` / `ui` / `feature` / `bugfix` / `refactor` / `migration` / `review` / `ops` | 作業の種類 | リスク下限、必須検証、適性 |
-| `complexity` | 1–5 | 必要な**推論・設計の深さ** | モデル Tier・推論強度の下限、Mode B 判定 |
+| `complexity` | 1–5 | 必要な**推論・設計の深さ** | モデル Tier・推論強度の下限（§3.2、AO-005 HF-5）、Mode B 判定 |
 | `implementationLoad` | 1–5 | **変更量・作業時間・テスト負荷** | 委譲・並列の利益判定、実行時間上限、消費見積り |
 | `risk` | `low` / `normal` / `high` / `critical` | 失敗時の影響と不可逆性 | Mode E、品質ゲート、承認 |
 | `scope` | `repo`, `allowedPaths`, `readOnlyPaths`, `excludedPaths`, `dependencies`, `outOfScope` | 作業の境界 | パケット、所有範囲、差分スコープ検証 |
@@ -61,6 +61,7 @@
 
 - `complexity` は「どれだけ難しく考える必要があるか」であり、**どの能力水準のモデルを割り当てるか**（Tier・推論強度）を決める。
 - `implementationLoad` は「どれだけ作業量があるか」であり、**委譲・並列化で利益が出るか**、実行時間・消費がどれだけ膨らむか、テスト負荷をどう扱うかを決める。
+- 下限は **Tier と抽象推論強度の両方** に課す。Tier は `complexity`（1〜4 に丸め、`quality` で +1）から、推論強度は設定 `modePolicy.minEffortByComplexity`（complexity 1〜5 → `low`〜`max`。初期仮説: 1–2 は `low`、3 は `medium`、4–5 は `high`）から決まり、実行単位の `executor.minTier` / `executor.minEffort` として AO-005 へ渡す。AO-005 §5 の HF-5 が下限未満のルートを除外するため、相対コスト係数（AO-005 §6.2.1）が安くても「複雑なタスクに最低強度で当たる」ことは起きない。表を省略した設定は下限なし（後方互換）で、`minEffort` は付かない。表は高い complexity ほど下限が下がらない（単調非減少）こと、キー・値が既知であることを設定検証で保証する。`quality` 修飾子は `minTier` と同様に 1 段階引き上げるが、表の最大値は超えない（表にない強度を新たに要求して候補を消さないため）。`economy` / `review` は下限を変えない。
 - 両者は相関しがちだが代替できない。混同すると (a) 数行の難解な修正を無駄に分割して親のコンテキストと消費を浪費する、(b) 機械的な大量編集に高価な高性能モデルを長時間張り付ける、という誤判断を生む。
 
 **乖離する例**
@@ -291,7 +292,7 @@ Skill は `$mochiya`（またはプロバイダー固有の同等の明示起動
 | `plan` | 分析と計画のみ | 手順は実施するが**実行しない**。`TaskAnalysis`・`ExecutionModeDecision`・`TaskPacket` 草案と未解決質問を出力。読み取り専用調査のみ可 | ファイル編集、実装用の子の起動、検証の改変、課金を伴う起動。Dry run に相当（AI 分析の有無を表示） |
 | `review` | 読み取り専用の独立レビュー（§6.3） | 実行モードは「単一レビュア」（Mode A/E のレビュー部分）。編集は行わない | ファイル編集、レビュー対象の修正、実装者の結論のみを根拠にすること |
 | `economy` | 品質下限内での消費最小化 | 直接実行（A/B）を優先。C/D の純利益の最小改善幅を**引き上げる**。任意レビュー・過剰な分割を省く。分析子を起動しない | 品質下限の引下げ、必須レビュー（`high`/`critical`）の省略、検証の省略、より低い Tier への降格（下限未満） |
-| `quality` | 能力・検証を厚くする | 同一 complexity でもより高い Tier/推論強度を優先。`complexity = 3` かつ密結合なら B を選び得る。独立レビューを早い段階（計画後・実装後）へ前倒し | 不要な分割、並列上限の超過、課金経路の開放、枠不足時の強行（候補なしは PAUSED） |
+| `quality` | 能力・検証を厚くする | 同一 complexity でもより高い Tier/推論強度を優先（最低 Tier +1、最低推論強度は 1 段階引上げ・表の最大値まで）。`complexity = 3` かつ密結合なら B を選び得る。独立レビューを早い段階（計画後・実装後）へ前倒し | 不要な分割、並列上限の超過、課金経路の開放、枠不足時の強行（候補なしは PAUSED） |
 
 ### 6.3 `review` 修飾子と独立性の確認
 
@@ -598,6 +599,9 @@ modePolicy:
     minConsumptionSaving: 0.25        # 委譲・並列採用の閾値を引き上げる
   quality:
     specialistMinComplexity: 3        # 密結合なら complexity 3 から B
+  # complexity → 最低抽象推論強度（§3.2。HF-5 で強制）。初期仮説。単調非減少。省略時は下限なし。
+  # 下位層の上書きは引き上げる方向のみ（引下げは緩和として拒否）。
+  minEffortByComplexity: { 1: low, 2: low, 3: medium, 4: high, 5: high }
 ```
 
 ---

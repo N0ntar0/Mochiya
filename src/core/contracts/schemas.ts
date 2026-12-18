@@ -252,6 +252,11 @@ export function isDirtyBaseRepo(env: ExecutionEnvironment): boolean {
   return env.dirty || env.dirtyPaths.length > 0 || env.inProgressOperation !== null;
 }
 
+/** 抽象推論強度。昇順（`low` < … < `max`）で、強度の大小比較は `REASONING_EFFORT_ORDER` の添字で行う。 */
+export const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+export const REASONING_EFFORT_ORDER: readonly ReasoningEffort[] = ReasoningEffortSchema.options;
+
 export const UnitRoleSchema = z.enum(['analyze', 'design', 'implement', 'review', 'integrate']);
 export type UnitRole = z.infer<typeof UnitRoleSchema>;
 
@@ -270,6 +275,8 @@ export const ExecutionUnitSchema = z
     executor: z
       .object({
         minTier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+        /** complexity 由来の最低推論強度（AO-004 §3 / AO-005 HF-5）。方針に `minEffortByComplexity` がなければ省略 */
+        minEffort: ReasoningEffortSchema.optional(),
         capabilities: z.array(z.string()),
         modelKey: z.string().nullable(),
       })
@@ -639,9 +646,6 @@ export type TaskPacketTemplate = z.infer<typeof TaskPacketTemplateSchema>;
 // AO-005 §2.2 / §4.1 / §6.6 / §7.2 — ルーティング・使用枠
 // ---------------------------------------------------------------------------
 
-export const ReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
-export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
-
 export const BillingClassSchema = z.enum(['subscription-verified', 'paid-api', 'unknown']);
 export type BillingClass = z.infer<typeof BillingClassSchema>;
 
@@ -836,6 +840,63 @@ export function weightsSumToOne(w: z.infer<typeof WeightSetSchema>): boolean {
   return Math.abs(sum - 1) <= 1e-6;
 }
 
+/** 相対コスト係数 1 件。正の有限値のみ（0・負値・NaN・Infinity は拒否）。 */
+const CostMultiplierValue = z.number().finite().positive();
+
+/** `routing.costMultipliers` の tier キー（0〜4）。昇順に評価するため定義順を固定する。 */
+export const COST_MULTIPLIER_TIER_KEYS = ['0', '1', '2', '3', '4'] as const;
+/** `routing.costMultipliers` の抽象推論強度キー。昇順に評価するため定義順を固定する。 */
+export const COST_MULTIPLIER_EFFORT_KEYS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/**
+ * 相対コスト係数（AO-005 §6.2）。tier（0〜4）と抽象推論強度ごとの係数で、モデル ID・契約名は使わない。
+ * 未設定の表・キーは 1.0 として扱う（後方互換）。
+ */
+export const CostMultipliersSchema = z
+  .object({
+    tier: z
+      .object({
+        '0': CostMultiplierValue.optional(),
+        '1': CostMultiplierValue.optional(),
+        '2': CostMultiplierValue.optional(),
+        '3': CostMultiplierValue.optional(),
+        '4': CostMultiplierValue.optional(),
+      })
+      .strict()
+      .optional(),
+    effort: z
+      .object({
+        low: CostMultiplierValue.optional(),
+        medium: CostMultiplierValue.optional(),
+        high: CostMultiplierValue.optional(),
+        xhigh: CostMultiplierValue.optional(),
+        max: CostMultiplierValue.optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type CostMultipliers = z.infer<typeof CostMultipliersSchema>;
+
+/** `modePolicy.minEffortByComplexity` のキー（complexity 1〜5）。昇順に評価するため定義順を固定する。 */
+export const MIN_EFFORT_COMPLEXITY_KEYS = ['1', '2', '3', '4', '5'] as const;
+
+/**
+ * complexity（1〜5）ごとの最低抽象推論強度（AO-004 §3 / AO-005 §5 HF-5）。モデル ID・契約名は使わない。
+ * 表全体の省略は「下限なし」。キーの省略はその complexity に下限なし（最も低い扱い）で、
+ * 高い complexity ほど下限が低くならない（単調非減少）ことを実効値で検証する。
+ */
+export const MinEffortByComplexitySchema = z
+  .object({
+    '1': ReasoningEffortSchema.optional(),
+    '2': ReasoningEffortSchema.optional(),
+    '3': ReasoningEffortSchema.optional(),
+    '4': ReasoningEffortSchema.optional(),
+    '5': ReasoningEffortSchema.optional(),
+  })
+  .strict();
+export type MinEffortByComplexity = z.infer<typeof MinEffortByComplexitySchema>;
+
 /**
  * 構造のみ（相互制約なし）の policies スキーマ。`deepPartial()` で階層上書き用スキーマを作るために分離している。
  * 相互制約は `PolicyConfigSchema` の superRefine で検証する。
@@ -883,6 +944,7 @@ export const PolicyConfigBaseSchema = z
         maxRunMinutes: z.number().int().min(1),
         economy: z.object({ minConsumptionSaving: z.number().finite().min(0).max(1) }).strict(),
         quality: z.object({ specialistMinComplexity: z.number().int().min(1).max(5) }).strict(),
+        minEffortByComplexity: MinEffortByComplexitySchema.optional(),
       })
       .strict(),
     routing: z
@@ -896,6 +958,7 @@ export const PolicyConfigBaseSchema = z
           .object({ minImprovementMargin: z.number().finite().min(0), cooldownSeconds: z.number().int().min(0) })
           .strict(),
         autoEffortLevels: z.array(ReasoningEffortSchema).min(1),
+        costMultipliers: CostMultipliersSchema.optional(),
       })
       .strict(),
     review: z.object({ independentFor: z.array(RiskLevelSchema) }).strict(),
@@ -919,6 +982,35 @@ export const PolicyConfigSchema = PolicyConfigBaseSchema.superRefine((p, ctx) =>
   if (!(p.routing.weightPreset in p.routing.weightPresets)) {
     issue(`weightPreset '${p.routing.weightPreset}' is not defined in weightPresets`, ['routing', 'weightPreset']);
   }
+  // 相対コスト係数は高い tier・高い推論強度ほど小さくならない（逆転すると高コスト経路が有利になる）
+  // 検証は実効値（未設定キーは cost.ts と同じく 1.0）で行う。設定済みのキーだけを比べると `effort: { low: 2 }` が
+  // 通り、実効値 [2, 1, 1, 1, 1] の逆転を許してしまう。
+  const monotonic = <K extends string>(table: Partial<Record<K, number>> | undefined, keys: readonly K[], name: string): void => {
+    if (table === undefined) return;
+    let prev: number | undefined;
+    for (const key of keys) {
+      const value = table[key] ?? 1;
+      if (prev !== undefined && value < prev) {
+        issue(`costMultipliers.${name} must be non-decreasing in ascending order (unset keys count as 1.0)`, ['routing', 'costMultipliers', name, key]);
+      }
+      prev = value;
+    }
+  };
+  monotonic(p.routing.costMultipliers?.tier, COST_MULTIPLIER_TIER_KEYS, 'tier');
+  monotonic(p.routing.costMultipliers?.effort, COST_MULTIPLIER_EFFORT_KEYS, 'effort');
+  // complexity が高いほど最低推論強度が下がってはならない（未設定の complexity は下限なし = 最低）
+  const minEffort = p.modePolicy.minEffortByComplexity;
+  if (minEffort !== undefined) {
+    let prev = -1;
+    for (const key of MIN_EFFORT_COMPLEXITY_KEYS) {
+      const level = minEffort[key];
+      const rank = level === undefined ? -1 : REASONING_EFFORT_ORDER.indexOf(level);
+      if (rank < prev) {
+        issue('minEffortByComplexity must be non-decreasing in complexity (unset keys mean no floor)', ['modePolicy', 'minEffortByComplexity', key]);
+      }
+      prev = rank;
+    }
+  }
   // economy は閾値を引き上げる方向のみ、quality は Mode B 下限を下げる方向のみ許す
   if (p.modePolicy.economy.minConsumptionSaving < p.modePolicy.minConsumptionSaving) {
     issue('economy.minConsumptionSaving must be >= minConsumptionSaving', ['modePolicy', 'economy', 'minConsumptionSaving']);
@@ -932,6 +1024,23 @@ export type PolicyConfig = z.infer<typeof PolicyConfigSchema>;
 // ---------------------------------------------------------------------------
 // 設定スキーマ — models.example.yaml（AO-005 §3 / §12）
 // ---------------------------------------------------------------------------
+
+/**
+ * タスク種別ごとの適性の事前値（0–100）。キーは `TaskKind` に限定する。未知のキー（例: 存在しない種別名）は
+ * 適性が全経路で既定の 50 になる設定ミスを招くため、`check:config` / `doctor` / 設定読込のすべてで拒否する。
+ * エラーにはキー名のみ含め、値は含めない。
+ */
+export const SuitabilityPriorsSchema = z.record(Percent).superRefine((priors, ctx) => {
+  for (const key of Object.keys(priors)) {
+    if (!TaskKindSchema.safeParse(key).success) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key],
+        message: `suitabilityPriors key must be a TaskKind (${TaskKindSchema.options.join(' | ')})`,
+      });
+    }
+  }
+});
 
 const EstimateTriple = z
   .tuple([Percent, Percent, Percent])
@@ -982,7 +1091,7 @@ export const ModelsConfigSchema = z
           modelFamilyKey: NonEmptyString.optional(),
           tier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
           capabilities: z.array(NonEmptyString),
-          suitabilityPriors: z.record(Percent),
+          suitabilityPriors: SuitabilityPriorsSchema,
         })
         .strict(),
     ),
@@ -1179,7 +1288,7 @@ export const ModelProfileSchema = z
   .object({
     tier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
     capabilities: z.array(NonEmptyString),
-    suitabilityPriors: z.record(Percent),
+    suitabilityPriors: SuitabilityPriorsSchema,
     providerInstanceId: NonEmptyString,
   })
   .strict();

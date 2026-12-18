@@ -771,6 +771,147 @@ describe('dispatch_task: 秘密値の非残留', () => {
 });
 
 // ---------------------------------------------------------------------------
+// AO-022: 計画生成での相対コスト係数（tier × 推論強度）
+// ---------------------------------------------------------------------------
+
+describe('AO-022: plan_task の事前見積りへ routing.costMultipliers を掛ける', () => {
+  const tiered = (key: RouteKey, tier: 0 | 1 | 2 | 3 | 4): RouterRoute => {
+    const base = routerRoute(key);
+    return base.profile === null ? base : { ...base, profile: { ...base.profile, tier } };
+  };
+  const TOP: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-a-top', reasoningEffort: 'max' };
+  const MID: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-b-mid', reasoningEffort: 'high' };
+  const SMALL: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-c-small', reasoningEffort: 'low' };
+  const routes = (): RouterRoute[] => [tiered(TOP, 4), tiered(MID, 3), tiered(SMALL, 1)];
+  const withoutTable: PolicyConfig = { ...policy, routing: { ...policy.routing, costMultipliers: undefined } };
+
+  const candidates = (result: MochiyaToolResult): Array<{ planId: string; components: Record<string, number> }> => {
+    const decision = rec(result.decision) as { candidates?: Array<{ planId: string; components?: Record<string, number> }> };
+    return (decision.candidates ?? []).map((c) => ({ planId: c.planId, components: c.components ?? {} }));
+  };
+
+  it('係数なし: 全候補の consumptionEfficiency が 100 で同点（従来どおり）。tier の低い経路がタイブレークで選ばれる', async () => {
+    const h = harness({ routes: routes(), policy: withoutTable });
+    const result = await plan(h, 'task-ao022-none');
+    assert.equal(result.outcome, 'selected', JSON.stringify(result));
+    const cands = candidates(result);
+    assert.equal(cands.length, 3);
+    assert.ok(cands.every((c) => c.components['consumptionEfficiency'] === 100));
+    assert.deepEqual(rec(result.selectedPlan).steps, [{ stepId: 'implement', role: 'implement', routeId: display(SMALL) }]);
+    h.storage.close();
+  });
+
+  it('係数あり: 同じ作業量でも低 tier・低推論強度ほど consumptionEfficiency が高く、最も安い経路が選ばれる', async () => {
+    const h = harness({ routes: routes() });
+    const result = await plan(h, 'task-ao022-table');
+    assert.equal(result.outcome, 'selected', JSON.stringify(result));
+    const eff = new Map(candidates(result).map((c) => [c.planId, c.components['consumptionEfficiency'] ?? NaN]));
+    const e = (key: RouteKey): number => eff.get(`gen:${display(key)}`) ?? NaN;
+    assert.equal(e(SMALL), 100);
+    assert.ok(e(MID) < e(SMALL) && e(TOP) < e(MID), JSON.stringify([...eff]));
+    assert.deepEqual(rec(result.selectedPlan).steps, [{ stepId: 'implement', role: 'implement', routeId: display(SMALL) }]);
+    h.storage.close();
+  });
+
+  it('予約は係数適用後の見積りで行い、上側推定は係数 < 1 でも元の事前値より小さくならない', async () => {
+    const h = harness({ routes: [tiered(SMALL, 1)] });
+    const { runId, planId } = await selectedPlan(h, 'task-ao022-upper');
+    const dispatched = await dispatch(h, runId, 'task-ao022-upper', planId, 'ao022-upper');
+    assert.equal(dispatched.ok, true, JSON.stringify(dispatched));
+    const held = allReservations(h);
+    assert.equal(held.length, 1);
+    const session = held[0]?.windows.find((w) => w.windowId === 'session');
+    // 事前値 implementationLoad=1 の session [0.5, 1, 2]。係数は tier 1 の 0.5 × low の 0.7 = 0.35（expected にだけ効く）
+    assert.ok(session !== undefined);
+    assert.ok(Math.abs(session.expectedPercent - 0.35) < 1e-9, `expected ${session.expectedPercent}`);
+    assert.equal(session.upperPercent, 2, 'upper は縮まない');
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-022 R1-1: complexity 由来の最低推論強度（HF-5 effort-below-floor）
+// ---------------------------------------------------------------------------
+
+describe('AO-022 effort floor: plan_task は complexity 別の最低推論強度を HF-5 で強制する', () => {
+  const sameModel = (effort: RouteKey['reasoningEffort']): RouteKey => ({ providerInstanceId: 'provider-a', modelId: 'model-a-top', reasoningEffort: effort });
+  const HIGH = sameModel('high');
+  const LOW = sameModel('low');
+  const tier4 = (key: RouteKey): RouterRoute => {
+    const base = routerRoute(key);
+    return base.profile === null ? base : { ...base, profile: { ...base.profile, tier: 4, suitabilityPriors: { feature: 80 } } };
+  };
+  const routes = (): RouterRoute[] => [tier4(HIGH), tier4(LOW)];
+  const withoutFloor: PolicyConfig = { ...policy, modePolicy: { ...policy.modePolicy, minEffortByComplexity: undefined } };
+  const withComplexity = (taskId: string, complexity: 1 | 2 | 3 | 4 | 5, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    analysis: { ...analysis(taskId), complexity: { score: level5(complexity), rationale: 'r', confidence: 'high' } },
+    ...extra,
+  });
+  const selectedRoute = (result: MochiyaToolResult): unknown => (rec(result.selectedPlan).steps as Array<{ routeId: string }>)[0]?.routeId;
+
+  it('同梱の既定値は complexity 1–2: low / 3: medium / 4–5: high（単調）', () => {
+    assert.deepEqual(policy.modePolicy.minEffortByComplexity, { '1': 'low', '2': 'low', '3': 'medium', '4': 'high', '5': 'high' });
+  });
+
+  it('レビュアーの再現（complexity 5・同一モデル high/low・係数あり）: low ではなく high が選ばれる', async () => {
+    const h = harness({ routes: routes() });
+    const result = await plan(h, 'task-r11-high', withComplexity('task-r11-high', 5));
+    assert.equal(result.outcome, 'selected', JSON.stringify(result));
+    assert.equal(selectedRoute(result), display(HIGH));
+    h.storage.close();
+  });
+
+  it('対照: 下限の表がなければ従来どおり係数で安い low が選ばれる（後方互換。下限が選別の原因であることの確認）', async () => {
+    const h = harness({ routes: routes(), policy: withoutFloor });
+    const result = await plan(h, 'task-r11-nofloor', withComplexity('task-r11-nofloor', 5));
+    assert.equal(result.outcome, 'selected', JSON.stringify(result));
+    assert.equal(selectedRoute(result), display(LOW));
+    h.storage.close();
+  });
+
+  it('complexity 1 なら low も許可され、係数で安い low が選ばれる', async () => {
+    const h = harness({ routes: routes() });
+    const result = await plan(h, 'task-r11-c1', withComplexity('task-r11-c1', 1));
+    assert.equal(result.outcome, 'selected', JSON.stringify(result));
+    assert.equal(selectedRoute(result), display(LOW));
+    h.storage.close();
+  });
+
+  it('R2-1 再現: 独立レビュー必須（risk high）で多数の経路があっても、組み合わせの件数上限より前に下限未満を除くので、経路の並び順によらず選ばれる', async () => {
+    const efforts: Array<RouteKey['reasoningEffort']> = ['low', 'medium', 'high', 'xhigh', 'max'];
+    const many: RouterRoute[] = [];
+    for (let m = 0; m < 7; m += 1) for (const effort of efforts) many.push(tier4({ providerInstanceId: 'provider-a', modelId: `model-r21-${m}`, reasoningEffort: effort }));
+    for (const [label, ordered] of [['ascending', many], ['descending', [...many].reverse()]] as const) {
+      const h = harness({ routes: ordered });
+      const taskId = `task-r21-${label}`;
+      const result = await plan(h, taskId, {
+        analysis: { ...analysis(taskId), complexity: { score: level5(5), rationale: 'r', confidence: 'high' }, risk: { level: 'high', floorReasons: ['sample-floor'] } },
+      });
+      assert.equal(result.outcome, 'selected', `${label}: ${JSON.stringify(result.decision)}`);
+      const steps = rec(result.selectedPlan).steps as Array<{ routeId: string; role: string }>;
+      assert.ok(steps.some((s) => s.role === 'review'), `${label}: 独立レビューの手順がある`);
+      for (const s of steps) {
+        const effort = s.routeId.split('::')[2] as RouteKey['reasoningEffort'];
+        assert.ok(['high', 'xhigh', 'max'].includes(effort), `${label}: ${s.role} ${s.routeId} は下限 high 以上`);
+      }
+      h.storage.close();
+    }
+  });
+
+  it('下限を下回る要求ルート（requestedRouteId）は HF-5 effort-below-floor で拒否される', async () => {
+    const h = harness({ routes: routes() });
+    const result = await plan(h, 'task-r11-req', withComplexity('task-r11-req', 5, { requestedRouteId: display(LOW) }));
+    assert.notEqual(result.outcome, 'selected', JSON.stringify(result));
+    const decision = rec(result.decision) as { exclusions?: Array<{ routeId: string; filter: string; reason: string }> };
+    assert.ok(
+      (decision.exclusions ?? []).some((e) => e.routeId === display(LOW) && e.filter === 'HF-5' && e.reason === 'effort-below-floor'),
+      JSON.stringify(decision.exclusions),
+    );
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // mochiya doctor（3 OS モック + 空白入りパス）
 // ---------------------------------------------------------------------------
 
@@ -872,6 +1013,18 @@ describe('mochiya doctor: Linux / Windows / macOS モック環境 + 空白入り
     assert.ok(config.details.some((d) => d.startsWith('policies: invalid (config/policies.yaml)')));
     const err = new Capture();
     assert.equal(await runCli(['doctor', '--repo', bad], { stdout: new Capture(), stderr: err, binaryResolver: fixedResolver(null) }), 1);
+  });
+
+  it('AO-022: models の suitabilityPriors に未知の種別キーがあると config チェックが fail し、キー名のみ報告する', async () => {
+    const repo = makeRepo('unknown kind');
+    const modelsPath = join(repo, 'config', 'models.example.yaml');
+    writeFileSync(modelsPath, readFileSync(modelsPath, 'utf8').replace('suitabilityPriors: { ui: 65 }', 'suitabilityPriors: { docs: 65 }'));
+    const report = runDoctor({ repoRoot: repo, binaryResolver: fixedResolver(null), now: DOCTOR_NOW });
+    const config = checkOf(report, 'config');
+    assert.equal(config.status, 'fail');
+    assert.ok(config.details.some((d) => d.startsWith('models: invalid (config/models.example.yaml)') && d.includes('profiles.3.suitabilityPriors.docs:custom')), JSON.stringify(config.details));
+    assert.equal(report.ok, false);
+    assert.equal(await runCli(['doctor', '--repo', repo], { stdout: new Capture(), stderr: new Capture(), binaryResolver: fixedResolver(null) }), 1);
   });
 
   it('既定の PATH 解決器は空白入りディレクトリの実行ファイルを見つける（OS 共通）', () => {

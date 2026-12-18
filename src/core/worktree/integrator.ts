@@ -1401,37 +1401,55 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
     });
   }
 
-  const releaseWorktreeLockIfOwned = (): void => {
-    if (!acquiredWorktreeLock) return;
+  const releaseWorktreeLockIfOwned = (): boolean => {
+    if (!acquiredWorktreeLock) return true;
     acquiredWorktreeLock = false;
-    // R17-1: 読取りと unlink の競合窓を排除するため、先に同一ディレクトリ内の別名へ原子的に rename して隔離してから
-    // 所有トークンを照合する。外部ロックだった場合は削除せず `linkSync`（上書き禁止）で元の `locked` へ復元する。
+    // R17-1 / R18-1: 読取りと unlink の競合窓を排除するため、先に同一ディレクトリ内の別名へ原子的に rename して隔離してから
+    // 所有トークンを照合する。読取り不能（chmod 000 等）を含む非一致時は外部ロック扱いとして必ず `linkSync` で元の `locked` へ復元する。
     const isolatedLockPath = join(linkedGitDir, `.mochiya-lock-release-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     try {
       renameSync(worktreeLockPath, isolatedLockPath);
     } catch {
-      return;
+      return true;
+    }
+    let owned = false;
+    try {
+      const st = lstatSync(isolatedLockPath);
+      owned = st.isFile() && readFileSync(isolatedLockPath, 'utf8') === worktreeLockToken;
+    } catch {
+      owned = false;
+    }
+    if (owned) {
+      try {
+        unlinkSync(isolatedLockPath);
+      } catch {
+        // 既に削除済みなら無視
+      }
+      return true;
     }
     try {
-      if (readFileSync(isolatedLockPath, 'utf8') === worktreeLockToken) {
-        unlinkSync(isolatedLockPath);
-      } else {
-        try {
-          linkSync(isolatedLockPath, worktreeLockPath);
-          unlinkSync(isolatedLockPath);
-        } catch {
-          // 既に別の外部ロックが存在する場合は isolatedLockPath も破壊削除せず残す
-        }
-      }
+      linkSync(isolatedLockPath, worktreeLockPath);
+      unlinkSync(isolatedLockPath);
+      return true;
     } catch {
-      // 読取り失敗時は破壊削除しない
+      // 既に別の外部ロックが存在する等で復元できない場合は isolatedLockPath を破壊削除せず残し、呼出元へ明示する
+      return false;
     }
   };
 
   const restoreWithLockRelease = async (
     reason: { preservedDirty: boolean; dirtyCount: number; code: CleanupCode | null; detail: string },
   ): Promise<CleanupWorktreeResult> => {
-    releaseWorktreeLockIfOwned();
+    const lockRestoredOk = releaseWorktreeLockIfOwned();
+    if (!lockRestoredOk) {
+      return restoreStagedWorktree({
+        ...reason,
+        preservedDirty: true,
+        dirtyCount: Math.max(reason.dirtyCount, 1),
+        code: 'RESTORE_CONFLICT',
+        detail: `${reason.detail}; external worktree lock could not be restored to locked path and was preserved in isolated file`,
+      });
+    }
     return restoreStagedWorktree(reason);
   };
 
@@ -1585,7 +1603,7 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
   let acquiredIndexLock = false;
   let acquiredHeadLock = false;
 
-  const releaseGitLocks = (): void => {
+  const releaseGitLocks = (): boolean => {
     if (acquiredIndexLock) {
       acquiredIndexLock = false;
       try {
@@ -1602,7 +1620,7 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
         // 既に削除済みなら無視
       }
     }
-    releaseWorktreeLockIfOwned();
+    return releaseWorktreeLockIfOwned();
   };
 
   /**
@@ -1634,8 +1652,8 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
   };
 
   const restoreVaultAndWorktree = async (detail: string): Promise<CleanupWorktreeResult> => {
-    releaseGitLocks();
-    let hadRestoreConflict = false;
+    const lockRestoredOk = releaseGitLocks();
+    let hadRestoreConflict = !lockRestoredOk;
     try {
       if (!existsSync(stagingDir)) mkdirSync(stagingDir, { recursive: true });
       if (!existsSync(dotGitPath)) writeFileSync(dotGitPath, dotGitRaw, 'utf8');
@@ -1780,7 +1798,8 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
     const qLockPath = join(quarantinedGitDir, 'locked');
     const curIdx = existsSync(qIdxPath) ? computeRawDigest(readFileSync(qIdxPath)) : null;
     const curHead = computeRawDigest(readFileSync(qHeadPath));
-    const curLock = readFileSync(qLockPath, 'utf8');
+    const qLockSt = lstatSync(qLockPath);
+    const curLock = qLockSt.isFile() ? readFileSync(qLockPath, 'utf8') : null;
     gitMetaUnchanged = curIdx === lockedIndexDigest && curHead === lockedHeadDigest && curLock === worktreeLockToken;
   } catch {
     gitMetaUnchanged = false;

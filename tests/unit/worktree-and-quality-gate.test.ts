@@ -1753,6 +1753,67 @@ describe('cleanupWorktree', () => {
       assert.equal(readFileSync(join(linkedDir3, 'locked'), 'utf8').trim(), 'keep', '外部取得の locked ファイルは絶対に削除しない');
       await runner.run('git', ['worktree', 'unlock', stagingDir3], { cwd: fx.repo, timeoutMs: 10_000 });
 
+      // R18-1: 読取り不能（chmod 000）な外部ロックが差し替わった状態で復元経路へ入っても、`locked` を元位置へ復元して保全し、
+      //        再 cleanup を拒否する（Linux / 非 root）
+      if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const w4 = await makeWorktree(fx, 'r181-unreadable-lock');
+        let stagingDir4 = '';
+        let linkedDir4 = '';
+        let triggered4 = false;
+        const r181Runner: ProcessRunner = {
+          async run(command, args, opts) {
+            if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir4 === '') {
+              stagingDir4 = args[args.length - 1] ?? '';
+            }
+            const out = await runner.run(command, args, opts);
+            if (!triggered4 && gitSubcommand(args) === 'ls-tree' && stagingDir4 !== '') {
+              triggered4 = true;
+              linkedDir4 = await g(stagingDir4, 'rev-parse', '--absolute-git-dir');
+              await runner.run('git', ['worktree', 'unlock', stagingDir4], { cwd: fx.repo, timeoutMs: 10_000 });
+              await runner.run('git', ['worktree', 'lock', '--reason', 'external', stagingDir4], { cwd: fx.repo, timeoutMs: 10_000 });
+              chmodSync(join(linkedDir4, 'locked'), 0o000);
+              write(stagingDir4, 'app/index.ts', 'TRIGGER_RESTORE_R181\n');
+            }
+            return out;
+          },
+        };
+        try {
+          const kept4 = await cleanupWorktree({ runner: r181Runner, repoDir: fx.repo, worktreeDir: w4.dir, writerStopped: true });
+          assert.equal(triggered4, true);
+          assert.equal(kept4.removed, false);
+          assert.equal(kept4.preservedDirty, true);
+          assert.equal(existsSync(join(linkedDir4, 'locked')), true, '読取り不能な外部 locked ファイルが元位置に復元されている');
+          assert.equal(lstatSync(join(linkedDir4, 'locked')).mode & 0o777, 0, '復元された外部 locked ファイルのパーミッション（000）がそのまま維持されている');
+          assert.equal(
+            readdirSync(linkedDir4).some((name) => name.startsWith('.mochiya-lock-release-')),
+            false,
+            '隔離用の一時ロックファイルが残存していない',
+          );
+
+          // 変更を戻して再 cleanup しても、読取り不能な外部ロックにより削除が拒否される
+          await g(stagingDir4, 'checkout', '-q', '--', 'app/index.ts');
+          const retryWhileUnreadable = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: stagingDir4, writerStopped: true });
+          assert.equal(retryWhileUnreadable.removed, false, '読取り不能な外部ロックによる削除保護が維持されている');
+          assert.equal(existsSync(stagingDir4), true);
+
+          // 権限を戻して内容と git worktree list のロック表示、および再 cleanup 拒否を確認する
+          chmodSync(join(linkedDir4, 'locked'), 0o600);
+          assert.equal(readFileSync(join(linkedDir4, 'locked'), 'utf8').trim(), 'external', '復元された外部 locked ファイルの内容が保全されている');
+          const wtList = await g(fx.repo, 'worktree', 'list', '--porcelain');
+          assert.match(wtList, /^locked/m, 'git worktree list でもロック状態が維持されている');
+          const retryAfterChmod = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: stagingDir4, writerStopped: true });
+          assert.equal(retryAfterChmod.removed, false, '権限回復後も外部ロックによる削除保護が維持されている');
+          assert.equal(existsSync(stagingDir4), true);
+        } finally {
+          if (linkedDir4 !== '' && existsSync(join(linkedDir4, 'locked'))) {
+            chmodSync(join(linkedDir4, 'locked'), 0o600);
+          }
+          if (stagingDir4 !== '') {
+            await runner.run('git', ['worktree', 'unlock', stagingDir4], { cwd: fx.repo, timeoutMs: 10_000 });
+          }
+        }
+      }
+
       // R16-1: シンボリックリンクを含む追跡ファイル復元時の競合でも、symlinkSync が既存先を上書きせず RESTORE_CONFLICT で双方保全する
       if (process.platform !== 'win32') {
         const fxSym = await makeRepo();

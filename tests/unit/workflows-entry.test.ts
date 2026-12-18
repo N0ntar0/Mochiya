@@ -266,7 +266,7 @@ describe('AO-011 Workflow 本体（偽 T3 + 偽 Controller）', () => {
           const current = db(env);
           const run = current.runs[controllerRunId];
           if (run === undefined) throw new Error('run missing');
-          run.extraAttempts = [{ attemptId: 'attempt-later', taskId: run.attempt.taskId, ordinal: 2, status: 'running' }];
+          run.extraAttempts = [{ attemptId: 'attempt-later', taskId: run.attempt.taskId, ordinal: 2, status: 'RUNNING' }];
           writeDb(env, current);
           return 'failed';
         },
@@ -278,6 +278,76 @@ describe('AO-011 Workflow 本体（偽 T3 + 偽 Controller）', () => {
     assert.equal(db(env).reportCalls?.[controllerRunId] ?? 0, 0, '別の attempt を終了済みとして report しない');
     assert.equal(db(env).held.length, 1, 'スロットは保持されたまま');
     assert.equal(lease(id, 0).state, 'orphaned');
+  });
+
+  it('R2-3: ask の待ち中に store の lease が差し替えられたら、運用者に見せた (runId, taskId, attemptId) と食い違うので報告せず止まる（置換後の lease を検証して報告しない）', async () => {
+    const variants: Array<[string, (stored: { controllerRunId: string; taskId: string; attemptId: string | null }, later: string) => Record<string, unknown>]> = [
+      ['attemptId', (stored, later) => ({ ...stored, attemptId: later })],
+      ['controllerRunId', (stored) => ({ ...stored, controllerRunId: 'mochiya-wf-run-other-0' })],
+      ['taskId', (stored) => ({ ...stored, taskId: 'mochiya-wf-task-other-0' })],
+    ];
+    for (const [label, replace] of variants) {
+      const env = newEnv();
+      const id = runId();
+      const controllerRunId = deriveControllerRunId(id, 0);
+      const shownInAsk: unknown[] = [];
+      const r = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'x')]), {
+        id,
+        answers: {
+          'approve-dispatch': 'approve',
+          'confirm-0': () => {
+            const key = `mochiya/leases/${id}/0`;
+            const stored = t3.storeData.get(key) as { controllerRunId: string; taskId: string; attemptId: string | null };
+            // 運用者に見せた tuple（ask の data）を記録してから、lease を別の対象へ差し替える。差し替え後の対象は Controller 上では実在し最新（旧実装なら検証を通る）
+            shownInAsk.push(t3.askData.get('confirm-0'));
+            const current = db(env);
+            const run = current.runs[controllerRunId];
+            if (run === undefined) throw new Error('run missing');
+            run.extraAttempts = [{ attemptId: 'attempt-later', taskId: run.attempt.taskId, ordinal: 2, status: 'RUNNING' }];
+            writeDb(env, current);
+            t3.storeData.set(key, replace(stored, 'attempt-later'));
+            return 'failed';
+          },
+        },
+      });
+      assert.equal(r.error, null, label);
+      assert.deepEqual(r.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'lease-changed' }] }, label);
+      assert.equal(db(env).reportCalls?.[controllerRunId] ?? 0, 0, `${label}: 置換後の lease で report しない`);
+      assert.equal(db(env).held.length, 1, `${label}: スロットは保持されたまま`);
+      const shown = shownInAsk[0] as { controllerRunId: string; taskId: string; attemptId: string };
+      assert.deepEqual(shown, { controllerRunId, taskId: db(env).runs[controllerRunId]?.attempt.taskId, attemptId: db(env).runs[controllerRunId]?.attempt.attemptId }, `${label}: 運用者に見せた組は元の対象`);
+    }
+  });
+
+  it('R2-3: 運用者に見せる ask の data は、step で確定した不変の組（controllerRunId / taskId / attemptId）', async () => {
+    const env = newEnv();
+    const id = runId();
+    const r = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'x')]), { id, answers: { 'approve-dispatch': 'approve', 'confirm-0': 'keep-holding' } });
+    assert.equal(r.error, null);
+    const controllerRunId = deriveControllerRunId(id, 0);
+    assert.deepEqual(t3.askData.get('confirm-0'), { controllerRunId, taskId: db(env).runs[controllerRunId]?.attempt.taskId, attemptId: db(env).runs[controllerRunId]?.attempt.attemptId });
+  });
+
+  it('R2-1: 起動前の確定拒否（CANCELLED の attempt が残る）は launched ではなく停止し、step の再実行でも run を再送しない（スロットは解放済み）', async () => {
+    const env = newEnv();
+    const id = runId();
+    const answers = { 'approve-dispatch': 'approve' };
+    const first = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'scenario=cancelled-before-launch x')]), { id, answers });
+    assert.equal(first.reason, 'nothing-launched: PRE_LAUNCH_REJECTED');
+    const controllerRunId = deriveControllerRunId(id, 0);
+    assert.equal(db(env).runs[controllerRunId]?.attempt.status, 'CANCELLED');
+    assert.deepEqual(db(env).held, []);
+    assert.equal(lease(id, 0), undefined, 'スロットを持たないので lease は作らない');
+    // dispatch-0 の記録だけ失われた再実行: status に unique な CANCELLED の attempt が見える。旧実装はこれを起動済み（launched）と読んで ask へ進んだ
+    const journal = new Map(first.journal);
+    journal.delete('dispatch-0');
+    t3.askData.delete('confirm-0');
+    const replay = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'scenario=cancelled-before-launch x')]), { id, answers, journal });
+    assert.equal(replay.reason, 'nothing-launched: attempt-cancelled');
+    assert.equal(t3.askData.has('confirm-0'), false, '完了確認の ask へ進まない');
+    assert.equal(db(env).runCalls?.[controllerRunId], 1, 'run は 1 回だけ（再起動しない）');
+    assert.deepEqual(db(env).held, []);
+    assert.equal(lease(id, 0), undefined);
   });
 
   it('R1-5: 耐久ジャーナル・store・停止理由に、目的文の秘密値・標準エラーの秘密値・絶対パスを残さない', async () => {

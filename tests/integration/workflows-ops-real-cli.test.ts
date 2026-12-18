@@ -110,8 +110,15 @@ class MockQuotaSource implements QuotaSource {
 
 class MockRunner implements AgentRunner {
   readonly launches: AgentLaunchRequest[] = [];
+  /** 次の `launch` が投げる例外（1 回だけ）。起動前の確定拒否（`preLaunchRejected: true`）や応答喪失の再現に使う。 */
+  failNextLaunchWith: Error | null = null;
   launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
     this.launches.push(request);
+    if (this.failNextLaunchWith !== null) {
+      const error = this.failNextLaunchWith;
+      this.failNextLaunchWith = null;
+      return Promise.reject(error);
+    }
     return Promise.resolve({ externalRunId: `ext-${this.launches.length}`, observedRoute: request.route, startedAt: T0 });
   }
   lookup(): Promise<AgentLookupResult> {
@@ -200,9 +207,11 @@ function harness(): Harness {
   return { storage, runner, service, exec, argv, loseNextRunResponse: () => (lose = true), config: parsed.config, repo };
 }
 
-function writeTask(objective = 'Add a small helper function'): string {
+const TASK_BASE = { kind: 'feature', allowedPaths: ['src/example'], acceptanceCriteria: ['tests pass'], risk: 'normal', complexity: 1, implementationLoad: 1 };
+
+function writeTask(objective = 'Add a small helper function', extra: Record<string, unknown> = {}): string {
   const file = join(tempDir('task file'), 'task.yaml');
-  writeFileSync(file, stringifyYaml({ objective, kind: 'feature', allowedPaths: ['src/example'], acceptanceCriteria: ['tests pass'], risk: 'normal', complexity: 1, implementationLoad: 1 }));
+  writeFileSync(file, stringifyYaml({ objective, ...TASK_BASE, ...extra }));
   return file;
 }
 
@@ -311,11 +320,12 @@ describe('AO-011 ops × 実 CLI・実サービス', () => {
     assert.deepEqual(binding, { kind: 'bound', attemptId: launched.attemptId });
 
     // 束縛していない attempt ID の報告は、実サービスへ送る前に止める
-    const stale = await reportTask(h.exec, h.config, { lease: { ...lease, attemptId: 'attempt-stale' }, workflowRunId: 'wf-report', index: 0, choice: 'failed', evidenceFile: null });
+    const stale = await reportTask(h.exec, h.config, { lease: { ...lease, attemptId: 'attempt-stale' }, shown: { controllerRunId: lease.controllerRunId, taskId: lease.taskId, attemptId: 'attempt-stale' }, workflowRunId: 'wf-report', index: 0, choice: 'failed', evidenceFile: null });
     assert.deepEqual(stale, { ok: false, code: 'attempt-missing' });
     assert.equal(h.argv.filter((a) => a[0] === 'report').length, 0);
 
-    const done = await reportTask(h.exec, h.config, { lease: { ...lease, attemptId: launched.attemptId }, workflowRunId: 'wf-report', index: 0, choice: 'failed', evidenceFile: null });
+    const shown = { controllerRunId: lease.controllerRunId, taskId: lease.taskId, attemptId: String(launched.attemptId) };
+    const done = await reportTask(h.exec, h.config, { lease: { ...lease, attemptId: launched.attemptId }, shown, workflowRunId: 'wf-report', index: 0, choice: 'failed', evidenceFile: null });
     assert.equal(done.ok, true);
     if (!done.ok) return;
     assert.equal(done.summary.finalized, true, `実サービスで精算される (status=${done.summary.status})`);
@@ -333,6 +343,102 @@ describe('AO-011 ops × 実 CLI・実サービス', () => {
     assert.deepEqual(launched.map((l) => l.status), ['launched', 'launched', 'rejected']);
     assert.deepEqual([launched[2]?.reason, launched[2]?.slotMayBeHeld, launched[2]?.retryable], ['concurrency-exhausted', false, false]);
     assert.equal(h.runner.launches.length, 2);
+    h.storage.close();
+  });
+
+  it('R2-1: 起動前の確定拒否で CANCELLED の attempt が残っても launched と読まない。やり直しは run を呼ばず、スロットは解放済みとして止まる', async () => {
+    const h = harness();
+    const file = writeTask();
+    const digest = await prepared(h, file, 'wf-cancelled');
+    // 外部プロセスを起動する前の確定拒否（`preLaunchRejected` はデータプロパティ）。実サービスは意図を CANCELLED、予約・スロットを解放する
+    h.runner.failNextLaunchWith = Object.assign(new Error('rejected before launch'), { preLaunchRejected: true });
+    const first = await launchTask(h.exec, h.config, req(file, 'wf-cancelled', digest));
+    assert.deepEqual([first.status, first.reason, first.slotMayBeHeld], ['rejected', 'PRE_LAUNCH_REJECTED', false]);
+    assert.equal(h.runner.launches.length, 1);
+    const runCalls = h.argv.filter((a) => a[0] === 'run').length;
+
+    // 実サービスの status: attempt は 1 件・CANCELLED（unique）。旧実装はこれを起動済みと読んでいた
+    const lease = { controllerRunId: deriveControllerRunId('wf-cancelled', 0), taskId: deriveTaskId('wf-cancelled', 0) };
+    const raw = await callController(h.exec, h.config, { kind: 'status', runId: lease.controllerRunId });
+    const body = raw.json as { attempts: Array<{ status: string }>; result: { dispatchIntents: Array<{ status: string }>; activeSlots: unknown[] } };
+    assert.deepEqual([body.attempts.map((a) => a.status), body.result.dispatchIntents.map((i) => i.status), body.result.activeSlots], [['CANCELLED'], ['CANCELLED'], []]);
+    assert.deepEqual(await resolveAttempt(h.exec, h.config, lease), { kind: 'terminal', attemptId: (raw.json as { attempts: Array<{ attemptId: string }> }).attempts[0]?.attemptId, attemptStatus: 'CANCELLED', slotHeld: false });
+
+    // step の再実行（応答喪失後のやり直し）: launched にならない・run を再送しない・スロットは保持していない
+    const again = await launchTask(h.exec, h.config, req(file, 'wf-cancelled', digest));
+    assert.deepEqual([again.status, again.reason, again.slotMayBeHeld, again.retryable], ['rejected', 'attempt-cancelled', false, false]);
+    assert.equal(h.argv.filter((a) => a[0] === 'run').length, runCalls, '再起動しない');
+    assert.equal(h.runner.launches.length, 1);
+    h.storage.close();
+  });
+
+  it('R2-1: 応答喪失（UNKNOWN_OUTCOME）の attempt も起動済みと読まない。スロットは保持中の可能性ありで、再起動しない', async () => {
+    const h = harness();
+    const file = writeTask();
+    const digest = await prepared(h, file, 'wf-unknown');
+    h.runner.failNextLaunchWith = new Error('connection lost after spawn'); // preLaunchRejected なし = 起動したかもしれない
+    const first = await launchTask(h.exec, h.config, req(file, 'wf-unknown', digest));
+    assert.deepEqual([first.status, first.reason, first.slotMayBeHeld], ['unknown-outcome', 'LAUNCH_OUTCOME_UNKNOWN', true]);
+    const runCalls = h.argv.filter((a) => a[0] === 'run').length;
+
+    const again = await launchTask(h.exec, h.config, req(file, 'wf-unknown', digest));
+    assert.deepEqual([again.status, again.reason, again.slotMayBeHeld, again.runId, again.taskId], ['unknown-outcome', 'attempt-unknown-outcome', true, deriveControllerRunId('wf-unknown', 0), deriveTaskId('wf-unknown', 0)]);
+    assert.equal(again.retryable, false);
+    assert.equal(h.argv.filter((a) => a[0] === 'run').length, runCalls, '再起動しない');
+    const binding = await resolveAttempt(h.exec, h.config, { controllerRunId: again.runId as string, taskId: again.taskId as string });
+    assert.equal(binding.kind, 'unknown-outcome');
+    h.storage.close();
+  });
+
+  it('R2-1: 精算後（終端の attempt）に step が再実行されても launched と読まず、再起動しない', async () => {
+    const h = harness();
+    const file = writeTask();
+    const digest = await prepared(h, file, 'wf-after-report');
+    const launched = await launchTask(h.exec, h.config, req(file, 'wf-after-report', digest));
+    assert.equal(launched.status, 'launched');
+    const lease: Lease = { controllerRunId: deriveControllerRunId('wf-after-report', 0), taskId: deriveTaskId('wf-after-report', 0), attemptId: launched.attemptId, state: 'held', endedWith: null };
+    const shown = { controllerRunId: lease.controllerRunId, taskId: lease.taskId, attemptId: String(launched.attemptId) };
+    const done = await reportTask(h.exec, h.config, { lease, shown, workflowRunId: 'wf-after-report', index: 0, choice: 'failed', evidenceFile: null });
+    assert.equal(done.ok && done.summary.finalized, true);
+    const runCalls = h.argv.filter((a) => a[0] === 'run').length;
+    const replay = await launchTask(h.exec, h.config, req(file, 'wf-after-report', digest));
+    assert.deepEqual([replay.status, replay.reason, replay.slotMayBeHeld], ['rejected', 'attempt-failed', false]);
+    assert.equal(h.argv.filter((a) => a[0] === 'run').length, runCalls);
+    assert.equal(h.runner.launches.length, 1);
+    h.storage.close();
+  });
+
+  it('R2-2: 承認後に modifier / refreshQuota / 見積りに影響する設定が変わったら、plan も run も進まない（task-changed）。run は呼ばれない', async () => {
+    const variants: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+      ['modifier', { modifier: 'economy' }, { modifier: 'quality' }],
+      ['modifier 追加', {}, { modifier: 'quality' }],
+      ['refreshQuota', { refreshQuota: true }, { refreshQuota: false }],
+      ['risk', { risk: 'normal' }, { risk: 'high' }],
+      ['complexity', { complexity: 1 }, { complexity: 3 }],
+      ['acceptanceCriteria', {}, { acceptanceCriteria: ['tests pass', 'docs updated'] }],
+    ];
+    for (const [label, before, after] of variants) {
+      const h = harness();
+      const id = `wf-digest-${label.replace(/\W/g, '')}`;
+      const file = writeTask('same objective', before);
+      const digest = await prepared(h, file, id);
+      writeFileSync(file, stringifyYaml({ objective: 'same objective', ...TASK_BASE, ...before, ...after }));
+      assert.deepEqual(await planTask(h.exec, h.config, req(file, id, digest)), { ok: false, code: 'task-changed' }, label);
+      const launched = await launchTask(h.exec, h.config, req(file, id, digest));
+      assert.deepEqual([launched.status, launched.reason, launched.slotMayBeHeld], ['controller-error', 'task-changed', false], label);
+      assert.equal(h.argv.some((a) => a[0] === 'run'), false, label);
+      assert.equal(h.runner.launches.length, 0, label);
+      h.storage.close();
+    }
+  });
+
+  it('R2-2: 内容が同じなら、task show を呼び直して観測時刻・空きスロット数が変わってもダイジェストは一致する（誤停止しない）', async () => {
+    const h = harness();
+    const file = writeTask('stable objective', { modifier: 'economy', refreshQuota: false });
+    const digest = await prepared(h, file, 'wf-stable');
+    assert.equal(await prepared(h, file, 'wf-stable'), digest);
+    const launched = await launchTask(h.exec, h.config, req(file, 'wf-stable', digest));
+    assert.equal(launched.status, 'launched');
     h.storage.close();
   });
 

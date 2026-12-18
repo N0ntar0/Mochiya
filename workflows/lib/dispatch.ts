@@ -125,16 +125,35 @@ function canonicalJson(value: unknown): string {
 }
 
 /**
- * 承認した内容を特定するダイジェスト（`plan.analysis` と `packet` の SHA-256 先頭 32 桁）。
+ * ダイジェストから外す、呼ぶたびに変わる値の**許可リスト**（`plan` 内のパス）。これ以外は、実行に影響し得る入力として全部ハッシュに含める
+ * （`modifier` / `refreshQuota` / 見積り / 実行環境の Git 状態 / パケット全体。AO-011 R2-2）。
+ * - `analysis.analysis.analyzedAt` と `environment.observedAt`: `task show` を呼んだ時刻。
+ * - `environment.freeChildSlots`: ほかの子の起動で変わる空き数。起動可否は `run` 時に Controller が永続スロットで再検査する。
+ * `taskId` / `runId` は Workflow の run id 由来の決定値へ差し替え済み（`withDerivedIds`）なので、そのまま含めてよい。
+ */
+const VOLATILE_PLAN_PATHS: ReadonlyArray<readonly string[]> = [
+  ['analysis', 'analysis', 'analyzedAt'],
+  ['environment', 'observedAt'],
+  ['environment', 'freeChildSlots'],
+];
+
+/** `value` から `path` の値を除いた写しを返す（元は変えない。途中がレコードでなければそのまま）。 */
+function withoutPath(value: unknown, path: readonly string[]): unknown {
+  const [head, ...rest] = path;
+  if (head === undefined || !isRecord(value) || !(head in value)) return value;
+  if (rest.length === 0) return Object.fromEntries(Object.entries(value).filter(([k]) => k !== head));
+  return { ...value, [head]: withoutPath(value[head], rest) };
+}
+
+/**
+ * 承認した内容を特定するダイジェスト（正規化した `plan` 全体と `packet` 全体の SHA-256 先頭 32 桁）。
  * step の結果（耐久ジャーナル）へは目的文・パケット本体を保存せず、このダイジェストだけを残す。後続の step は `task show` を
- * 呼び直して同じダイジェストになることを確かめ、承認後にタスクファイル・Git 状態が変わっていたら起動しない（AO-011 R1-5）。
- * 呼ぶたびに変わる値（`plan.environment` の観測時刻、`analysis.analysis.analyzedAt`）は含めない。
+ * 呼び直して同じダイジェストになることを確かめ、承認後にタスクファイル・Git 状態・実行に影響する設定が変わっていたら起動しない
+ * （AO-011 R1-5 / R2-2）。除外するのは `VOLATILE_PLAN_PATHS` の許可リストだけで、新しい入力項目は既定でダイジェストに入る（fail-closed）。
  */
 export function digestOf(input: GeneratedInput): string {
-  const raw = isRecord(input.plan.analysis) ? input.plan.analysis : ({} as Record<string, unknown>);
-  const inner = isRecord(raw.analysis) ? raw.analysis : null;
-  const analysis = { ...raw, ...(inner === null ? {} : { analysis: Object.fromEntries(Object.entries(inner).filter(([k]) => k !== 'analyzedAt')) }) };
-  return createHash('sha256').update(canonicalJson({ analysis, packet: input.packet }), 'utf8').digest('hex').slice(0, 32);
+  const plan = VOLATILE_PLAN_PATHS.reduce<unknown>((acc, path) => withoutPath(acc, path), input.plan);
+  return createHash('sha256').update(canonicalJson({ plan, packet: input.packet }), 'utf8').digest('hex').slice(0, 32);
 }
 
 /** `plan --dry-run --input` に渡すのは `plan_task` の引数（`plan`）だけ。`run --input` には `{ plan, packet, idempotencyKey }` 全体を渡す。 */
@@ -237,7 +256,9 @@ export function interpretRun(result: ControllerOutcome, fallback: { runId: strin
   const attemptId = isIdentifier(attempt.attemptId) ? attempt.attemptId : null;
   const dispatchReason = reasonCode(dispatch.reason);
   if (status === 'rejected' && dispatch.duplicate === true && dispatchReason === 'IDEMPOTENCY_KEY_EXISTS') {
-    return { status: attemptId === null ? 'unknown-outcome' : 'launched', slotMayBeHeld: true, runId, taskId, attemptId, reason: attemptId === null ? dispatchReason : null, retryable: false };
+    // 起動済みと読むのは、再送で返った attempt が `RUNNING` のときだけ（取消済み・計画段階・不明な attempt を起動済みにしない。R2-1）
+    const running = attemptId !== null && attempt.status === 'RUNNING';
+    return { status: running ? 'launched' : 'unknown-outcome', slotMayBeHeld: true, runId, taskId, attemptId: running ? attemptId : null, reason: running ? null : dispatchReason, retryable: false };
   }
   if (status === 'rejected' && dispatchReason === 'IDEMPOTENCY_KEY_CONFLICT') {
     return { status: 'unknown-outcome', slotMayBeHeld: true, runId, taskId, attemptId: null, reason: dispatchReason, retryable: false };
@@ -294,20 +315,40 @@ export function markLeaseEnded(lease: Lease, outcome: string): Lease {
 // 完了報告
 // ---------------------------------------------------------------------------
 
-/** `status --json` の結果から、Task に属する attempt を特定した結果。 */
+/**
+ * `status --json` の結果から、Task に属する attempt を特定した結果。
+ * 「attempt がある」ことは「起動した」ことではない（起動前の確定拒否は `CANCELLED` の attempt を残し、スロットを解放する。AO-011 R2-1）。
+ * 起動済みと読むのは、attempt が `RUNNING` で、対応する意図が `DISPATCHED` のときだけ。
+ */
 export type AttemptBinding =
+  /** attempt が `RUNNING` で、対応する意図が `DISPATCHED`: 起動が確認できている。 */
   | { kind: 'bound'; attemptId: string }
-  /** この Task の attempt も未解決の意図も無い（Run が無い場合を含む）。起動されていない。 */
+  /** この Task の attempt も意図も無い（Run が無い場合を含む）。起動されていない。 */
   | { kind: 'none' }
-  /** 複数の attempt がある、または attempt 無しの未解決の意図がある。どれが対象か決められない。 */
+  /** 複数の attempt がある、意図と attempt が食い違う、未知の状態。どれが対象か・起動したかを決められない。 */
   | { kind: 'ambiguous' }
+  /** attempt が終端（`SUCCEEDED` / `FAILED` / `CANCELLED`）。起動前の拒否で取り消された場合を含む。`slotHeld` は Controller の永続スロットが残っているか（不明なら true）。 */
+  | { kind: 'terminal'; attemptId: string; attemptStatus: string; slotHeld: boolean }
+  /** attempt が `PLANNED`（意図は記録されたが、起動はまだ確認できていない）。 */
+  | { kind: 'planned'; attemptId: string }
+  /** attempt または意図が `UNKNOWN_OUTCOME`（応答喪失。照合を待つ）。 */
+  | { kind: 'unknown-outcome'; attemptId: string }
   /** `status` を読めなかった。起動の有無を決められない（`retryable` はタイムアウト・実行時エラー）。 */
   | { kind: 'unreadable'; retryable: boolean };
 
+const TERMINAL_ATTEMPT_STATUSES: ReadonlySet<string> = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED']);
+const UNRESOLVED_INTENT_STATUSES: ReadonlySet<string> = new Set(['INTENT_RECORDED', 'DISPATCHED', 'UNKNOWN_OUTCOME']);
+
 /**
- * `status --json`（`{ status: 'found', attempts, unresolvedIntents, ... }` / Run 不明は `{ status: 'not-found' }` で終了コード 3）から、
- * 対象 Task の attempt を**ちょうど 1 件に特定できたときだけ** `bound` にする。最新の ordinal を推測で選ばない
- * （別の attempt を終了済みとして精算してしまう: AO-011 R1-6）。
+ * `status --json`（`{ status: 'found', attempts, unresolvedIntents, result: { dispatchIntents, activeSlots }, ... }` / Run 不明は
+ * `{ status: 'not-found' }` で終了コード 3）から、対象 Task の attempt を**ちょうど 1 件に特定できたときだけ**状態を読む。
+ * 最新の ordinal を推測で選ばない（別の attempt を終了済みとして精算してしまう: AO-011 R1-6）。
+ *
+ * 状態（実サービスの語彙: attempt `PLANNED | RUNNING | SUCCEEDED | FAILED | CANCELLED | UNKNOWN_OUTCOME`、
+ * 意図 `INTENT_RECORDED | DISPATCHED | UNKNOWN_OUTCOME | RECONCILED_* | CANCELLED`）ごとに分け、どれも**再起動の根拠にしない**:
+ * - `RUNNING` + 意図 `DISPATCHED` だけが `bound`（起動済み）。意図が無い・別の状態なら `ambiguous`（fail-closed）。
+ * - 終端は `terminal`（未起動・取消・完了のどれでも、同じ Task を黙って再起動しない）。未解決の意図が残るなら `ambiguous`。
+ * - `PLANNED` は `planned`、`UNKNOWN_OUTCOME` は `unknown-outcome`。
  */
 export function bindAttemptFromStatus(result: ControllerOutcome, taskId: string): AttemptBinding {
   if (result.kind === 'halted' && isRecord(result.json) && result.json.status === 'not-found') return { kind: 'none' };
@@ -315,9 +356,29 @@ export function bindAttemptFromStatus(result: ControllerOutcome, taskId: string)
     return { kind: 'unreadable', retryable: isRetryableInfrastructure(result) };
   }
   const attempts = result.json.attempts.filter((a): a is Record<string, unknown> => isRecord(a) && a.taskId === taskId);
-  const intents = Array.isArray(result.json.unresolvedIntents) ? result.json.unresolvedIntents.filter((i) => isRecord(i) && i.taskId === taskId) : [];
-  if (attempts.length === 1 && isIdentifier(attempts[0]?.attemptId)) return { kind: 'bound', attemptId: attempts[0]?.attemptId as string };
+  const detail = isRecord(result.json.result) ? result.json.result : {};
+  // 全状態の意図（`result.dispatchIntents`）を優先し、無ければ未解決の意図の要約（`unresolvedIntents`）だけを使う
+  const intentSource = Array.isArray(detail.dispatchIntents) ? detail.dispatchIntents : Array.isArray(result.json.unresolvedIntents) ? result.json.unresolvedIntents : [];
+  const intents = intentSource.filter((i): i is Record<string, unknown> => isRecord(i) && i.taskId === taskId);
   if (attempts.length === 0 && intents.length === 0) return { kind: 'none' };
+  const only = attempts[0];
+  if (attempts.length !== 1 || only === undefined || !isIdentifier(only.attemptId)) return { kind: 'ambiguous' };
+  const attemptId = only.attemptId;
+  if (intents.some((i) => i.attemptId !== attemptId)) return { kind: 'ambiguous' };
+  const intentStatuses = intents.map((i) => (typeof i.status === 'string' ? i.status : ''));
+  const attemptStatus = typeof only.status === 'string' ? only.status : '';
+
+  if (attemptStatus === 'RUNNING') {
+    return intentStatuses.length === 1 && intentStatuses[0] === 'DISPATCHED' ? { kind: 'bound', attemptId } : { kind: 'ambiguous' };
+  }
+  if (attemptStatus === 'PLANNED') return { kind: 'planned', attemptId };
+  if (attemptStatus === 'UNKNOWN_OUTCOME') return { kind: 'unknown-outcome', attemptId };
+  if (TERMINAL_ATTEMPT_STATUSES.has(attemptStatus)) {
+    if (intentStatuses.some((s) => UNRESOLVED_INTENT_STATUSES.has(s))) return { kind: 'ambiguous' };
+    const slots = Array.isArray(detail.activeSlots) ? detail.activeSlots : null;
+    const slotHeld = slots === null ? true : slots.some((slot) => isRecord(slot) && slot.taskId === taskId);
+    return { kind: 'terminal', attemptId, attemptStatus, slotHeld };
+  }
   return { kind: 'ambiguous' };
 }
 

@@ -8,8 +8,9 @@
  * - `run` は呼ぶたびに**計画 ID を採番し直す**。冪等キーの要求指紋は計画 ID を含むため、同じ冪等キーで起動済みの `run` を呼び直すと
  *   `IDEMPOTENCY_KEY_CONFLICT`（`status: rejected`・終了コード 3）になる。同一要求の再送（`exact-duplicate` シナリオ）は
  *   `launched: false, duplicate: true, reason: IDEMPOTENCY_KEY_EXISTS` を返す（新規起動ではない）。
- * - `status` は `{ status: 'found', run, halted, tasks, attempts, unresolvedIntents, awaitingVerification }`、Run 不明は
- *   `{ status: 'not-found' }` で終了コード 3。これは Workflows アダプターが
+ * - `status` は `{ status: 'found', run, halted, tasks, attempts, unresolvedIntents, awaitingVerification, result: { dispatchIntents, activeSlots } }`
+ *   （attempt の状態は `RUNNING | SUCCEEDED | FAILED | CANCELLED`、起動済みの意図は `DISPATCHED`、終端の意図は `RECONCILED_*` / `CANCELLED`。AO-011 R2-1）、
+ *   Run 不明は `{ status: 'not-found' }` で終了コード 3。これは Workflows アダプターが
  * 「呼び出しをまたいでスロットが保持される Controller」と正しく連携することを確かめるためのもので、実 Controller の
  * スロット実装そのものの検証は tests/integration/（reservation・cli-report-status）が担う。
  *
@@ -22,6 +23,7 @@
  *     usage-error    … `run` が常に終了コード 2（使い方の誤り。やり直してはならない）
  *     leaky-stderr   … `run` が常に終了コード 1 で、標準エラーへ秘密値・絶対パスを出す（永続化に残らないことの検査用）
  *     exact-duplicate… 同じ冪等キーの再送を、同一要求として `duplicate` で返す
+ *     cancelled-before-launch … 最初の `run` が起動前の確定拒否（`PRE_LAUNCH_REJECTED`）になる。`CANCELLED` の attempt が残り、スロットは解放される
  * 呼び出し回数は DB の `runCalls` / `reportCalls`（Run ID ごと）に記録する。
  */
 import { createHash, randomBytes } from 'node:crypto';
@@ -31,7 +33,8 @@ interface Attempt {
   attemptId: string;
   taskId: string;
   ordinal: number;
-  status: 'running' | 'succeeded' | 'failed' | 'cancelled';
+  /** 実サービスの attempt の状態語彙（大文字）。 */
+  status: 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED';
 }
 interface FakeRun {
   runId: string;
@@ -159,12 +162,20 @@ async function main(): Promise<number> {
         process.stderr.write('fake-controller: simulated runtime error\n');
         return 1;
       }
+      if (scenario === 'cancelled-before-launch') {
+        // 実サービスの起動前確定拒否: 意図は CANCELLED、attempt は CANCELLED のまま残り、予約とスロットは解放される（外部プロセスは起動していない）
+        const cancelled: Attempt = { attemptId: `attempt-${randomBytes(3).toString('hex')}`, taskId, ordinal: 1, status: 'CANCELLED' };
+        db.runs[runId] = { runId, taskId, idempotencyKey: key, fingerprint, attempt: cancelled };
+        saveDb(dbPath, db);
+        out({ status: 'rejected', plan: planResult, dispatch: { ok: false, launched: false, reason: 'PRE_LAUNCH_REJECTED', attempt: cancelled }, enforcementNotice: 'fake' });
+        return 3;
+      }
       if (db.held.length >= db.limit) {
         saveDb(dbPath, db);
         out({ status: 'rejected', plan: planResult, dispatch: { ok: false, launched: false, reason: 'CLAIM_REJECTED', reasons: ['concurrency-exhausted'] }, enforcementNotice: 'fake' });
         return 3;
       }
-      const attempt: Attempt = { attemptId: `attempt-${randomBytes(3).toString('hex')}`, taskId, ordinal: 1, status: 'running' };
+      const attempt: Attempt = { attemptId: `attempt-${randomBytes(3).toString('hex')}`, taskId, ordinal: 1, status: 'RUNNING' };
       db.held.push(runId);
       db.runs[runId] = { runId, taskId, idempotencyKey: key, fingerprint, attempt };
       if (scenario === 'hang-once' && !db.consumed.includes(taskId)) {
@@ -185,14 +196,19 @@ async function main(): Promise<number> {
         out({ status: 'not-found', reason: 'RUN_NOT_FOUND', result: { ok: false, reason: 'RUN_NOT_FOUND' } });
         return 3;
       }
+      const attempts = [run.attempt, ...(run.extraAttempts ?? [])];
+      const running = run.attempt.status === 'RUNNING';
+      const intentStatus = (a: Attempt): string => (a.status === 'RUNNING' ? 'DISPATCHED' : a.status === 'CANCELLED' ? 'CANCELLED' : a.status === 'SUCCEEDED' ? 'RECONCILED_COMPLETED' : 'RECONCILED_FAILED');
+      const dispatchIntents = attempts.map((a) => ({ intentId: `intent-${a.attemptId}`, runId, taskId: a.taskId, attemptId: a.attemptId, status: intentStatus(a) }));
       out({
         status: 'found',
-        run: { runId, status: run.attempt.status === 'running' ? 'RUNNING' : 'DONE', replanCount: 0 },
+        run: { runId, status: running ? 'RUNNING' : 'DONE', replanCount: 0 },
         halted: false,
-        tasks: [{ taskId: run.taskId, status: run.attempt.status === 'running' ? 'RUNNING' : 'SUCCEEDED' }],
-        attempts: [run.attempt, ...(run.extraAttempts ?? [])],
-        unresolvedIntents: [],
+        tasks: [{ taskId: run.taskId, status: running ? 'RUNNING' : run.attempt.status === 'CANCELLED' ? 'CANCELLED' : 'SUCCEEDED' }],
+        attempts,
+        unresolvedIntents: dispatchIntents.filter((i) => i.status === 'DISPATCHED').map((i) => ({ taskId: i.taskId, attemptId: i.attemptId, status: i.status })),
         awaitingVerification: [],
+        result: { ok: true, dispatchIntents, activeSlots: db.held.includes(runId) ? [{ slotId: `slot-${runId}`, taskId: run.taskId, status: 'held' }] : [] },
       });
       return 0;
     }
@@ -216,7 +232,7 @@ async function main(): Promise<number> {
         out({ status: 'not-finalized', awaitingVerification: [{ taskId: run.taskId, attemptId: run.attempt.attemptId }], result: { ok: true, finalized: false, awaitingVerification: true } });
         return 3;
       }
-      run.attempt.status = input.outcome === 'completed' ? 'succeeded' : input.outcome === 'failed' ? 'failed' : 'cancelled';
+      run.attempt.status = input.outcome === 'completed' ? 'SUCCEEDED' : input.outcome === 'failed' ? 'FAILED' : 'CANCELLED';
       db.held = db.held.filter((id) => id !== run.runId);
       saveDb(dbPath, db);
       out({ status: 'finalized', awaitingVerification: [], result: { ok: true, finalized: true } });

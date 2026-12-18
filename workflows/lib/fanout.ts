@@ -39,20 +39,27 @@ export function mergeRetries<T>(first: readonly T[], retryIndexes: readonly numb
 
 export type AgentFailureClass = 'timeout' | 'infrastructure' | 'rejected' | 'unknown';
 
+/** 理由をこの長さまでなら読み切れるとみなす（超えたら、拒否の語が見つからない限り分類しない）。 */
+export const MAX_CLASSIFIABLE_REASON_LENGTH = 500;
+const REJECTION_PATTERN = /quota|usage limit|rate[ -]?limit|too many requests|\b429\b|polic(?:y|ies)|denied|forbidden|unauthori[sz]ed|permission|not allowed|auth(?:entication|orization)?\b|billing|paid|credit|budget|insufficient/i;
+
 /**
  * `T3.agent.try` の失敗（`{ outcome: 'failed', reason }`）を分類する。T3 は失敗の理由を機械可読に分類しない
  * （docs/research/workflows.md）ため、**許可リスト方式**にする。
  * - `rejected`: 使用量・レート制限・ポリシー・権限・認証・課金の拒否と読める理由。許可リストに合っても**拒否が優先**。
  * - `timeout`: 時間切れ。 `infrastructure`: 起動・通信・プロセスの失敗。
- * - `unknown`: 上のどれとも読めない・空・文字列でない。
+ * - `unknown`: 上のどれとも読めない・空・文字列でない・**長すぎて読み切れない**（上限 `MAX_CLASSIFIABLE_REASON_LENGTH` 超で拒否の語が無い）。
  * 理由の本文（パス・資格情報を含み得る）は分類にだけ使い、保存しない。
+ *
+ * 拒否の語は**理由の全文**から探す（先頭だけを見ると、`process exited … <長い出力> … quota exceeded` を基盤の失敗と読んで再試行し、
+ * 契約使用量を二重に消費する。AO-011 R2-4）。リトライ可と読むのは、上限以内で、拒否の語が無く、時間切れ・基盤の失敗の語がある場合だけ。
  */
 export function classifyAgentFailure(reason: unknown): AgentFailureClass {
   if (typeof reason !== 'string' || reason.trim() === '') return 'unknown';
-  const text = reason.slice(0, 500);
-  if (/quota|usage limit|rate[ -]?limit|too many requests|\b429\b|polic(?:y|ies)|denied|forbidden|unauthori[sz]ed|permission|not allowed|auth(?:entication|orization)?\b|billing|paid|credit|budget|insufficient/i.test(text)) return 'rejected';
-  if (/time[ds]?[ -]?out|deadline exceeded|ETIMEDOUT/i.test(text)) return 'timeout';
-  if (/ECONNRESET|EPIPE|spawn(?:ed)? (?:failed|error)|failed to spawn|process (?:exited|crashed|terminated)|runtime error|transport (?:closed|error)/i.test(text)) return 'infrastructure';
+  if (REJECTION_PATTERN.test(reason)) return 'rejected';
+  if (reason.length > MAX_CLASSIFIABLE_REASON_LENGTH) return 'unknown';
+  if (/time[ds]?[ -]?out|deadline exceeded|ETIMEDOUT/i.test(reason)) return 'timeout';
+  if (/ECONNRESET|EPIPE|spawn(?:ed)? (?:failed|error)|failed to spawn|process (?:exited|crashed|terminated)|runtime error|transport (?:closed|error)/i.test(reason)) return 'infrastructure';
   return 'unknown';
 }
 

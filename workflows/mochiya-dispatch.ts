@@ -209,11 +209,12 @@ workflow(
             const stored = yield* store.entry(leaseKey(run.id, i), LeaseEntry).get;
             if (Option.isNone(stored)) return data(false, 'lease-missing', null);
             const lease = leaseOf(stored.value);
-            if (lease.attemptId !== null) return data(true, 'ok', { attemptId: lease.attemptId });
+            // 起動済み（RUNNING + DISPATCHED）であることを、lease に attempt が記録済みでも毎回 status で確かめる（取消済み・不明な attempt を確認させない）。
             const binding = yield* io(() => resolveAttempt(nodeExec, config, lease));
             if (binding.kind !== 'bound') return data(false, `attempt-${binding.kind}`, null);
-            yield* store.entry(leaseKey(run.id, i), LeaseEntry).set({ ...lease, attemptId: binding.attemptId });
-            return data(true, 'ok', { attemptId: binding.attemptId });
+            if (lease.attemptId !== null && lease.attemptId !== binding.attemptId) return data(false, 'attempt-changed', null);
+            if (lease.attemptId === null) yield* store.entry(leaseKey(run.id, i), LeaseEntry).set({ ...lease, attemptId: binding.attemptId });
+            return data(true, 'ok', { controllerRunId: lease.controllerRunId, taskId: lease.taskId, attemptId: binding.attemptId });
           }),
         ),
       );
@@ -221,12 +222,13 @@ workflow(
         outcomes.push({ index: i, dispatch: d.status, completion: resolved.code });
         continue;
       }
-      const attemptId = JSON.parse(resolved.json).attemptId;
+      // 運用者に見せる不変の対象の組。ask の `data` にし、同じ値を報告の step へ渡して、store の lease が差し替わっていないかを突き合わせる（R2-3）。
+      const shown = JSON.parse(resolved.json);
       const answer = yield* ask(`confirm-${i}`, {
         title: `Task ${i}: has the child finished? (choose only after confirming it is no longer running)`,
         choices: [...COMPLETION_CHOICES],
         kind: 'completion',
-        data: { controllerRunId: d.runId, taskId: d.taskId, attemptId },
+        data: shown,
         timeout: config.completionTimeout,
       });
       if (Option.isNone(answer) || answer.value.choice === 'keep-holding') {
@@ -242,7 +244,7 @@ workflow(
             const stored = yield* store.entry(leaseKey(run.id, i), LeaseEntry).get;
             if (Option.isNone(stored)) return data(false, 'lease-missing', null);
             const lease = leaseOf(stored.value);
-            const out = yield* io(() => reportTask(nodeExec, config, { lease, workflowRunId: run.id, index: i, choice, evidenceFile: input.evidenceFiles[i] ?? null }));
+            const out = yield* io(() => reportTask(nodeExec, config, { lease, shown, workflowRunId: run.id, index: i, choice, evidenceFile: input.evidenceFiles[i] ?? null }));
             if (!out.ok) return data(false, out.code, null);
             // 精算（finalized）が確認できたときだけ lease を settled にする。それ以外は held のまま。
             if (out.summary.finalized) yield* store.entry(leaseKey(run.id, i), LeaseEntry).set({ ...lease, state: 'settled', endedWith: null });

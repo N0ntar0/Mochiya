@@ -55,6 +55,7 @@ workflow(
 
     const indexes = Array.from({ length: input.briefs.length }, (_, i) => i);
     let results = yield* Effect.all(indexes.map((i) => probe(i, '')), { concurrency: fanoutConcurrency(indexes.length, input.maxParallel) });
+    // 理由は全文から拒否の語を探して分類する（長い出力の末尾の quota / policy も拒否。読み切れない長さは不明として再試行しない）
     const retry = input.retryInfrastructure === false ? [] : selectSequentialRetries(results, (r) => r.outcome === 'failed' && isRetryableAgentFailure(r.reason));
     if (retry.length > 0) {
       const retried = [];

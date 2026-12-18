@@ -73,6 +73,8 @@ export class FakeT3 {
   readonly storeData = new Map<string, unknown>();
   readonly pools = new Map<string, PoolStats>();
   readonly asked: string[] = [];
+  /** ask 名 → 最後に出した ask の `data`（運用者に見せた内容の検査用）。 */
+  readonly askData = new Map<string, unknown>();
   readonly stepsRun: string[] = [];
   private readonly active = new Map<string, number>();
   private readonly waiters = new Map<string, Array<() => void>>();
@@ -154,12 +156,13 @@ export class FakeT3 {
             t3.stepDepth -= 1;
           }
         }),
-      ask: (name: string, options: { choices: string[]; timeout?: string }) =>
+      ask: (name: string, options: { choices: string[]; timeout?: string; data?: unknown }) =>
         new Eff(async () => {
           t3.claim(name);
           const stored = t3.journal.get(name);
           if (stored !== undefined) return JSON.parse(stored) as unknown;
           t3.asked.push(name);
+          t3.askData.set(name, JSON.parse(JSON.stringify(options.data ?? null)));
           const scripted = t3.answers[name];
           const answer = typeof scripted === 'function' ? scripted() : scripted;
           if (answer === 'CANCEL') throw new CancelSignal();

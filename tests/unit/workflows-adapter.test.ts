@@ -43,7 +43,7 @@ import {
 } from '../../workflows/lib/dispatch.ts';
 import type { Lease } from '../../workflows/lib/dispatch.ts';
 import type { ExecFn, ExecResult } from '../../workflows/lib/exec.ts';
-import { classifyAgentFailure, fanoutConcurrency, isRetryableAgentFailure, mergeRetries, selectSequentialRetries } from '../../workflows/lib/fanout.ts';
+import { MAX_CLASSIFIABLE_REASON_LENGTH, classifyAgentFailure, fanoutConcurrency, isRetryableAgentFailure, mergeRetries, selectSequentialRetries } from '../../workflows/lib/fanout.ts';
 import { ioFailureCode } from '../../workflows/lib/ops.ts';
 import { decideSignal, guardedSignal, parseRunState, parseRunStatus } from '../../workflows/lib/signal-guard.ts';
 import type { T3Cli } from '../../workflows/lib/signal-guard.ts';
@@ -322,10 +322,15 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
   it('同じ冪等キーの再送（実サービスの形）: 同一要求の duplicate + attempt は launched、attempt 無しは結果不明、CONFLICT は起動済みとして扱う（R1-2）', () => {
     const plan = { ok: true, outcome: 'selected', dispatchable: true, planId: 'plan-2', runId: 'run-1', taskId: 'task-1' };
     const duplicate = interpretRun(
-      outcome('halted', { status: 'rejected', plan, dispatch: { ok: true, launched: false, duplicate: true, reason: 'IDEMPOTENCY_KEY_EXISTS', attempt: { attemptId: 'attempt-1' } } }, 3),
+      outcome('halted', { status: 'rejected', plan, dispatch: { ok: true, launched: false, duplicate: true, reason: 'IDEMPOTENCY_KEY_EXISTS', attempt: { attemptId: 'attempt-1', status: 'RUNNING' } } }, 3),
     );
     assert.deepEqual(duplicate, { status: 'launched', slotMayBeHeld: true, runId: 'run-1', taskId: 'task-1', attemptId: 'attempt-1', reason: null, retryable: false });
     assert.equal(newLease(duplicate)?.attemptId, 'attempt-1');
+    // R2-1: 再送で返った attempt が RUNNING でなければ（起動前の確定拒否で CANCELLED・計画段階・不明）、起動済みと読まない
+    for (const status of ['CANCELLED', 'PLANNED', 'UNKNOWN_OUTCOME', 'FAILED', undefined]) {
+      const notRunning = interpretRun(outcome('halted', { status: 'rejected', plan, dispatch: { ok: true, launched: false, duplicate: true, reason: 'IDEMPOTENCY_KEY_EXISTS', attempt: { attemptId: 'attempt-1', status } } }, 3));
+      assert.deepEqual([notRunning.status, notRunning.slotMayBeHeld, notRunning.attemptId], ['unknown-outcome', true, null], String(status));
+    }
     const noAttempt = interpretRun(outcome('halted', { status: 'rejected', plan, dispatch: { ok: true, launched: false, duplicate: true, reason: 'IDEMPOTENCY_KEY_EXISTS' } }, 3));
     assert.deepEqual([noAttempt.status, noAttempt.slotMayBeHeld, noAttempt.attemptId, noAttempt.retryable], ['unknown-outcome', true, null, false]);
     const conflict = interpretRun(outcome('halted', { status: 'rejected', plan, dispatch: { ok: false, launched: false, reason: 'IDEMPOTENCY_KEY_CONFLICT', existingRunId: 'run-1' } }, 3));
@@ -380,24 +385,43 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
     assert.equal(interpretReport(asOutcome(refused.code, refused.stdout)).finalized, false);
   });
 
-  it('status（実 CLI の出力）: 対象 Task の attempt が 1 件に特定できるときだけ束縛する。複数・意図だけ・読めないときは推測しない（R1-6）', async () => {
-    const status = async (attempts: unknown[], dispatchIntents: unknown[] = []) => {
+  it('status（実 CLI の出力）: 対象 Task の attempt が 1 件に特定でき、RUNNING + DISPATCHED のときだけ束縛する。複数・意図だけ・読めないときは推測しない（R1-6 / R2-1）', async () => {
+    const status = async (attempts: unknown[], dispatchIntents: unknown[] = [], activeSlots: unknown[] = []) => {
       const { code, stdout } = await cli(
         ['status', '--json', '--run', 'run-1'],
-        fakeRuntime({ get_run_status: { ok: true, run: { runId: 'run-1', status: 'RUNNING', replanCount: 0 }, tasks: [], attempts, dispatchIntents, awaitingVerification: [] } }),
+        fakeRuntime({ get_run_status: { ok: true, run: { runId: 'run-1', status: 'RUNNING', replanCount: 0 }, tasks: [], attempts, dispatchIntents, activeSlots, awaitingVerification: [] } }),
         cwd,
       );
       return asOutcome(code, stdout);
     };
+    const intent = (attemptId: string, taskId: string, state: string) => ({ intentId: `i-${attemptId}`, runId: 'run-1', taskId, attemptId, status: state });
     const one = { attemptId: 'attempt-1', taskId: 'task-1', ordinal: 1, status: 'RUNNING', routeId: null };
     const other = { attemptId: 'attempt-x', taskId: 'task-other', ordinal: 9, status: 'RUNNING', routeId: null };
-    assert.deepEqual(bindAttemptFromStatus(await status([one, other]), 'task-1'), { kind: 'bound', attemptId: 'attempt-1' });
-    assert.deepEqual(bindAttemptFromStatus(await status([one, other]), 'task-none'), { kind: 'none' });
+    const dispatched = [intent('attempt-1', 'task-1', 'DISPATCHED'), intent('attempt-x', 'task-other', 'DISPATCHED')];
+    assert.deepEqual(bindAttemptFromStatus(await status([one, other], dispatched), 'task-1'), { kind: 'bound', attemptId: 'attempt-1' });
+    assert.deepEqual(bindAttemptFromStatus(await status([one, other], dispatched), 'task-none'), { kind: 'none' });
     // 複数の attempt: 最新の ordinal を選ばない
     const second = { ...one, attemptId: 'attempt-2', ordinal: 2 };
-    assert.deepEqual(bindAttemptFromStatus(await status([one, second]), 'task-1'), { kind: 'ambiguous' });
+    assert.deepEqual(bindAttemptFromStatus(await status([one, second], [...dispatched, intent('attempt-2', 'task-1', 'DISPATCHED')]), 'task-1'), { kind: 'ambiguous' });
     // attempt 無しの未解決の意図
-    assert.deepEqual(bindAttemptFromStatus(await status([], [{ intentId: 'i-1', runId: 'run-1', taskId: 'task-1', attemptId: 'attempt-9', status: 'PENDING' }]), 'task-1'), { kind: 'ambiguous' });
+    assert.deepEqual(bindAttemptFromStatus(await status([], [intent('attempt-9', 'task-1', 'INTENT_RECORDED')]), 'task-1'), { kind: 'ambiguous' });
+    // R2-1: RUNNING でも対応する DISPATCHED の意図が無い・別の状態・別の attempt の意図なら、起動済みと読まない
+    for (const intents of [[], [intent('attempt-1', 'task-1', 'INTENT_RECORDED')], [intent('attempt-1', 'task-1', 'UNKNOWN_OUTCOME')], [intent('attempt-9', 'task-1', 'DISPATCHED')]]) {
+      assert.deepEqual(bindAttemptFromStatus(await status([one], intents), 'task-1'), { kind: 'ambiguous' }, JSON.stringify(intents));
+    }
+    // R2-1: 起動前の確定拒否 = CANCELLED の attempt + CANCELLED の意図 + スロットなし。unique でも launched ではない
+    const cancelled = { ...one, status: 'CANCELLED' };
+    assert.deepEqual(bindAttemptFromStatus(await status([cancelled], [intent('attempt-1', 'task-1', 'CANCELLED')], []), 'task-1'), { kind: 'terminal', attemptId: 'attempt-1', attemptStatus: 'CANCELLED', slotHeld: false });
+    // 終端でもスロットが残っていれば slotHeld（別の Task のスロットは数えない）。activeSlots が読めないときは保持とみなす
+    const slot = { slotId: 's-1', taskId: 'task-1', status: 'held' };
+    assert.equal((await bindOf(status, 'FAILED', 'RECONCILED_FAILED', [slot])).slotHeld, true);
+    assert.equal((await bindOf(status, 'SUCCEEDED', 'RECONCILED_COMPLETED', [{ ...slot, taskId: 'task-other' }])).slotHeld, false);
+    // 終端の attempt に未解決の意図が残るなら読み切れない
+    assert.deepEqual(bindAttemptFromStatus(await status([cancelled], [intent('attempt-1', 'task-1', 'INTENT_RECORDED')]), 'task-1'), { kind: 'ambiguous' });
+    // 計画段階・結果不明・未知の状態
+    assert.deepEqual(bindAttemptFromStatus(await status([{ ...one, status: 'PLANNED' }], [intent('attempt-1', 'task-1', 'INTENT_RECORDED')]), 'task-1'), { kind: 'planned', attemptId: 'attempt-1' });
+    assert.deepEqual(bindAttemptFromStatus(await status([{ ...one, status: 'UNKNOWN_OUTCOME' }], [intent('attempt-1', 'task-1', 'UNKNOWN_OUTCOME')]), 'task-1'), { kind: 'unknown-outcome', attemptId: 'attempt-1' });
+    assert.deepEqual(bindAttemptFromStatus(await status([{ ...one, status: 'running' }], [intent('attempt-1', 'task-1', 'DISPATCHED')]), 'task-1'), { kind: 'ambiguous' }, '語彙外の状態は起動済みと読まない');
     // 読めない・Run 不明
     assert.deepEqual(bindAttemptFromStatus(outcome('error', null, 1), 'task-1'), { kind: 'unreadable', retryable: true });
     assert.deepEqual(bindAttemptFromStatus(outcome('usage-error', null, 2), 'task-1'), { kind: 'unreadable', retryable: false });
@@ -408,6 +432,14 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
     assert.equal(checkBoundAttempt(await status([one, second]), 'task-1', 'attempt-2'), 'ok');
     assert.equal(checkBoundAttempt(await status([one]), 'task-1', 'attempt-zzz'), 'attempt-missing');
     assert.equal(checkBoundAttempt(outcome('error', null, 1), 'task-1', 'attempt-1'), 'status-unavailable');
+
+    /** 終端の attempt 1 件（`attemptStatus` / 意図 `intentStatus` / `slots`）の束縛結果。 */
+    async function bindOf(statusFn: typeof status, attemptStatus: string, intentStatus: string, slots: unknown[]) {
+      const binding = bindAttemptFromStatus(await statusFn([{ ...one, status: attemptStatus }], [intent('attempt-1', 'task-1', intentStatus)], slots), 'task-1');
+      assert.equal(binding.kind, 'terminal');
+      if (binding.kind !== 'terminal') throw new Error('unreachable');
+      return binding;
+    }
   });
 
   it('task show --json: 生成した { plan, packet, idempotencyKey } を読め、Workflow 由来の決定的な ID へ差し替えられる', async () => {
@@ -441,6 +473,28 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
     const changed = { ...derived, packet: { ...derived.packet, objective: 'changed' } };
     assert.notEqual(digestOf(changed), digestOf(derived));
     assert.match(digestOf(derived), /^[0-9a-f]{32}$/);
+    // R2-2: 実行に影響する入力（modifier / refreshQuota / 実行環境 / 見積り / 受入条件 …）は、変わるとダイジェストも変わる
+    const mutate = (path: string[], value: unknown): string => {
+      const clone = structuredClone(derived) as unknown as Record<string, unknown>;
+      let node = clone;
+      for (const key of path.slice(0, -1)) node = node[key] as Record<string, unknown>;
+      node[path[path.length - 1] as string] = value;
+      return digestOf(clone as unknown as typeof derived);
+    };
+    const base = digestOf(derived);
+    assert.notEqual(mutate(['plan', 'modifier'], 'quality'), base, 'modifier');
+    assert.notEqual(mutate(['plan', 'refreshQuota'], !(derived.plan.refreshQuota as boolean)), base, 'refreshQuota');
+    assert.notEqual(mutate(['plan', 'environment', 'dirty'], true), base, 'environment.dirty');
+    assert.notEqual(mutate(['plan', 'environment', 'baseCommit'], 'deadbeef'), base, 'environment.baseCommit');
+    assert.notEqual(mutate(['plan', 'analysis', 'risk'], 'critical'), base, 'analysis.risk');
+    assert.notEqual(mutate(['plan', 'analysis', 'estimatedDemand'], []), base, 'analysis.estimatedDemand');
+    assert.notEqual(mutate(['plan', 'analysis', 'analysis', 'stage'], 'S9'), base, 'analysis.analysis.stage');
+    assert.notEqual(mutate(['plan', 'someFutureField'], 1), base, '未知の新しい入力も既定でダイジェストに入る（許可リスト以外は除外しない）');
+    assert.notEqual(mutate(['packet', 'permissions', 'push'], true), base, 'packet.permissions');
+    // 除外するのは許可リストの揮発値だけ
+    assert.equal(mutate(['plan', 'analysis', 'analysis', 'analyzedAt'], '2001-01-01T00:00:00.000Z'), base, 'analyzedAt');
+    assert.equal(mutate(['plan', 'environment', 'observedAt'], '2001-01-01T00:00:00.000Z'), base, 'environment.observedAt');
+    assert.equal(mutate(['plan', 'environment', 'freeChildSlots'], 0), base, 'environment.freeChildSlots');
     // plan --dry-run には plan（plan_task の引数）だけを渡す
     assert.equal(planInputFor(derived), derived.plan);
   });
@@ -534,6 +588,22 @@ describe('AO-011 fanout: ACP ファンアウト失敗（上流 #48702）の緩�
     assert.equal(classifyAgentFailure('timed out'), 'timeout');
     assert.equal(classifyAgentFailure('ECONNRESET'), 'infrastructure');
     assert.equal(classifyAgentFailure('???'), 'unknown');
+  });
+
+  it('R2-4: 理由は全文から拒否の語を探す。先頭 500 文字より後ろの quota / policy / auth / rate limit は rejected、長すぎて読み切れない理由は unknown（やり直さない）', () => {
+    const filler = 'x'.repeat(600);
+    for (const tail of ['quota exceeded', 'blocked by policy', 'authentication failed', 'rate limit reached', 'HTTP 429', 'billing disabled']) {
+      const reason = `process exited with code 1: ${filler} ${tail}`;
+      assert.equal(classifyAgentFailure(reason), 'rejected', tail);
+      assert.equal(isRetryableAgentFailure(reason), false, tail);
+    }
+    // 拒否の語が無くても、読み切れない長さの理由は基盤の失敗・時間切れと決めつけない
+    for (const reason of [`process exited unexpectedly ${filler}`, `timed out ${filler}`, `ECONNRESET ${filler}`]) {
+      assert.equal(classifyAgentFailure(reason), 'unknown');
+      assert.equal(isRetryableAgentFailure(reason), false);
+    }
+    // 上限ちょうどまでは従来どおり分類する
+    assert.equal(classifyAgentFailure(`process exited ${'y'.repeat(MAX_CLASSIFIABLE_REASON_LENGTH - 15)}`), 'infrastructure');
   });
 });
 

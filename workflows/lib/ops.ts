@@ -105,9 +105,12 @@ const NOT_RUN: Pick<RunSummary, 'slotMayBeHeld' | 'attemptId' | 'retryable'> = {
  * 呼び直すと、すでに起動していれば `IDEMPOTENCY_KEY_CONFLICT`（要求が違う）になり、起動の有無を読み違える。そのため、
  * 起動済みなら `run` を呼び直さず、`status` の attempt をそのまま起動済みとして返す。
  *
- * - attempt が 1 件に特定できる → 起動済み（`launched`、再突合）。`run` は呼ばない。
+ * - attempt が `RUNNING` かつ意図が `DISPATCHED` → 起動済み（`launched`、再突合）。`run` は呼ばない。
+ * - attempt が終端（起動前の確定拒否で `CANCELLED` になった場合を含む）→ **起動していない・または終わっている**。`launched` にせず、再起動もしない。
+ *   スロットが残っているかは `status` の `activeSlots` で見る（解放済みなら `slotMayBeHeld: false`）。
+ * - `PLANNED` / `UNKNOWN_OUTCOME` / 状態が読み切れない（複数・意図だけ・食い違い）/ `status` が読めない → 起動の有無を決められない。
+ *   **`run` を呼ばず**、スロットを保持している可能性ありで返す（fail-closed）。
  * - 何も無い（Run 不明を含む）→ 未起動。`run` を呼ぶ。
- * - 複数・意図だけ・`status` が読めない → 起動の有無を決められない。**`run` を呼ばず**、スロットを保持している可能性ありで返す（fail-closed）。
  */
 export async function launchTask(
   exec: ExecFn,
@@ -120,6 +123,11 @@ export async function launchTask(
 
   const binding = bindAttemptFromStatus(await callController(exec, config, { kind: 'status', runId }), taskId);
   if (binding.kind === 'bound') return { status: 'launched', ...held, attemptId: binding.attemptId, reason: null };
+  if (binding.kind === 'terminal') {
+    return { status: 'rejected', ...held, slotMayBeHeld: binding.slotHeld, attemptId: binding.attemptId, reason: `attempt-${binding.attemptStatus.toLowerCase()}` };
+  }
+  if (binding.kind === 'planned') return { status: 'unknown-outcome', ...held, attemptId: binding.attemptId, reason: 'attempt-planned' };
+  if (binding.kind === 'unknown-outcome') return { status: 'unknown-outcome', ...held, attemptId: binding.attemptId, reason: 'attempt-unknown-outcome' };
   if (binding.kind === 'ambiguous') return { status: 'unknown-outcome', ...held, reason: 'attempt-ambiguous' };
   if (binding.kind === 'unreadable') return { status: 'controller-error', ...held, reason: 'status-unreadable', retryable: binding.retryable };
 
@@ -129,25 +137,34 @@ export async function launchTask(
   return interpretRun(out, { runId, taskId });
 }
 
-/** 起動後（`ask` の前）に、この Task の attempt を 1 件に特定する。特定できなければ確認の ask へ進まない。 */
+/** 起動後（`ask` の前）に、この Task の attempt を 1 件に特定し、起動済み（`RUNNING` + `DISPATCHED`）であることを確かめる。そうでなければ確認の ask へ進まない。 */
 export async function resolveAttempt(exec: ExecFn, config: ControllerConfig, lease: Pick<Lease, 'controllerRunId' | 'taskId'>): Promise<AttemptBinding> {
   return bindAttemptFromStatus(await callController(exec, config, { kind: 'status', runId: lease.controllerRunId }), lease.taskId);
 }
 
 export type ReportResult = { ok: true; summary: ReportSummary } | { ok: false; code: string };
 
+/** 運用者に見せた（`ask` の `data` にした）、不変の対象の組。報告はこの組に対してだけ送る（AO-011 R2-3）。 */
+export interface ShownAttempt {
+  controllerRunId: string;
+  taskId: string;
+  attemptId: string;
+}
+
 /**
- * 完了報告。運用者が終了を確認した attempt（束縛済み）が、報告の直前にも同じ Task の最新の attempt であることを確かめてから送る。
- * 証跡ファイルは `completed` のときだけ読む（読めなければ報告しない）。
+ * 完了報告。**運用者に見せた対象（`shown`）**に対してだけ報告する。store から読み直した lease が `shown` と一致しない
+ * （ask の待ち中に lease が差し替えられた）なら送らない。そのうえで Controller の `status` でも、`shown` の attempt が
+ * 同じ Task の最新の attempt のままであることを確かめてから送る。証跡ファイルは `completed` のときだけ読む（読めなければ報告しない）。
  */
 export async function reportTask(
   exec: ExecFn,
   config: ControllerConfig,
-  request: { lease: Lease; workflowRunId: string; index: number; choice: ReportOutcome; evidenceFile: string | null },
+  request: { lease: Lease; shown: ShownAttempt; workflowRunId: string; index: number; choice: ReportOutcome; evidenceFile: string | null },
 ): Promise<ReportResult> {
-  const { lease } = request;
-  if (lease.attemptId === null) return { ok: false, code: 'attempt-unknown' };
-  const check = checkBoundAttempt(await callController(exec, config, { kind: 'status', runId: lease.controllerRunId }), lease.taskId, lease.attemptId);
+  const { lease, shown } = request;
+  if (lease.controllerRunId !== shown.controllerRunId || lease.taskId !== shown.taskId || lease.attemptId !== shown.attemptId) return { ok: false, code: 'lease-changed' };
+  if (lease.state !== 'held') return { ok: false, code: 'lease-not-held' };
+  const check = checkBoundAttempt(await callController(exec, config, { kind: 'status', runId: shown.controllerRunId }), shown.taskId, shown.attemptId);
   if (check !== 'ok') return { ok: false, code: check };
   let evidence = null;
   if (request.choice === 'completed' && request.evidenceFile !== null && request.evidenceFile !== '') {
@@ -157,7 +174,7 @@ export async function reportTask(
       return { ok: false, code: 'evidence-unreadable' };
     }
   }
-  const body = buildReportInput(lease, request.choice, true, evidence);
+  const body = buildReportInput({ ...lease, controllerRunId: shown.controllerRunId, taskId: shown.taskId, attemptId: shown.attemptId }, request.choice, true, evidence);
   if (body === null) return { ok: false, code: 'attempt-unknown' };
   const summary = await withTempJson(config, safeName(request.workflowRunId, request.index, 'report'), body, async (file) => interpretReport(await callController(exec, config, { kind: 'report', inputFile: file })));
   return { ok: true, summary };

@@ -23,11 +23,13 @@ import { fileURLToPath } from 'node:url';
 import { stringify } from 'yaml';
 import { runCli } from '../../src/cli/index.ts';
 import type { CliDeps } from '../../src/cli/index.ts';
+import { offlineCatalog } from '../../src/cli/index.ts';
 import { createLiveRuntime } from '../../src/cli/live-runtime.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
 import type { BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
 import type { ExecutionEnvironment, ModelsConfig, PolicyConfig, TaskAnalysis, TaskPacket } from '../../src/core/contracts/schemas.ts';
 import { level5 } from '../../src/core/mode-planner/planner.ts';
+import type { MochiyaOrchestratorService } from '../../src/mcp/service.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const policyPath = join(repoRoot, 'config', 'policies.yaml');
@@ -64,6 +66,11 @@ const PLAN_MARKER = 'fixturePrivateValue74';
 const LIMIT_KEY_MARKER = 'LIMITKEYMARKER74abcdef0123';
 const SCOPE_LABEL_MARKER = 'SCOPELABELMARKER75abcdef0123';
 const MALFORMED_KEY_MARKER = 'MALFORMEDKEYMARKER76abcdef0123';
+/** 外部（T3）が観測した値として混ぜる識別子。英数字だけで、伏せ字化では検出できない（R3-2）。 */
+const OBS_MODEL_MARKER = 'OBSERVEDMODELMARKER77abcdef0123';
+const OBS_PROVIDER_MARKER = 'OBSERVEDPROVIDERMARKER77abcdef01';
+const OBS_EFFORT_MARKER = 'OBSERVEDEFFORTMARKER77abcdef0123';
+const OBSERVED_MARKERS = [OBS_MODEL_MARKER, OBS_PROVIDER_MARKER, OBS_EFFORT_MARKER] as const;
 const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT, PLAN_MARKER, LIMIT_KEY_MARKER, SCOPE_LABEL_MARKER, MALFORMED_KEY_MARKER] as const;
 
 // ---------------------------------------------------------------------------
@@ -220,6 +227,12 @@ interface Behavior {
   codexMalformedKey?: string;
   /** Claude `/usage` に追加するモデル固有枠の表示名（外部由来の識別子）。 */
   claudeScopedLabel?: string;
+  /** t3 の起動後に `show` / `configure` が返すプロバイダー ID（外部観測値のサニタイズ検証用）。 */
+  observedProvider?: string;
+  /** t3 の起動後に `configure` が返す推論強度オプションの値。 */
+  observedEffort?: string;
+  /** `configure`（設定参照）が失敗する（推論強度が取れない部分観測: `show` だけで判明したプロバイダー・モデルが残る）。 */
+  configureFails?: boolean;
 }
 
 function usageStdout(used: { session: number; weekly: number } = { session: 2, weekly: 11 }, scopedLabel?: string): string {
@@ -291,6 +304,11 @@ class World {
     },
   };
 
+  /** 起動済みスレッドの観測値を書き換える（再起動後の照合・取消時の照合で外部観測が変わった状況を再現する）。 */
+  mutateThreads(patch: { providerInstanceId?: string; model?: string }): void {
+    for (const t of this.#threads.values()) Object.assign(t, patch);
+  }
+
   /** プロバイダー CLI のみ（t3 を除く）。 */
   providerCalls(): Call[] {
     return this.calls.filter((c) => !c.command.endsWith('/t3'));
@@ -344,9 +362,9 @@ class World {
       this.#threads.set(threadId, {
         threadId,
         title: flag('--title') ?? null,
-        providerInstanceId: flag('--provider') ?? 'unknown',
+        providerInstanceId: this.behavior.observedProvider ?? flag('--provider') ?? 'unknown',
         model: this.behavior.observedModel ?? flag('--model') ?? 'unknown',
-        effort: effortOpt?.slice('effort='.length) ?? 'high',
+        effort: this.behavior.observedEffort ?? effortOpt?.slice('effort='.length) ?? 'high',
       });
       return this.#reply({ stdout: JSON.stringify({ threadId, runId: `run-ext-${this.#seq}`, status: 'started', reply: null, error: null }) });
     }
@@ -360,7 +378,7 @@ class World {
       });
     }
     if (sub === 'configure') {
-      if (t === undefined) return this.#reply({ exitCode: 1, stderr: 'not found' });
+      if (t === undefined || this.behavior.configureFails === true) return this.#reply({ exitCode: 1, stderr: 'not found' });
       return this.#reply({ stdout: JSON.stringify({ instanceId: t.providerInstanceId, model: t.model, options: [{ id: 'effort', value: t.effort }] }) });
     }
     if (sub === 'list') return this.#reply({ stdout: JSON.stringify([...this.#threads.values()].map((x) => ({ threadId: x.threadId, title: x.title }))) });
@@ -1059,6 +1077,161 @@ describe('R2-1: 観測のキャッシュと最小間隔は 1 つの正本（実�
       assert.equal(recovered.launched, true, JSON.stringify(recovered));
       assert.equal(world.t3Calls('start').length, 1);
     });
+  });
+});
+
+describe('R3-2: 外部（T3）が観測した provider / model / effort は、許可リストに無ければ平文で応答・決定ログ・チェックポイント・DB（WAL を含む）へ出さない', () => {
+  const ROUTE = 'provider-a::model-a::high';
+  const OBS_HASH = 'obs_[0-9a-f]{32}';
+
+  function assertNoObservedMarkers(label: string, text: string): void {
+    for (const marker of OBSERVED_MARKERS) assert.ok(!text.includes(marker), `${label} leaked ${marker}`);
+  }
+
+  /** 応答・全テーブル・開いたままの WAL を走査する。WAL が実在し空でないことも確かめる。 */
+  function scanOpenDb(label: string, dbPath: string): void {
+    const walPath = `${dbPath}-wal`;
+    assert.ok(existsSync(walPath) && readFileSync(walPath).length > 0, `${label}: 接続中は WAL が存在し空でない`);
+    assertNoObservedMarkers(`${label} sqlite bytes (open, incl. WAL)`, dbBytes(dbPath));
+    assertNoObservedMarkers(`${label} wal (open)`, readFileSync(walPath).toString('latin1'));
+  }
+
+  /** 決定ログの `executed.routeId` を列挙する。 */
+  function executedLabels(status: Record<string, unknown>): string[] {
+    return (status.decisions as Array<{ executed: unknown }>).flatMap((d) => (typeof d.executed === 'object' && d.executed !== null ? [String((d.executed as { routeId: string }).routeId)] : []));
+  }
+
+  async function mismatchScenario(
+    name: string,
+    behavior: ConstructorParameters<typeof World>[0],
+  ): Promise<{ dispatched: Record<string, unknown>; status: Record<string, unknown>; world: World }> {
+    const dir = tempDir(`r32 ${name}`);
+    const dbPath = join(dir, 'state db.sqlite');
+    const world = new World(behavior);
+    let result: { dispatched: Record<string, unknown>; status: Record<string, unknown> } | null = null;
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      await s.submit();
+      const p1 = await s.plan(`task-r32-${name}-1`, { refreshQuota: true, requestedRouteId: ROUTE });
+      const p2 = await s.plan(`task-r32-${name}-2`, { runId: str(p1.runId), requestedRouteId: ROUTE });
+      assert.equal(p1.outcome, 'selected', JSON.stringify(exclusionReasons(p1)));
+      const dispatched = await s.dispatch(p1, `task-r32-${name}-1`, `r32-${name}-key`);
+      const status = (await s.client.call('get_run_status', { runId: p1.runId })).s;
+      // 不一致の検知と停止は引き続き働く（検知は生の値で行い、表示・保存の値だけを無害化する）
+      assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+      assert.equal(dispatched.halted, true, `${name}: 実行先不一致で Run を停止する`);
+      assert.equal(dispatched.reason, 'ROUTE_MISMATCH_HALTED');
+      assert.equal(status.halted, true);
+      const next = await s.dispatch(p2, `task-r32-${name}-2`, `r32-${name}-key-2`);
+      assert.equal(next.reason, 'RUN_HALTED_ROUTE_MISMATCH', `${name}: 停止後は追加委譲を拒否する`);
+      assert.equal(world.t3Calls('start').length, 1);
+      // 応答（MCP 全体）・全テーブル・開いたままの WAL に、観測値のマーカーが無い
+      assertNoObservedMarkers(`${name} responses`, s.client.raw);
+      assertNoObservedMarkers(`${name} dispatch`, JSON.stringify(dispatched));
+      assertNoObservedMarkers(`${name} run status`, JSON.stringify(status));
+      scanOpenDb(name, dbPath);
+      result = { dispatched, status };
+    });
+    assertNoObservedMarkers(`${name} sqlite bytes (closed)`, dbBytes(dbPath));
+    assert.ok(result !== null);
+    return { ...(result as { dispatched: Record<string, unknown>; status: Record<string, unknown> }), world };
+  }
+
+  it('observedModel（完全観測）: マーカーは obs_<32 hex> に写り、許可リストの識別子（provider-a / high）は平文のまま。不一致検知・Run 停止は働く', async () => {
+    const { status } = await mismatchScenario('model', { observedModel: OBS_MODEL_MARKER });
+    const labels = executedLabels(status);
+    assert.ok(labels.some((l) => new RegExp(`^provider-a::${OBS_HASH}::high$`).test(l)), labels.join(','));
+    const checkpoints = JSON.stringify(status.checkpoints);
+    assert.match(checkpoints, new RegExp(`executed=provider-a::${OBS_HASH}::high`));
+  });
+
+  it('observedProvider + observedModel の両方がマーカー: どちらも不可逆ハッシュになり、検知・停止は働く', async () => {
+    const { status } = await mismatchScenario('provider', { observedProvider: OBS_PROVIDER_MARKER, observedModel: OBS_MODEL_MARKER });
+    const labels = executedLabels(status);
+    assert.ok(labels.some((l) => new RegExp(`^${OBS_HASH}::${OBS_HASH}::high$`).test(l)), labels.join(','));
+  });
+
+  it('observedEffort（推論強度オプションの値）がマーカー: 非標準の推論強度として不一致になり、値は決定ログにもチェックポイントにも出ない', async () => {
+    const { status } = await mismatchScenario('effort', { observedEffort: OBS_EFFORT_MARKER });
+    const labels = executedLabels(status);
+    assert.ok(labels.length > 0 && labels.every((l) => !l.includes(OBS_EFFORT_MARKER)), labels.join(','));
+  });
+
+  it('部分観測（設定参照が失敗し show だけで判明）: provider・model の部分観測ラベルも許可リスト外はハッシュにする', async () => {
+    const { status } = await mismatchScenario('partial', { configureFails: true, observedModel: OBS_MODEL_MARKER, observedProvider: OBS_PROVIDER_MARKER });
+    const labels = executedLabels(status);
+    assert.ok(labels.some((l) => new RegExp(`^${OBS_HASH}::${OBS_HASH}::unobserved$`).test(l)), labels.join(','));
+  });
+
+  it('対照: 設定に載っている別の識別子（model-b）が観測されたときは平文のまま（原因を追える）', async () => {
+    const { status } = await mismatchScenario('known', { observedModel: 'model-b' });
+    assert.ok(executedLabels(status).includes('provider-a::model-b::high'), executedLabels(status).join(','));
+  });
+
+  it('再起動後の照合（recoverOnRestart）: 応答の reconciliations・決定ログ・チェックポイント・DB（WAL を含む）に観測値のマーカーが無く、不一致は検知して Run を停止する', async () => {
+    const dir = tempDir('r32 recovery');
+    const dbPath = join(dir, 'state db.sqlite');
+    const world = new World();
+    let runId = '';
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      await s.submit();
+      const plan = await s.plan('task-r32-rec', { refreshQuota: true, requestedRouteId: ROUTE });
+      const dispatched = await s.dispatch(plan, 'task-r32-rec', 'r32-rec-key');
+      assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+      runId = str(plan.runId);
+    });
+    // プロセス再起動後、スレッドの実際のルートが（UI 操作等で）マーカーを含む識別子に変わっていた
+    world.mutateThreads({ providerInstanceId: OBS_PROVIDER_MARKER, model: OBS_MODEL_MARKER });
+    const runtime = createLiveRuntime({
+      repoRoot,
+      dbPath,
+      policyPath,
+      modelsPath,
+      offlineCatalog,
+      runner: world.runner,
+      resolver: world.resolver,
+      env: {},
+      now: world.clock,
+      providerKinds: KINDS,
+    });
+    try {
+      const service = runtime.service as unknown as MochiyaOrchestratorService;
+      const recovered = await service.recoverOnRestart();
+      assert.deepEqual(recovered.haltedRuns, [runId], '不一致は検知して Run を停止する');
+      const reconciliation = recovered.reconciliations[0] as Record<string, unknown>;
+      assert.ok(reconciliation !== undefined && reconciliation.found === true);
+      assert.match(JSON.stringify(reconciliation.observedModel), new RegExp(`${OBS_HASH}`));
+      assertNoObservedMarkers('recovery response', JSON.stringify(recovered));
+      const status = service.getRunStatus({ runId });
+      assert.equal(status.halted, true);
+      assertNoObservedMarkers('recovery run status', JSON.stringify(status));
+      assert.ok(executedLabels(status).some((l) => new RegExp(`^${OBS_HASH}::${OBS_HASH}::`).test(l)), executedLabels(status).join(','));
+      scanOpenDb('recovery', dbPath);
+    } finally {
+      runtime.close();
+    }
+    assertNoObservedMarkers('recovery sqlite bytes (closed)', dbBytes(dbPath));
+  });
+
+  it('取消時の照合（cancel_run）: 観測値のマーカーが応答・決定ログ・チェックポイント・DB（WAL を含む）に無く、不一致は検知される', async () => {
+    const dir = tempDir('r32 cancel');
+    const dbPath = join(dir, 'state db.sqlite');
+    const world = new World();
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      await s.submit();
+      const plan = await s.plan('task-r32-can', { refreshQuota: true, requestedRouteId: ROUTE });
+      const dispatched = await s.dispatch(plan, 'task-r32-can', 'r32-can-key');
+      assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+      world.mutateThreads({ providerInstanceId: OBS_PROVIDER_MARKER, model: OBS_MODEL_MARKER });
+      const cancelled = await s.client.call('cancel_run', { runId: plan.runId });
+      const status = (await s.client.call('get_run_status', { runId: plan.runId })).s;
+      assert.equal(status.halted, true, '取消時の照合でも不一致を検知して記録する');
+      assert.ok(executedLabels(status).some((l) => new RegExp(`^${OBS_HASH}::${OBS_HASH}::`).test(l)), executedLabels(status).join(','));
+      assertNoObservedMarkers('cancel response', JSON.stringify(cancelled.s));
+      assertNoObservedMarkers('cancel run status', JSON.stringify(status));
+      assertNoObservedMarkers('cancel responses (all)', s.client.raw);
+      scanOpenDb('cancel', dbPath);
+    });
+    assertNoObservedMarkers('cancel sqlite bytes (closed)', dbBytes(dbPath));
   });
 });
 

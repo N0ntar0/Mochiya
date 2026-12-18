@@ -2133,3 +2133,109 @@ describe('R2-1: dispatch_task は起動直前に、予約に使った観測よ�
     h.storage.close();
   });
 });
+
+// ---------------------------------------------------------------------------
+// AO-016 R3-2: 外部観測値（実ルート・部分観測・権限モード）の共通サニタイズ（サービス境界）
+// ---------------------------------------------------------------------------
+
+describe('R3-2: サービスは外部観測値（実ルート・部分観測モデル・権限モード・不正な推論強度）を生のまま返さず永続化しない', () => {
+  const M_PROVIDER = 'OBSERVEDPROVIDERMARKER88abcdef01';
+  const M_MODEL = 'OBSERVEDMODELMARKER88abcdef012345';
+  const M_EFFORT = 'OBSERVEDEFFORTMARKER88abcdef0123';
+  const M_MODE = 'OBSERVEDMODEMARKER88abcdef012345';
+  const MARKERS = [M_PROVIDER, M_MODEL, M_EFFORT, M_MODE];
+
+  /** 実行ごとに台本どおりの外部観測を返すランナー。 */
+  class ObservedRunner extends MockRunner {
+    result: Partial<AgentLaunchResult> = {};
+    override launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+      return super.launch(request).then((base) => ({ ...base, ...this.result }));
+    }
+  }
+
+  function assertClean(label: string, text: string): void {
+    for (const marker of MARKERS) assert.ok(!text.includes(marker), `${label} leaked ${marker}`);
+  }
+
+  const mismatchRoute = (extra: Record<string, unknown> = {}): RouteKey => ({ providerInstanceId: M_PROVIDER, modelId: M_MODEL, reasoningEffort: 'high', ...extra }) as RouteKey;
+
+  async function runCase(result: Partial<AgentLaunchResult>, runtimeMode?: string): Promise<{ h: Harness; dispatched: MochiyaToolResult; status: MochiyaToolResult }> {
+    const runner = new ObservedRunner();
+    runner.result = result;
+    const h = harness({ runner, routes: [routerRoute(ROUTE_A)] });
+    const planned = await h.service.callTool('plan_task', planArgs('task-r32-svc', runtimeMode === undefined ? {} : { task: { runtimeMode } }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    const dispatched = await dispatch(h, str(planned.runId), 'task-r32-svc', str(planned.planId), 'r32-svc-key');
+    const status = h.service.getRunStatus({ runId: planned.runId });
+    return { h, dispatched, status };
+  }
+
+  it('完全な実ルート（provider・model がマーカー）: ラベルはハッシュ、検知・停止は働き、応答・全テーブル・WAL に残らない', async () => {
+    const { h, dispatched, status } = await runCase({ observedRoute: mismatchRoute() });
+    assert.equal(dispatched.halted, true);
+    assert.equal(dispatched.reason, 'ROUTE_MISMATCH_HALTED');
+    assert.match(JSON.stringify(status.decisions), /"routeId":"obs_[0-9a-f]{32}::obs_[0-9a-f]{32}::high"/);
+    assert.match(JSON.stringify(status.checkpoints), /executed=obs_[0-9a-f]{32}::obs_[0-9a-f]{32}::high/);
+    assertClean('dispatch', JSON.stringify(dispatched));
+    assertClean('status', JSON.stringify(status));
+    assertClean('db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+    assertClean('db (closed)', dbBytes(h.dbPath));
+  });
+
+  it('推論強度がマーカー（スキーマ違反の観測ルート）: invalid-observed-route として不一致扱い。値はどこにも残らない', async () => {
+    const { h, dispatched, status } = await runCase({ observedRoute: mismatchRoute({ providerInstanceId: 'provider-a', modelId: 'model-a', reasoningEffort: M_EFFORT }) });
+    assert.equal(dispatched.halted, true, JSON.stringify(dispatched));
+    assert.match(JSON.stringify(status.checkpoints), /executed=invalid-observed-route/);
+    assertClean('dispatch', JSON.stringify(dispatched));
+    assertClean('status', JSON.stringify(status));
+    assertClean('db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+  });
+
+  it('部分観測（observedModel のみ）: ラベル provider::model::unobserved も許可リスト外はハッシュ', async () => {
+    const { h, dispatched, status } = await runCase({ observedRoute: null, observedModel: { providerInstanceId: M_PROVIDER, modelId: 'model-a' }, routeCheck: 'mismatched' });
+    assert.equal(dispatched.halted, true);
+    assert.match(JSON.stringify(status.checkpoints), /executed=obs_[0-9a-f]{32}::model-a::unobserved/);
+    assertClean('status', JSON.stringify(status));
+    assertClean('db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+  });
+
+  it('権限モードがマーカー: 未知の権限モードとして停止し（runtime-mode-unknown）、値は残らない', async () => {
+    const { h, dispatched, status } = await runCase({ observedRoute: ROUTE_A, observedRuntimeMode: M_MODE }, 'full-access');
+    assert.equal(dispatched.halted, true, JSON.stringify(dispatched));
+    assert.match(JSON.stringify(status.checkpoints), /runtimeMode=runtime-mode-unknown/);
+    assertClean('dispatch', JSON.stringify(dispatched));
+    assertClean('status', JSON.stringify(status));
+    assertClean('db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+  });
+
+  it('再起動後の照合の応答（reconciliations）: 観測した provider / model / 権限モードのマーカーを返さず、不一致は検知して停止する', async () => {
+    const runner = new MockRunner('throw');
+    const h = harness({ runner, routes: [routerRoute(ROUTE_A)] });
+    const planned = await h.service.planTask(planArgs('task-r32-rec'));
+    const lost = await h.service.dispatchTask({ runId: planned.runId, taskId: 'task-r32-rec', planId: planned.planId, idempotencyKey: 'r32-rec-key', packet: packet('task-r32-rec') });
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    const keyHash = str(rec(lost.intent).idempotencyKeyHash);
+    runner.lookupResults.set(keyHash, {
+      found: true,
+      externalRunId: 'ext-r32',
+      state: 'running',
+      observedRoute: mismatchRoute(),
+      observedModel: { providerInstanceId: M_PROVIDER, modelId: M_MODEL },
+      routeCheck: 'mismatched',
+      observedRuntimeMode: M_MODE,
+    });
+    const recov = await h.service.recoverOnRestart();
+    assert.deepEqual(recov.haltedRuns, [str(planned.runId)]);
+    const text = JSON.stringify(recov);
+    assertClean('recovery response', text);
+    assert.match(text, /obs_[0-9a-f]{32}/);
+    const status = h.service.getRunStatus({ runId: planned.runId });
+    assertClean('recovery status', JSON.stringify(status));
+    assertClean('recovery db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+  });
+});

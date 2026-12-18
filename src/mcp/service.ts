@@ -15,7 +15,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { isPreLaunchRejection, runtimeModeViolation } from '../core/contracts/ports.ts';
+import { RUNTIME_MODES, isPreLaunchRejection, runtimeModeViolation } from '../core/contracts/ports.ts';
 import type { AgentLaunchResult, AgentRunner, ObservedModelRef, QuotaSource, QuotaStorage, RouteCheckOutcome } from '../core/contracts/ports.ts';
 import {
   DecisionRecordSchema,
@@ -23,6 +23,7 @@ import {
   ExecutionEnvironmentSchema,
   ExecutionPlanCandidateSchema,
   InvocationKindSchema,
+  ReasoningEffortSchema,
   ReservationStatusSchema,
   RouteKeySchema,
   SkillModifierSchema,
@@ -59,13 +60,14 @@ import type {
   UsagePoolBinding,
 } from '../core/contracts/schemas.ts';
 import { ControllerCore } from '../core/controller.ts';
-import type { FailureNextAction } from '../core/controller.ts';
+import type { FailureNextAction, IntentReconciliation } from '../core/controller.ts';
 import { planExecutionMode } from '../core/mode-planner/planner.ts';
 import type { ModePlanResult } from '../core/mode-planner/planner.ts';
 import { QuotaRefreshCoordinator, displayRouteId, pressureBand, quotaSourceKey, windowCapacityReason, windowKeyOf, windowKeyString } from '../core/quota/cache.ts';
 import type { RouteQuotaAssessment } from '../core/quota/cache.ts';
 import { QuotaReservationManager, poolRegistrationsFromConfig } from '../core/quota/reservation.ts';
 import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from '../core/recovery/failure-classifier.ts';
+import { sanitizeObservedRoute, sanitizeObservedValue } from '../core/redaction/observed.ts';
 import { hashIdempotencyKey, redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
 import { routeTask } from '../core/router/router.ts';
 import type { RouterRoute, RouterTask } from '../core/router/router.ts';
@@ -109,6 +111,11 @@ export type MochiyaToolName = (typeof MOCHIYA_TOOL_NAMES)[number];
 export const ROUTE_MISMATCH_HALT_REASON = 'route-mismatch-halted';
 /** 起動時の要求ルート・権限モード・要求フィンガープリントを永続化するチェックポイント理由（再起動後の照合に使う）。 */
 const DISPATCH_EXPECTATION_REASON = 'dispatch-expectation';
+
+/** 推論強度の固定語彙（外部観測値を平文で通してよい識別子）。 */
+const EFFORT_LEVELS: ReadonlySet<string> = new Set(ReasoningEffortSchema.options);
+/** 権限モードの固定語彙。 */
+const RUNTIME_MODE_NAMES: ReadonlySet<string> = new Set(RUNTIME_MODES);
 
 /** モデル統計で「母数不足（低信頼）」とみなす既定のサンプル数。 */
 const DEFAULT_MIN_STATISTICS_SAMPLE = 5;
@@ -435,6 +442,12 @@ function canonicalProviderModelId(providerInstanceId: string, modelId: string): 
  * 暗号学的に一致する場合に限り復元を許可する（改ざん・`::` 曖昧性を防ぐ）。
  */
 function deriveProviderModelFromVerifiedLabel(routeLabel: string | null, expectedRouteId: string): string | null {
+  const route = routeFromVerifiedLabel(routeLabel, expectedRouteId);
+  return route === null ? null : canonicalProviderModelId(route.providerInstanceId, route.modelId);
+}
+
+/** `deriveProviderModelFromVerifiedLabel` と同じ検証で、ルートそのもの（期待値側の識別子。外部観測値の許可リストに使う）を復元する。 */
+function routeFromVerifiedLabel(routeLabel: string | null, expectedRouteId: string): RouteKey | null {
   if (routeLabel === null) return null;
   const parts = routeLabel.split('::');
   if (parts.length !== 3) return null;
@@ -445,7 +458,7 @@ function deriveProviderModelFromVerifiedLabel(routeLabel: string | null, expecte
   });
   if (!parsed.success) return null;
   if (canonicalRouteId(parsed.data) !== expectedRouteId) return null;
-  return canonicalProviderModelId(parsed.data.providerInstanceId, parsed.data.modelId);
+  return parsed.data;
 }
 
 /** 冪等キー衝突検出用の不可逆フィンガープリント（`fp_<32 hex>`）。秘密値を含めない。 */
@@ -1296,6 +1309,7 @@ export class MochiyaOrchestratorService {
     try {
       const check = this.#evaluateObservedExecution({
         expectedRouteId: routeId,
+        expectedRoute: step.route,
         expectedProviderModelId: canonicalProviderModelId(step.route.providerInstanceId, step.route.modelId),
         expectedRuntimeMode: plan.requestedRuntimeMode,
         observedRoute: launch.observedRoute,
@@ -1607,9 +1621,24 @@ export class MochiyaOrchestratorService {
     return {
       inspected: report.inspected,
       relaunched: 0,
-      reconciliations: redactValue(report.reconciliations) as unknown[],
+      reconciliations: redactValue(report.reconciliations.map((rec) => this.#sanitizeReconciliation(rec))) as unknown[],
       reservations,
       haltedRuns: [...haltedRuns],
+    };
+  }
+
+  /** 復旧の照合結果に含まれる外部観測値（実ルート・部分観測モデル・権限モード）を、返却前に無害化する（R3-2）。 */
+  #sanitizeReconciliation(rec: IntentReconciliation): Record<string, unknown> {
+    const expectation = this.#readDispatchExpectation(rec.runId, rec.attemptId);
+    const allowed = this.#observedIdentifierAllowList(routeFromVerifiedLabel(expectation.routeLabel, rec.routeId));
+    const { observedRoute, observedModel, observedRuntimeMode, ...rest } = rec;
+    return {
+      ...rest,
+      observedRoute: observedRoute === null ? null : sanitizeObservedRoute(observedRoute, allowed),
+      ...(observedModel === undefined ? {} : { observedModel: observedModel === null ? null : sanitizeObservedRoute(observedModel, allowed) }),
+      ...(observedRuntimeMode === undefined
+        ? {}
+        : { observedRuntimeMode: observedRuntimeMode === null ? null : sanitizeObservedValue(observedRuntimeMode, RUNTIME_MODE_NAMES) }),
     };
   }
 
@@ -2072,9 +2101,33 @@ export class MochiyaOrchestratorService {
     });
   }
 
+  /**
+   * 外部（T3）が観測した識別子のうち平文で永続化・返却してよいものの許可リスト（R3-2）。設定（プロファイル・バインディング・
+   * スコープ別名）、保持中の計画のルート（カタログ由来）、期待ルートの識別子、固定語彙（推論強度）だけ。
+   */
+  #observedIdentifierAllowList(expectedRoute: RouteKey | null): Set<string> {
+    const allowed = new Set<string>(EFFORT_LEVELS);
+    const add = (...ids: Array<string | undefined>): void => {
+      for (const id of ids) if (id !== undefined) allowed.add(id);
+    };
+    const addRoute = (route: RouteKey | null): void => {
+      if (route !== null) add(route.providerInstanceId, route.modelId, route.reasoningEffort);
+    };
+    if (this.#models !== null) {
+      for (const p of this.#models.profiles) add(p.providerInstanceId, p.modelId);
+      for (const b of this.#models.bindings) add(b.match.providerInstanceId);
+      for (const a of this.#models.scopeAliases) add(a.providerInstanceId, ...a.modelIds);
+    }
+    for (const plan of this.#plans.values()) for (const step of plan.steps) addRoute(step.route);
+    addRoute(expectedRoute);
+    return allowed;
+  }
+
   /** 通常起動・再起動照合・取消時照合で共通の実行先／権限モード検証（R1-1 / R1-3 / R1-5 / R2-1 / R2-4）。 */
   #evaluateObservedExecution(params: {
     expectedRouteId: string;
+    /** 期待ルート（外部観測値を平文で通してよい識別子の許可リストに加える。復元できなければ null）。 */
+    expectedRoute: RouteKey | null;
     expectedProviderModelId: string | null;
     expectedRuntimeMode: string | null;
     observedRoute: RouteKey | null;
@@ -2118,11 +2171,18 @@ export class MochiyaOrchestratorService {
     const mismatch = routeMismatch || runtimeViolation !== null;
     // R2-4: 完全な observedRoute が存在する場合は、期待値との比較結果が確定するため unobserved にしない。
     const unobserved = !mismatch && parsedObserved === null;
+    // R3-2: 決定ログ・チェックポイント・応答へ出るラベルは、外部（T3）が観測した値を生のまま含めない。
+    // 許可リストに完全一致する識別子だけ平文、それ以外は不可逆ハッシュ（`obs_<32 hex>`）にする。比較（上の判定）は生の値のまま。
+    const allowed = this.#observedIdentifierAllowList(params.expectedRoute);
+    const label = (route: { providerInstanceId: string; modelId: string }, suffix: string): string => {
+      const safe = sanitizeObservedRoute(route, allowed);
+      return `${safe.providerInstanceId}::${safe.modelId}::${suffix}`;
+    };
     const executedRouteLabel =
       parsedObserved !== null
-        ? displayRouteId(parsedObserved)
+        ? label(parsedObserved, sanitizeObservedValue(parsedObserved.reasoningEffort, EFFORT_LEVELS))
         : partialModel !== null
-          ? `${partialModel.providerInstanceId}::${partialModel.modelId}::unobserved`
+          ? label(partialModel, 'unobserved')
           : params.routeCheck === 'mismatched'
             ? 'mismatched-route'
             : 'invalid-observed-route';
@@ -2167,6 +2227,7 @@ export class MochiyaOrchestratorService {
       expectation.providerModelId ?? deriveProviderModelFromVerifiedLabel(expectation.routeLabel, params.expectedRouteId);
     const check = this.#evaluateObservedExecution({
       expectedRouteId: params.expectedRouteId,
+      expectedRoute: routeFromVerifiedLabel(expectation.routeLabel, params.expectedRouteId),
       expectedProviderModelId,
       expectedRuntimeMode: expectation.runtimeMode,
       observedRoute: params.observedRoute,

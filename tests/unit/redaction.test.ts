@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
+import { UNRECOGNIZED_OBSERVED, hashObservedValue, sanitizeObservedRoute, sanitizeObservedValue } from '../../src/core/redaction/observed.ts';
 import {
   hashIdempotencyKey,
   isSensitiveKey,
@@ -539,5 +540,46 @@ describe('sanitizeWhitelistedRecord', () => {
     const copy = structuredClone(input);
     sanitizeWhitelistedRecord(input, ['a']);
     assert.deepEqual(input, copy);
+  });
+});
+
+describe('AO-016 R3-2: 外部観測値の共通サニタイザ（sanitizeObservedValue / sanitizeObservedRoute）', () => {
+  const MARKER = 'OBSERVEDMARKER77abcdef0123456789';
+  const allowed = new Set(['provider-a', 'model-a', 'high']);
+
+  it('許可リストに完全一致する識別子だけ平文、それ以外は決定的な obs_<32 hex>（元の値を含まない）', () => {
+    assert.equal(sanitizeObservedValue('provider-a', allowed), 'provider-a');
+    const hashed = sanitizeObservedValue(MARKER, allowed);
+    assert.match(hashed, /^obs_[0-9a-f]{32}$/);
+    assert.ok(!hashed.includes(MARKER));
+    assert.equal(hashed, sanitizeObservedValue(MARKER, allowed), '同じ値は同じ ID（不一致の追跡ができる）');
+    assert.notEqual(hashed, sanitizeObservedValue(`${MARKER}2`, allowed));
+    assert.equal(hashed, hashObservedValue(MARKER));
+  });
+
+  it('部分一致・大文字小文字違い・前後の空白は平文にしない（完全一致のみ）', () => {
+    for (const near of ['Provider-a', 'provider-a ', ' provider-a', 'provider-a::model-a', 'provider']) {
+      assert.match(sanitizeObservedValue(near, allowed), /^obs_[0-9a-f]{32}$/, near);
+    }
+  });
+
+  it('文字列でない・空の値は固定コード unrecognized', () => {
+    for (const bad of [undefined, null, 42, {}, '', ['provider-a']]) assert.equal(sanitizeObservedValue(bad, allowed), UNRECOGNIZED_OBSERVED);
+  });
+
+  it('既に obs_ の形をしている値も平文では通さない（形式の偽装で素通りさせない）', () => {
+    const forged = `obs_${'a'.repeat(32)}`;
+    assert.notEqual(sanitizeObservedValue(forged, allowed), forged);
+  });
+
+  it('sanitizeObservedRoute: provider / model / effort をまとめて無害化し、effort は与えられたときだけ含める', () => {
+    assert.deepEqual(sanitizeObservedRoute({ providerInstanceId: 'provider-a', modelId: 'model-a', reasoningEffort: 'high' }, allowed), {
+      providerInstanceId: 'provider-a',
+      modelId: 'model-a',
+      reasoningEffort: 'high',
+    });
+    const safe = sanitizeObservedRoute({ providerInstanceId: MARKER, modelId: MARKER }, allowed);
+    assert.deepEqual(Object.keys(safe), ['providerInstanceId', 'modelId']);
+    assert.ok(!JSON.stringify(safe).includes(MARKER));
   });
 });

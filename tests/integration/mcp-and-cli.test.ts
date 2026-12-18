@@ -1,0 +1,1343 @@
+/**
+ * AO-009 Wave 1B 統合テスト: ローカル stdio MCP サーバー・Orchestrator Service・`mochiya` CLI。
+ *
+ * - stdio MCP プロトコル（NDJSON / Content-Length の両形式）で initialize → tools/list → 全 9 ツールの実往復
+ * - `dispatch_task` 単一入口の構造的強制（Issue #9 受入条件）: 未承認計画の拒否・冪等・応答喪失時の保持と再起動照合・
+ *   実行先不一致での Run 停止・秘密値の非残留（DB / WAL / MCP 応答）
+ * - `mochiya doctor`（Linux / Windows / macOS のモック環境 + 空白入りパス）、`mochiya plan --dry-run` / `mochiya run`
+ *
+ * 実 LLM・実 CLI・ネットワーク・プロバイダー認証は使わない（モックの AgentRunner / QuotaSource / BinaryResolver のみ）。
+ * プール ID・モデル ID・プロバイダー ID はすべて匿名の合成値。
+ * 実行: node --test tests/integration/mcp-and-cli.test.ts
+ */
+import assert from 'node:assert/strict';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { PlatformBinaryResolver, T3AgentRunner, T3ThreadAdapter } from '../../src/adapters/index.ts';
+import type { LiveCatalog } from '../../src/adapters/index.ts';
+import { createPathBinaryResolver, runDoctor } from '../../src/cli/doctor.ts';
+import type { DoctorReport } from '../../src/cli/doctor.ts';
+import { runCli } from '../../src/cli/index.ts';
+import type { CliRuntime, CliWriter } from '../../src/cli/index.ts';
+import { loadPolicyConfig } from '../../src/core/config/loader.ts';
+import type {
+  AgentLaunchRequest,
+  AgentLaunchResult,
+  AgentLookupResult,
+  AgentRunner,
+  BinaryResolver,
+  ProcessRunResult,
+  ProcessRunner,
+  QuotaSource,
+} from '../../src/core/contracts/ports.ts';
+import type { ExecutionEnvironment, ModelsConfig, PolicyConfig, PoolSnapshot, QuotaWindow, RouteKey, TaskAnalysis, TaskPacket } from '../../src/core/contracts/schemas.ts';
+import { level5 } from '../../src/core/mode-planner/planner.ts';
+import type { RouterRoute } from '../../src/core/router/router.ts';
+import { ENFORCEMENT_NOTICE, MOCHIYA_TOOL_NAMES, MochiyaOrchestratorService, MochiyaStdioMcpServer } from '../../src/mcp/index.ts';
+import type { MochiyaToolResult, RouteCatalogSnapshot } from '../../src/mcp/index.ts';
+import { SqliteStorage } from '../../src/storage/index.ts';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const policy: PolicyConfig = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
+const tempRoot = mkdtempSync(join(tmpdir(), 'mochiya ao009 mcp cli '));
+after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+let dirSeq = 0;
+function tempDir(label: string): string {
+  dirSeq += 1;
+  const dir = join(tempRoot, `${label} ${dirSeq} with space`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+const T0 = '2026-12-18T00:00:00.000Z';
+const POOL = 'pool-sub-a';
+const ROUTE_A: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-a', reasoningEffort: 'high' };
+const ROUTE_B: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-b', reasoningEffort: 'high' };
+const display = (r: RouteKey): string => `${r.providerInstanceId}::${r.modelId}::${r.reasoningEffort}`;
+
+// 秘密値マーカー（DB / WAL / 応答に 1 バイトも残ってはならない）
+const PACKET_SECRET = 'PACKETSECRETMARKER0123456789abcdef';
+const STDERR_SECRET = 'STDERRSECRETMARKER0123456789abcdef';
+const RAW_KEY_MARKER = 'RAWIDEMPOTENCYKEYMARKER';
+const SIGNAL_SECRET = 'SIGNALSECRETMARKER';
+
+// ---------------------------------------------------------------------------
+// フィクスチャ
+// ---------------------------------------------------------------------------
+
+const MODELS: ModelsConfig = {
+  pools: [{ id: POOL, requiredWindowIds: ['session', 'weekly_all'] }],
+  bindings: [{ match: { providerInstanceId: 'provider-a' }, accountPoolId: POOL }],
+  scopeAliases: [],
+  routes: { defaults: { allowedInvocations: ['interactive'] } },
+  profiles: [
+    { providerInstanceId: 'provider-a', modelId: 'model-a', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 80 } },
+    { providerInstanceId: 'provider-a', modelId: 'model-b', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 40 } },
+  ],
+  estimatePriors: { byImplementationLoad: { '1': { session: [0.5, 1, 2], weekly: [0.1, 0.2, 0.5] } } },
+  preferences: { prefer: [] },
+};
+
+function routerRoute(route: RouteKey, billingClass: 'subscription-verified' | 'unknown' = 'subscription-verified'): RouterRoute {
+  return {
+    ...route,
+    routeId: display(route),
+    providerOptions: { effort: route.reasoningEffort },
+    usagePool: { accountPoolId: POOL, modelScopedPoolIds: [] },
+    billing: billingClass === 'unknown' ? { class: 'unknown', verifiedAt: null, evidence: [] } : { class: 'subscription-verified', verifiedAt: T0, evidence: ['auth-status:subscription'] },
+    allowedInvocations: ['interactive'],
+    profile: { tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: route.modelId === 'model-a' ? 80 : 40 }, providerInstanceId: route.providerInstanceId },
+    catalogVersion: 'cat-1',
+    availability: { inLiveCatalog: true, providerEnabled: true, authenticated: true, optionValuesSupported: true },
+    runtimeModes: ['full-access'],
+  };
+}
+
+function catalogOf(routes: RouterRoute[]): { getCatalog(): RouteCatalogSnapshot } {
+  return { getCatalog: () => ({ catalogVersion: 'cat-1', routes, runtimeModes: ['full-access'] }) };
+}
+
+function win(windowId: string, remaining: number, kind: QuotaWindow['kind']): QuotaWindow {
+  return {
+    poolId: POOL,
+    windowId,
+    kind,
+    scope: 'account',
+    remainingPercent: remaining,
+    resetsAt: '2026-12-18T05:00:00.000Z',
+    observedAt: T0,
+    source: 'synthetic-source',
+    confidence: 'verified',
+    required: true,
+    planEpoch: 0,
+  };
+}
+
+let snapSeq = 0;
+function snapshot(): PoolSnapshot {
+  snapSeq += 1;
+  return {
+    snapshotId: `snap-${snapSeq}`,
+    poolId: POOL,
+    planEpoch: 0,
+    observedPlanIdentity: null,
+    observedAt: T0,
+    source: 'synthetic-source',
+    completeness: 'full',
+    schemaStatus: 'ok',
+    windows: [win('session', 80, 'session'), win('weekly_all', 90, 'weekly')],
+    errors: [],
+  };
+}
+
+class MockQuotaSource implements QuotaSource {
+  readonly sourceId = 'synthetic-source';
+  readonly instanceKey = POOL;
+  fetches = 0;
+  fetchSnapshots(): Promise<PoolSnapshot[]> {
+    this.fetches += 1;
+    return Promise.resolve([snapshot()]);
+  }
+}
+
+type LaunchBehavior = 'ok' | 'throw' | 'mismatch' | 'unobserved';
+
+class MockRunner implements AgentRunner {
+  readonly launches: AgentLaunchRequest[] = [];
+  readonly cancels: string[] = [];
+  readonly lookupResults = new Map<string, AgentLookupResult>();
+  behavior: LaunchBehavior;
+  constructor(behavior: LaunchBehavior = 'ok') {
+    this.behavior = behavior;
+  }
+
+  launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+    this.launches.push(request);
+    if (this.behavior === 'throw') {
+      return Promise.reject(new Error(`socket hang up\nstderr: Authorization: Bearer ghp_${STDERR_SECRET}`));
+    }
+    const observedRoute = this.behavior === 'mismatch' ? ROUTE_B : this.behavior === 'unobserved' ? null : request.route;
+    return Promise.resolve({ externalRunId: `ext-${this.launches.length}`, observedRoute, startedAt: T0 });
+  }
+
+  lookup(idempotencyKeyHash: string): Promise<AgentLookupResult> {
+    return Promise.resolve(this.lookupResults.get(idempotencyKeyHash) ?? { found: false, externalRunId: null, state: 'unknown', observedRoute: null });
+  }
+
+  cancel(externalRunId: string): Promise<void> {
+    this.cancels.push(externalRunId);
+    return Promise.resolve();
+  }
+}
+
+function env(): ExecutionEnvironment {
+  return {
+    isGitRepo: true,
+    hasInitialCommit: true,
+    baseCommit: 'abc1234',
+    dirty: false,
+    dirtyPaths: [],
+    inProgressOperation: null,
+    worktreeAvailable: true,
+    freeChildSlots: 2,
+    maxChildConcurrency: 2,
+    observedAt: T0,
+  };
+}
+
+function analysis(taskId: string): TaskAnalysis {
+  return {
+    schemaVersion: 1,
+    taskId,
+    objective: 'sample objective',
+    kind: 'feature',
+    complexity: { score: level5(1), rationale: 'r', confidence: 'high' },
+    implementationLoad: { score: level5(1), rationale: 'r', confidence: 'high' },
+    risk: { level: 'normal', floorReasons: [] },
+    scope: { repo: 'sample', allowedPaths: ['src/a'], readOnlyPaths: [], excludedPaths: [], dependencies: [], outOfScope: [] },
+    separability: { level: 'none' },
+    ambiguity: { level: 'low', openQuestions: [] },
+    requiredCapabilities: [],
+    acceptanceCriteria: ['tests pass'],
+    estimatedDemand: {
+      entries: [{ poolId: POOL, role: 'parent-analysis', unit: 'window-percent', low: 0.1, high: 0.5, uncertainty: 'low', basis: 'heuristic' }],
+      totalUpperByPool: { [POOL]: 1 },
+    },
+    assumptions: [],
+    analysis: { method: 'parent-ai', stage: 'S0', analyzedAt: T0 },
+  };
+}
+
+function packet(taskId: string, constraints: string[] = []): TaskPacket {
+  return {
+    schemaVersion: 1,
+    taskId,
+    objective: 'sample objective',
+    baseCommit: 'abc1234',
+    allowedPaths: ['src/a'],
+    readOnlyPaths: [],
+    excludedPaths: [],
+    constraints,
+    acceptanceCriteria: ['tests pass'],
+    requiredChecks: [],
+    dependencies: [],
+    permissions: { delegate: false, deploy: false, push: false },
+    handoff: { decisions: [], changedFiles: [], testResults: [], unresolved: [] },
+  };
+}
+
+function planArgs(taskId: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { analysis: analysis(taskId), environment: env(), ...extra };
+}
+
+interface Harness {
+  storage: SqliteStorage;
+  runner: MockRunner;
+  source: MockQuotaSource;
+  service: MochiyaOrchestratorService;
+  dbPath: string;
+}
+
+function harness(options: { dbPath?: string; runner?: MockRunner; routes?: RouterRoute[]; ingest?: boolean } = {}): Harness {
+  const dbPath = options.dbPath ?? join(tempDir('db'), 'state db.sqlite');
+  const storage = new SqliteStorage({ dbPath });
+  const runner = options.runner ?? new MockRunner();
+  const source = new MockQuotaSource();
+  const service = new MochiyaOrchestratorService({
+    storage,
+    policy,
+    models: MODELS,
+    runner,
+    quotaSources: [source],
+    catalog: catalogOf(options.routes ?? [routerRoute(ROUTE_A), routerRoute(ROUTE_B)]),
+    now: () => new Date(T0),
+  });
+  if (options.ingest !== false) service.quotaManager.ingestSnapshot(snapshot());
+  return { storage, runner, source, service, dbPath };
+}
+
+function str(v: unknown): string {
+  assert.equal(typeof v, 'string', `expected string, got ${JSON.stringify(v)}`);
+  return v as string;
+}
+
+function rec(v: unknown): Record<string, unknown> {
+  assert.ok(typeof v === 'object' && v !== null && !Array.isArray(v), `expected object, got ${JSON.stringify(v)}`);
+  return v as Record<string, unknown>;
+}
+
+async function plan(h: Harness, taskId: string, extra: Record<string, unknown> = {}): Promise<MochiyaToolResult> {
+  const result = await h.service.callTool('plan_task', planArgs(taskId, extra));
+  assert.equal(result.enforcementNotice, ENFORCEMENT_NOTICE);
+  return result;
+}
+
+async function selectedPlan(h: Harness, taskId: string, extra: Record<string, unknown> = {}): Promise<{ runId: string; planId: string }> {
+  const result = await plan(h, taskId, extra);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.outcome, 'selected', JSON.stringify(result));
+  assert.equal(result.dispatchable, true);
+  return { runId: str(result.runId), planId: str(result.planId) };
+}
+
+function dispatch(h: Harness, runId: string, taskId: string, planId: string, key: string, pkt: unknown = packet(taskId)): Promise<MochiyaToolResult> {
+  return h.service.callTool('dispatch_task', { runId, taskId, planId, idempotencyKey: key, packet: pkt });
+}
+
+const allReservations = (h: Harness) => h.storage.quota.listReservationsByStatus(['held', 'claimed', 'active', 'unknown_outcome', 'settled', 'released']);
+const heldSlots = (h: Harness) => h.storage.quota.listSlots('held');
+
+function dbBytes(dbPath: string): string {
+  return ['', '-wal', '-shm', '-journal']
+    .map((suffix) => `${dbPath}${suffix}`)
+    .filter((p) => existsSync(p))
+    .map((p) => readFileSync(p).toString('latin1'))
+    .join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// MCP テストクライアント（PassThrough 経由の stdio）
+// ---------------------------------------------------------------------------
+
+type Framing = 'ndjson' | 'content-length';
+
+interface RpcMessage {
+  jsonrpc: '2.0';
+  id?: string | number | null;
+  result?: Record<string, unknown>;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+class McpClient {
+  readonly input = new PassThrough();
+  readonly output = new PassThrough();
+  readonly received: RpcMessage[] = [];
+  rawOutput = '';
+  readonly #waiters = new Map<string, (m: RpcMessage) => void>();
+  #buf = Buffer.alloc(0);
+
+  readonly framing: Framing;
+
+  constructor(framing: Framing) {
+    this.framing = framing;
+    this.output.on('data', (chunk: Buffer) => {
+      this.rawOutput += chunk.toString('utf8');
+      this.#buf = Buffer.concat([this.#buf, chunk]);
+      this.#parse();
+    });
+  }
+
+  #parse(): void {
+    for (;;) {
+      let text: string | null = null;
+      if (this.framing === 'ndjson') {
+        const nl = this.#buf.indexOf(0x0a);
+        if (nl < 0) return;
+        text = this.#buf.subarray(0, nl).toString('utf8');
+        this.#buf = this.#buf.subarray(nl + 1);
+      } else {
+        const sep = this.#buf.indexOf('\r\n\r\n');
+        if (sep < 0) return;
+        const m = /Content-Length: (\d+)/.exec(this.#buf.subarray(0, sep).toString('latin1'));
+        assert.ok(m?.[1], 'response must carry Content-Length');
+        const len = Number(m[1]);
+        if (this.#buf.length < sep + 4 + len) return;
+        text = this.#buf.subarray(sep + 4, sep + 4 + len).toString('utf8');
+        this.#buf = this.#buf.subarray(sep + 4 + len);
+      }
+      const msg = JSON.parse(text) as RpcMessage;
+      this.received.push(msg);
+      const waiter = this.#waiters.get(String(msg.id));
+      if (waiter !== undefined) {
+        this.#waiters.delete(String(msg.id));
+        waiter(msg);
+      }
+    }
+  }
+
+  write(message: unknown): void {
+    const body = JSON.stringify(message);
+    if (this.framing === 'ndjson') this.input.write(`${body}\n`);
+    else this.input.write(`Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`);
+  }
+
+  #seq = 0;
+  request(method: string, params?: unknown): Promise<RpcMessage> {
+    this.#seq += 1;
+    const id = this.#seq;
+    const p = new Promise<RpcMessage>((resolve) => this.#waiters.set(String(id), resolve));
+    this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) });
+    return p;
+  }
+
+  async call(name: string, args: unknown): Promise<{ structured: Record<string, unknown>; isError: boolean; text: string }> {
+    const res = await this.request('tools/call', { name, arguments: args });
+    assert.equal(res.error, undefined, JSON.stringify(res.error));
+    const result = rec(res.result);
+    const content = result.content as Array<{ type: string; text: string }>;
+    assert.equal(content[0]?.type, 'text');
+    const structured = rec(result.structuredContent);
+    assert.deepEqual(JSON.parse(content[0]?.text ?? ''), structured, 'text content and structuredContent must match');
+    assert.equal(structured.enforcementNotice, ENFORCEMENT_NOTICE);
+    return { structured, isError: result.isError === true, text: content[0]?.text ?? '' };
+  }
+}
+
+function startServer(service: MochiyaOrchestratorService, framing: Framing, maxMessageBytes?: number): { client: McpClient; done: Promise<void>; log: string[] } {
+  const client = new McpClient(framing);
+  const log: string[] = [];
+  const server = new MochiyaStdioMcpServer({
+    service,
+    input: client.input,
+    output: client.output,
+    log: { write: (s: string) => log.push(s) },
+    ...(maxMessageBytes === undefined ? {} : { maxMessageBytes }),
+  });
+  return { client, done: server.start(), log };
+}
+
+// ---------------------------------------------------------------------------
+// stdio MCP プロトコル統合
+// ---------------------------------------------------------------------------
+
+for (const framing of ['ndjson', 'content-length'] as const) {
+  describe(`stdio MCP プロトコル統合（${framing}）`, () => {
+    it('initialize → notifications/initialized → tools/list（9 ツール + 強制範囲外明示）→ 全 9 ツールの実往復', async () => {
+      const h = harness({ ingest: false });
+      const { client, done } = startServer(h.service, framing);
+
+      // initialize 前の tools/list は拒否
+      const early = await client.request('tools/list');
+      assert.equal(early.error?.code, -32002);
+
+      const init = await client.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
+      assert.equal(init.result?.protocolVersion, '2024-11-05');
+      assert.deepEqual(init.result?.capabilities, { tools: {} });
+      assert.deepEqual(init.result?.serverInfo, { name: 'mochiya', version: '0.1.0-alpha.0' });
+      const before = client.received.length;
+      client.write({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      const ping = await client.request('ping');
+      assert.deepEqual(ping.result, {});
+      assert.equal(client.received.length, before + 1, 'notifications must not be answered');
+
+      const list = await client.request('tools/list');
+      const tools = (list.result?.tools ?? []) as Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+      assert.deepEqual(tools.map((t) => t.name).sort(), [...MOCHIYA_TOOL_NAMES].sort());
+      for (const t of tools) {
+        assert.match(t.description, /プログラム強制の範囲外/, `${t.name} must state that direct T3 calls are outside enforcement`);
+        assert.equal(t.inputSchema.type, 'object');
+      }
+
+      // 1. get_capabilities
+      const caps = await client.call('get_capabilities', {});
+      assert.equal(caps.isError, false);
+      assert.equal(caps.structured.catalogVersion, 'cat-1');
+      assert.equal((caps.structured.routes as unknown[]).length, 2);
+      assert.deepEqual(caps.structured.runtimeModes, ['full-access']);
+      assert.equal(rec(caps.structured.policyLimits).maxChildConcurrency, policy.maxChildConcurrency);
+
+      // 2. get_quota_status（鮮度キャッシュ経由の取得 → 取り込み）
+      const quota = await client.call('get_quota_status', { refresh: true });
+      assert.equal(quota.isError, false);
+      assert.equal(h.source.fetches, 1);
+      const pools = quota.structured.pools as Array<{ poolId: string; windows: Array<{ windowId: string; fresh: boolean }> }>;
+      assert.equal(pools[0]?.poolId, POOL);
+      assert.deepEqual(pools[0]?.windows.map((w) => w.windowId).sort(), ['session', 'weekly_all']);
+      assert.ok(pools[0]?.windows.every((w) => w.fresh));
+      assert.deepEqual(rec(quota.structured.slots).held, 0);
+
+      // 3. plan_task
+      const planned = await client.call('plan_task', planArgs('task-flow-1'));
+      assert.equal(planned.isError, false, planned.text);
+      assert.equal(planned.structured.outcome, 'selected');
+      assert.equal(planned.structured.launches, 0);
+      const runId = str(planned.structured.runId);
+      const planId = str(planned.structured.planId);
+      assert.deepEqual(rec(planned.structured.selectedPlan).steps, [{ stepId: 'implement', role: 'implement', routeId: display(ROUTE_A) }]);
+      assert.equal(h.runner.launches.length, 0, 'plan_task must not launch');
+
+      // 4. dispatch_task
+      const dispatched = await client.call('dispatch_task', { runId, taskId: 'task-flow-1', planId, idempotencyKey: `flow-${framing}`, packet: packet('task-flow-1') });
+      assert.equal(dispatched.isError, false, dispatched.text);
+      assert.equal(dispatched.structured.launched, true);
+      assert.equal(dispatched.structured.routeCheck, 'match');
+      const attemptId = str(rec(dispatched.structured.attempt).attemptId);
+      assert.equal(h.runner.launches.length, 1);
+
+      // 5. get_run_status
+      const status = await client.call('get_run_status', { runId });
+      assert.equal(rec(status.structured.run).status, 'RUNNING');
+      assert.equal((status.structured.dispatchIntents as Array<{ status: string }>)[0]?.status, 'DISPATCHED');
+      assert.equal((status.structured.reservations as Array<{ status: string }>)[0]?.status, 'active');
+      assert.equal((status.structured.activeSlots as unknown[]).length, 1);
+      assert.ok((status.structured.decisions as unknown[]).length >= 2, 'plan + dispatch decisions');
+
+      // 6. report_result（確認済み完了 → 精算・スロット返却・Run 完了）
+      const reported = await client.call('report_result', {
+        runId,
+        taskId: 'task-flow-1',
+        attemptId,
+        outcome: 'completed',
+        externalTerminationConfirmed: true,
+        evidence: { checks: [{ name: 'npm test', result: 'pass' }], reviewed: true },
+      });
+      assert.equal(reported.isError, false, reported.text);
+      assert.equal(reported.structured.qualityGate, 'passed');
+      assert.equal(reported.structured.reservationStatus, 'settled');
+      assert.equal(rec(reported.structured.run).status, 'SUCCEEDED');
+      assert.equal(heldSlots(h).length, 0);
+
+      // 7. replan_task（別 Run: 起動 → 確認済み失敗の分類と累積上限評価）
+      const planned2 = await client.call('plan_task', planArgs('task-flow-2'));
+      const runId2 = str(planned2.structured.runId);
+      const d2 = await client.call('dispatch_task', { runId: runId2, taskId: 'task-flow-2', planId: str(planned2.structured.planId), idempotencyKey: `flow2-${framing}`, packet: packet('task-flow-2') });
+      const attemptId2 = str(rec(d2.structured.attempt).attemptId);
+      const replanned = await client.call('replan_task', {
+        runId: runId2,
+        taskId: 'task-flow-2',
+        attemptId: attemptId2,
+        signal: { exitCode: 1, status: 'failed', errorCode: 'tests_failed', message: `password=${SIGNAL_SECRET}` },
+        externalTerminationConfirmed: true,
+      });
+      assert.equal(replanned.isError, false, replanned.text);
+      assert.equal(replanned.structured.finalized, true);
+      assert.equal(replanned.structured.reservationStatus, 'settled');
+      assert.ok(typeof rec(replanned.structured.classification).kind === 'string');
+      assert.ok(!replanned.text.includes(SIGNAL_SECRET), 'free-text failure message must not be returned');
+
+      // 8. cancel_run
+      const cancelled = await client.call('cancel_run', { runId: runId2, reason: 'test cancel' });
+      assert.equal(cancelled.isError, false, cancelled.text);
+      assert.equal(cancelled.structured.runStatus, 'CANCELLED');
+      assert.equal(h.storage.runs.get(runId2)?.status, 'CANCELLED');
+
+      // 9. get_model_statistics
+      const stats = await client.call('get_model_statistics', {});
+      const rows = stats.structured.statistics as Array<{ group: string; routeId: string; attempts: number; successes: number; failures: number; sampleSize: number; lowConfidence: boolean }>;
+      const row = rows.find((r) => r.group === 'feature' && r.routeId === display(ROUTE_A));
+      assert.ok(row, JSON.stringify(rows));
+      assert.equal(row.attempts, 2);
+      assert.equal(row.successes, 1);
+      assert.equal(row.failures, 1);
+      assert.equal(row.sampleSize, 2);
+      assert.equal(row.lowConfidence, true, 'small samples are flagged low-confidence');
+
+      // 安全エラー: 未知ツール・不正引数・未知メソッド
+      const unknown = await client.request('tools/call', { name: 'launch_t3_directly', arguments: {} });
+      assert.equal(unknown.error?.code, -32602);
+      const invalid = await client.request('tools/call', { name: 'dispatch_task', arguments: { runId: 'x' } });
+      assert.equal(invalid.error?.code, -32602);
+      assert.ok(Array.isArray(rec(invalid.error?.data).issues));
+      const missing = await client.request('resources/list');
+      assert.equal(missing.error?.code, -32601);
+
+      client.input.end();
+      await done;
+      assert.ok(!client.rawOutput.includes(SIGNAL_SECRET));
+      h.storage.close();
+      assert.ok(!dbBytes(h.dbPath).includes(SIGNAL_SECRET), 'failure signal message must not be persisted');
+    });
+  });
+}
+
+describe('stdio MCP フレーミングの異常入力', () => {
+  it('不正 JSON・バッチ・上限超過メッセージを安全に拒否し、後続の要求は処理し続ける', async () => {
+    const h = harness();
+    for (const framing of ['ndjson', 'content-length'] as const) {
+      const { client, done } = startServer(h.service, framing, 2048);
+      if (framing === 'ndjson') client.input.write('{not json}\n');
+      else client.input.write('Content-Length: 10\r\n\r\n{not json}');
+      client.write([{ jsonrpc: '2.0', id: 99, method: 'ping' }]);
+      client.write({ jsonrpc: '2.0', id: 'big', method: 'ping', params: { pad: 'x'.repeat(4096) } });
+      const ok = await client.request('ping');
+      assert.deepEqual(ok.result, {});
+      const errors = client.received.filter((m) => m.error !== undefined).map((m) => m.error?.code);
+      assert.deepEqual(errors, [-32700, -32600, -32600], `${framing}: ${JSON.stringify(client.received)}`);
+      client.input.end();
+      await done;
+    }
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// dispatch_task 単一入口の構造的強制（Issue #9 受入条件）
+// ---------------------------------------------------------------------------
+
+describe('dispatch_task: 計画なし / paused / needs-approval / dry-run の planId は予約なしで拒否', () => {
+  it('未知・paused・needs-approval・dry-run の planId はいずれも予約・意図・起動ゼロで拒否する', async () => {
+    const h = harness();
+    // 計画なし
+    const none = await dispatch(h, 'run-none', 'task-none', 'plan_unknown', 'k-none');
+    assert.equal(none.ok, false);
+    assert.equal(none.reason, 'PLAN_NOT_FOUND');
+
+    // needs-approval（明示指定ルートが未登録 → 代替を自動確定しない）
+    const na = await plan(h, 'task-na', { requestedRouteId: 'provider-z::model-z::high' });
+    assert.equal(na.outcome, 'needs-approval');
+    assert.equal(na.dispatchable, false);
+    const naD = await dispatch(h, str(na.runId), 'task-na', str(na.planId), 'k-na');
+    assert.equal(naD.reason, 'PLAN_NOT_APPROVED');
+
+    // dry-run
+    const dry = await plan(h, 'task-dry', { dryRun: true });
+    assert.equal(dry.outcome, 'selected');
+    assert.equal(dry.dryRun, true);
+    const dryD = await dispatch(h, str(dry.runId), 'task-dry', str(dry.planId), 'k-dry');
+    assert.equal(dryD.reason, 'PLAN_DRY_RUN');
+
+    // paused（全ルートの課金区分が unknown → HF-2 で除外）
+    const hp = harness({ routes: [routerRoute(ROUTE_A, 'unknown'), routerRoute(ROUTE_B, 'unknown')] });
+    const paused = await plan(hp, 'task-paused');
+    assert.equal(paused.outcome, 'paused');
+    const exclusions = rec(paused.decision).exclusions as Array<{ filter: string; reason: string }>;
+    assert.ok(exclusions.every((e) => e.filter === 'HF-2' && e.reason === 'billing-unknown'));
+    const pausedD = await dispatch(hp, str(paused.runId), 'task-paused', str(paused.planId), 'k-paused');
+    assert.equal(pausedD.reason, 'PLAN_NOT_APPROVED');
+
+    for (const x of [h, hp]) {
+      assert.equal(allReservations(x).length, 0, 'no reservation may be written');
+      assert.equal(x.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 0);
+      assert.equal(x.runner.launches.length, 0, 'no launch without an approved plan');
+      x.storage.close();
+    }
+  });
+
+  it('計画の runId / taskId と異なる呼出し・存在しない stepId は拒否する', async () => {
+    const h = harness();
+    const p = await selectedPlan(h, 'task-x');
+    assert.equal((await dispatch(h, p.runId, 'task-other', p.planId, 'k1')).reason, 'PLAN_MISMATCH');
+    const badStep = await h.service.callTool('dispatch_task', { runId: p.runId, taskId: 'task-x', planId: p.planId, idempotencyKey: 'k2', packet: packet('task-x'), stepId: 'nope' });
+    assert.equal(badStep.reason, 'PLAN_STEP_NOT_FOUND');
+    assert.equal(allReservations(h).length, 0);
+    assert.equal(h.runner.launches.length, 0);
+    h.storage.close();
+  });
+});
+
+describe('dispatch_task: 冪等キーと予約・起動クレーム・意図の一体記録', () => {
+  it('同一 idempotencyKey の再呼出しは二重起動せず既存意図を返し、予約・スロットも増えない', async () => {
+    const h = harness();
+    const p = await selectedPlan(h, 'task-idem');
+    const key = `raw-${RAW_KEY_MARKER}-0001`;
+    const first = await dispatch(h, p.runId, 'task-idem', p.planId, key);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(first.launched, true);
+    const intent = rec(first.intent);
+    assert.match(str(intent.idempotencyKeyHash), /^idk_[0-9a-f]{32}$/);
+    assert.equal(rec(first.reservation).status, 'active');
+    assert.equal(rec(first.attempt).reservationStatus, 'active');
+
+    const second = await dispatch(h, p.runId, 'task-idem', p.planId, key);
+    assert.equal(second.launched, false);
+    assert.equal(second.duplicate, true);
+    assert.equal(rec(second.intent).intentId, intent.intentId);
+    assert.equal(h.runner.launches.length, 1, 'no second launch');
+    assert.equal(allReservations(h).length, 1, 'no second reservation');
+    assert.equal(heldSlots(h).length, 1, 'no second slot');
+    // 別キーでも同一タスクの並行起動は拒否（予約前）
+    const other = await dispatch(h, p.runId, 'task-idem', p.planId, 'another-key');
+    assert.equal(other.reason, 'TASK_HAS_UNRESOLVED_ATTEMPT');
+    assert.equal(allReservations(h).length, 1);
+
+    assert.ok(!JSON.stringify([first, second]).includes(RAW_KEY_MARKER), 'raw idempotency key must not be returned');
+    h.storage.close();
+    assert.ok(!dbBytes(h.dbPath).includes(RAW_KEY_MARKER), 'raw idempotency key must not be persisted');
+  });
+});
+
+describe('dispatch_task: runner.launch の応答喪失と再起動照合', () => {
+  it('UNKNOWN_OUTCOME / unknown_outcome でスロットと排他を保持し、別キー再起動を拒否し、recoverOnRestart で二重起動せず復帰する', async () => {
+    const dbPath = join(tempDir('restart'), 'restart state.sqlite');
+    const h = harness({ dbPath, runner: new MockRunner('throw') });
+    const p = await selectedPlan(h, 'task-lost');
+    const lost = await dispatch(h, p.runId, 'task-lost', p.planId, 'k-lost');
+    assert.equal(lost.ok, false);
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    assert.equal(rec(lost.intent).status, 'UNKNOWN_OUTCOME');
+    assert.equal(rec(lost.reservation).status, 'unknown_outcome');
+    assert.equal(rec(lost.attempt).reservationStatus, 'unknown_outcome');
+    assert.equal(heldSlots(h).length, 1, 'slot must be retained');
+    assert.ok(!JSON.stringify(lost).includes(STDERR_SECRET), 'raw stderr must not be returned');
+    assert.ok(JSON.stringify(lost).includes('socket hang up'), 'redacted error summary is returned');
+
+    // 別キーで再起動しようとしても拒否（予約・起動なし）
+    const retry = await dispatch(h, p.runId, 'task-lost', p.planId, 'k-lost-2');
+    assert.equal(retry.reason, 'TASK_HAS_UNRESOLVED_ATTEMPT');
+    assert.equal(h.runner.launches.length, 1);
+    assert.equal(allReservations(h).length, 1);
+    const hash = str(rec(lost.intent).idempotencyKeyHash);
+    h.storage.close();
+
+    // 再起動（同じ DB ファイル）: 計画スナップショットは失われ、旧 planId は拒否される（フェイルクローズ）
+    const runner2 = new MockRunner('ok');
+    runner2.lookupResults.set(hash, { found: true, externalRunId: 'ext-recovered', state: 'completed', observedRoute: ROUTE_A });
+    const h2 = harness({ dbPath, runner: runner2, ingest: false });
+    assert.equal((await dispatch(h2, p.runId, 'task-lost', p.planId, 'k-lost-3')).reason, 'PLAN_NOT_FOUND');
+    const report = await h2.service.recoverOnRestart();
+    assert.equal(report.relaunched, 0);
+    assert.equal(report.inspected, 1);
+    assert.equal(runner2.launches.length, 0, 'recovery must not relaunch');
+    assert.equal(h2.storage.dispatchIntents.getByIdempotencyKeyHash(hash)?.status, 'RECONCILED_COMPLETED');
+    const reservation = allReservations(h2)[0];
+    assert.equal(reservation?.status, 'settled');
+    assert.deepEqual(report.reservations, [{ reservationId: reservation?.reservationId, from: 'unknown_outcome', to: 'settled' }]);
+    assert.equal(heldSlots(h2).length, 0, 'slot returned only after reconciliation');
+    const attempt = h2.storage.attempts.get(str(rec(lost.attempt).attemptId));
+    assert.equal(attempt?.status, 'SUCCEEDED');
+    assert.equal(attempt?.reservationStatus, 'settled');
+    h2.storage.close();
+    assert.ok(!dbBytes(dbPath).includes(STDERR_SECRET), 'raw stderr must not be persisted (DB / WAL)');
+  });
+});
+
+describe('dispatch_task: 希望ルートと実際の実行ルートの照合', () => {
+  it('observedRoute が希望と不一致なら DecisionRecord.executed とチェックポイントに記録し、同 run の追加委譲を即時停止する', async () => {
+    const h = harness({ runner: new MockRunner('mismatch') });
+    const p1 = await selectedPlan(h, 'task-mm-1');
+    const p2 = await selectedPlan(h, 'task-mm-2', { runId: p1.runId });
+    assert.equal(p2.runId, p1.runId);
+
+    const result = await dispatch(h, p1.runId, 'task-mm-1', p1.planId, 'k-mm-1');
+    assert.equal(result.launched, true);
+    assert.equal(result.ok, false);
+    assert.equal(result.halted, true);
+    assert.equal(result.reason, 'ROUTE_MISMATCH_HALTED');
+    const decision = rec(result.decision);
+    assert.deepEqual(decision.requested, { routeId: display(ROUTE_A), source: 'router' });
+    assert.deepEqual(decision.executed, { routeId: display(ROUTE_B), observedVia: 'runner-launch:mismatch' });
+    assert.deepEqual(decision.billingPath, { class: 'unknown', verification: 'unverified', evidence: [] });
+    assert.ok(h.storage.checkpoints.listByRun(p1.runId).some((c) => c.reason === 'route-mismatch-halted'));
+    assert.equal(h.storage.runs.get(p1.runId)?.status, 'PAUSED');
+
+    // 同じ run の別タスクへの追加委譲は即時拒否（予約・起動なし）
+    const before = allReservations(h).length;
+    const blocked = await dispatch(h, p1.runId, 'task-mm-2', p2.planId, 'k-mm-2');
+    assert.equal(blocked.reason, 'RUN_HALTED_ROUTE_MISMATCH');
+    assert.equal(allReservations(h).length, before);
+    assert.equal(h.runner.launches.length, 1);
+    // 計画の追加もできない
+    const replanned = await plan(h, 'task-mm-3', { runId: p1.runId });
+    assert.equal(replanned.ok, false);
+    assert.equal(replanned.reason, 'RUN_HALTED_ROUTE_MISMATCH');
+    h.storage.close();
+  });
+
+  it('observedRoute を観測できなければ executed: unobserved・課金経路は unverified で記録する', async () => {
+    const h = harness({ runner: new MockRunner('unobserved') });
+    const p = await selectedPlan(h, 'task-unobs');
+    const result = await dispatch(h, p.runId, 'task-unobs', p.planId, 'k-unobs');
+    assert.equal(result.ok, true);
+    assert.equal(result.routeCheck, 'unobserved');
+    assert.equal(rec(result.decision).executed, 'unobserved');
+    assert.equal(rec(rec(result.decision).billingPath).verification, 'unverified');
+    h.storage.close();
+  });
+});
+
+describe('dispatch_task: 秘密値の非残留', () => {
+  it('秘密値を含む TaskPacket は予約も書かずに拒否し、DB・WAL・MCP 応答へ 1 バイトも残さない', async () => {
+    const h = harness();
+    const { client, done } = startServer(h.service, 'ndjson');
+    await client.request('initialize', {});
+    const planned = await client.call('plan_task', planArgs('task-secret'));
+    const runId = str(planned.structured.runId);
+    const res = await client.call('dispatch_task', {
+      runId,
+      taskId: 'task-secret',
+      planId: str(planned.structured.planId),
+      idempotencyKey: 'k-secret',
+      packet: packet('task-secret', [`call the API with Authorization: Bearer sk-${PACKET_SECRET}`]),
+    });
+    assert.equal(res.isError, true);
+    assert.equal(res.structured.reason, 'INVALID_TASK_PACKET');
+    assert.equal(allReservations(h).length, 0);
+    assert.equal(h.runner.launches.length, 0);
+    client.input.end();
+    await done;
+    assert.ok(!client.rawOutput.includes(PACKET_SECRET), 'secret must not be echoed in MCP responses');
+    h.storage.close();
+    assert.ok(!dbBytes(h.dbPath).includes(PACKET_SECRET), 'secret must not be persisted');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// mochiya doctor（3 OS モック + 空白入りパス）
+// ---------------------------------------------------------------------------
+
+function makeRepo(label: string): string {
+  const dir = tempDir(`repo ${label}`);
+  cpSync(join(repoRoot, 'config'), join(dir, 'config'), { recursive: true });
+  for (const rel of ['skills/mochiya', '.agents/skills/mochiya', '.claude/skills/mochiya']) {
+    cpSync(join(repoRoot, 'skills', 'mochiya'), join(dir, rel), { recursive: true });
+  }
+  return dir;
+}
+
+const fixedResolver = (path: string | null): BinaryResolver => ({ resolve: () => path });
+const DOCTOR_NOW = () => new Date(T0);
+
+function checkOf(report: DoctorReport, id: string) {
+  const c = report.checks.find((x) => x.id === id);
+  assert.ok(c, `check ${id} missing`);
+  return c;
+}
+
+describe('mochiya doctor: Linux / Windows / macOS モック環境 + 空白入りパス', () => {
+  const cases: Array<{ platform: NodeJS.Platform; resolved: string | null; expected: 'ok' | 'warn'; base?: string; leak?: string }> = [
+    { platform: 'linux', resolved: '/home/someone-private/.local/bin/t3', expected: 'ok', base: 't3', leak: 'someone-private' },
+    { platform: 'win32', resolved: 'C:\\Users\\someone-private\\AppData\\Local\\Programs\\t3\\t3.cmd', expected: 'ok', base: 't3.cmd', leak: 'someone-private' },
+    { platform: 'darwin', resolved: null, expected: 'warn' },
+  ];
+  for (const c of cases) {
+    it(`${c.platform}: 全チェック項目（バイナリ・設定・Skill 同期・課金・カタログ・重複プール）`, async () => {
+      const repo = makeRepo(c.platform);
+      const report = runDoctor({
+        repoRoot: repo,
+        platform: c.platform,
+        binaryResolver: fixedResolver(c.resolved),
+        now: DOCTOR_NOW,
+        catalog: { catalogVersion: 'cat-1', models: [{ providerInstanceId: 'codex', modelId: 'model-live' }] },
+        billingEvidence: [
+          { routeId: 'route-sub', billing: { class: 'subscription-verified', verifiedAt: T0, evidence: ['auth-status:subscription'] } },
+          { routeId: 'route-unknown', billing: { class: 'unknown', verifiedAt: null, evidence: [] } },
+          { routeId: 'route-paid', billing: { class: 'paid-api', verifiedAt: T0, evidence: ['api-key-configured'], budgetCapConfigured: true } },
+        ],
+        quotaSnapshots: [
+          { providerInstanceId: 'inst-1', poolId: 'pool-x', windows: [{ windowId: 'session', remainingPercent: 42, resetsAt: '2026-12-18T05:00:00.000Z' }] },
+          { providerInstanceId: 'inst-2', poolId: 'pool-y', windows: [{ windowId: 'session', remainingPercent: 42, resetsAt: '2026-12-18T05:00:00.000Z' }] },
+        ],
+      });
+      assert.equal(report.platform, c.platform);
+      const binary = checkOf(report, 'binary');
+      assert.equal(binary.status, c.expected);
+      if (c.base !== undefined) assert.match(binary.summary, new RegExp(`\\(${c.base.replace('.', '\\.')}\\)`));
+      assert.equal(checkOf(report, 'config').status, 'ok');
+      assert.equal(checkOf(report, 'skills').status, 'ok');
+      const billing = checkOf(report, 'billing');
+      assert.equal(billing.status, 'warn');
+      assert.ok(billing.details.some((d) => d.includes('UNKNOWN')));
+      assert.ok(billing.details.some((d) => d.includes('PAID-API')));
+      const catalog = checkOf(report, 'catalog');
+      assert.equal(catalog.status, 'warn');
+      assert.ok(catalog.details.some((d) => d.startsWith('placeholder:')), 'template placeholders are flagged');
+      const dup = checkOf(report, 'duplicatePools');
+      assert.equal(dup.status, 'warn');
+      assert.ok(dup.details[0]?.includes('pool-x'));
+      assert.equal(report.ok, true, 'warnings alone do not fail doctor');
+      const text = JSON.stringify(report);
+      assert.ok(!text.includes(repo), 'absolute repo path must not be printed');
+      if (c.leak !== undefined) assert.ok(!text.includes(c.leak), 'home path must not be printed');
+
+      // CLI 経由（--json / テキスト）
+      const out = new Capture();
+      const code = await runCli(['doctor', '--json', '--repo', repo], { stdout: out, stderr: new Capture(), platform: c.platform, binaryResolver: fixedResolver(c.resolved), now: DOCTOR_NOW });
+      assert.equal(code, 0);
+      assert.equal((JSON.parse(out.text) as DoctorReport).platform, c.platform);
+      const textOut = new Capture();
+      assert.equal(await runCli(['doctor', '--repo', repo], { stdout: textOut, platform: c.platform, binaryResolver: fixedResolver(c.resolved), now: DOCTOR_NOW }), 0);
+      assert.match(textOut.text, /\[(OK {2}|WARN)\] binary/);
+      if (c.leak !== undefined) assert.ok(!textOut.text.includes(c.leak));
+    });
+  }
+
+  it('Skill 同期ドリフト・シンボリックリンク・不正な設定を fail として検知し、CLI は非 0 で終了する', async () => {
+    const repo = makeRepo('drift');
+    writeFileSync(join(repo, '.claude', 'skills', 'mochiya', 'SKILL.md'), 'tampered\n');
+    const drift = runDoctor({ repoRoot: repo, binaryResolver: fixedResolver(null), now: DOCTOR_NOW });
+    const skills = checkOf(drift, 'skills');
+    assert.equal(skills.status, 'fail');
+    assert.ok(skills.details.some((d) => d.startsWith('.claude/skills/mochiya: drift') && d.includes('SKILL.md')));
+    assert.equal(drift.ok, false);
+
+    const linked = makeRepo('symlink');
+    rmSync(join(linked, '.agents', 'skills', 'mochiya'), { recursive: true });
+    symlinkSync(join(linked, 'skills', 'mochiya'), join(linked, '.agents', 'skills', 'mochiya'));
+    assert.equal(checkOf(runDoctor({ repoRoot: linked, binaryResolver: fixedResolver(null) }), 'skills').status, 'fail');
+
+    const bad = makeRepo('bad config');
+    writeFileSync(join(bad, 'config', 'policies.yaml'), 'policyVersion: 1\nallowNestedDelegation: true\n');
+    const badReport = runDoctor({ repoRoot: bad, binaryResolver: fixedResolver(null) });
+    const config = checkOf(badReport, 'config');
+    assert.equal(config.status, 'fail');
+    assert.ok(config.details.some((d) => d.startsWith('policies: invalid (config/policies.yaml)')));
+    const err = new Capture();
+    assert.equal(await runCli(['doctor', '--repo', bad], { stdout: new Capture(), stderr: err, binaryResolver: fixedResolver(null) }), 1);
+  });
+
+  it('既定の PATH 解決器は空白入りディレクトリの実行ファイルを見つける（POSIX）', () => {
+    const bin = tempDir('bin dir');
+    const exe = join(bin, 't3');
+    writeFileSync(exe, '#!/bin/sh\n');
+    chmodSync(exe, 0o755);
+    const resolver = createPathBinaryResolver('linux');
+    assert.equal(resolver.resolve('t3', { PATH: `/nonexistent:${bin}` }), exe);
+    assert.equal(resolver.resolve('t3', { PATH: '/nonexistent' }), null);
+    writeFileSync(join(bin, 'noexec'), 'x');
+    chmodSync(join(bin, 'noexec'), 0o644);
+    assert.equal(resolver.resolve('noexec', { PATH: bin }), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// mochiya plan --dry-run / mochiya run / mochiya mcp
+// ---------------------------------------------------------------------------
+
+class Capture implements CliWriter {
+  text = '';
+  write(chunk: string): boolean {
+    this.text += chunk;
+    return true;
+  }
+}
+
+function runtimeFor(h: Harness): () => CliRuntime {
+  return () => ({ service: h.service, close: () => {} });
+}
+
+function writeInput(name: string, value: unknown): { dir: string; file: string } {
+  const dir = tempDir('cli input');
+  const file = join(dir, name);
+  writeFileSync(file, JSON.stringify(value));
+  return { dir, file };
+}
+
+describe('mochiya plan --dry-run / run / mcp', () => {
+  it('plan --dry-run は外部起動 0 回で DecisionRecord と強制範囲外通知を出力する', async () => {
+    const h = harness();
+    const { file } = writeInput('plan input.json', planArgs('task-cli-dry'));
+    const out = new Capture();
+    const code = await runCli(['plan', '--dry-run', '--json', '--input', file], { stdout: out, stderr: new Capture(), createRuntime: runtimeFor(h) });
+    assert.equal(code, 0, out.text);
+    const json = JSON.parse(out.text) as { status: string; launches: number; result: MochiyaToolResult };
+    assert.equal(json.status, 'planned');
+    assert.equal(json.launches, 0);
+    assert.equal(json.result.dryRun, true);
+    assert.equal(json.result.enforcementNotice, ENFORCEMENT_NOTICE);
+    assert.equal(rec(json.result.decision).decisionId !== undefined, true);
+    assert.equal(h.runner.launches.length, 0);
+    assert.ok(h.storage.decisions.listByRun(str(json.result.runId)).length >= 1, 'decision is persisted');
+    assert.equal(h.storage.runs.get(str(json.result.runId))?.status, 'RECEIVED', 'dry-run does not advance the run');
+    h.storage.close();
+  });
+
+  it('既定構成（ライブカタログなし）の plan --dry-run は全ルートを catalog-missing で除外して paused（何も起動しない）', async () => {
+    const { file, dir } = writeInput('plan input.json', planArgs('task-cli-offline'));
+    const out = new Capture();
+    const code = await runCli(['plan', '--dry-run', '--input', file, '--repo', repoRoot, '--db', join(dir, 'cli state.sqlite')], { stdout: out, stderr: new Capture() });
+    assert.equal(code, 0, out.text);
+    assert.match(out.text, /plan \(dry-run\): paused/);
+    assert.match(out.text, /launches: 0/);
+    assert.match(out.text, /HF-1:catalog-missing/);
+    assert.ok(out.text.includes('プログラム強制の範囲外'));
+  });
+
+  it('run は管理経路（plan_task → dispatch_task）で起動し、承認待ち・不一致停止を構造化出力する', async () => {
+    const h = harness();
+    const ok = writeInput('run input.yaml', { plan: planArgs('task-cli-run'), packet: packet('task-cli-run'), idempotencyKey: 'cli-run-1' });
+    const out = new Capture();
+    assert.equal(await runCli(['run', '--json', '--input', ok.file], { stdout: out, createRuntime: runtimeFor(h) }), 0, out.text);
+    const launched = JSON.parse(out.text) as { status: string; dispatch: MochiyaToolResult; enforcementNotice: string };
+    assert.equal(launched.status, 'launched');
+    assert.equal(launched.dispatch.launched, true);
+    assert.equal(launched.enforcementNotice, ENFORCEMENT_NOTICE);
+    assert.equal(h.runner.launches.length, 1);
+
+    const approval = writeInput('run approval.json', { plan: planArgs('task-cli-approval', { requestedRouteId: 'provider-z::model-z::high' }), packet: packet('task-cli-approval') });
+    const out2 = new Capture();
+    assert.equal(await runCli(['run', '--json', '--input', approval.file], { stdout: out2, createRuntime: runtimeFor(h) }), 3);
+    const pending = JSON.parse(out2.text) as { status: string; dispatch: unknown };
+    assert.equal(pending.status, 'approval-required');
+    assert.equal(pending.dispatch, null);
+    assert.equal(h.runner.launches.length, 1, 'approval wait must not launch');
+    h.storage.close();
+
+    const hm = harness({ runner: new MockRunner('mismatch') });
+    const mm = writeInput('run mismatch.json', { plan: planArgs('task-cli-mm'), packet: packet('task-cli-mm') });
+    const out3 = new Capture();
+    assert.equal(await runCli(['run', '--json', '--input', mm.file], { stdout: out3, createRuntime: runtimeFor(hm) }), 3);
+    assert.equal((JSON.parse(out3.text) as { status: string }).status, 'halted-route-mismatch');
+    hm.storage.close();
+  });
+
+  it('未知フラグ・引数不足は非 0 終了と使い方、--help は 0', async () => {
+    const usage = async (argv: string[]): Promise<{ code: number; err: string }> => {
+      const err = new Capture();
+      const code = await runCli(argv, { stdout: new Capture(), stderr: err });
+      return { code, err: err.text };
+    };
+    for (const argv of [[], ['frobnicate'], ['doctor', '--bogus'], ['plan', '--input', 'x.json'], ['plan', '--dry-run'], ['run', '--input'], ['mcp', 'extra']]) {
+      const r = await usage(argv);
+      assert.equal(r.code, 2, `argv=${argv.join(' ')}`);
+      assert.match(r.err, /usage:/);
+    }
+    const help = new Capture();
+    assert.equal(await runCli(['--help'], { stdout: help }), 0);
+    assert.match(help.text, /mochiya plan --dry-run/);
+  });
+
+  it('mcp サブコマンドは注入した stdio で MCP サーバーを起動し、入力終端で 0 終了する', async () => {
+    const h = harness();
+    const client = new McpClient('ndjson');
+    const finished = runCli(['mcp'], { stderr: new Capture(), createRuntime: runtimeFor(h), mcpInput: client.input, mcpOutput: client.output });
+    const init = await client.request('initialize', {});
+    assert.equal(rec(init.result?.serverInfo).name, 'mochiya');
+    const list = await client.request('tools/list');
+    assert.equal((list.result?.tools as unknown[]).length, 9);
+    client.input.end();
+    assert.equal(await finished, 0);
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wave 1A ↔ Wave 1B フルスタック結合 E2E + 親精査補強テスト
+// ---------------------------------------------------------------------------
+
+describe('Wave 1A ↔ Wave 1B フルスタック結合 E2E（Stdio MCP ↔ Service ↔ T3AgentRunner/T3ThreadAdapter ↔ SQLite）', () => {
+  const LIVE_CATALOG: LiveCatalog = {
+    providers: [
+      {
+        providerInstanceId: 'provider-a',
+        enabled: true,
+        authStatus: 'authenticated',
+        options: [{ id: 'effort', type: 'enum', values: ['low', 'medium', 'high'] }],
+        models: [{ id: 'model-a' }, { id: 'model-b' }],
+      },
+    ],
+  };
+
+  function makeT3Stack(opts: { mismatchModel?: string; timeoutStart?: boolean; threadStateOnLookup?: string } = {}) {
+    const dir = tempDir('e2e fullstack');
+    const dbPath = join(dir, 'e2e stack.sqlite');
+    const storage = new SqliteStorage({ dbPath });
+    const now = new Date(T0);
+    const clock = () => now;
+    const threads = new Map<
+      string,
+      { threadId: string; title: string | null; status: string; providerInstanceId: string; model: string; effort: string }
+    >();
+    const cliCalls: string[][] = [];
+    let seq = 0;
+
+    const procRunner: ProcessRunner = {
+      async run(_cmd, args): Promise<ProcessRunResult> {
+        cliCalls.push([...args]);
+        const sub = args[1];
+        if (sub === 'start') {
+          seq += 1;
+          const threadId = `mcp:e2e-${seq}`;
+          const titleIdx = args.indexOf('--title');
+          const title = titleIdx >= 0 ? (args[titleIdx + 1] ?? null) : null;
+          const modelIdx = args.indexOf('--model');
+          const reqModel = modelIdx >= 0 ? (args[modelIdx + 1] ?? 'model-a') : 'model-a';
+          const model = opts.mismatchModel ?? reqModel;
+          threads.set(threadId, {
+            threadId,
+            title,
+            status: opts.threadStateOnLookup ?? 'running',
+            providerInstanceId: 'provider-a',
+            model,
+            effort: 'high',
+          });
+          if (opts.timeoutStart === true) {
+            return { exitCode: null, signal: 'SIGKILL', stdout: '', stderr: 'timed out', timedOut: true, truncated: false, durationMs: 50 };
+          }
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: JSON.stringify({ threadId, runId: `run-ext-${seq}`, status: 'started', reply: null, error: null }),
+            stderr: '',
+            timedOut: false,
+            truncated: false,
+            durationMs: 5,
+          };
+        }
+        if (sub === 'show') {
+          const id = args.at(-1) ?? '';
+          const t = threads.get(id);
+          return {
+            exitCode: t ? 0 : 1,
+            signal: null,
+            stdout: t
+              ? JSON.stringify({
+                  thread: {
+                    threadId: t.threadId,
+                    title: t.title,
+                    status: t.status,
+                    activeRunId: t.status === 'running' ? 'run-live' : null,
+                    providerInstanceId: t.providerInstanceId,
+                    model: t.model,
+                    runtimeMode: 'workspace-write',
+                    pendingRequestCount: 0,
+                  },
+                })
+              : '',
+            stderr: t ? '' : 'not found',
+            timedOut: false,
+            truncated: false,
+            durationMs: 2,
+          };
+        }
+        if (sub === 'configure') {
+          const id = args.at(-1) ?? '';
+          const t = threads.get(id);
+          return {
+            exitCode: t ? 0 : 1,
+            signal: null,
+            stdout: t ? JSON.stringify({ instanceId: t.providerInstanceId, model: t.model, options: [{ id: 'effort', value: t.effort }] }) : '',
+            stderr: '',
+            timedOut: false,
+            truncated: false,
+            durationMs: 2,
+          };
+        }
+        if (sub === 'list') {
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: JSON.stringify([...threads.values()].map((t) => ({ threadId: t.threadId, title: t.title }))),
+            stderr: '',
+            timedOut: false,
+            truncated: false,
+            durationMs: 2,
+          };
+        }
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'unsupported', timedOut: false, truncated: false, durationMs: 1 };
+      },
+    };
+
+    const resolver = new PlatformBinaryResolver({
+      deps: {
+        platform: 'linux',
+        env: { MOCHIYA_T3_BIN: '/opt/t3/t3' },
+        home: '/home/synthetic',
+        isWsl: false,
+        exists: (p) => p === '/opt/t3/t3',
+        isExecutable: (p) => p === '/opt/t3/t3',
+        readdir: () => [],
+      },
+    });
+    const billing = { class: 'subscription-verified' as const, verifiedAt: T0, evidence: ['auth-status:subscription'] };
+    const adapter = new T3ThreadAdapter({
+      runner: procRunner,
+      resolver,
+      catalogSource: () => LIVE_CATALOG,
+      policy: { allowPaidApi: policy.allowPaidApi, quota: { maxAgeSeconds: policy.quota.maxAgeSeconds } },
+      now: clock,
+    });
+    const t3Runner = new T3AgentRunner({
+      adapter,
+      project: 'proj-e2e',
+      billingProvider: () => billing,
+      now: clock,
+    });
+    const routeEntry: RouterRoute = {
+      ...ROUTE_A,
+      routeId: display(ROUTE_A),
+      providerOptions: { effort: 'high' },
+      usagePool: { accountPoolId: POOL, modelScopedPoolIds: [] },
+      billing,
+      allowedInvocations: ['interactive'],
+      profile: { tier: 3, capabilities: ['coding'], suitabilityPriors: { feature: 85 }, providerInstanceId: 'provider-a' },
+      catalogVersion: 'cat-e2e',
+      availability: { inLiveCatalog: true, providerEnabled: true, authenticated: true, optionValuesSupported: true },
+      runtimeModes: ['workspace-write'],
+    };
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      catalog: { getCatalog: () => ({ catalogVersion: 'cat-e2e', routes: [routeEntry], runtimeModes: ['workspace-write'] }) },
+      runner: t3Runner,
+      now: clock,
+    });
+    service.quotaManager.registerPools([{ poolId: POOL, requiredWindowIds: ['session', 'weekly_all'] }]);
+    service.quotaManager.ingestSnapshot({
+      snapshotId: 'snap-e2e-1',
+      poolId: POOL,
+      planEpoch: 0,
+      observedPlanIdentity: 'plan-sub',
+      observedAt: T0,
+      source: 'synthetic-source',
+      completeness: 'full',
+      schemaStatus: 'ok',
+      windows: [
+        { poolId: POOL, windowId: 'session', kind: 'session', scope: 'account', remainingPercent: 80, resetsAt: '2026-12-18T05:00:00.000Z', observedAt: T0, source: 'synthetic-source', confidence: 'verified', required: true, planEpoch: 0 },
+        { poolId: POOL, windowId: 'weekly_all', kind: 'weekly', scope: 'account', remainingPercent: 85, resetsAt: '2026-12-25T00:00:00.000Z', observedAt: T0, source: 'synthetic-source', confidence: 'verified', required: true, planEpoch: 0 },
+      ],
+      errors: [],
+    });
+    return { storage, service, cliCalls, threads };
+  }
+
+  it('正常系 E2E: stdio MCP 経由で plan_task → dispatch_task（T3AgentRunner ハッシュタグ起動）→ report_result（精算・スロット返却）まで貫通する', async () => {
+    const { storage, service, cliCalls } = makeT3Stack();
+    const client = new McpClient('content-length');
+    const server = new MochiyaStdioMcpServer({ service, input: client.input, output: client.output, log: null });
+    const done = server.start();
+
+    await client.request('initialize', {});
+    const callTool = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const resp = await client.request('tools/call', { name, arguments: args });
+      return rec(resp.result?.structuredContent);
+    };
+    const planned = await callTool('plan_task', planArgs('task-e2e-ok'));
+    assert.equal(planned.ok, true);
+    assert.equal(planned.outcome, 'selected');
+
+    const dispatched = await callTool('dispatch_task', {
+      runId: planned.runId,
+      taskId: 'task-e2e-ok',
+      planId: planned.planId,
+      idempotencyKey: 'e2e-raw-key-1',
+      packet: packet('task-e2e-ok'),
+    });
+    assert.equal(dispatched.ok, true);
+    assert.equal(dispatched.launched, true);
+    assert.equal(dispatched.routeCheck, 'match');
+    const startCall = cliCalls.find((c) => c[1] === 'start');
+    assert.ok(startCall);
+    const titleArg = startCall[startCall.indexOf('--title') + 1] ?? '';
+    assert.match(titleArg, /^\[mochiya:idk_[0-9a-f]{32}\]$/);
+    assert.equal(titleArg.includes('e2e-raw-key-1'), false);
+    assert.equal(service.quotaManager.activeSlotCount(), 1);
+
+    const attempt = rec(dispatched.attempt);
+    const reported = await callTool('report_result', {
+      runId: planned.runId,
+      taskId: 'task-e2e-ok',
+      attemptId: attempt.attemptId,
+      outcome: 'completed',
+      externalTerminationConfirmed: true,
+      evidence: { checks: [{ name: 'unit', result: 'pass' }], reviewed: true },
+    });
+    assert.equal(reported.ok, true);
+    assert.equal(reported.reservationStatus, 'settled');
+    assert.equal(service.quotaManager.activeSlotCount(), 0);
+
+    client.input.end();
+    await done;
+    storage.close();
+  });
+
+  it('不一致停止 E2E: T3 show が別モデルを返すと DecisionRecord.executed に不一致を記録し後続の追加委譲を即時拒否する', async () => {
+    const { storage, service } = makeT3Stack({ mismatchModel: 'model-b' });
+    const planned = await service.planTask(planArgs('task-e2e-mm'));
+    assert.equal(planned.outcome, 'selected');
+
+    const first = await service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-e2e-mm',
+      planId: planned.planId,
+      idempotencyKey: 'e2e-mm-1',
+      packet: packet('task-e2e-mm'),
+    });
+    assert.equal(first.ok, false);
+    assert.equal(first.halted, true);
+    assert.equal(first.reason, 'ROUTE_MISMATCH_HALTED');
+    assert.deepEqual(rec(first.decision).executed, { routeId: 'provider-a::model-b::high', observedVia: 'runner-launch:mismatch' });
+
+    const second = await service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-e2e-mm',
+      planId: planned.planId,
+      idempotencyKey: 'e2e-mm-2',
+      packet: packet('task-e2e-mm'),
+    });
+    assert.equal(second.ok, false);
+    assert.equal(second.reason, 'RUN_HALTED_ROUTE_MISMATCH');
+    storage.close();
+  });
+
+  it('応答喪失・再起動照合 E2E: t3 start タイムアウトで UNKNOWN_OUTCOME・スロット保持となり、recoverOnRestart が T3AgentRunner.lookup で二重起動せず照合する', async () => {
+    const { storage, service, cliCalls } = makeT3Stack({ timeoutStart: true, threadStateOnLookup: 'completed' });
+    const planned = await service.planTask(planArgs('task-e2e-lost'));
+    const lost = await service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-e2e-lost',
+      planId: planned.planId,
+      idempotencyKey: 'e2e-lost-1',
+      packet: packet('task-e2e-lost'),
+    });
+    assert.equal(lost.ok, false);
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    assert.equal(service.quotaManager.activeSlotCount(), 1);
+
+    const startCountBefore = cliCalls.filter((c) => c[1] === 'start').length;
+    const recovery = await service.recoverOnRestart();
+    assert.equal(recovery.relaunched, 0);
+    assert.equal(recovery.inspected, 1);
+    assert.equal(cliCalls.filter((c) => c[1] === 'start').length, startCountBefore, 'recovery must never relaunch');
+    assert.equal(service.quotaManager.activeSlotCount(), 0, 'reconciled completed attempt settles reservation and releases slot');
+    storage.close();
+  });
+
+  it('親精査補強: 重複 Content-Length ヘッダー拒否・不正 observedRoute フェイルクローズ・doctor の MOCHIYA_T3_BIN fail-closed', async () => {
+    // 1) 重複 Content-Length ヘッダーを拒否
+    const h = harness();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let rawOut = '';
+    output.on('data', (c: Buffer) => (rawOut += c.toString('utf8')));
+    const server = new MochiyaStdioMcpServer({ service: h.service, input, output, log: null });
+    const done = server.start();
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+    input.write(`Content-Length: ${Buffer.byteLength(body)}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    input.end();
+    await done;
+    assert.match(rawOut, /duplicate content-length/);
+
+    // 2) 非標準の observedRoute（ultrathink 等）は unobserved へ落とさず不一致停止する
+    const malformedRunner: AgentRunner = {
+      async launch() {
+        return {
+          externalRunId: 'ext-malformed',
+          observedRoute: { providerInstanceId: 'provider-a', modelId: 'model-a', reasoningEffort: 'ultrathink' as unknown as RouteKey['reasoningEffort'] },
+          startedAt: T0,
+        };
+      },
+      async lookup() {
+        return { found: false, externalRunId: null, state: 'unknown', observedRoute: null };
+      },
+      async cancel() {},
+    };
+    const hmStorage = new SqliteStorage({ dbPath: ':memory:' });
+    const hmService = new MochiyaOrchestratorService({
+      storage: hmStorage,
+      policy,
+      models: MODELS,
+      runner: malformedRunner,
+      catalog: catalogOf([routerRoute(ROUTE_A)]),
+      now: () => new Date(T0),
+    });
+    hmService.quotaManager.ingestSnapshot(snapshot());
+    const planned = await hmService.planTask(planArgs('task-malformed-obs'));
+    const res = await hmService.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-malformed-obs',
+      planId: planned.planId,
+      idempotencyKey: 'malformed-obs-1',
+      packet: packet('task-malformed-obs'),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.halted, true);
+    assert.equal(res.reason, 'ROUTE_MISMATCH_HALTED');
+    hmStorage.close();
+    h.storage.close();
+
+    // 3) doctor の既定バイナリ解決は MOCHIYA_T3_BIN の fail-closed に従う
+    const report = runDoctor({
+      repoRoot,
+      platform: 'linux',
+      env: { MOCHIYA_T3_BIN: '/nonexistent/mochiya/t3', PATH: '/usr/bin:/bin' },
+    });
+    const binCheck = report.checks.find((c) => c.id === 'binary');
+    assert.equal(binCheck?.status, 'warn');
+  });
+});

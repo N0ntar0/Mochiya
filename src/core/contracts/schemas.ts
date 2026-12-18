@@ -1076,6 +1076,13 @@ export const ModelsConfigSchema = z
             })
             .strict(),
           accountPoolId: NonEmptyString,
+          /**
+           * 課金区分の利用者申告（任意。AO-024）。`subscription-no-overflow` は「このアカウントは上限超過時に AI credits /
+           * Pay As You Go を消費しない設定である」という、利用者本人が確認した申告。Antigravity は Google OAuth でも
+           * 従量課金・AI credits の消費と両立し得るため、`subscription-verified` にはこの申告が必須。既定では何も申告しない
+           * （エージェントやテンプレートが代わりに書かない）。`quotaGroup` を持つ binding（Antigravity）でだけ指定できる。
+           */
+          billingAttestation: z.literal('subscription-no-overflow').optional(),
         })
         .strict(),
     ),
@@ -1127,6 +1134,46 @@ export const ModelsConfigSchema = z
           code: z.ZodIssueCode.custom,
           path: ['bindings', i, 'accountPoolId'],
           message: `unknown accountPoolId '${b.accountPoolId}'`,
+        });
+      }
+    });
+    m.bindings.forEach((b, i) => {
+      if (b.billingAttestation !== undefined && b.match.quotaGroup === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['bindings', i, 'billingAttestation'],
+          message: 'billingAttestation is only supported on bindings with match.quotaGroup (Antigravity)',
+        });
+      }
+    });
+    // 同じプロバイダーインスタンスで quotaGroup が異なる binding は、別々の accountPoolId でなければならない。
+    // 同じプールを共有すると、一方のグループだけが使用量・課金根拠を報告しても、もう一方のモデルがその残量で選択できてしまう。
+    // 逆方向（同じ quotaGroup が別々のプールへ）も同様に、使用量の取得対象とモデルの結び付き先がずれるため拒否する。
+    const groupPools = new Map<string, { quotaGroup: string; index: number }>();
+    const groupToPool = new Map<string, string>();
+    m.bindings.forEach((b, i) => {
+      const quotaGroup = b.match.quotaGroup;
+      if (quotaGroup === undefined) return;
+      const groupKey = `${b.match.providerInstanceId}\u0000${quotaGroup}`;
+      const boundPool = groupToPool.get(groupKey);
+      if (boundPool === undefined) {
+        groupToPool.set(groupKey, b.accountPoolId);
+      } else if (boundPool !== b.accountPoolId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['bindings', i, 'accountPoolId'],
+          message: `quotaGroup '${quotaGroup}' of provider '${b.match.providerInstanceId}' is bound to more than one accountPoolId`,
+        });
+      }
+      const key = `${b.match.providerInstanceId}\u0000${b.accountPoolId}`;
+      const first = groupPools.get(key);
+      if (first === undefined) {
+        groupPools.set(key, { quotaGroup, index: i });
+      } else if (first.quotaGroup !== quotaGroup) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['bindings', i, 'accountPoolId'],
+          message: `accountPoolId '${b.accountPoolId}' is shared by different quotaGroups of provider '${b.match.providerInstanceId}'; each quotaGroup needs its own accountPoolId`,
         });
       }
     });

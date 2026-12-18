@@ -565,12 +565,19 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
     const binary = BINARY_NAMES[kind];
 
     if (kind === 'antigravity') {
-      const groups: Array<{ groupName: string; poolId: string }> = [];
+      const groups: Array<{ groupName: string; poolId: string; billingAttested: boolean }> = [];
       for (const b of bindings) {
         const groupName = b.match.quotaGroup;
         if (groupName === undefined) continue;
+        // スキーマが「quotaGroup ↔ accountPoolId は 1 対 1」を保証するので、同じ組の binding は同一グループの重複記述。
+        // 申告は、そのグループを書いた binding のすべてが明示しているときだけ有効（一部だけの申告を全体へ広げない）。
+        const existing = groups.find((g) => g.groupName === groupName && g.poolId === b.accountPoolId);
+        if (existing !== undefined) {
+          existing.billingAttested = existing.billingAttested && b.billingAttestation === 'subscription-no-overflow';
+          continue;
+        }
         if (groups.some((g) => g.groupName === groupName || g.poolId === b.accountPoolId)) continue;
-        groups.push({ groupName, poolId: b.accountPoolId });
+        groups.push({ groupName, poolId: b.accountPoolId, billingAttested: b.billingAttestation === 'subscription-no-overflow' });
       }
       if (groups.length === 0) continue;
       const poolIds = groups.map((g) => g.poolId);

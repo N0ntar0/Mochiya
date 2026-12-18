@@ -13,14 +13,15 @@ import assert from 'node:assert/strict';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { parse as parseYaml } from 'yaml';
-import { readFileSync } from 'node:fs';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { detectAntigravityAuthType, parseAntigravityAuthType } from '../../src/adapters/antigravity/auth-status.ts';
 import { classifyAntigravityBilling } from '../../src/adapters/antigravity/quota-source.ts';
 import { createLiveContext } from '../../src/cli/live-runtime.ts';
 import type { LiveContext } from '../../src/cli/live-runtime.ts';
 import { offlineCatalog } from '../../src/cli/index.ts';
-import { loadPolicyConfig } from '../../src/core/config/loader.ts';
+import { loadModelsConfig, loadPolicyConfig } from '../../src/core/config/loader.ts';
 import type { BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
 import { ModelsConfigSchema } from '../../src/core/contracts/schemas.ts';
 import type { ModelsConfig, PolicyConfig } from '../../src/core/contracts/schemas.ts';
@@ -86,6 +87,15 @@ describe('AO-024: parseAntigravityAuthType は出力全体の許可リストで�
     ['制御文字（ANSI）の混入', `\u001b[32m${SUCCESS_LINE}\u001b[0m`, ''],
     ['アカウントに制御文字', `Signed in as ab\u0007cd (Google OAuth).`, ''],
     ['ヘルプ文', 'Usage: agy login [--status]', ''],
+    // R1-3: アカウント部分はメールアドレスの形に限る（識別子ではない 1 語は拒否）
+    ['アカウントが API_KEY（メールアドレスではない 1 語）', 'Signed in as API_KEY (Google OAuth).', ''],
+    ['アカウントが vertex-ai（メールアドレスではない 1 語）', 'Signed in as vertex-ai (Google OAuth).', ''],
+    ['アカウントが x[revoked]（メールアドレスではない 1 語）', 'Signed in as x[revoked] (Google OAuth).', ''],
+    ['@ の後にドメインがない', 'Signed in as user@ (Google OAuth).', ''],
+    ['ドメインにドットがない', 'Signed in as user@localhost (Google OAuth).', ''],
+    ['ローカル部がない', 'Signed in as @example.invalid (Google OAuth).', ''],
+    ['@ が複数', 'Signed in as a@b@example.invalid (Google OAuth).', ''],
+    ['ドメインが非 ASCII', 'Signed in as user@exämple.invalid (Google OAuth).', ''],
   ];
   for (const [label, stdout, stderr] of rejected) {
     it(`拒否: ${label} → null（unknown）`, () => {
@@ -100,11 +110,39 @@ describe('AO-024: parseAntigravityAuthType は出力全体の許可リストで�
   });
 
   it('許可した認証方式は課金判定器が subscription-verified とみなす値と一致する（API キー環境があれば paid-api に倒れる）', () => {
-    const base = { usageSucceeded: true, groupReported: true, observedAt: T0.toISOString() };
+    const base = { usageSucceeded: true, groupReported: true, billingAttested: true, observedAt: T0.toISOString() };
     const authType = parseAntigravityAuthType(SUCCESS_LINE, '');
     assert.equal(classifyAntigravityBilling({ ...base, authType, env: {} }).class, 'subscription-verified');
     assert.equal(classifyAntigravityBilling({ ...base, authType, env: { GEMINI_API_KEY: 'x' } }).class, 'paid-api');
     assert.equal(classifyAntigravityBilling({ ...base, authType: null, env: {} }).class, 'unknown');
+  });
+});
+
+describe('AO-024 R1-2: subscription-verified には OAuth・グループ報告に加えて利用者本人の課金申告が必須', () => {
+  const base = { usageSucceeded: true, groupReported: true, authType: 'oauth-personal', env: {}, observedAt: T0.toISOString() };
+
+  it('申告なし（未指定・false）は OAuth + グループ報告でも unknown（固定の根拠コード billing-attestation-missing）', () => {
+    for (const input of [base, { ...base, billingAttested: false }]) {
+      const evidence = classifyAntigravityBilling(input);
+      assert.equal(evidence.class, 'unknown');
+      assert.deepEqual(evidence.evidence, ['billing-attestation-missing']);
+    }
+  });
+
+  it('申告あり + OAuth + グループ報告 + API キー環境なしのときだけ subscription-verified', () => {
+    const evidence = classifyAntigravityBilling({ ...base, billingAttested: true });
+    assert.equal(evidence.class, 'subscription-verified');
+    assert.ok(evidence.evidence.includes('billing-attested'));
+  });
+
+  it('申告があっても他の条件が欠ければ従来どおり（申告は課金区分を引き上げる唯一の根拠ではない）', () => {
+    const attested = { ...base, billingAttested: true };
+    assert.equal(classifyAntigravityBilling({ ...attested, authType: null }).class, 'unknown');
+    assert.equal(classifyAntigravityBilling({ ...attested, authType: 'cloud-shell' }).class, 'unknown');
+    assert.equal(classifyAntigravityBilling({ ...attested, usageSucceeded: false }).class, 'unknown');
+    assert.equal(classifyAntigravityBilling({ ...attested, groupReported: false }).class, 'unknown');
+    assert.equal(classifyAntigravityBilling({ ...attested, authType: 'gemini-api-key' }).class, 'paid-api');
+    assert.equal(classifyAntigravityBilling({ ...attested, env: { GEMINI_API_KEY: 'x' } }).class, 'paid-api');
   });
 });
 
@@ -277,6 +315,71 @@ describe('AO-024: ModelsConfigSchema の bindings[].match.modelIds 検証', () =
   });
 });
 
+describe('AO-024 R1-1: 同じプロバイダーで quotaGroup と accountPoolId は 1 対 1（プール共有は設定エラー）', () => {
+  const binding = (quotaGroup: string, accountPoolId: string, modelIds: string[], providerInstanceId = 'provider-g'): ModelsConfig['bindings'][number] => ({
+    match: { providerInstanceId, quotaGroup, modelIds },
+    accountPoolId,
+  });
+  const parse = (bindings: ModelsConfig['bindings']) => ModelsConfigSchema.safeParse(modelsWith(bindings));
+
+  it('異なる quotaGroup が同じ accountPoolId を共有すると、パスと固定メッセージ付きで拒否する', () => {
+    const shared = parse([binding('Group-A', 'pool-gem', ['model-a']), binding('Group-B', 'pool-gem', ['model-b'])]);
+    assert.equal(shared.success, false);
+    if (!shared.success) {
+      const issue = shared.error.issues.find((i) => i.path.join('.') === 'bindings.1.accountPoolId');
+      assert.ok(issue, JSON.stringify(shared.error.issues));
+      assert.match(issue.message, /is shared by different quotaGroups/);
+    }
+  });
+
+  it('同じ quotaGroup が別々の accountPoolId へ結び付く設定も拒否する（取得対象とモデルの結び付き先がずれる）', () => {
+    const split = parse([binding('Group-A', 'pool-gem', ['model-a']), binding('Group-A', 'pool-3p', ['model-b'])]);
+    assert.equal(split.success, false);
+    if (!split.success) assert.ok(split.error.issues.some((i) => i.path.join('.') === 'bindings.1.accountPoolId' && /more than one accountPoolId/.test(i.message)));
+  });
+
+  it('グループごとに別プール・同じグループの重複記述（同じ組）・別プロバイダーの同名プールは受け付ける', () => {
+    assert.equal(parse([binding('Group-A', 'pool-gem', ['model-a']), binding('Group-B', 'pool-3p', ['model-b'])]).success, true);
+    assert.equal(parse([binding('Group-A', 'pool-gem', ['model-a']), binding('Group-A', 'pool-gem', ['model-a2'])]).success, true);
+    assert.equal(parse([binding('Group-A', 'pool-gem', ['model-a']), binding('Group-B', 'pool-gem', ['model-b'], 'provider-h')]).success, true);
+  });
+
+  it('シナリオ: 設定を拒否するため、Group-A だけが使用量を報告する状況で model-b が Group-A のプールで選択される経路には到達しない', async () => {
+    const shared = modelsWith([binding('Group Alpha', 'pool-gem', [GEMINI_MODEL]), binding('Group Beta', 'pool-gem', [THIRD_PARTY_MODEL])], [GEMINI_MODEL, THIRD_PARTY_MODEL]);
+    // スキーマ（設定読込・check:config・doctor が通る関門）が拒否する
+    assert.equal(ModelsConfigSchema.safeParse(shared).success, false);
+    const dir = mkdtempSync(join(tmpdir(), 'agy-r11-'));
+    try {
+      const modelsPath = join(dir, 'models.yaml');
+      writeFileSync(modelsPath, stringifyYaml(shared));
+      assert.throws(() => loadModelsConfig(modelsPath));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('AO-024 R1-2: bindings[].billingAttestation の検証', () => {
+  const attested = (quotaGroup: string | undefined, value: unknown): unknown => ({
+    match: { providerInstanceId: 'provider-g', ...(quotaGroup === undefined ? {} : { quotaGroup }) },
+    accountPoolId: 'pool-gem',
+    billingAttestation: value,
+  });
+  const parse = (bindings: unknown[]) => ModelsConfigSchema.safeParse({ ...modelsWith([]), bindings });
+
+  it('subscription-no-overflow だけを受け付ける（任意。省略が既定）', () => {
+    assert.equal(parse([attested('Group Alpha', 'subscription-no-overflow')]).success, true);
+    assert.equal(parse([attested('Group Alpha', undefined)]).success, true);
+    for (const bad of ['', true, 'yes', 'Subscription-No-Overflow', 'paid']) assert.equal(parse([attested('Group Alpha', bad)]).success, false, String(bad));
+  });
+
+  it('quotaGroup を持たない binding（Antigravity ではない）への申告は設定エラー', () => {
+    const res = parse([attested(undefined, 'subscription-no-overflow')]);
+    assert.equal(res.success, false);
+    if (!res.success) assert.ok(res.error.issues.some((i) => i.path.join('.') === 'bindings.0.billingAttestation'));
+  });
+});
+
 describe('AO-024: config/models.example.yaml は modelIds で Antigravity のモデルをグループへ結び付ける匿名テンプレート', () => {
   const example = ModelsConfigSchema.parse(parseYaml(readFileSync(join(repoRoot, 'config', 'models.example.yaml'), 'utf8')));
 
@@ -289,6 +392,13 @@ describe('AO-024: config/models.example.yaml は modelIds で Antigravity のモ
     const pools = profiles.map((p) => resolvePoolId(example, 'antigravity', p.modelId));
     assert.ok(pools.every((p) => p !== null), JSON.stringify(pools));
     assert.equal(new Set(pools).size, 2);
+  });
+
+  it('課金申告（billingAttestation）は公開テンプレートでは有効にしない（コメントアウト。エージェントが代わりに申告しない）', () => {
+    assert.ok(example.bindings.every((b) => b.billingAttestation === undefined));
+    const raw = readFileSync(join(repoRoot, 'config', 'models.example.yaml'), 'utf8');
+    assert.ok(/^\s*# billingAttestation: subscription-no-overflow/m.test(raw), 'コメントアウトした例を載せる');
+    assert.ok(!/^\s*billingAttestation:/m.test(raw));
   });
 
   it('モデル ID・契約名はすべて置換用のプレースホルダー（山括弧）', () => {
@@ -308,8 +418,8 @@ const UNLISTED_MODEL = 'model-g3';
 const LIVE_MODELS: ModelsConfig = {
   ...modelsWith(
     [
-      { match: { providerInstanceId: PROVIDER, quotaGroup: 'Group Alpha', modelIds: [GEMINI_MODEL] }, accountPoolId: 'pool-gem' },
-      { match: { providerInstanceId: PROVIDER, quotaGroup: 'Group Beta', modelIds: [THIRD_PARTY_MODEL] }, accountPoolId: 'pool-3p' },
+      { match: { providerInstanceId: PROVIDER, quotaGroup: 'Group Alpha', modelIds: [GEMINI_MODEL] }, accountPoolId: 'pool-gem', billingAttestation: 'subscription-no-overflow' },
+      { match: { providerInstanceId: PROVIDER, quotaGroup: 'Group Beta', modelIds: [THIRD_PARTY_MODEL] }, accountPoolId: 'pool-3p', billingAttestation: 'subscription-no-overflow' },
     ],
     [GEMINI_MODEL, THIRD_PARTY_MODEL, UNLISTED_MODEL],
   ),
@@ -339,7 +449,7 @@ interface AgyBehavior {
   usageFails?: boolean;
 }
 
-function makeLive(b: AgyBehavior = {}, opts: { authTypes?: Record<string, string>; env?: Record<string, string | undefined> } = {}) {
+function makeLive(b: AgyBehavior = {}, opts: { authTypes?: Record<string, string>; env?: Record<string, string | undefined>; models?: ModelsConfig } = {}) {
   let t = T0.getTime();
   const calls: Array<{ command: string; args: readonly string[] }> = [];
   const runner: ProcessRunner = {
@@ -356,7 +466,7 @@ function makeLive(b: AgyBehavior = {}, opts: { authTypes?: Record<string, string
   const ctx: LiveContext = createLiveContext({
     repoRoot,
     policy,
-    models: LIVE_MODELS,
+    models: opts.models ?? LIVE_MODELS,
     offlineCatalog,
     runner,
     resolver,
@@ -419,6 +529,28 @@ describe('AO-024: createLiveContext — agy login --status と modelIds によ�
     const gemSources = ctx.launchQuotaSources({ providerInstanceId: PROVIDER, modelId: GEMINI_MODEL, reasoningEffort: 'low' }) as unknown as Array<{ poolIds: readonly string[] }>;
     assert.ok(gemSources.length > 0 && gemSources.every((s) => s.poolIds.includes('pool-gem')));
     assert.deepEqual(ctx.launchQuotaSources({ providerInstanceId: PROVIDER, modelId: UNLISTED_MODEL, reasoningEffort: 'low' }), []);
+  });
+
+  it('R1-2: 申告（billingAttestation）が無い binding のプールは OAuth + 使用量報告でも unknown で、ルートは作られない（自動委譲しない）', async () => {
+    const unattested: ModelsConfig = { ...LIVE_MODELS, bindings: LIVE_MODELS.bindings.map(({ billingAttestation: _omitted, ...rest }) => rest) };
+    const { ctx, submit } = makeLive({}, { models: unattested });
+    submit();
+    assert.deepEqual((await ctx.catalogProvider.getCatalog()).routes, []);
+    const diagnostics = await ctx.diagnose();
+    const entry = diagnostics.billingEvidence.find((e) => e.routeId === PROVIDER);
+    assert.equal(entry?.billing.class, 'unknown');
+    assert.ok(entry?.billing.evidence.includes('billing-attestation-missing'), JSON.stringify(entry));
+    assert.ok(!JSON.stringify(diagnostics).includes(ACCOUNT));
+  });
+
+  it('R1-2: 申告が一部のグループだけなら、そのプロバイダーは保守的に自動委譲しない（プロバイダー単位の課金判定）', async () => {
+    const partial: ModelsConfig = {
+      ...LIVE_MODELS,
+      bindings: LIVE_MODELS.bindings.map(({ billingAttestation, ...rest }, i) => (i === 0 ? { ...rest, ...(billingAttestation === undefined ? {} : { billingAttestation }) } : rest)),
+    };
+    const { ctx, submit } = makeLive({}, { models: partial });
+    submit();
+    assert.deepEqual((await ctx.catalogProvider.getCatalog()).routes, []);
   });
 
   const failingLogins: Array<[string, Partial<ProcessRunResult>]> = [

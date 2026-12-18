@@ -18,11 +18,12 @@ const LOGIN_STATUS_TIMEOUT_MS = 15_000;
 const LOGIN_STATUS_MAX_OUTPUT_BYTES = 64 * 1024;
 
 /**
- * 成功行の形式: `Signed in as <アカウント> (Google OAuth).`（大文字小文字を区別し、行全体に一致）。
- * アカウントは空白・括弧・制御文字を含まない 1 語（実機はメールアドレス）。括弧付きの付記を含む別の表記
- * （例: `x (Vertex AI) (Google OAuth).`）や、接尾辞・別方式の表記を成功とみなさないための制限。
+ * 成功行の形式: `Signed in as <メールアドレス> (Google OAuth).`（大文字小文字を区別し、行全体に一致）。
+ * アカウントはメールアドレスの形（`local@domain.tld`。保守的な文字集合の ASCII のみ。実機の表記）に限る。`API_KEY` / `vertex-ai` /
+ * `x[revoked]` のような識別子ではない 1 語や、括弧付きの付記を含む別の表記（例: `x (Vertex AI) (Google OAuth).`）、
+ * 接尾辞・別方式の表記を成功とみなさないための制限。
  */
-const SIGNED_IN_OAUTH_LINE = /^Signed in as [^\s()\p{C}]+ \(Google OAuth\)\.$/u;
+const SIGNED_IN_OAUTH_LINE = /^Signed in as [A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+ \(Google OAuth\)\.$/;
 
 /** 改行コード（LF / CRLF）で分割し、各行を trim して空行を除く。 */
 function nonEmptyLines(text: string): string[] {
@@ -36,7 +37,7 @@ function nonEmptyLines(text: string): string[] {
  * `agy login --status` の出力から認証方式を判定する（純粋関数）。
  *
  * サブスク方式（`SUBSCRIPTION_AUTH_TYPE`）になるのは、stderr が（空白・改行を除いて）空で、stdout が空でない行をちょうど
- * 1 行だけ持ち、その行が `Signed in as <アカウント> (Google OAuth).` に完全一致するときだけ。
+ * 1 行だけ持ち、その行が `Signed in as <メールアドレス> (Google OAuth).` に完全一致するときだけ。
  * 否定（`Not signed in`）・API キー表記・付記・接尾辞・複数行・stderr への出力・空出力・未知の形式はすべて `null`。
  *
  * **注意**: 許可する形式は 2026-12-19 の実機計測（終了コード 0 / stdout に成功行 1 行 / stderr 空）に基づく。CLI の更新で

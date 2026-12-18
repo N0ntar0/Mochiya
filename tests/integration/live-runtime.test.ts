@@ -1638,8 +1638,8 @@ const AGY_MODELS: ModelsConfig = {
     { id: 'pool-3p', requiredWindowIds: ['five_hour', 'weekly'] },
   ],
   bindings: [
-    { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group Alpha', modelIds: ['model-g1'] }, accountPoolId: 'pool-gem' },
-    { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group Beta', modelIds: ['model-g2'] }, accountPoolId: 'pool-3p' },
+    { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group Alpha', modelIds: ['model-g1'] }, accountPoolId: 'pool-gem', billingAttestation: 'subscription-no-overflow' },
+    { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group Beta', modelIds: ['model-g2'] }, accountPoolId: 'pool-3p', billingAttestation: 'subscription-no-overflow' },
   ],
   scopeAliases: [],
   routes: { defaults: { allowedInvocations: ['interactive'] } },
@@ -1740,6 +1740,50 @@ describe('AO-024: Antigravity は agy login --status で課金が確認でき、
       assertNoSecrets('agy unknown doctor', doctor.out + doctor.err);
     });
   }
+
+  it('R1-2: 課金申告（billingAttestation）が無い設定は、OAuth・使用量報告があってもルートが作られず選択・起動されない。doctor --live は申告の必要性を固定文言で案内する', async () => {
+    const dir = tempDir('agy unattested');
+    const noAttestPath = join(dir, 'models-unattested.yaml');
+    writeFileSync(noAttestPath, stringify({ ...AGY_MODELS, bindings: AGY_MODELS.bindings.map(({ billingAttestation: _omitted, ...rest }) => rest) }));
+    const common = ['--repo', repoRoot, '--policy', policyPath, '--models', noAttestPath];
+    const world = new World();
+    const client = new McpClient();
+    const done = runCli(['mcp', '--live', '--db', ':memory:', ...common], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr: new Sink(), stdout: new Sink() }));
+    await client.request('initialize', {});
+    await client.call('submit_catalog_snapshot', { capabilities: capsAgy(), capturedAt: world.clock().toISOString() });
+    assert.deepEqual((await client.call('get_capabilities', {})).s.routes, []);
+    const plan = (await client.call('plan_task', { analysis: analysis('task-unattested', 'pool-gem'), environment: env(), refreshQuota: true })).s;
+    assert.notEqual(plan.outcome, 'selected');
+    assert.equal(world.t3Calls('start').length, 0);
+    client.input.end();
+    assert.equal(await done, 0);
+
+    const file = join(dir, 'caps.json');
+    writeCatalogFile(file, JSON.stringify({ capabilities: capsAgy(), capturedAt: world.clock().toISOString() }));
+    const res = await cli(['doctor', '--live', '--json', '--catalog', file, ...common], world);
+    const billing = (JSON.parse(res.out) as { checks: Array<{ id: string; status: string; details: string[] }> }).checks.find((c) => c.id === 'billing');
+    assert.equal(billing?.status, 'warn');
+    assert.ok(billing?.details.includes('provider-g: UNKNOWN billing — excluded from routing'), JSON.stringify(billing?.details));
+    assert.ok(billing?.details.some((d) => d.startsWith('provider-g: ') && d.includes('billingAttestation: subscription-no-overflow')), JSON.stringify(billing?.details));
+    assertNoSecrets('agy unattested doctor', res.out + res.err);
+  });
+
+  it('R1-1: 異なる quotaGroup が同じ accountPoolId を共有する設定は読込時に拒否され、doctor / mcp --live は起動も選択もしない', async () => {
+    const dir = tempDir('agy shared pool');
+    const sharedPath = join(dir, 'models-shared.yaml');
+    writeFileSync(sharedPath, stringify({ ...AGY_MODELS, bindings: AGY_MODELS.bindings.map((b) => ({ ...b, accountPoolId: 'pool-gem' })) }));
+    const common = ['--repo', repoRoot, '--policy', policyPath, '--models', sharedPath];
+    const world = new World();
+    const doctor = await cli(['doctor', '--live', '--json', ...common], world);
+    assert.equal(doctor.code, 1);
+    assert.equal(doctor.out, '');
+    assert.match(doctor.err, /path[\s\S]*bindings[\s\S]*accountPoolId/);
+    assert.ok(doctor.err.includes('is shared by different quotaGroups'), doctor.err);
+    const mcp = await cli(['mcp', '--live', '--db', ':memory:', ...common], world);
+    assert.notEqual(mcp.code, 0);
+    assert.equal(world.t3Calls('start').length, 0);
+    assert.equal(world.calls.filter((c) => c.command.endsWith('/agy') && c.args[0] === 'usage').length, 0, '設定エラーでは使用量も取得しない');
+  });
 
   it('doctor --live: Antigravity の課金は subscription-verified・使用量は 2 プールとも fresh。modelIds が無い従来の設定は pool-unbound を警告する', async () => {
     const dir = tempDir('agy doctor');

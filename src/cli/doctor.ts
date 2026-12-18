@@ -266,6 +266,12 @@ function checkSkills(repoRoot: string): DoctorCheck {
   return check('skills', drift ? 'fail' : 'ok', drift ? 'skill copies drift from skills/mochiya/ (run: node scripts/sync-skills.ts)' : 'skill copies are byte-identical', details);
 }
 
+/** Antigravity の課金申告が無いことを示す固定の根拠コード（`classifyAntigravityBilling` が付ける）。 */
+const BILLING_ATTESTATION_MISSING = 'billing-attestation-missing';
+/** 申告が無い経路の案内（固定文言。アカウント識別子・設定値は含めない）。 */
+const BILLING_ATTESTATION_GUIDANCE =
+  'Google OAuth のログインは Pay As You Go / AI credits の消費と両立し得るため、自動委譲には models.yaml の該当 binding に `billingAttestation: subscription-no-overflow`（上限超過時に AI credits / Pay As You Go を消費しない設定であることをご自身で確認した申告）が必要です。docs/manual/live-runtime-guide.md を参照してください。';
+
 function checkBilling(options: DoctorOptions, policy: PolicyConfig | null, now: Date): DoctorCheck {
   const entries = options.billingEvidence ?? null;
   if (entries === null || entries.length === 0) {
@@ -281,6 +287,9 @@ function checkBilling(options: DoctorOptions, policy: PolicyConfig | null, now: 
     if (reason === 'billing-unknown') {
       warn = true;
       details.push(`${e.routeId}: UNKNOWN billing — excluded from routing`);
+      if (parsed.success && parsed.data.evidence.includes(BILLING_ATTESTATION_MISSING)) {
+        details.push(`${e.routeId}: ${BILLING_ATTESTATION_GUIDANCE}`);
+      }
     } else if (reason === 'billing-paid-api-not-allowed') {
       warn = true;
       details.push(`${e.routeId}: PAID-API — not allowed by policy (allowPaidApi=false or no budget cap)`);

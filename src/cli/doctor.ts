@@ -6,15 +6,24 @@
  * - 実 LLM・プロバイダー認証・ホーム配下のグローバル設定（`~/.claude` 等）には触れない。読むのはリポジトリ内の設定と
  *   Skill 配置だけで、何も書き込まない。
  * - 出力は伏せ字化し、実機の絶対パス（ホームディレクトリ等）を含めない（パスはリポジトリ相対またはファイル名のみ）。
+ * - AO-014 の拡張: `system`（OS・アーキテクチャ・Node 版と `engines`）・`binaries`（t3 / claude / codex / agy の解決だけ。起動しない）・
+ *   `configVersion`（`schemaVersion` / `policyVersion` と移行の要否）・`install`（インストール台帳の状態）を追加する。
+ *   既存のチェックの ID・出力は変えない。診断対象のプロジェクトに `config/` や `skills/mochiya/` が無いとき（`scripts/install.ts` で
+ *   導入したプロジェクト）は、Mochiya 本体（`toolRoot`）の同梱版を基準にする。
  */
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
-import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
+import { arch as osArch } from 'node:os';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ZodError } from 'zod';
+import { entryState, readManifest } from '../../scripts/lib/install-manifest.ts';
 import { PlatformBinaryResolver } from '../adapters/platform/binary-resolver.ts';
 import type { BinaryResolver } from '../core/contracts/ports.ts';
 import { BillingEvidenceSchema } from '../core/contracts/schemas.ts';
 import type { ModelsConfig, PolicyConfig } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig, loadTaskPacketTemplate } from '../core/config/loader.ts';
+import { migrateConfigText } from '../core/config/migrate.ts';
+import type { MigratableConfigKind } from '../core/config/migrate.ts';
 import { resolvePoolId } from '../core/quota/pool-binding.ts';
 import { billingRejectReason } from '../core/quota/reservation.ts';
 import { redactText, redactValue } from '../core/redaction/redact.ts';
@@ -22,7 +31,19 @@ import { detectDuplicatePoolRisk } from '../core/router/router.ts';
 import type { PoolObservation } from '../core/router/router.ts';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail' | 'skip';
-export type DoctorCheckId = 'binary' | 'config' | 'skills' | 'billing' | 'catalog' | 'duplicatePools' | 'liveCatalog' | 'liveQuota';
+export type DoctorCheckId =
+  | 'system'
+  | 'binary'
+  | 'binaries'
+  | 'config'
+  | 'configVersion'
+  | 'skills'
+  | 'install'
+  | 'billing'
+  | 'catalog'
+  | 'duplicatePools'
+  | 'liveCatalog'
+  | 'liveQuota';
 
 export interface DoctorCheck {
   id: DoctorCheckId;
@@ -76,9 +97,24 @@ export interface DoctorOptions {
   modelsConfigPath?: string;
   templateConfigPath?: string;
   now?: () => Date;
+  /** `system` チェックの CPU アーキテクチャ（既定 `os.arch()`）。 */
+  arch?: string;
+  /** `system` チェックの Node 版（`v24.0.0` 形式。既定 `process.version`）。 */
+  nodeVersion?: string;
+  /** `system` チェックで照合する Node の `engines` 範囲（既定は Mochiya 本体の `package.json`）。 */
+  enginesRange?: string;
+  /** Mochiya 本体のルート（`config/` と `skills/mochiya/` の同梱版がある場所。既定はこのファイルの 2 つ上）。 */
+  toolRoot?: string;
+  /** `binaries` チェックで解決する実行ファイル名（既定: t3 / claude / codex / agy）。 */
+  binaryNames?: readonly string[];
 }
 
 const SKILL_SOURCE = ['skills', 'mochiya'];
+const TOOL_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+/** `package.json` を読めないときの `engines.node`（AGENTS.md / package.json と同じ）。 */
+const DEFAULT_NODE_ENGINES = '>=24.0.0 <25.0.0';
+/** `binaries` で解決する実行ファイル（解決のみ。起動しない）。 */
+const DEFAULT_BINARY_NAMES: readonly string[] = ['t3', 'claude', 'codex', 'agy'];
 const SKILL_TARGETS = [
   ['.agents', 'skills', 'mochiya'],
   ['.claude', 'skills', 'mochiya'],
@@ -146,6 +182,16 @@ function listSkillFiles(dir: string, repoRoot: string): string[] {
   return out.sort();
 }
 
+/** シンボリックリンク（壊れたものを含む）を辿らずに、パスが存在するか。 */
+function lexists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 経路の途中にシンボリックリンクがないこと。 */
 function linkOnPath(repoRoot: string, rel: readonly string[]): string | null {
   let current = repoRoot;
@@ -192,10 +238,31 @@ interface LoadedConfig {
   models: ModelsConfig | null;
 }
 
-function checkConfig(options: DoctorOptions, repoRoot: string): { check: DoctorCheck; loaded: LoadedConfig } {
-  const policyPath = resolve(repoRoot, options.policyConfigPath ?? join('config', 'policies.yaml'));
-  const modelsPath = resolve(repoRoot, options.modelsConfigPath ?? join('config', 'models.example.yaml'));
-  const templatePath = resolve(repoRoot, options.templateConfigPath ?? join('config', 'task-packet.template.yaml'));
+interface ConfigPaths {
+  policyPath: string;
+  modelsPath: string;
+  templatePath: string;
+}
+
+/**
+ * 設定ファイルの解決。明示指定が最優先で、無ければ `<repo>/config/` の匿名テンプレート。診断対象のプロジェクトに
+ * `config/` が無い（インストーラーで導入したプロジェクト）ときは、Mochiya 本体の同梱版へフォールバックする。
+ */
+function resolveConfigPaths(options: DoctorOptions, repoRoot: string, toolRoot: string): ConfigPaths {
+  const pick = (explicit: string | undefined, file: string): string => {
+    if (explicit !== undefined) return resolve(repoRoot, explicit);
+    const local = resolve(repoRoot, 'config', file);
+    return existsSync(local) ? local : resolve(toolRoot, 'config', file);
+  };
+  return {
+    policyPath: pick(options.policyConfigPath, 'policies.yaml'),
+    modelsPath: pick(options.modelsConfigPath, 'models.example.yaml'),
+    templatePath: pick(options.templateConfigPath, 'task-packet.template.yaml'),
+  };
+}
+
+function checkConfig(paths: ConfigPaths, repoRoot: string): { check: DoctorCheck; loaded: LoadedConfig } {
+  const { policyPath, modelsPath, templatePath } = paths;
   const details: string[] = [];
   let failed = false;
   const attempt = <T>(label: string, path: string, load: (p: string) => T): T | null => {
@@ -218,10 +285,13 @@ function checkConfig(options: DoctorOptions, repoRoot: string): { check: DoctorC
   };
 }
 
-function checkSkills(repoRoot: string): DoctorCheck {
-  const sourceLink = linkOnPath(repoRoot, SKILL_SOURCE);
+function checkSkills(repoRoot: string, toolRoot: string): DoctorCheck {
+  // 正本は対象リポジトリの `skills/mochiya/`。無ければ（導入済みプロジェクト）Mochiya 本体の同梱版と比較する
+  const bundled = !lexists(join(repoRoot, ...SKILL_SOURCE));
+  const sourceRoot = bundled ? toolRoot : repoRoot;
+  const sourceLink = linkOnPath(sourceRoot, SKILL_SOURCE);
   if (sourceLink !== null) return check('skills', 'fail', 'skill source path contains a symlink', [sourceLink]);
-  const source = join(repoRoot, ...SKILL_SOURCE);
+  const source = join(sourceRoot, ...SKILL_SOURCE);
   if (!existsSync(source) || !lstatSync(source).isDirectory()) return check('skills', 'fail', 'skill source skills/mochiya/ not found');
   let sourceFiles: string[];
   try {
@@ -263,7 +333,9 @@ function checkSkills(repoRoot: string): DoctorCheck {
     drift = true;
     details.push(`${label}: drift missing=[${missing.join(', ')}] differing=[${differing.join(', ')}] extra=[${extra.join(', ')}]`);
   }
-  return check('skills', drift ? 'fail' : 'ok', drift ? 'skill copies drift from skills/mochiya/ (run: node scripts/sync-skills.ts)' : 'skill copies are byte-identical', details);
+  const fix = bundled ? 'run: node scripts/install.ts install --project <dir>' : 'run: node scripts/sync-skills.ts';
+  if (bundled) details.push('source: skills/mochiya/ bundled with Mochiya (this project has no skills/mochiya/)');
+  return check('skills', drift ? 'fail' : 'ok', drift ? `skill copies drift from skills/mochiya/ (${fix})` : 'skill copies are byte-identical', details);
 }
 
 /** Antigravity の課金申告が無いことを示す固定の根拠コード（`classifyAntigravityBilling` が付ける）。 */
@@ -371,6 +443,146 @@ function checkLiveQuota(live: DoctorLiveInput): DoctorCheck {
   );
 }
 
+
+// ---------------------------------------------------------------------------
+// AO-014 拡張チェック（system / binaries / configVersion / install）
+// ---------------------------------------------------------------------------
+
+/** `>=24.0.0 <25.0.0` のような比較子の並び（空白区切り・AND）だけを評価する。解釈できなければ `null`。 */
+export function satisfiesNodeRange(version: string, range: string): boolean | null {
+  const parse = (v: string): [number, number, number] | null => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v);
+    return m === null ? null : [Number(m[1]), Number(m[2]), Number(m[3])];
+  };
+  const actual = parse(version);
+  if (actual === null) return null;
+  const compare = (a: [number, number, number], b: [number, number, number]): number => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  const comparators = range.trim().split(/\s+/).filter((c) => c !== '');
+  if (comparators.length === 0) return null;
+  for (const comparator of comparators) {
+    const m = /^(>=|<=|>|<|=)?(\d+\.\d+\.\d+)$/.exec(comparator);
+    const bound = m === null ? null : parse(m[2] as string);
+    if (m === null || bound === null) return null;
+    const c = compare(actual, bound);
+    const op = m[1] ?? '=';
+    const ok = op === '>=' ? c >= 0 : op === '<=' ? c <= 0 : op === '>' ? c > 0 : op === '<' ? c < 0 : c === 0;
+    if (!ok) return false;
+  }
+  return true;
+}
+
+function readEnginesRange(toolRoot: string): string {
+  try {
+    const pkg = JSON.parse(readFileSync(join(toolRoot, 'package.json'), 'utf8')) as { engines?: { node?: unknown } };
+    return typeof pkg.engines?.node === 'string' ? pkg.engines.node : DEFAULT_NODE_ENGINES;
+  } catch {
+    return DEFAULT_NODE_ENGINES;
+  }
+}
+
+function checkSystem(options: DoctorOptions, platform: NodeJS.Platform, toolRoot: string): DoctorCheck {
+  const arch = options.arch ?? osArch();
+  const nodeVersion = options.nodeVersion ?? process.version;
+  const range = options.enginesRange ?? readEnginesRange(toolRoot);
+  const satisfied = satisfiesNodeRange(nodeVersion, range);
+  const summary = `os=${platform} arch=${arch} node=${nodeVersion}`;
+  const details = [`WSL2 は必須ではありません（Linux / Windows ネイティブ / macOS で動作）。`];
+  if (satisfied === null) {
+    details.push(`engines.node "${range}": not evaluated (unrecognized range or version)`);
+    return check('system', 'warn', summary, details);
+  }
+  details.push(`engines.node "${range}": ${satisfied ? 'satisfied' : 'NOT satisfied'}`);
+  return check('system', satisfied ? 'ok' : 'warn', satisfied ? summary : `${summary} (outside supported range ${range})`, details);
+}
+
+/** t3 / claude / codex / agy の解決結果だけを示す（起動しない・絶対パスを出さない）。 */
+function checkBinaries(options: DoctorOptions, platform: NodeJS.Platform): DoctorCheck {
+  const names = options.binaryNames ?? DEFAULT_BINARY_NAMES;
+  const resolver =
+    options.binaryResolver ??
+    new PlatformBinaryResolver({
+      deps: {
+        platform,
+        ...(options.env === undefined ? {} : { env: options.env }),
+      },
+    });
+  const base = (platform === 'win32' ? win32 : posix).basename;
+  const details: string[] = [];
+  const found = new Set<string>();
+  for (const name of names) {
+    try {
+      const resolved = resolver.resolve(name, options.env ?? process.env);
+      if (resolved === null) details.push(`${name}: not found`);
+      else {
+        found.add(name);
+        details.push(`${name}: found (${base(resolved)})`);
+      }
+    } catch (error) {
+      details.push(`${name}: resolver error (${describeError(error)})`);
+    }
+  }
+  details.push('解決のみで、実行はしません。契約していないエージェントの CLI が無いことは問題ではありません。');
+  const agents = names.filter((n) => n !== 't3');
+  const ok = (!names.includes('t3') || found.has('t3')) && (agents.length === 0 || agents.some((n) => found.has(n)));
+  return check('binaries', ok ? 'ok' : 'warn', `${found.size}/${names.length} found (${names.map((n) => `${n}=${found.has(n) ? 'yes' : 'no'}`).join(' ')})`, details);
+}
+
+/** `schemaVersion` / `policyVersion` と移行の要否（読み取りのみ。移行は `mochiya config migrate`）。 */
+function checkConfigVersion(paths: ConfigPaths, repoRoot: string): DoctorCheck {
+  const targets: Array<{ kind: MigratableConfigKind; path: string; label: string }> = [
+    { kind: 'policy', path: paths.policyPath, label: 'policies' },
+    { kind: 'models', path: paths.modelsPath, label: 'models' },
+  ];
+  const details: string[] = [];
+  let status: DoctorStatus = 'ok';
+  const raise = (next: DoctorStatus): void => {
+    const rank: Record<DoctorStatus, number> = { skip: 0, ok: 1, warn: 2, fail: 3 };
+    if (rank[next] > rank[status]) status = next;
+  };
+  for (const t of targets) {
+    let report;
+    try {
+      report = migrateConfigText(t.kind, readFileSync(t.path, 'utf8'));
+    } catch {
+      continue; // 読めないファイルは config チェックが報告する
+    }
+    const key = t.kind === 'models' ? 'schemaVersion' : 'policyVersion';
+    const shown = report.fromVersion === null ? (report.versionSource === 'invalid' ? 'invalid' : 'absent (treated as current)') : String(report.fromVersion);
+    details.push(`${t.label}: ${key} ${shown}, supported ${report.toVersion} (${displayPath(repoRoot, t.path)})`);
+    for (const u of report.unresolved) {
+      details.push(`${t.label}: ${u.rule} ${u.path}`);
+      raise(u.blocking ? 'fail' : 'warn');
+    }
+    // models の schemaVersion 追加は任意（省略でも読める）。それ以外の変更は移行が必要
+    const needed = report.changes.filter((c) => c.rule !== 'add-schema-version');
+    if (needed.length > 0) {
+      for (const c of needed) details.push(`${t.label}: migration available ${c.rule} ${c.path}`);
+      details.push(`${t.label}: run: node src/cli/index.ts config migrate --${t.kind === 'models' ? 'models' : 'policy'} <file> [--write]`);
+      raise('warn');
+    }
+  }
+  if (details.length === 0) return check('configVersion', 'skip', 'no configuration files to inspect');
+  const summary =
+    status === 'ok' ? 'config versions are supported; no migration needed' : status === 'fail' ? 'a configuration version is not supported' : 'configuration needs migration or has unresolved items';
+  return check('configVersion', status, summary, details);
+}
+
+/** インストール台帳（`.mochiya/install-manifest.json`）の状態。台帳が無ければ未使用として skip。 */
+function checkInstall(repoRoot: string): DoctorCheck {
+  const read = readManifest(repoRoot);
+  if (read.state === 'absent') return check('install', 'skip', 'no install manifest (project-local install not used)');
+  if (read.state === 'invalid') return check('install', 'fail', 'install manifest is invalid', [read.reason]);
+  const states = read.manifest.entries.map((e) => ({ path: e.path, state: entryState(repoRoot, e) }));
+  const count = (s: string): number => states.filter((e) => e.state === s).length;
+  const details = [
+    `scope=${read.manifest.scope} mochiya=${read.manifest.mochiyaVersion} files=${states.length}`,
+    `ok=${count('ok')} modified=${count('modified')} missing=${count('missing')} unsafe=${count('unsafe')}`,
+    ...states.filter((e) => e.state !== 'ok').slice(0, 10).map((e) => `${e.state}: ${e.path}`),
+  ];
+  const clean = states.every((e) => e.state === 'ok');
+  return check('install', clean ? 'ok' : 'warn', clean ? `installed files match the manifest (${states.length} files)` : 'installed files differ from the manifest', details);
+}
+
 // ---------------------------------------------------------------------------
 // 実行
 // ---------------------------------------------------------------------------
@@ -380,11 +592,17 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
   const platform = options.platform ?? process.platform;
   const repoRoot = resolve(options.repoRoot);
   const now = (options.now ?? (() => new Date()))();
-  const config = checkConfig(options, repoRoot);
+  const toolRoot = resolve(options.toolRoot ?? TOOL_ROOT);
+  const configPaths = resolveConfigPaths(options, repoRoot, toolRoot);
+  const config = checkConfig(configPaths, repoRoot);
   const checks: DoctorCheck[] = [
+    checkSystem(options, platform, toolRoot),
     checkBinary(options, platform),
+    checkBinaries(options, platform),
     config.check,
-    checkSkills(repoRoot),
+    checkConfigVersion(configPaths, repoRoot),
+    checkSkills(repoRoot, toolRoot),
+    checkInstall(repoRoot),
     checkBilling(options, config.loaded.policy, now),
     checkCatalog(options, config.loaded.models),
     checkDuplicatePools(options),

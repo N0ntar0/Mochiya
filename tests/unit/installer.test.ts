@@ -224,7 +224,7 @@ describe('install: プロジェクト内導入', () => {
     assert.ok(!existsSync(join(project, '.claude', 'skills', 'mochiya')), '作ったものは消える');
   });
 
-  it('正本が更新されたら、変更されていないインストール済みファイルは退避なしで更新し、無くなったファイルは削除する', () => {
+  it('正本が更新されたら、変更されていないインストール済みファイルは退避してから更新し、無くなったファイルは削除する', () => {
     const mochiya = makeMochiyaRoot();
     const project = tempDir('project upgrade');
     writeFileSync(join(mochiya, 'skills', 'mochiya', 'old-note.md'), 'old\n');
@@ -239,11 +239,15 @@ describe('install: プロジェクト内導入', () => {
     // 配布リストから外れたファイルは、--yes（確認）があるときだけ、退避してから削除する
     const result = install(opts(mochiya, project, { yes: true }));
     assert.equal(result.conflicts, 0);
-    assert.equal(result.actions.filter((a) => a.kind === 'update').length, 2);
-    assert.ok(result.actions.filter((a) => a.kind !== 'remove-stale').every((a) => a.backup === undefined));
+    const updates = result.actions.filter((a) => a.kind === 'update');
+    assert.equal(updates.length, 2);
+    // 台帳は信用できないデータなので、未編集と示される更新でも置き換える前に必ず退避する（R2-1）
+    assert.ok(updates.every((a) => a.backup !== undefined));
+    assert.ok(readFileSync(join(project, ...(updates[0]?.backup as string).split('/')), 'utf8').length > 0);
+    assert.ok(result.actions.filter((a) => a.kind !== 'remove-stale' && a.kind !== 'update').every((a) => a.backup === undefined));
     const stale = result.actions.find((a) => a.kind === 'remove-stale');
     assert.equal(readFileSync(join(project, ...(stale?.backup as string).split('/')), 'utf8'), 'old\n', '削除前に退避している');
-    assert.ok(!readdirSync(join(project, '.claude', 'skills', 'mochiya')).some((n) => n.includes('.bak-')), '更新では退避ファイルを溜めない');
+    assert.ok(!readdirSync(join(project, '.claude', 'skills', 'mochiya')).some((n) => n.includes('.bak-')), '退避は Skill 配置先に溜めない');
     assert.ok(readFileSync(join(project, '.claude', 'skills', 'mochiya', 'SKILL.md'), 'utf8').endsWith('new section\n'));
     assert.ok(!existsSync(join(project, '.claude', 'skills', 'mochiya', 'old-note.md')), '変更なしの旧ファイルは削除');
     assert.equal(readFileSync(join(project, '.agents', 'skills', 'mochiya', 'old-note.md'), 'utf8'), 'edited by user\n', '変更済みの旧ファイルは残す');
@@ -529,6 +533,87 @@ describe('R1-2: 台帳だけを根拠に利用者のファイルを削除しな�
     const result = uninstall({ mochiyaRoot: mochiya, targetRoot: project, scope: 'project', dryRun: false });
     assert.ok(result.actions.some((a) => a.kind === 'keep-modified' && a.path === '.claude/skills/mochiya/SKILL.md'));
     assert.equal(readFileSync(join(project, '.claude', 'skills', 'mochiya', 'SKILL.md'), 'utf8'), 'edited\n');
+  });
+});
+
+describe('R2-1: 内容ハッシュは信頼する配布内容（正本から作るバイト列）と照合し、台帳のハッシュだけを根拠にしない', () => {
+  const SKILLS = ['.agents/skills/mochiya/SKILL.md', '.claude/skills/mochiya/SKILL.md'];
+  const abs = (project: string, rel: string): string => join(project, ...rel.split('/'));
+
+  /** 台帳の SHA-256 を、現在のファイル内容に合わせて書き換える（改ざんされた台帳の再現）。 */
+  function forgeManifestToCurrent(project: string, rels: string[]): void {
+    const manifestPath = join(project, ...MANIFEST_REL.split('/'));
+    const good = JSON.parse(readFileSync(manifestPath, 'utf8')) as InstallManifest;
+    const forged: InstallManifest = {
+      ...good,
+      entries: good.entries.map((e) => (rels.includes(e.path) ? { ...e, sha256: sha256Hex(readFileSync(abs(project, e.path))) } : e)),
+    };
+    writeFileSync(manifestPath, JSON.stringify(forged));
+  }
+
+  it('アンインストール: 編集済みの配布ファイル・個人設定の内容に台帳のハッシュを合わせても、削除せず keep-modified（退避なしで消さない）', () => {
+    const mochiya = makeMochiyaRoot();
+    const project = tempDir('project r2-1 uninstall');
+    install(opts(mochiya, project));
+    const edits: Record<string, string> = {
+      [MODELS_REL]: 'pools: []  # my personal config\n',
+      [SKILLS[0] as string]: 'my edited skill A\n',
+      [SKILLS[1] as string]: 'my edited skill B\n',
+    };
+    for (const [rel, text] of Object.entries(edits)) writeFileSync(abs(project, rel), text);
+    forgeManifestToCurrent(project, Object.keys(edits));
+    for (const dryRun of [true, false]) {
+      const result = uninstall({ mochiyaRoot: mochiya, targetRoot: project, scope: 'project', dryRun });
+      for (const rel of Object.keys(edits)) {
+        assert.ok(result.actions.some((a) => a.kind === 'keep-modified' && a.path === rel), `${rel}: ${JSON.stringify(result.actions)}`);
+        assert.ok(!result.actions.some((a) => a.kind === 'remove' && a.path === rel));
+      }
+    }
+    for (const [rel, text] of Object.entries(edits)) assert.equal(readFileSync(abs(project, rel), 'utf8'), text, rel);
+  });
+
+  it('アンインストール: 旧版の配布内容（台帳のハッシュと一致するが今回の正本とは違う）も、退避なしでは消さない', () => {
+    const mochiya = makeMochiyaRoot();
+    const project = tempDir('project r2-1 outdated');
+    install(opts(mochiya, project));
+    // 正本だけが更新された（再インストール前）。配置済みの旧版は台帳と一致するが、信頼する配布内容とは違う
+    const skill = join(mochiya, 'skills', 'mochiya', 'SKILL.md');
+    writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nnew section\n`);
+    const result = uninstall({ mochiyaRoot: mochiya, targetRoot: project, scope: 'project', dryRun: false });
+    for (const rel of SKILLS) {
+      assert.ok(result.actions.some((a) => a.kind === 'keep-modified' && a.path === rel), JSON.stringify(result.actions));
+      assert.ok(existsSync(abs(project, rel)));
+    }
+    assert.ok(!existsSync(abs(project, MODELS_REL)), '今回の配布内容と一致する未編集の設定は削除する');
+  });
+
+  it('再インストール: 台帳のハッシュを現在の内容に合わせた改ざんでも、置き換える前に必ず退避する（利用者の内容を失わない）', () => {
+    const mochiya = makeMochiyaRoot();
+    const project = tempDir('project r2-1 reinstall');
+    install(opts(mochiya, project));
+    writeFileSync(abs(project, SKILLS[1] as string), 'my edited skill B\n');
+    forgeManifestToCurrent(project, [SKILLS[1] as string]);
+    const result = install(opts(mochiya, project));
+    const action = result.actions.find((a) => a.path === SKILLS[1]);
+    assert.equal(action?.kind, 'update');
+    assert.ok(action?.backup !== undefined, '退避なしで上書きしない');
+    assert.equal(readFileSync(join(project, ...(action?.backup as string).split('/')), 'utf8'), 'my edited skill B\n');
+    assert.ok(readFileSync(abs(project, SKILLS[1] as string)).equals(readFileSync(join(mochiya, 'skills', 'mochiya', 'SKILL.md'))));
+  });
+
+  it('再インストール: 更新の退避の間に編集されたら上書きせず conflict（退避は残る）', () => {
+    const mochiya = makeMochiyaRoot();
+    const project = tempDir('project r2-1 race');
+    install(opts(mochiya, project));
+    const skill = join(mochiya, 'skills', 'mochiya', 'SKILL.md');
+    writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nnew section\n`);
+    const target = SKILLS[0] as string;
+    const result = install({
+      ...opts(mochiya, project),
+      hooks: { beforeMutate: (path) => path === target && writeFileSync(abs(project, target), 'edited in the race window\n') },
+    });
+    assert.ok(result.actions.some((a) => a.kind === 'conflict' && a.path === target));
+    assert.equal(readFileSync(abs(project, target), 'utf8'), 'edited in the race window\n');
   });
 });
 

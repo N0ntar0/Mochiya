@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { install } from '../../scripts/lib/installer.ts';
+import { safeIssuePath } from '../../src/core/config/issue-path.ts';
 import { formatDoctorReport, runDoctor, satisfiesNodeRange } from '../../src/cli/doctor.ts';
 import type { DoctorReport } from '../../src/cli/doctor.ts';
 import { runCli } from '../../src/cli/index.ts';
@@ -337,6 +338,35 @@ describe('R1-6: doctor --json は未検証の文字列（未知のキー名・�
       assert.match(detail, /^scope=project mochiya=invalid files=/, JSON.stringify(evil));
       assert.ok(!detail.includes('INJECTED') && !detail.includes('ignore'), JSON.stringify(evil));
     }
+  });
+});
+
+describe('R2-3: doctor の config チェックは Zod issue パスに利用者のキー名（z.record のキー）を出さない', () => {
+  const SECRET = 'zzunknownkindname:custom';
+
+  it('doctor --json の全体に、設定内の任意キー名が現れない（固定のフィールド名は残り、動的キーは <key>）', async () => {
+    const repo = makeRepo('r2-3 config');
+    const modelsPath = join(repo, 'config', 'models.example.yaml');
+    const legacy = readFileSync(join(repoRoot, 'tests', 'fixtures', 'config', 'legacy-models.yaml'), 'utf8');
+    writeFileSync(modelsPath, legacy.replace('docs:', `"${SECRET}":`));
+    const report = runDoctor({ repoRoot: repo, binaryResolver: fixed(null), now: () => NOW });
+    const config = checkOf(report, 'config');
+    assert.equal(config.status, 'fail');
+    const issue = config.details.find((d) => d.startsWith('models: invalid'));
+    assert.match(issue ?? '', /suitabilityPriors\.<key>:custom/, JSON.stringify(config.details));
+    assert.match(issue ?? '', /profiles\.\d+\.suitabilityPriors/, '固定のフィールド名・添字は残す');
+    assert.ok(!JSON.stringify(report).includes('zzunknownkindname'), 'JSON 全体にキー名が無い');
+    assert.ok(!formatDoctorReport(report).includes('zzunknownkindname'));
+
+    const out = new Capture();
+    await runCli(['doctor', '--json', '--repo', repo], { stdout: out, stderr: new Capture(), binaryResolver: fixed(null), now: () => NOW });
+    assert.ok(!out.text.includes('zzunknownkindname'), 'CLI の --json 出力にもキー名が無い');
+  });
+
+  it('safeIssuePath: 数値・固定フィールド名は残し、それ以外は <key>', () => {
+    assert.equal(safeIssuePath([]), '(root)');
+    assert.equal(safeIssuePath(['profiles', 3, 'suitabilityPriors', SECRET]), 'profiles.3.suitabilityPriors.<key>');
+    assert.equal(safeIssuePath(['profiles', 0, 'suitabilityPriors', 'token=abc123']), 'profiles.0.suitabilityPriors.<key>');
   });
 });
 

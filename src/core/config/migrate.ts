@@ -14,6 +14,7 @@ import { chmodSync, copyFileSync, constants, existsSync, lstatSync, readFileSync
 import { basename } from 'node:path';
 import { parseDocument, isMap, isScalar, isSeq } from 'yaml';
 import type { YAMLMap } from 'yaml';
+import { safeIssuePath } from './issue-path.ts';
 import {
   CURRENT_POLICY_VERSION,
   MODELS_SCHEMA_VERSION,
@@ -188,7 +189,7 @@ function collectModelsRenames(text: string, root: YAMLMap, changes: MigrationCha
 }
 
 function issuesOf(error: { issues: ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }> }): string[] {
-  return error.issues.map((i) => `${i.path.join('.') || '(root)'}:${i.code}`);
+  return error.issues.map((i) => `${safeIssuePath(i.path)}:${i.code}`);
 }
 
 function failed(kind: MigratableConfigKind, finding: MigrationFinding, text: string): MigrationReport {
@@ -318,6 +319,31 @@ export function backupFile(file: string, now: Date): string {
   }
 }
 
+/** 設定の書込み先が通常ファイルではない（シンボリックリンク・ディレクトリ等）。何も書かずに中断する。 */
+export class NotRegularFileError extends Error {
+  readonly code = 'ENOTREGULAR';
+  constructor() {
+    super('the target is not a regular file (symbolic link or special file); nothing was written');
+    this.name = 'NotRegularFileError';
+  }
+}
+
+/**
+ * 書込み先の現在のパーミッション。存在しなければ `null`。通常ファイル以外（リンク含む）は `NotRegularFileError`、
+ * ENOENT 以外の `lstat` 失敗はそのまま投げる（リンクを 0644 の通常ファイルで置き換えたり、状態不明のまま書いたりしない）。
+ */
+function regularFileMode(file: string): number | null {
+  let st;
+  try {
+    st = lstatSync(file);
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!st.isFile()) throw new NotRegularFileError();
+  return st.mode & 0o7777;
+}
+
 /**
  * 一時ファイルへ書いてから rename する（途中で落ちても元ファイルを壊さない。ハードリンクも共有 inode を書き換えない）。
  * 既存ファイルを置き換えるときは、一時ファイルを 0600 で作り、元のパーミッションへ合わせてから rename する
@@ -326,13 +352,8 @@ export function backupFile(file: string, now: Date): string {
 export function writeFileAtomic(file: string, data: string | Uint8Array): void {
   const temp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   try {
-    let originalMode: number | null = null;
-    try {
-      const st = lstatSync(file);
-      if (st.isFile()) originalMode = st.mode & 0o7777;
-    } catch {
-      originalMode = null;
-    }
+    // 既存の置換先が通常ファイルでなければ（シンボリックリンク等）、置き換えない。ENOENT 以外の stat 失敗は中断する
+    const originalMode = regularFileMode(file);
     if (originalMode === null) writeFileSync(temp, data, { flag: 'wx' });
     else {
       writeFileSync(temp, data, { flag: 'wx', mode: 0o600 });
@@ -362,6 +383,8 @@ export interface MigrateFileResult extends MigrationReport {
  * 先にバックアップを取ってから原子的に書き換える。未解決（未知キー等）が残っていても、確定している変更は適用する。
  */
 export function migrateConfigFile(kind: MigratableConfigKind, file: string, options: MigrateFileOptions = {}): MigrateFileResult {
+  // 書込みを求められたときは、読む前（バックアップ・書込みより前）に、リンク・通常ファイル以外を拒否する
+  if (options.write === true) regularFileMode(file);
   const report = migrateConfigText(kind, readFileSync(file, 'utf8'));
   const blocking = report.unresolved.some((u) => u.blocking);
   if (options.write !== true || !report.needsMigration || blocking) return { ...report, written: false, backup: null };

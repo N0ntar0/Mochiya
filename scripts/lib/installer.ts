@@ -6,12 +6,14 @@
  *   さらに `<root>/.mochiya/models.yaml`（`config/models.example.yaml` の複製）を、存在しない場合だけ作る。
  * - 既存の別内容のファイルは、差分サマリを示して `yes`（`--yes`）が無ければ上書きせずスキップする。上書きするときは
  *   必ず先に `<root>/.mochiya/backups/<timestamp>/<相対パス>` へ退避する（Skill 配置先の外なので、doctor の同期検査が
- *   退避ファイルを「余分なファイル」と報告しない）。例外: インストーラー自身が配布するファイルで、現在の内容が台帳の
- *   SHA-256 と一致するもの（= 利用者のデータが失われない）を新版へ更新するときは退避しない。
- * - 台帳はデータとして信用しない。自動削除・退避なし上書きは「信頼する配布リスト（今回の正本から作るファイル一覧）に
- *   含まれ、かつ現在の SHA-256 が台帳と一致する」ものだけ。配布リストに無い台帳のエントリ（旧版の残骸・改ざんされた台帳が
- *   主張する利用者のファイル）は、アンインストールでは削除せず報告し、再インストールでは `--yes` があるときだけ、
- *   退避してから削除する。破壊的操作の直前には、必ず内容ハッシュとリンクでないことを再確認する（TOCTOU 対策）。
+ *   退避ファイルを「余分なファイル」と報告しない）。台帳が「未編集」と示す配布ファイルの新版への更新（`update`、`--yes` 不要）
+ *   も、台帳は信用できないデータなので同様に必ず退避してから置き換える。
+ * - 台帳はデータとして信用しない。退避なしの変更（アンインストールでの削除）は「信頼する配布内容（今回の正本から
+ *   インストーラー自身が書くバイト列）と現在の内容が SHA-256 まで一致する」ファイルだけ。台帳のパスもハッシュも、単独では
+ *   根拠にしない（台帳のハッシュは追加条件）。内容が今回の配布内容と違うもの（旧版・利用者の編集・改ざんされた台帳が
+ *   主張する内容）は削除せず報告する。配布リストに無い台帳のエントリ（旧版の残骸・改ざんされた台帳が主張する利用者の
+ *   ファイル）は、アンインストールでは削除せず報告し、再インストールでは `--yes` があるときだけ、退避してから削除する。
+ *   破壊的操作の直前には、必ず内容ハッシュとリンクでないことを再確認する（TOCTOU 対策）。
  * - `.mochiya/models.yaml` は利用者の個人設定なので、存在すれば `yes` でも上書きしない。
  * - 台帳 `.mochiya/install-manifest.json` にインストーラーが作ったファイル（SHA-256）とディレクトリを記録し、
  *   アンインストールは台帳にあり内容が変わっていないものだけを削除する。変更済みのファイルは残して報告する。
@@ -351,6 +353,7 @@ function planInstall(opts: InstallerOptions, prev: InstallManifest | null): Plan
     } else if (existing.equals(file.bytes)) {
       plan.push({ kind: 'unchanged', path: file.path, desired: file, owned });
     } else if (prevByPath.get(file.path)?.sha256 === sha256Hex(existing)) {
+      // 台帳が「未編集」と示す旧版。台帳は信用できないので、確認不要で新版へ更新するが、置き換える前に必ず退避する
       plan.push({ kind: 'update', path: file.path, desired: file, owned, expectedSha: sha256Hex(existing) });
     } else {
       plan.push({ kind: opts.yes ? 'overwrite' : 'conflict', path: file.path, desired: file, owned, diff: summarizeDiff(existing, file.bytes) });
@@ -430,6 +433,13 @@ export function install(opts: InstallerOptions): InstallResult {
             break;
           }
           if (item.kind === 'overwrite') item.backup = backupInto(opts.targetRoot, item.path, now, created);
+          if (item.kind === 'update') {
+            item.backup = backupInto(opts.targetRoot, item.path, now, created);
+            if (!stillMatches(opts.targetRoot, item.path, item.expectedSha ?? '')) {
+              item.kind = 'conflict'; // 退避の間に編集された。上書きしない（退避は無害な複製として残る）
+              break;
+            }
+          }
           ensureDir(opts.targetRoot, item.path.slice(0, item.path.lastIndexOf('/')), created);
           assertNoLink(opts.targetRoot, item.path);
           writeFileAtomic(dest, file.bytes);
@@ -482,9 +492,10 @@ export interface UninstallerOptions extends Pick<InstallerOptions, 'targetRoot' 
 }
 
 /**
- * アンインストールする（`dryRun` なら計画だけ）。削除するのは、台帳にあり、現行の配布リストに含まれ、かつ内容が
- * 台帳の SHA-256 から変わっていないファイルだけ。配布リストに無いエントリ（旧版の残骸・改ざんされた台帳が主張する
- * 利用者のファイル）は削除せず `keep-unknown` として報告する。
+ * アンインストールする（`dryRun` なら計画だけ）。削除するのは、台帳にあり、現行の配布リストに含まれ、かつ現在の内容が
+ * 今回の正本から作る配布内容（信頼するハッシュ）と台帳の SHA-256 の両方に一致するファイルだけ。内容が違うもの（旧版・
+ * 利用者の編集・改ざんされた台帳）は `keep-modified`、配布リストに無いエントリ（旧版の残骸・改ざんされた台帳が主張する
+ * 利用者のファイル）は `keep-unknown` として削除せず報告する。
  */
 export function uninstall(opts: UninstallerOptions): UninstallResult {
   assertRoot(opts.targetRoot);
@@ -495,10 +506,10 @@ export function uninstall(opts: UninstallerOptions): UninstallResult {
     throw new InstallError(`インストール台帳は別の範囲（${read.manifest.scope}）のものです。--${read.manifest.scope === 'global' ? 'global' : 'project'} を指定してください`);
   }
   const manifest = read.manifest;
-  const trusted = new Set(
-    desiredFiles({ mochiyaRoot: opts.mochiyaRoot ?? DEFAULT_MOCHIYA_ROOT, targetRoot: opts.targetRoot, scope: opts.scope, yes: false, dryRun: true }).map((d) => d.path),
+  // 信頼する配布内容: 今回の正本から、インストーラー自身が書くバイト列のハッシュ（台帳の値ではない）
+  const trusted = new Map(
+    desiredFiles({ mochiyaRoot: opts.mochiyaRoot ?? DEFAULT_MOCHIYA_ROOT, targetRoot: opts.targetRoot, scope: opts.scope, yes: false, dryRun: true }).map((d) => [d.path, d.sha256] as const),
   );
-  const shaOf = new Map(manifest.entries.map((e) => [e.path, e.sha256] as const));
 
   const actions: UninstallAction[] = [];
   const removed = new Set<string>();
@@ -508,6 +519,8 @@ export function uninstall(opts: UninstallerOptions): UninstallResult {
     else if (state === 'unsafe') actions.push({ kind: 'keep-unsafe', path: entry.path });
     else if (state === 'modified') actions.push({ kind: 'keep-modified', path: entry.path });
     else if (!trusted.has(entry.path)) actions.push({ kind: 'keep-unknown', path: entry.path });
+    // 台帳のハッシュと一致しても、今回の配布内容と違えば（旧版・編集済み・台帳の改ざん）退避なしでは消さない
+    else if (trusted.get(entry.path) !== entry.sha256) actions.push({ kind: 'keep-modified', path: entry.path });
     else {
       actions.push({ kind: 'remove', path: entry.path });
       removed.add(entry.path);
@@ -540,7 +553,7 @@ export function uninstall(opts: UninstallerOptions): UninstallResult {
     if (action.kind === 'remove') {
       // 計画の後に編集・リンクへ差し替えられていないかを、削除の直前に再確認する
       opts.hooks?.beforeMutate?.(action.path);
-      if (stillMatches(opts.targetRoot, action.path, shaOf.get(action.path) ?? '')) rmSync(native);
+      if (stillMatches(opts.targetRoot, action.path, trusted.get(action.path) ?? '')) rmSync(native);
       else action.kind = lstatOrNull(native)?.isFile() === true && symlinkOnPath(opts.targetRoot, action.path) === null ? 'keep-modified' : 'keep-unsafe';
     } else if (action.kind === 'remove-manifest') {
       if (symlinkOnPath(opts.targetRoot, action.path) === null) rmSync(native, { force: true });

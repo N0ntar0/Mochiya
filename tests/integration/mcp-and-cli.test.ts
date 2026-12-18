@@ -1015,14 +1015,15 @@ describe('mochiya doctor: Linux / Windows / macOS モック環境 + 空白入り
     assert.equal(await runCli(['doctor', '--repo', bad], { stdout: new Capture(), stderr: err, binaryResolver: fixedResolver(null) }), 1);
   });
 
-  it('AO-022: models の suitabilityPriors に未知の種別キーがあると config チェックが fail し、キー名のみ報告する', async () => {
+  it('AO-022: models の suitabilityPriors に未知の種別キーがあると config チェックが fail し、パスだけ報告する（利用者のキー名は <key> に置き換える。AO-014 R2-3）', async () => {
     const repo = makeRepo('unknown kind');
     const modelsPath = join(repo, 'config', 'models.example.yaml');
     writeFileSync(modelsPath, readFileSync(modelsPath, 'utf8').replace('suitabilityPriors: { ui: 65 }', 'suitabilityPriors: { docs: 65 }'));
     const report = runDoctor({ repoRoot: repo, binaryResolver: fixedResolver(null), now: DOCTOR_NOW });
     const config = checkOf(report, 'config');
     assert.equal(config.status, 'fail');
-    assert.ok(config.details.some((d) => d.startsWith('models: invalid (config/models.example.yaml)') && d.includes('profiles.3.suitabilityPriors.docs:custom')), JSON.stringify(config.details));
+    assert.ok(config.details.some((d) => d.startsWith('models: invalid (config/models.example.yaml)') && d.includes('profiles.3.suitabilityPriors.<key>:custom')), JSON.stringify(config.details));
+    assert.ok(!JSON.stringify(config).includes('suitabilityPriors.docs'), 'config チェックは利用者のキー名を出さない（configVersion の既知の改名 docs→documentation は固定の規則名）');
     assert.equal(report.ok, false);
     assert.equal(await runCli(['doctor', '--repo', repo], { stdout: new Capture(), stderr: new Capture(), binaryResolver: fixedResolver(null) }), 1);
   });

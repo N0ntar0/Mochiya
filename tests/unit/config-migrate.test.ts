@@ -10,7 +10,7 @@
  * 実行: node --test tests/unit/config-migrate.test.ts
  */
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -19,7 +19,7 @@ import { parseDocument } from 'yaml';
 import { runCli } from '../../src/cli/index.ts';
 import type { CliWriter } from '../../src/cli/index.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../../src/core/config/loader.ts';
-import { backupFile, migrateConfigFile, migrateConfigText, summarizeMigration, writeFileAtomic, SUITABILITY_PRIOR_RENAMES } from '../../src/core/config/migrate.ts';
+import { NotRegularFileError, backupFile, migrateConfigFile, migrateConfigText, summarizeMigration, writeFileAtomic, SUITABILITY_PRIOR_RENAMES } from '../../src/core/config/migrate.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const fixture = (name: string): string => join(repoRoot, 'tests', 'fixtures', 'config', name);
@@ -477,5 +477,84 @@ describe('R1-4: 原子的置換でパーミッションを広げない（POSIX�
     writeFileAtomic(fresh, 'x');
     assert.equal(statSync(fresh).mode & 0o777, 0o666 & ~process.umask(), '新規ファイルは umask 既定どおり');
     assert.deepEqual(readdirSync(dir).filter((n) => n.includes('.tmp-')), []);
+  });
+});
+
+describe('R2-2: --write はシンボリックリンク・通常ファイル以外を拒否する（POSIX）', { skip: process.platform === 'win32' ? 'Windows ではシンボリックリンクの作成に特権が要る（POSIX のみで検証）' : false }, () => {
+  /** 0600 のモデル設定と、それを指すリンクを作る。 */
+  function linkedModels(label: string): { dir: string; model: string; link: string; before: string } {
+    const dir = tempDir(label);
+    const model = join(dir, 'model.yaml');
+    copyFileSync(fixture('legacy-models.yaml'), model);
+    chmodSync(model, 0o600);
+    const link = join(dir, 'link.yaml');
+    symlinkSync(model, link);
+    return { dir, model, link, before: readFileSync(model, 'utf8') };
+  }
+
+  it('migrateConfigFile --write: リンクは置き換えず、バックアップも作らず、ENOTREGULAR で中断する。dry-run は従来どおり読める', () => {
+    const { dir, model, link, before } = linkedModels('r2-2 api');
+    assert.throws(() => migrateConfigFile('models', link, { write: true, now: NOW }), (error: unknown) => error instanceof NotRegularFileError && error.code === 'ENOTREGULAR');
+    assert.equal(lstatSync(link).isSymbolicLink(), true, 'リンクのまま');
+    assert.equal(readlinkSync(link), model);
+    assert.equal(readFileSync(model, 'utf8'), before, 'リンク先も変更されない');
+    assert.equal(statSync(model).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(dir).sort(), ['link.yaml', 'model.yaml'], 'バックアップ・一時ファイルを作らない');
+    assert.equal(migrateConfigFile('models', link, { now: NOW }).needsMigration, true, 'dry-run は読み取りだけなので従来どおり');
+  });
+
+  it('ディレクトリなど通常ファイル以外も拒否する', () => {
+    const dir = tempDir('r2-2 dir');
+    mkdirSync(join(dir, 'sub'));
+    assert.throws(() => migrateConfigFile('models', join(dir, 'sub'), { write: true, now: NOW }), NotRegularFileError);
+    assert.throws(() => writeFileAtomic(join(dir, 'sub'), 'x'), NotRegularFileError);
+  });
+
+  it('writeFileAtomic: 既存のリンクを通常ファイルで置き換えない（直接呼んでも）', () => {
+    const { dir, model, link, before } = linkedModels('r2-2 atomic');
+    assert.throws(() => writeFileAtomic(link, 'new'), NotRegularFileError);
+    assert.equal(lstatSync(link).isSymbolicLink(), true);
+    assert.equal(readFileSync(model, 'utf8'), before);
+    assert.deepEqual(readdirSync(dir).sort(), ['link.yaml', 'model.yaml']);
+  });
+
+  it('CLI: config migrate --models <link> --write は終了コード 1・明確なエラー・何も書かない', async () => {
+    const { dir, model, link, before } = linkedModels('r2-2 cli');
+    const r = await cli(['config', 'migrate', '--models', link, '--write']);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /refusing to write: the target is not a regular file/);
+    assert.doesNotMatch(r.out, /migrated/);
+    assert.equal(lstatSync(link).isSymbolicLink(), true);
+    assert.equal(readFileSync(model, 'utf8'), before);
+    assert.deepEqual(readdirSync(dir).sort(), ['link.yaml', 'model.yaml']);
+    const json = await cli(['config', 'migrate', '--models', link, '--write', '--json']);
+    assert.equal(json.code, 1);
+    assert.equal((JSON.parse(json.out) as { ok: boolean }).ok, false);
+  });
+});
+
+describe('R2-2: 移行後テキストの YAML 検証ガード（単独で効く入力）', () => {
+  // BOM + 先頭コメント + 字下げされたルート: 元のテキストは読めるが、版の 1 行を挿入すると BAD_INDENT になる
+  const INPUT = '\ufeff# c\n  strategy: utilization-aware\n  allowPaidApi: false\n';
+
+  it('挿入結果が壊れた YAML になる入力は blocking で、出力は元のまま', () => {
+    assert.equal(parseDocument(INPUT).errors.length, 0, '元の入力自体は読める（ガードは移行後の検証）');
+    const report = migrateConfigText('policy', INPUT);
+    assert.equal(report.needsMigration, true, '版の追加が計画される');
+    const finding = report.unresolved.find((u) => u.rule === 'invalid-yaml');
+    assert.equal(finding?.blocking, true);
+    assert.match(finding?.detail ?? '', /migrated text is not valid YAML/);
+    assert.equal(report.output, INPUT, '壊れた出力を返さない');
+    assert.equal(report.valid, false);
+  });
+
+  it('--write でも書かず、バックアップも作らない（written: false）', () => {
+    const file = join(tempDir('r2-guard'), 'policies.yaml');
+    writeFileSync(file, INPUT);
+    const result = migrateConfigFile('policy', file, { write: true, now: NOW });
+    assert.equal(result.written, false);
+    assert.equal(result.backup, null);
+    assert.equal(readFileSync(file, 'utf8'), INPUT);
+    assert.deepEqual(readdirSync(dirname(file)), ['policies.yaml']);
   });
 });

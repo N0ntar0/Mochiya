@@ -45,7 +45,7 @@ import type { BinaryResolver, ProcessRunner } from '../core/contracts/ports.ts';
 import { TaskKindSchema } from '../core/contracts/schemas.ts';
 import type { AttemptRecord, DispatchIntentRecord, ModelsConfig, PolicyConfig, RunRecord, TaskRecord } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
-import { migrateConfigFile, summarizeMigration } from '../core/config/migrate.ts';
+import { NotRegularFileError, migrateConfigFile, summarizeMigration } from '../core/config/migrate.ts';
 import type { MigratableConfigKind, MigrateFileResult } from '../core/config/migrate.ts';
 import { redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
 import type { PoolObservation, RouterRoute } from '../core/router/router.ts';
@@ -722,7 +722,11 @@ function cmdConfigMigrate(args: ParsedArgs, deps: CliDeps, out: CliWriter): numb
       result = migrateConfigFile(target.kind, target.path, { write: args.write, ...(deps.now === undefined ? {} : { now: deps.now }) });
     } catch (error) {
       const code = error instanceof Error ? (error as { code?: unknown }).code : undefined;
-      lines.push(`${target.kind} (${file}): cannot read or write (${typeof code === 'string' ? code : 'error'})`);
+      lines.push(
+        error instanceof NotRegularFileError
+          ? `${target.kind} (${file}): refusing to write: the target is not a regular file (symbolic link or special file); nothing was written`
+          : `${target.kind} (${file}): cannot read or write (${typeof code === 'string' ? code : 'error'})`,
+      );
       allOk = false;
       continue;
     }

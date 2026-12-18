@@ -22,6 +22,7 @@ import type { BinaryResolver } from '../core/contracts/ports.ts';
 import { BillingEvidenceSchema } from '../core/contracts/schemas.ts';
 import type { ModelsConfig, PolicyConfig } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig, loadTaskPacketTemplate } from '../core/config/loader.ts';
+import { safeIssuePath } from '../core/config/issue-path.ts';
 import { migrateConfigText } from '../core/config/migrate.ts';
 import type { MigratableConfigKind } from '../core/config/migrate.ts';
 import { resolvePoolId } from '../core/quota/pool-binding.ts';
@@ -149,7 +150,8 @@ function displayPath(repoRoot: string, target: string): string {
 
 function describeError(error: unknown): string {
   if (error instanceof ZodError) {
-    return `schema: ${error.issues.slice(0, 8).map((i) => `${i.path.join('.') || '(root)'}:${i.code}`).join(', ')}`;
+    // issue のパスには、利用者が決めるキー名（`z.record` のキー）が入りうるので、固定のフィールド名以外は `<key>` にする
+    return `schema: ${error.issues.slice(0, 8).map((i) => `${safeIssuePath(i.path)}:${i.code}`).join(', ')}`;
   }
   if (error instanceof Error) {
     const code = (error as { code?: unknown }).code;

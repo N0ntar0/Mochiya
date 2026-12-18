@@ -5,5 +5,13 @@ export {
   StorageValidationError,
 } from './sqlite-storage.ts';
 export type { DomainTable, SqliteStorageOptions } from './sqlite-storage.ts';
-export { WRITER_LEASE_SUFFIX, acquireWriterLease, dbNeedsWriterLease, isProcessAlive, writerLeasePath } from './writer-lease.ts';
-export type { WriterLease, WriterLeaseAcquisition, WriterLeaseDenial, WriterLeaseOptions } from './writer-lease.ts';
+export {
+  WRITER_LEASE_HELD_CODE,
+  WRITER_LEASE_LOST_CODE,
+  WriterLeaseLostError,
+  WriterLeaseNotHeldError,
+  dbNeedsWriterLease,
+  hostIdentity,
+  isProcessAlive,
+} from './writer-lease.ts';
+export type { WriterLeaseDenial, WriterLeaseOptions, WriterLeaseState } from './writer-lease.ts';

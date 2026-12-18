@@ -276,7 +276,8 @@ const ROUTE: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-a', 
 
 describe('全永続テーブルの秘密値非残留（ホワイトリスト保存 + 伏せ字化 + 冪等キーのハッシュ化）', async () => {
   const dbPath = join(tempDir, 'secrets state.sqlite');
-  const storage = new SqliteStorage({ dbPath });
+  // writer_lease にも 1 行入れる（全テーブル走査の対象）。すべての書込みが（フェンス付きの）リース経路を通る
+  const storage = new SqliteStorage({ dbPath, writerLease: {} });
   const runner = new SecretEchoRunner();
   const controller = new ControllerCore({ storage, policy, runner, now: () => new Date(NOW) });
   const rawIdempotencyKeys: string[] = [];

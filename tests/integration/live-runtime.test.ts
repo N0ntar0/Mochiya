@@ -1477,7 +1477,8 @@ describe('秘密値非残留: 課金確認コマンドの出力（メール・�
     assertNoSecrets('mcp log (stderr)', stderr.text);
     assertNoSecrets('cli stdout', stdout.text);
     assertNoSecrets('sqlite bytes (closed)', dbBytes(dbPath));
-    assert.deepEqual(tableRowCounts(dbPath), openCounts, '閉じた後も同じ行数（走査対象が変わっていない）');
+    // 閉じるとリース行（writer_lease）は解放で消える。それ以外は同じ行数（走査対象が変わっていない）
+    assert.deepEqual(tableRowCounts(dbPath), { ...openCounts, writer_lease: 0 }, '閉じた後も同じ行数（走査対象が変わっていない）。リース行だけ解放で消える');
 
     // 提出されたスナップショット由来の表示名（未知フィールド）も DB・応答に残らない
     assert.ok(!dbBytes(dbPath).includes(ORG));

@@ -89,6 +89,16 @@ import {
   assertRunTransition,
   assertTaskTransition,
 } from '../core/state-machine/state-machine.ts';
+import {
+  WriterLeaseLostError,
+  WriterLeaseNotHeldError,
+  dbNeedsWriterLease,
+  decideLease,
+  deleteLease,
+  leaseMatches,
+  writeLease,
+} from './writer-lease.ts';
+import type { WriterLeaseOptions, WriterLeaseState } from './writer-lease.ts';
 
 // ---------------------------------------------------------------------------
 // エラー
@@ -567,6 +577,21 @@ WHEN NEW.status = 'held' AND (
 BEGIN SELECT RAISE(ABORT, 'execution slot limit exceeded'); END;
 `;
 
+/**
+ * v8（AO-016 R7）: 起動可能ライターの DB 内リース。1 行（`id = 1`）だけを持ち、所有者トークン・世代（epoch）・pid・ホストのハッシュを記録する。
+ * 引き継ぎは epoch を進める。ライターは書込みトランザクションごとに、同じトランザクション内で自分のトークンと epoch を確認する（フェンス）。
+ */
+const SCHEMA_V8 = `
+CREATE TABLE IF NOT EXISTS writer_lease (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  owner_token TEXT NOT NULL,
+  epoch       INTEGER NOT NULL CHECK (epoch >= 1),
+  pid         INTEGER NOT NULL,
+  host_hash   TEXT NOT NULL,
+  acquired_at TEXT NOT NULL
+) STRICT;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
@@ -575,6 +600,7 @@ const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 5, sql: SCHEMA_V5 },
   { version: 6, sql: SCHEMA_V6 },
   { version: 7, sql: SCHEMA_V7 },
+  { version: 8, sql: SCHEMA_V8 },
 ];
 
 interface TransactionAsyncContext {
@@ -603,6 +629,7 @@ export const DOMAIN_TABLES = [
   'quota_reflection_ledger',
   'unattributed_drift',
   'slot_policy',
+  'writer_lease',
 ] as const;
 export type DomainTable = (typeof DOMAIN_TABLES)[number];
 
@@ -1035,6 +1062,12 @@ function placeholders(count: number): string {
 export interface SqliteStorageOptions {
   /** DB ファイルのパス、または `:memory:`。空白を含むパスもそのまま扱う。 */
   dbPath: string;
+  /**
+   * 指定すると（ファイル DB のみ。`:memory:` は対象外）、起動可能ライターの DB 内リースを取りに行く（R7）。
+   * 取得できたストレージは、書込みトランザクションごとに同じトランザクション内でリースを確認する（フェンス）。取得できなかった
+   * ストレージは**一切書かない**（スキーマ移行も行わず、書込みは `WriterLeaseNotHeldError`）。未指定は従来どおり（リースなし・フェンスなし）。
+   */
+  writerLease?: WriterLeaseOptions;
 }
 
 export class SqliteStorage implements QuotaStorage {
@@ -1050,13 +1083,24 @@ export class SqliteStorage implements QuotaStorage {
   readonly #db: DatabaseSync;
   #depth = 0;
   #savepointSeq = 0;
+  /** リースの状態（R7）。`not-required` の間は従来どおり（フェンスなし）。 */
+  #lease: WriterLeaseState = { status: 'not-required' };
+  #leaseToken: string | null = null;
+  /** 最外側のトランザクションで、リースの確認（フェンス）が済んだか。最外側が終わるたびに戻す。 */
+  #fenceChecked = false;
 
   constructor(options: SqliteStorageOptions) {
     this.#db = new DatabaseSync(options.dbPath, { enableForeignKeyConstraints: true, timeout: 5000 });
     this.#db.exec('PRAGMA busy_timeout = 5000');
     this.#db.exec('PRAGMA foreign_keys = ON');
-    if (options.dbPath !== ':memory:') this.#db.exec('PRAGMA journal_mode = WAL');
-    this.#migrate();
+    if (options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath)) {
+      // 取得できなかったストレージは、スキーマ移行も WAL への切替えも含め、DB を一切書かない（R7-1）
+      this.#acquireWriterLease(options.writerLease);
+      if (this.#lease.status === 'held') this.#db.exec('PRAGMA journal_mode = WAL');
+    } else {
+      if (options.dbPath !== ':memory:') this.#db.exec('PRAGMA journal_mode = WAL');
+      this.#migrate();
+    }
 
     this.runs = this.#runRepository();
     this.tasks = this.#taskRepository();
@@ -1098,7 +1142,8 @@ export class SqliteStorage implements QuotaStorage {
       }
     }
 
-    this.#db.exec('BEGIN IMMEDIATE');
+    // リースを持たないストレージは書かないので、書込みロックを取らない（読み取りだけの `transaction` がライターを待たせない）
+    this.#db.exec(this.#lease.status === 'not-held' ? 'BEGIN' : 'BEGIN IMMEDIATE');
     this.#depth = 1;
     try {
       const result = SqliteStorage.#ensureSync(txAsyncContext.run(ctx, fn), ctx);
@@ -1109,6 +1154,65 @@ export class SqliteStorage implements QuotaStorage {
       throw error;
     } finally {
       this.#depth = 0;
+      this.#fenceChecked = false;
+    }
+  }
+
+  /** リースの状態（取得時に決まる）。`held` でも、いまも保持しているかは `holdsWriterLease()` で確認する。 */
+  get writerLease(): WriterLeaseState {
+    return this.#lease;
+  }
+
+  /**
+   * いまもこのストレージが DB の起動可能ライターか（DB の行が自分のトークンと epoch のまま）。同期。読めなければ false（fail-closed）。
+   * リースを要求していない（`not-required`）ストレージは true。書込みの安全性はこの確認ではなく、書込みごとのフェンスが保証する。
+   */
+  holdsWriterLease(): boolean {
+    if (this.#lease.status === 'not-required') return true;
+    if (this.#lease.status !== 'held' || this.#leaseToken === null || !this.#db.isOpen) return false;
+    try {
+      return leaseMatches(this.#db, this.#leaseToken, this.#lease.epoch);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * フェンス（R7）。リースを要求したストレージの書込みの直前に呼ぶ。保持しない（取得できなかった）ストレージは `WriterLeaseNotHeldError`、
+   * 失った（引き継がれた・行が消えた）ストレージは `WriterLeaseLostError`。最外側のトランザクションの最初の書込みで確認する
+   * （最外側は `BEGIN IMMEDIATE` で書込みロックを持つので、確認から COMMIT まで他者はリースを変えられない）。
+   * 失敗はトランザクション全体を巻き戻す（部分書込みなし）。
+   */
+  #fence(): void {
+    if (this.#lease.status === 'not-required' || this.#fenceChecked) return;
+    if (this.#lease.status === 'not-held' || this.#leaseToken === null) throw new WriterLeaseNotHeldError();
+    if (!leaseMatches(this.#db, this.#leaseToken, this.#lease.epoch)) throw new WriterLeaseLostError();
+    this.#fenceChecked = true;
+  }
+
+  /**
+   * リースの取得（コンストラクタ専用）。`BEGIN IMMEDIATE` の中で、判定 → 勝てた場合だけ未適用のスキーマ移行 → リース行の書込みを
+   * 一括で行う。負けたときは何も書かない。別のライターが長く書込みロックを持っていて待ちきれない場合も取得失敗（`io-error`）。
+   */
+  #acquireWriterLease(options: WriterLeaseOptions): void {
+    try {
+      this.transaction(() => {
+        const decision = decideLease(this.#db, options);
+        if (!decision.ok) {
+          this.#lease = { status: 'not-held', denial: decision.denial };
+          return;
+        }
+        this.#migrate();
+        this.#leaseToken = writeLease(this.#db, decision.epoch, options);
+        this.#lease = { status: 'held', epoch: decision.epoch };
+      });
+    } catch (error) {
+      if (/locked|busy/i.test(error instanceof Error ? error.message : '')) {
+        this.#leaseToken = null;
+        this.#lease = { status: 'not-held', denial: 'io-error' };
+        return;
+      }
+      throw error;
     }
   }
 
@@ -1131,7 +1235,16 @@ export class SqliteStorage implements QuotaStorage {
   }
 
   close(): void {
-    if (this.#db.isOpen) this.#db.close();
+    if (this.#db.isOpen) {
+      if (this.#lease.status === 'held' && this.#leaseToken !== null) {
+        try {
+          deleteLease(this.#db, this.#leaseToken);
+        } catch {
+          // 消せなければ、古いリースとして次の起動が（pid 不在を証明して）引き継ぐ
+        }
+      }
+      this.#db.close();
+    }
   }
 
   /**
@@ -1188,6 +1301,8 @@ export class SqliteStorage implements QuotaStorage {
       const applied = this.#db.prepare('SELECT version FROM schema_migrations WHERE version = ?').get(migration.version);
       if (applied !== undefined) continue;
       this.transaction(() => {
+        // 確認から書込みロックを取るまでの間に別の接続が適用した移行を、二重に流さない
+        if (this.#db.prepare('SELECT version FROM schema_migrations WHERE version = ?').get(migration.version) !== undefined) return;
         this.#db.exec(migration.sql);
         this.#db
           .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
@@ -1206,6 +1321,12 @@ export class SqliteStorage implements QuotaStorage {
 
   #run(sql: string, ...params: SQLInputValue[]): number {
     this.#assertNotAbortedAsync();
+    if (this.#lease.status === 'not-held') throw new WriterLeaseNotHeldError();
+    if (this.#lease.status !== 'not-required' && !this.#fenceChecked) {
+      // 単独の文（外側のトランザクションなし）も、フェンスの確認と同じトランザクションで実行する
+      if (this.#depth === 0) return this.transaction(() => this.#run(sql, ...params));
+      this.#fence();
+    }
     return Number(this.#db.prepare(sql).run(...params).changes);
   }
 

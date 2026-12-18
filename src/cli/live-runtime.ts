@@ -39,8 +39,8 @@ import type { RouterRoute } from '../core/router/router.ts';
 import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL, createLaunchTokenIssuer } from '../mcp/service.ts';
 import type { LaunchToken, LaunchTokenVerifier, ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
-import { SqliteStorage, acquireWriterLease, dbNeedsWriterLease } from '../storage/index.ts';
-import type { WriterLease, WriterLeaseDenial } from '../storage/index.ts';
+import { SqliteStorage, dbNeedsWriterLease } from '../storage/index.ts';
+import type { WriterLeaseDenial, WriterLeaseOptions } from '../storage/index.ts';
 import type { DoctorCatalog, DoctorLiveInput } from './doctor.ts';
 import type { CliRuntime } from './index.ts';
 
@@ -994,6 +994,8 @@ export interface LiveRuntimeOptions extends Omit<LiveContextOptions, 'policy' | 
   modelsPath: string;
   /** `--catalog <file>`（解決済みの絶対パス）。 */
   catalogPath?: string | null;
+  /** テスト用: DB 内リースの取得オプション（pid・ホスト・生存確認）。 */
+  writerLeaseOptions?: WriterLeaseOptions;
 }
 
 export interface LiveRuntime extends CliRuntime {
@@ -1012,23 +1014,20 @@ export interface LiveRuntime extends CliRuntime {
 export function createLiveRuntime(options: LiveRuntimeOptions): LiveRuntime {
   const policy = loadPolicyConfig(options.policyPath);
   const models = loadModelsConfig(options.modelsPath);
-  // R6: ファイル DB では、外部起動できるサービスを DB ごとに 1 つに限る。取得できなくても起動は続ける（読み取りだけの縮退）。
-  let lease: WriterLease | null = null;
-  let writerLease: NonNullable<LiveRuntime['writerLease']> = { status: 'not-required' };
-  if (dbNeedsWriterLease(options.dbPath)) {
-    const acquired = acquireWriterLease(options.dbPath);
-    if (acquired.ok) {
-      lease = acquired.lease;
-      writerLease = { status: 'held' };
-    } else {
-      writerLease = { status: 'not-held', denial: acquired.denial };
-    }
-  }
-  const guard = writerLease.status === 'not-required' ? undefined : { isHeld: () => lease !== null && lease.isHeld() };
+  // R6 / R7: ファイル DB では、外部起動できるサービスを DB ごとに 1 つに限る。リースは DB ファイル自身の 1 行（フェンス付き）で、
+  // ストレージの生成時に取りに行く。取得できなくても起動は続ける（読み取りだけの縮退。そのストレージは一切書かない）。
   let storage: SqliteStorage | null = null;
   try {
-    storage = new SqliteStorage({ dbPath: options.dbPath });
+    storage = new SqliteStorage({
+      dbPath: options.dbPath,
+      ...(dbNeedsWriterLease(options.dbPath) ? { writerLease: options.writerLeaseOptions ?? {} } : {}),
+    });
     const db = storage;
+    const writerLease: NonNullable<LiveRuntime['writerLease']> =
+      db.writerLease.status === 'not-held'
+        ? { status: 'not-held', denial: db.writerLease.denial }
+        : { status: db.writerLease.status === 'held' ? 'held' : 'not-required' };
+    const guard = writerLease.status === 'not-required' ? undefined : { isHeld: () => db.holdsWriterLease() };
     // R6-3: 起動トークンの発行元と検証器の対。発行元（minter）はサービスのコンストラクタにだけ渡し、検証器だけをライブ構成へ渡す。
     // どちらも `LiveRuntime` からは取り出せない（観測ソースの公開 API から許可を発行する手段を作らない）。
     const issuer = createLaunchTokenIssuer();
@@ -1048,13 +1047,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions): LiveRuntime {
     });
     return {
       service,
-      close: () => {
-        try {
-          db.close();
-        } finally {
-          lease?.release();
-        }
-      },
+      close: () => db.close(),
       // 起動可能ライターでないプロセスは、カタログの提出も受け付けない（launch-capable でないので使い道がなく、他方と混同させない）
       catalogSubmission: { submit: (args) => (guard !== undefined && !guard.isHeld() ? { ok: false, reason: WRITER_LEASE_REFUSAL } : context.catalogSubmission.submit(args)) },
       catalogLoad,
@@ -1063,7 +1056,6 @@ export function createLiveRuntime(options: LiveRuntimeOptions): LiveRuntime {
     };
   } catch (error) {
     storage?.close();
-    lease?.release();
     throw error;
   }
 }

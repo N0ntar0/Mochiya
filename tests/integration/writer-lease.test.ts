@@ -12,9 +12,10 @@
  * 実行: node --test tests/integration/writer-lease.test.ts
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -29,7 +30,8 @@ import type { RouterRoute } from '../../src/core/router/router.ts';
 import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL, WriterLeaseHeldError } from '../../src/mcp/service.ts';
 import type { MochiyaToolResult, ObservingQuotaSource, QuotaObservation, WriterLeaseGuard } from '../../src/mcp/service.ts';
 import { QuotaReservationManager } from '../../src/core/quota/reservation.ts';
-import { SqliteStorage, acquireWriterLease, writerLeasePath } from '../../src/storage/index.ts';
+import { SqliteStorage } from '../../src/storage/index.ts';
+import type { WriterLeaseOptions } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const policy: PolicyConfig = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
@@ -260,11 +262,35 @@ interface Node {
   release(): void;
 }
 
-/** 同じ DB ファイルを開くサービス 1 つ。起動可能ライターのリースを（本物のロックファイルで）取りに行き、取れなければ保持しない確認口を渡す。 */
-function node(dbPath: string): Node {
-  const acquired = acquireWriterLease(dbPath);
-  const guard: WriterLeaseGuard = acquired.ok ? acquired.lease : { isHeld: () => false };
-  const storage = new SqliteStorage({ dbPath });
+/** 他方のライターが終了した（pid が存在しない）とみなして、DB 内リースを引き継ぐ（epoch が進む）。 */
+const DEAD: WriterLeaseOptions = { isProcessAlive: () => false };
+
+/** リースの行を直接読む・消す（テスト用の生の接続）。 */
+function leaseRows(dbPath: string): Array<Record<string, unknown>> {
+  const raw = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return raw.prepare('SELECT * FROM writer_lease').all().map((r) => ({ ...r }));
+  } finally {
+    raw.close();
+  }
+}
+
+function deleteLeaseRow(dbPath: string): void {
+  const raw = new DatabaseSync(dbPath);
+  try {
+    raw.exec('DELETE FROM writer_lease');
+  } finally {
+    raw.close();
+  }
+}
+
+/**
+ * 同じ DB ファイルを開くサービス 1 つ。起動可能ライターの DB 内リースをストレージの生成時に取りに行き（取れなければそのストレージは
+ * 一切書かない）、確認口はそのストレージの保持確認を渡す。
+ */
+function node(dbPath: string, leaseOptions: WriterLeaseOptions = {}): Node {
+  const storage = new SqliteStorage({ dbPath, writerLease: leaseOptions });
+  const guard: WriterLeaseGuard = { isHeld: () => storage.holdsWriterLease() };
   const source = new ScriptedSource();
   const runner = new ScriptedRunner();
   const clock = { offsetMs: 0 };
@@ -285,11 +311,8 @@ function node(dbPath: string): Node {
     runner,
     service,
     clock,
-    isWriter: acquired.ok,
-    release: () => {
-      storage.close();
-      if (acquired.ok) acquired.lease.release();
-    },
+    isWriter: storage.writerLease.status === 'held',
+    release: () => storage.close(),
   };
 }
 
@@ -418,7 +441,7 @@ describe('R6-1: 同じ DB の起動可能ライターは 1 つだけ（取消と
     const s2 = node(dbPath);
     assert.deepEqual([s1.isWriter, s2.isWriter], [true, false]);
     s1.release();
-    assert.equal(existsSync(writerLeasePath(dbPath)), false, 'release でロックファイルが消える');
+    assert.deepEqual(leaseRows(dbPath), [], 'close でリースの行が消える');
     const s3 = node(dbPath);
     assert.equal(s3.isWriter, true);
     s3.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
@@ -428,34 +451,43 @@ describe('R6-1: 同じ DB の起動可能ライターは 1 つだけ（取消と
     s2.release();
   });
 
-  it('ロックファイルが消された（奪われた）保持者は、以降の状態変更ツールと外部起動を拒否する（fail-closed）', async () => {
+  it('リースの行が消された（奪われた）保持者は、以降の状態変更ツールと外部起動を拒否する（fail-closed）', async () => {
     const dbPath = join(tempDir('r6-lost'), 'state db.sqlite');
     const s1 = node(dbPath);
     s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
     const pa = await planOf(s1, 'task-a');
-    unlinkSync(writerLeasePath(dbPath));
+    deleteLeaseRow(dbPath);
     const d = await dispatchOf(s1, 'task-a', pa);
     refused(d, 'dispatch_task');
     assert.equal(s1.runner.launches.length, 0);
     s1.release();
   });
 
-  it('起動の途中（再検証の await 中）でリースを失ったら、外部起動せず PRE_LAUNCH_REJECTED（writer-lease-lost）で予約・スロット・意図を解放する', async () => {
+  it('起動の途中（再検証の await 中）でリースを失ったら（引き継がれた）、外部起動せず writer-lease-lost を返し、以降は何も書かない。意図・予約は新しいライターの照合で解決される', async () => {
     const dbPath = join(tempDir('r6-lost-midflight'), 'state db.sqlite');
     const s1 = node(dbPath);
     s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
     const pa = await planOf(s1, 'task-a');
-    // dispatch の再取得（1 回目）が済んだ後の再検証（2 回目）でロックファイルが消える
+    // dispatch の再取得（1 回目）が済んだ後の再検証（2 回目）で、別のライター S2 が（S1 の終了とみなして）引き継ぐ
+    let s2: Node | null = null;
     s1.source.hooks.set(s1.source.observes + 2, async () => {
-      unlinkSync(writerLeasePath(dbPath));
+      s2 = node(dbPath, DEAD);
     });
     const d = await dispatchOf(s1, 'task-a', pa);
-    assert.equal(d.launched, false, JSON.stringify(d));
-    assert.equal(d.reason, 'PRE_LAUNCH_REJECTED');
-    assert.deepEqual([rec(d.error).name, rec(d.error).message], ['LaunchPermissionRevoked', 'writer-lease-lost']);
-    assert.equal(s1.runner.launches.length, 0);
-    assert.deepEqual(openReservations(s1), []);
-    assert.deepEqual(s1.storage.quota.listSlots('held'), []);
+    assert.equal(d.ok, false, JSON.stringify(d));
+    assert.equal(d.reason, 'writer-lease-lost', JSON.stringify(d));
+    assert.equal(d.launched, false);
+    assert.equal(d.launchAttempted, false);
+    assert.equal(s1.runner.launches.length, 0, '外部起動しない');
+    assert.ok(s2 !== null && (s2 as Node).isWriter, '前提: S2 が新しいライター');
+    const w = s2 as Node;
+    // S1 は解放の書込みもできない（フェンス）。クレーム済みの状態のまま、新しいライターが引き継いで解決する
+    assert.equal(w.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 1, 'S1 は意図を取消さない（書かない）');
+    assert.equal(openReservations(w).length, 1);
+    const recovered = await w.service.recoverOnRestart();
+    assert.equal(recovered.relaunched, 0);
+    assert.equal(w.runner.launches.length, 0);
+    w.release();
     s1.release();
   });
 });
@@ -667,19 +699,18 @@ describe('createLiveRuntime / CLI: 同じ DB の 2 つ目の --live プロセス
     assert.equal((await second.service.callTool('cancel_run', { runId: 'run-x' })).reason, 'writer-lease-held');
     assert.deepEqual(await second.catalogSubmission.submit({ capabilities: {} }), { ok: false, reason: 'writer-lease-held' });
     second.close();
-    assert.equal(existsSync(writerLeasePath(dbPath)), true, 'not-held 側の close はリースを消さない');
+    assert.equal(leaseRows(dbPath).length, 1, 'not-held 側の close はリースを消さない');
     first.close();
-    assert.equal(existsSync(writerLeasePath(dbPath)), false);
+    assert.deepEqual(leaseRows(dbPath), []);
     const third = open(dbPath);
     assert.deepEqual(third.writerLease, { status: 'held' });
     third.close();
   });
 
-  it(':memory: の DB はリース不要（not-required・ロックファイルを作らない）', () => {
+  it(':memory: の DB はリース不要（not-required）', () => {
     const runtime = open(':memory:');
     assert.deepEqual(runtime.writerLease, { status: 'not-required' });
     runtime.close();
-    assert.equal(existsSync(':memory:.writer.lock'), false);
   });
 
   it('CLI: 別プロセスがリースを保持している DB で mochiya mcp --live を起動すると、stderr に日本語の案内（別の --db か他方の停止）を出し、起動は続ける（読み取り専用）', async () => {
@@ -702,8 +733,8 @@ describe('createLiveRuntime / CLI: 同じ DB の 2 つ目の --live プロセス
     const text = stderr.join('');
     assert.ok(text.includes(WRITER_LEASE_NOT_HELD_MESSAGE), text);
     assert.match(text, /別の --db を指定するか/);
-    assert.equal(existsSync(writerLeasePath(dbPath)), true, '保持者のロックは、後から来たプロセスの終了で消えない');
-    assert.equal(readFileSync(writerLeasePath(dbPath), 'utf8').includes('"token"'), true);
+    assert.equal(leaseRows(dbPath).length, 1, '保持者のリースは、後から来たプロセスの終了で消えない');
+    assert.match(String(leaseRows(dbPath)[0]?.owner_token), /^[0-9a-f]{32}$/);
     holder.close();
   });
 });

@@ -71,6 +71,7 @@ import { sanitizeObservedRoute, sanitizeObservedValue } from '../core/redaction/
 import { hashIdempotencyKey, redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
 import { routeTask } from '../core/router/router.ts';
 import type { RouterRoute, RouterTask } from '../core/router/router.ts';
+import { WriterLeaseLostError, WriterLeaseNotHeldError } from '../storage/writer-lease.ts';
 import {
   UNRESOLVED_DISPATCH_INTENT_STATUSES,
   assertDispatchIntentTransition,
@@ -264,8 +265,10 @@ function isObservingSource(source: QuotaSource): source is ObservingQuotaSource 
 }
 
 /**
- * 起動可能ライターのリース（`src/storage/writer-lease.ts`）の確認口（AO-016 R6）。サービスは「いま保持しているか」だけを同期で
- * 確認する。`false` なら（取得できなかった・奪われた・削除された）状態変更ツールと再起動照合を拒否し、外部起動もしない。
+ * 起動可能ライターのリース（`src/storage/writer-lease.ts`、DB 内のフェンス付きリース）の確認口（AO-016 R6 / R7）。サービスは「いま保持しているか」を
+ * 同期で確認する。`false` なら（取得できなかった・引き継がれた・行が消された）状態変更ツールと再起動照合を拒否し、外部起動もしない。
+ * これは早期拒否のための確認で、書込みの安全性そのものは、リースを取得したストレージが書込みごとに行うフェンス（同じトランザクション内の
+ * トークンと epoch の確認）が保証する。
  */
 export interface WriterLeaseGuard {
   isHeld(): boolean;
@@ -273,6 +276,9 @@ export interface WriterLeaseGuard {
 
 /** 起動可能ライターのリースを保持していない（別のプロセスが保持している等）ときの、状態変更ツールの固定の拒否コード。 */
 export const WRITER_LEASE_REFUSAL = 'writer-lease-held';
+
+/** 処理の途中（await をまたいで）リースを失った（引き継がれた・行が消された）ときの固定のコード。何も書かれず、結果は新しいライターの照合に委ねる。 */
+export const WRITER_LEASE_LOST = 'writer-lease-lost';
 
 /** リースを保持しない状態での `recoverOnRestart()`。メッセージに入力値を含めない。 */
 export class WriterLeaseHeldError extends Error {
@@ -521,6 +527,14 @@ interface LaunchPermit {
   /** `pre-launch`: 外部起動の呼出し前（撤回すれば確実に起動しない）。`launching`: ランナーの呼出し中（撤回しても起動済みかは確定できない）。 */
   phase: 'pre-launch' | 'launching';
   revoked: string | null;
+}
+
+/** `dispatch_task` の進み具合（リース喪失の結果に、外部起動の呼出しへ達したかを載せる）。 */
+interface DispatchProgress {
+  /** 外部起動（`runner.launch`）の呼出しに達したか。 */
+  launchAttempted: boolean;
+  /** 外部起動の呼出しが成功で戻ったか。 */
+  launched: boolean;
 }
 
 interface PlanStepBinding {
@@ -857,7 +871,8 @@ export class MochiyaOrchestratorService {
         for (const snap of snapshots) this.#quota.ingestSnapshot(snap);
       },
     });
-    if (this.#models !== null) this.#quota.registerPools(poolRegistrationsFromConfig(this.#models));
+    // R7-1: リースを保持しないサービスは DB を一切書かない（プール定義の上書きで、保持者の必須窓を弱めない）
+    if (this.#models !== null && !this.#leaseLost()) this.#quota.registerPools(poolRegistrationsFromConfig(this.#models));
   }
 
   /** テスト・診断用: 使用枠マネージャー（プール登録・スナップショット取り込み）。 */
@@ -873,9 +888,24 @@ export class MochiyaOrchestratorService {
     return redactValue({ ok, tool, enforcementNotice: ENFORCEMENT_NOTICE, ...payload }) as MochiyaToolResult;
   }
 
-  /** 起動可能ライターのリースを保持していない（指定されていて、いまは保持していない）か。確認は同期（ファイルのトークンを読む）。 */
+  /** 起動可能ライターのリースを保持していない（指定されていて、いまは保持していない）か。確認は同期（DB のリース行を読む）。 */
   #leaseLost(): boolean {
     return this.#writerLease !== null && !this.#writerLease.isHeld();
+  }
+
+  /**
+   * `await` をまたいだ後（外部の待ちの間に別のライターが引き継いだ可能性がある）に、書込みへ進む前に呼ぶ。失っていれば何も書かずに
+   * `WriterLeaseLostError`。書込み自体もストレージのフェンスが拒否するが、ここで止めると予約・クレーム・外部呼出しの準備に進まない（R7-3）。
+   */
+  #assertWriter(): void {
+    if (this.#leaseLost()) throw new WriterLeaseLostError();
+  }
+
+  /** リースの喪失・非保持（ストレージのフェンス / ガード由来）を固定コードの結果にする。それ以外のエラーは null。 */
+  #leaseErrorResult(tool: MochiyaToolName, error: unknown, extra: Record<string, unknown> = {}): MochiyaToolResult | null {
+    if (error instanceof WriterLeaseLostError) return this.#result(tool, false, { ...extra, reason: WRITER_LEASE_LOST });
+    if (error instanceof WriterLeaseNotHeldError || error instanceof WriterLeaseHeldError) return this.#result(tool, false, { ...extra, reason: WRITER_LEASE_REFUSAL });
+    return null;
   }
 
   /** リースを保持していなければ、状態変更ツールの固定の拒否結果（何も書かない）。保持していれば null。 */
@@ -913,6 +943,8 @@ export class MochiyaOrchestratorService {
       }
     } catch (error) {
       if (error instanceof ToolInputError) throw error;
+      const leaseResult = this.#leaseErrorResult(tool, error);
+      if (leaseResult !== null) return leaseResult;
       return this.#result(tool, false, { error: summarizeError(error) });
     }
   }
@@ -1020,6 +1052,8 @@ export class MochiyaOrchestratorService {
       if (refused !== null) return refused;
     }
     const refresh = input.refresh === true ? await this.#refreshQuota() : [];
+    // R7-3: 再取得の await の間にリースを失っていたら、取り込みはフェンスが拒否済み。成功したかのような結果を返さない
+    if (input.refresh === true) this.#assertWriter();
     const now = this.#now();
     const repo = this.#storage.quota;
     const pools = repo.listPools().map((p) => ({
@@ -1102,10 +1136,17 @@ export class MochiyaOrchestratorService {
       const refused = this.#writerRefusal('plan_task');
       if (refused !== null) return refused;
     }
+    const writes = input.dryRun !== true || input.refreshQuota === true;
     const catalog = await this.#catalog.getCatalog();
     const refresh = input.refreshQuota === true ? await this.#refreshQuota() : [];
+    // R7-3: 外部の待ち（カタログ取得・使用量の再取得）の間にリースを失っていたら、Run / Task を作る前に止める
+    if (writes) this.#assertWriter();
     const runId = input.runId ?? this.#newId('run');
-    const body = (): MochiyaToolResult => this.#planTaskLocked(input, catalog, refresh, runId);
+    const body = (): MochiyaToolResult => {
+      // Run のロックの待ちの間にも失い得る
+      if (writes) this.#assertWriter();
+      return this.#planTaskLocked(input, catalog, refresh, runId);
+    };
     return input.dryRun === true ? body() : this.#gate.runShared(runId, body);
   }
 
@@ -1404,10 +1445,23 @@ export class MochiyaOrchestratorService {
     if (refused !== null) return refused;
     // outbox の意図は外部起動の前にコミットされていなければならない（外側のロールバックで意図が消えない: H3）
     if (this.#storage.isInTransaction()) throw new Error('dispatch_task cannot run inside an outer transaction');
-    return this.#gate.runShared(input.runId, () => this.#dispatchTaskLocked(input));
+    const progress: DispatchProgress = { launchAttempted: false, launched: false };
+    try {
+      return await this.#gate.runShared(input.runId, () => this.#dispatchTaskLocked(input, progress));
+    } catch (error) {
+      // R7-3: 途中でリースを失った（別のライターが引き継いだ）。以降の書込みはストレージのフェンスが拒否済みで、何も書かれていない。
+      // 外部起動の呼出しに達していた場合は、起動の有無・状態の確定を新しいライターの照合（recoverOnRestart）に委ねる。
+      const leaseResult = this.#leaseErrorResult('dispatch_task', error, {
+        launched: progress.launched,
+        launchAttempted: progress.launchAttempted,
+        ...(progress.launchAttempted ? { nextAction: 'reconcile-by-writer' } : {}),
+      });
+      if (leaseResult !== null) return leaseResult;
+      throw error;
+    }
   }
 
-  async #dispatchTaskLocked(input: ToolInput<'dispatch_task'>): Promise<MochiyaToolResult> {
+  async #dispatchTaskLocked(input: ToolInput<'dispatch_task'>, progress: DispatchProgress): Promise<MochiyaToolResult> {
     // 生の冪等キーはここで 1 回だけハッシュ化する
     const idempotencyKeyHash = hashIdempotencyKey(input.idempotencyKey);
     const requestFp = computeDispatchFingerprint(input);
@@ -1449,6 +1503,8 @@ export class MochiyaOrchestratorService {
     // 再取得できなければ以前の良い観測へ戻らず拒否する（予約・スロットはまだ取っていない）。
     if (this.#launchSources !== null) {
       const failed = await this.#refreshForLaunch(step.route);
+      // R7-3: 再取得の await の間にリースを失っていたら、予約・クレームへ進まない（取り込みもフェンスが拒否済み）
+      this.#assertWriter();
       if (failed !== null) return this.#reject('QUOTA_REFRESH_FAILED', { reasons: failed });
       // await の間に状態が変わり得るため、冪等・停止・計画失効・排他を再確認する
       const raced = this.#storage.dispatchIntents.getByIdempotencyKeyHash(idempotencyKeyHash);
@@ -1607,6 +1663,7 @@ export class MochiyaOrchestratorService {
       const finalDenied = this.#launchDenied(permit, plan);
       if (finalDenied !== null) return this.#preLaunchRejected(intent, reservationId, { name: 'LaunchPermissionRevoked', message: finalDenied });
       permit.phase = 'launching';
+      progress.launchAttempted = true;
       try {
         launch = await runner.launch({
           idempotencyKeyHash,
@@ -1627,6 +1684,7 @@ export class MochiyaOrchestratorService {
         }
         return this.#launchOutcomeUnknown(intent, reservationId, summarizeError(error));
       }
+      progress.launched = true;
     } finally {
       // どの経路で終わっても、記録の破棄・起動中の印・起動許可を片づける（以降の記録処理は await を挟まない）
       for (const source of boundSources) {
@@ -1941,6 +1999,9 @@ export class MochiyaOrchestratorService {
     if (permit.revoked !== null) return permit.revoked;
     // R6: 起動可能ライターのリースを失っていれば（別のプロセスが保持している・ファイルが消された）外部起動しない
     if (this.#leaseLost()) return 'writer-lease-lost';
+    // R7-1（多層防御）: DB に保存されたプール定義（必須窓）が、このサービスの設定と違えば起動しない（別の設定のサービスや直接の書換えで
+    // 必須窓が弱められた状態で、不足した観測のまま起動しない）。
+    if (this.#poolConfigMismatch([permit.usagePool.accountPoolId, ...permit.usagePool.modelScopedPoolIds])) return 'pool-config-mismatch';
     const run = this.#storage.runs.get(permit.runId);
     if (run === null) return 'run-not-found';
     if (this.#isHalted(permit.runId)) return 'run-halted';
@@ -1970,6 +2031,25 @@ export class MochiyaOrchestratorService {
     }
     if (unmet !== null) return `quota-reassessment-failed:${unmet.join(',')}`;
     return null;
+  }
+
+  /**
+   * 設定（`models.pools`）にあるプールのうち、永続化された必須窓の構成が設定と一致しないものがあるか。永続化されていない（未登録）場合も
+   * 不一致。設定にないプール（モデル固有プールなど）は比較しない。同期。
+   */
+  #poolConfigMismatch(poolIds: ReadonlyArray<string | null>): boolean {
+    if (this.#models === null) return false;
+    for (const poolId of poolIds) {
+      if (poolId === null) continue;
+      const configured = this.#models.pools.find((p) => p.id === poolId);
+      if (configured === undefined) continue;
+      const persisted = this.#quota.getPool(poolId);
+      if (persisted === null) return true;
+      const want = [...configured.requiredWindowIds].sort();
+      const have = [...persisted.requiredWindowIds].sort();
+      if (want.length !== have.length || want.some((id, i) => id !== have[i])) return true;
+    }
+    return false;
   }
 
   /** Run の起動中の dispatch の起動許可を同期で撤回する（取消・不一致停止から呼ぶ）。`exceptAttemptId` は撤回しない。 */
@@ -2355,6 +2435,8 @@ export class MochiyaOrchestratorService {
         } catch {
           observed = intent.status === 'DISPATCHED' ? 'running' : 'unknown';
         }
+        // R7-3: 照合の await の間にリースを失っていたら、以降（照合結果の検証・外部の取消・意図の確定）へ進まない
+        this.#assertWriter();
       }
       // R1-5 / R2-1: 取消時の照合でも実ルート・部分観測モデル・権限モード不一致を検知・記録する
       if (foundExternal) {
@@ -2375,6 +2457,8 @@ export class MochiyaOrchestratorService {
       else if (observed === 'failed') target = 'RECONCILED_FAILED';
       else if (observed === 'cancelled') target = 'CANCELLED';
       else if (observed === 'running' && externalRunId !== null && this.#runner !== null) {
+        // 外部の取消は副作用なので、リースを失っていれば呼ばない（新しいライターが照合する）
+        this.#assertWriter();
         try {
           await this.#runner.cancel(externalRunId);
           target = 'CANCELLED';
@@ -2385,6 +2469,7 @@ export class MochiyaOrchestratorService {
         // 照合できない（未発見・不明）: 起動されていない証拠がないため確定させず、排他と予約を保持する
         unresolved.push({ intentId: intent.intentId, status: intent.status, reason: `unreconciled:${observed}` });
       }
+      this.#assertWriter();
       if (target !== null) {
         const t = target;
         this.#storage.transaction(() => {

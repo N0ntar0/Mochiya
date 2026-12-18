@@ -390,8 +390,8 @@ describe('AO-010 フルスタック統合 E2E', () => {
       const integrated = await integrateSequentially({ ...gitCtx, repoDir: fx.repoDir, units });
       assert.equal(integrated.ok, true, `integration failed: ${JSON.stringify(integrated)}`);
       assert.deepEqual(integrated.integrated, ['step-a', 'step-b']);
-      assert.equal(readFileSync(join(fx.repoDir, 'src/a/mod.ts'), 'utf8'), 'export const a = 42;\n');
-      assert.equal(readFileSync(join(fx.repoDir, 'src/b/mod.ts'), 'utf8'), 'export const b = 99;\n');
+      assert.equal(readFileSync(join(fx.repoDir, 'src/a/mod.ts'), 'utf8').replace(/\r\n/g, '\n'), 'export const a = 42;\n');
+      assert.equal(readFileSync(join(fx.repoDir, 'src/b/mod.ts'), 'utf8').replace(/\r\n/g, '\n'), 'export const b = 99;\n');
       assert.equal(await git(fx.repoDir, 'rev-parse', 'main'), mainBefore, 'main は未変更のまま');
 
       // クリーンな worktree は安全に片付く

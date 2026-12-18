@@ -420,6 +420,24 @@ describe('createIsolatedWorktree', () => {
     assert.equal(r32.ok === false && r32.code, 'INVALID_PATH');
     assert.equal(existsSync(join(fx.repo, 'nested-r3')), false);
     assert.equal(await g(fx.repo, 'branch', '--list', 'task/r3-2'), '', 'ブランチも作られない');
+
+    // R4-2: POSIX でファイル名にバックスラッシュを含む symlink（other\literal → base repo）も隔離違反として拒否する
+    if (process.platform !== 'win32') {
+      const backslashLink = join(fx.dir, 'other\\literal');
+      symlinkSync(fx.repo, backslashLink, 'dir');
+      const targetViaBackslashLink = join(backslashLink, 'nested-r4');
+      assert.equal(isSameOrInsidePath(fx.repo, targetViaBackslashLink), true);
+      const r42 = await createIsolatedWorktree({
+        ...ctx,
+        repoDir: fx.repo,
+        worktreeDir: targetViaBackslashLink,
+        branch: 'task/r4-2',
+        baseCommit: fx.base,
+      });
+      assert.equal(r42.ok === false && r42.code, 'INVALID_PATH');
+      assert.equal(existsSync(join(fx.repo, 'nested-r4')), false);
+      assert.equal(await g(fx.repo, 'branch', '--list', 'task/r4-2'), '', 'ブランチも作られない');
+    }
   });
 
   it('未初期化ディレクトリは GIT_NOT_INITIALIZED', async () => {
@@ -993,6 +1011,35 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.ok(res2.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res2.rejections));
     // 後片付け
     await g(fx.repo, 'reset', '--hard', 'HEAD');
+  });
+
+  it('R4-1: 事前検査後・マージ直前に利用者が未コミット編集を加えた場合、編集を消去せず保全したまま MERGE_ABORT_FAILED を報告する', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'r4-user-edit');
+    write(wt.dir, 'app/index.ts', `${body('app-index')}// child change\n`);
+    const sha = await commitAll(wt.dir, 'child edits app/index.ts');
+    await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+
+    const userContent = `${body('app-index')}// precious uncommitted user edit\n`;
+    let injected = false;
+    const raceRunner: Parameters<typeof integrateSequentially>[0]['runner'] = {
+      async run(command, args, opts) {
+        if (!injected && args[0] === 'merge' && args.includes('--no-commit')) {
+          injected = true;
+          write(fx.repo, 'app/index.ts', userContent);
+        }
+        return runner.run(command, args, opts);
+      },
+    };
+    const res = await integrateSequentially({ runner: raceRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, false);
+    assert.ok(res.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res.rejections));
+    assert.ok(res.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res.rejections));
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+    assert.equal(readFileSync(join(fx.repo, 'app/index.ts'), 'utf8').replace(/\r\n/g, '\n'), userContent, '利用者の未コミット編集が破壊されていない');
+    // 後片付け
+    await g(fx.repo, 'checkout', '-q', '--', 'app/index.ts');
   });
 
   it('マージ衝突時は git merge --abort でベースをクリーンに戻して失敗を返す', async () => {

@@ -36,7 +36,7 @@ import { displayRouteId } from '../core/quota/cache.ts';
 import { billingRejectReason } from '../core/quota/reservation.ts';
 import type { RouterRoute } from '../core/router/router.ts';
 import { MochiyaOrchestratorService } from '../mcp/service.ts';
-import type { ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
+import type { LaunchPermission, ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
 import { SqliteStorage } from '../storage/index.ts';
 import type { DoctorCatalog, DoctorLiveInput } from './doctor.ts';
@@ -120,6 +120,11 @@ export interface LiveContext {
   quotaSources: QuotaSource[];
   /** `dispatch_task` が予約・クレームの前に再取得する使用量ソース（ルートのプールを担うもの。無ければ空）。 */
   launchQuotaSources(route: RouteKey): QuotaSource[];
+  /**
+   * `t3 thread start` の起動経路。**サービス（`MochiyaOrchestratorService.dispatch_task`）が予約・残量・同時実行・課金を評価し、
+   * 起動ごとの記録（`launchQuotaSources` が返すソースの `bindLaunchObservation`）を渡した起動だけを受け付ける**（AO-016 R4-2）。
+   * 記録の無い直接の `launch()` は、プローブも外部プロセス起動もせず `launch-not-evaluated` で事前拒否する。
+   */
   agentRunner: AgentRunner;
   /** MCP `submit_catalog_snapshot` の本体。 */
   catalogSubmission: CatalogSubmissionPort;
@@ -155,8 +160,6 @@ interface ProbeState {
   inflight: Promise<void> | null;
   /** 実行が完了するたびに増える観測の世代（キャッシュを返すだけでは増えない）。 */
   generation: number;
-  /** 観測の消費側（サービス）へ渡した最新の世代。消費側がまだ無ければ null。 */
-  deliveredGeneration: number | null;
   consecutiveFailures: number;
   lastFailureAt: number | null;
 }
@@ -189,6 +192,8 @@ class LiveProviderMonitor {
   readonly #state = new Map<LiveProbe, ProbeState>();
   /** 起動（attemptId）ごとに「サービスが予約を評価した観測の世代」。他の起動の観測に隠されない（R3-1）。 */
   readonly #launchBindings = new Map<string, Map<LiveProbe, number>>();
+  /** 起動（attemptId）ごとの、サービスが所有する起動許可の確認（R4-1）。 */
+  readonly #launchPermissions = new Map<string, LaunchPermission>();
 
   constructor(probes: readonly LiveProbe[], now: () => Date, quota: Pick<PolicyConfig['quota'], 'minRefetchIntervalSeconds' | 'refetchFailureBackoffSeconds'>) {
     this.#probes = probes;
@@ -196,7 +201,7 @@ class LiveProviderMonitor {
     this.#minIntervalMs = quota.minRefetchIntervalSeconds * 1000;
     this.#backoffSeconds = quota.refetchFailureBackoffSeconds;
     for (const probe of probes) {
-      this.#state.set(probe, { lastAttemptAt: null, outcome: null, inflight: null, generation: 0, deliveredGeneration: null, consecutiveFailures: 0, lastFailureAt: null });
+      this.#state.set(probe, { lastAttemptAt: null, outcome: null, inflight: null, generation: 0, consecutiveFailures: 0, lastFailureAt: null });
     }
   }
 
@@ -246,25 +251,12 @@ class LiveProviderMonitor {
     return state.inflight;
   }
 
-  /** プローブを（最小間隔・バックオフを守って）実行し、最新の観測と世代を消費側へ渡す。以後、これより新しい世代は「未配送」になる。 */
+  /** プローブを（最小間隔・バックオフを守って）実行し、最新の観測と世代を消費側へ渡す。 */
   async observe(probe: LiveProbe): Promise<{ generation: number; outcome: ProbeOutcome | null }> {
     await this.ensureProbe(probe);
     const state = this.#state.get(probe);
     if (state === undefined) return { generation: 0, outcome: null };
-    state.deliveredGeneration = state.generation;
     return { generation: state.generation, outcome: state.outcome };
-  }
-
-  /**
-   * プールのプローブに、消費側（サービス）へまだ渡していない新しい観測があるか。消費側がまだ一度も観測を受け取っていない
-   * （サービス結線でない直接利用）なら false。起動直前に「予約に使った観測より新しい観測」を見逃さないために使う。
-   */
-  hasUndeliveredObservation(poolId: string): boolean {
-    return this.#probes.some((probe) => {
-      if (!probe.poolIds.includes(poolId)) return false;
-      const state = this.#state.get(probe);
-      return state !== undefined && state.deliveredGeneration !== null && state.generation > state.deliveredGeneration;
-    });
   }
 
   outcome(probe: LiveProbe): ProbeOutcome | null {
@@ -276,18 +268,25 @@ class LiveProviderMonitor {
     return this.#state.get(probe)?.generation ?? 0;
   }
 
-  bindLaunch(attemptId: string, probe: LiveProbe, generation: number): void {
+  bindLaunch(attemptId: string, probe: LiveProbe, generation: number, permission?: LaunchPermission): void {
     const bound = this.#launchBindings.get(attemptId) ?? new Map<LiveProbe, number>();
     bound.set(probe, generation);
     this.#launchBindings.set(attemptId, bound);
+    if (permission !== undefined) this.#launchPermissions.set(attemptId, permission);
   }
 
   unbindLaunch(attemptId: string): void {
     this.#launchBindings.delete(attemptId);
+    this.#launchPermissions.delete(attemptId);
   }
 
   launchBinding(attemptId: string): ReadonlyMap<LiveProbe, number> | undefined {
     return this.#launchBindings.get(attemptId);
+  }
+
+  /** サービスが渡した起動許可の確認（R4-1）。無ければ undefined（サービスが渡さない手動の bind）。 */
+  launchPermission(attemptId: string): LaunchPermission | undefined {
+    return this.#launchPermissions.get(attemptId);
   }
 
   /** プール単位の課金根拠。未取得なら null。 */
@@ -364,8 +363,8 @@ class MonitoredQuotaSource implements ObservingQuotaSource {
     return (await this.observe()).snapshots;
   }
 
-  bindLaunchObservation(attemptId: string, generation: number): void {
-    this.#monitor.bindLaunch(attemptId, this.#probe, generation);
+  bindLaunchObservation(attemptId: string, generation: number, permission?: LaunchPermission): void {
+    this.#monitor.bindLaunch(attemptId, this.#probe, generation, permission);
   }
 
   unbindLaunchObservation(attemptId: string): void {
@@ -717,8 +716,8 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     resolver,
     policy: policyView,
     now,
-    // R3-1: 起動経路（`T3AgentRunner`）は凍結済みカタログを渡すのでここは通らない。直接利用でも、保持中のスナップショットを
-    // 読むだけでプローブ・再取得はしない（観測・プローブは `freezeLaunch` の最終検証だけが行う）。
+    // R3-1: 起動経路（`T3AgentRunner`）は凍結済みカタログを渡すのでここは通らない。保持中のスナップショットを読むだけで、
+    // プローブ・再取得はしない（起動経路ではサービスが先に観測・評価し、`freezeLaunch` はプローブしない: R4-2）。
     catalogSource: () => {
       const snapshot = store.current(now(), maxAgeSeconds);
       if (snapshot === null) throw new Error('catalog-missing');
@@ -734,23 +733,39 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
   };
 
   /**
-   * 起動の最終検証と凍結（R1-2 / R1-1 / R2-1 / R3-1）。`T3AgentRunner` が外部プロセスを起動する前の**最後の**観測・検証で、
-   * スナップショットの鮮度・ルートの存在・ドライバー種別・使用量観測の有効性と鮮度・課金根拠を読み直す。満たさなければ
-   * 起動前確定拒否（予約・スロットは呼び出し側が解放する）。以前の良い値へはフォールバックしない。
+   * 起動の最終検証と凍結（R1-2 / R1-1 / R2-1 / R3-1 / R4-1 / R4-2）。`T3AgentRunner` が外部プロセスを起動する前の**最後の**
+   * 検証で、スナップショットの鮮度・ルートの存在・ドライバー種別・使用量観測の有効性と鮮度・課金根拠を読み直す。
+   * 満たさなければ起動前確定拒否（予約・スロットは呼び出し側が解放する）。以前の良い値へはフォールバックしない。
+   *
+   * **サービスが評価した起動の記録（`bindLaunchObservation`）が必須**（R4-2）。記録が無い起動（サービスを介さない直接利用）は、
+   * 予約・残量・同時実行・課金の評価を誰も行っていないので、プローブも外部プロセス起動もせず `launch-not-evaluated` で
+   * 事前拒否する。`quotaFreshForLaunch` は観測の形式と鮮度だけを見る（残量の十分さはサービスの予約が評価する）。
    *
    * 通過したら、その時点のスナップショット・カタログ・課金根拠・使用量観測・観測の世代を**凍結**して返す。以降
    * （`admitRoute` / カタログ照合 / バイナリ解決 / 外部プロセス起動）はこの凍結値だけを読み、プローブも
    * `monitor.ensure()` も呼ばない。外部プロセスを起動する直前に `assertUnchanged` を（await なしで）呼び、
-   * 世代・スナップショット・鮮度が検証時から変わっていれば事前拒否する。
+   * 世代・スナップショット・鮮度が検証時から変わっていれば、またサービスの起動許可が撤回されていれば事前拒否する。
    *
-   * 観測の世代の基準は、サービスが予約を評価した世代（起動ごとの記録）。記録が無い（サービスを介さない直接利用）ときは、
-   * この関数の中で一度だけプローブし、その直後の世代を基準にする。
+   * 観測の世代の基準は、サービスが予約を評価した世代（起動ごとの記録）。
    */
   const freezeLaunch = async (request: AgentLaunchRequest): Promise<FrozenLaunch> => {
     const route = request.route;
+    // R4-2: サービスが評価した起動の記録が無ければ、プローブも起動もせず拒否する
     const bound = monitor.launchBinding(request.attemptId);
-    if (bound === undefined) await monitor.ensure(route.providerInstanceId);
-    // ここから外部プロセス起動まで await を挟まない（プローブ・再取得・待機をしない）
+    if (bound === undefined) throw new T3AdapterRejectedError('launch-not-evaluated', true);
+    // R4-1: サービスの起動許可（取消・停止・計画の失効の撤回を含む）。ここから外部プロセス起動まで await を挟まない
+    // （プローブ・再取得・待機をしない）。外部プロセス起動の直前にも `assertUnchanged` で再確認する。
+    const permission = monitor.launchPermission(request.attemptId);
+    /** 起動許可が撤回されているか。確認が例外を投げたら撤回扱い（fail-closed）。 */
+    const revoked = (): boolean => {
+      if (permission === undefined) return false;
+      try {
+        return permission() !== null;
+      } catch {
+        return true;
+      }
+    };
+    if (revoked()) throw new T3AdapterRejectedError('launch-revoked', true);
     const at = now();
     const snapshot = store.current(at, maxAgeSeconds);
     if (snapshot === null) throw new T3AdapterRejectedError('catalog-missing', true);
@@ -763,15 +778,13 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     const poolId = resolvePoolId(models, route.providerInstanceId);
     const quota = poolId === null ? null : monitor.latestSnapshot(poolId);
     if (poolId === null || quota === null || !quotaFreshForLaunch(quota, at)) throw new T3AdapterRejectedError('quota-unverified', true);
-    // R2-1: 消費側（サービス）へ渡していない新しい観測があるなら、その観測で再評価できないので拒否する（記録が無い直接利用のみ）
-    if (bound === undefined && monitor.hasUndeliveredObservation(poolId)) throw new T3AdapterRejectedError('quota-observation-changed', true);
 
     // R3-1: 起動に関わる全プローブ（このプールを担うもの・このプロバイダーの課金根拠を出すもの）の世代の基準を固定する。
     const relevant = monitor.probes.filter((p) => p.poolIds.includes(poolId) || p.providerInstanceId === route.providerInstanceId);
     const baseline = new Map<LiveProbe, number>();
     for (const probe of relevant) {
       const current = monitor.generationOf(probe);
-      const evaluated = bound?.get(probe);
+      const evaluated = bound.get(probe);
       // サービスが評価した世代より新しい観測が既にある: その観測では予約を評価していない
       if (evaluated !== undefined && evaluated !== current) throw new T3AdapterRejectedError('quota-observation-changed', true);
       baseline.set(probe, evaluated ?? current);
@@ -783,6 +796,8 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
       billing,
       catalog,
       assertUnchanged: (): void => {
+        // R4-1: 外部プロセス起動の直前（await なし）に、サービスの起動許可が撤回されていないか確認する
+        if (revoked()) throw new T3AdapterRejectedError('launch-revoked', true);
         const nowAt = now();
         // スナップショットが差し替わった・鮮度が切れた
         const current = store.current(nowAt, maxAgeSeconds);

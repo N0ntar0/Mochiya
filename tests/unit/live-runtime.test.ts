@@ -32,7 +32,7 @@ import type { LiveContext } from '../../src/cli/live-runtime.ts';
 import { offlineCatalog, parseArgs } from '../../src/cli/index.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
 import { isPreLaunchRejection } from '../../src/core/contracts/ports.ts';
-import type { AgentLaunchRequest, BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
+import type { AgentLaunchRequest, AgentRunner, BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
 import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot } from '../../src/core/contracts/schemas.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 import { ToolInputSchemas } from '../../src/mcp/service.ts';
@@ -161,10 +161,10 @@ function mockRunner(handler: Handler): { runner: ProcessRunner; calls: Call[] } 
 const resolver: BinaryResolver = { resolve: (name) => (['claude', 'codex', 'agy', 't3'].includes(name) ? `/opt/bin/${name}` : null) };
 const missingResolver: BinaryResolver = { resolve: () => null };
 
-function usageEvent(): string {
+function usageEvent(used: { session: number; weekly: number } = { session: 2, weekly: 11 }): string {
   const limits = [
-    { kind: 'session', group: 'session', percent: 2, resets_at: '2026-12-18T03:00:00+00:00', scope: null },
-    { kind: 'weekly_all', group: 'weekly', percent: 11, resets_at: '2026-12-19T22:00:00+00:00', scope: null },
+    { kind: 'session', group: 'session', percent: used.session, resets_at: '2026-12-18T03:00:00+00:00', scope: null },
+    { kind: 'weekly_all', group: 'weekly', percent: used.weekly, resets_at: '2026-12-19T22:00:00+00:00', scope: null },
   ];
   const events = [
     { type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' },
@@ -201,6 +201,8 @@ interface ProviderBehavior {
   codexPlan?: string;
   /** Claude `/usage` の出力を窓のない形（課金の確認は成功するが使用量が解析できない）にする。 */
   claudeUsageBroken?: boolean;
+  /** Claude `/usage` の使用済み割合（%）。既定は session 2 / weekly 11。 */
+  claudeUsedPercent?: { session: number; weekly: number };
   failAll?: boolean;
 }
 
@@ -210,7 +212,7 @@ function providerHandler(b: ProviderBehavior = {}): Handler {
     if (b.failAll === true) return Object.assign(new Error(`boom ${EMAIL} ${TOKEN}`), { code: 'ENOENT' });
     if (command.endsWith('/claude')) {
       if (args.includes('/usage')) {
-        const stdout = b.claudeUsageBroken === true ? `${JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' })}\n` : usageEvent();
+        const stdout = b.claudeUsageBroken === true ? `${JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' })}\n` : usageEvent(b.claudeUsedPercent);
         return { stdout, stderr: `Authorization: Bearer ${TOKEN}` };
       }
       if (args[0] === 'auth') {
@@ -690,13 +692,38 @@ function launchRequest(providerInstanceId: string, modelId: string, reasoningEff
   };
 }
 
-async function launchError(ctx: LiveContext, request: AgentLaunchRequest): Promise<unknown> {
+/**
+ * サービス（`dispatch_task`）が予約を評価した状態を模す: ルートの観測ソースを観測し、その世代を起動（attemptId）へ記録する。
+ * `agentRunner.launch` は記録が無い起動を受け付けない（R4-2）ので、起動の検証を試すテストは先にこれを呼ぶ。
+ * 観測に失敗しても（プローブ失敗など）、サービスなら拒否する場面だが、ここでは起動側の検証を試すため現在の世代で記録する。
+ */
+async function evaluateLikeService(ctx: LiveContext, request: AgentLaunchRequest): Promise<void> {
+  for (const source of ctx.launchQuotaSources(request.route)) {
+    const observing = source as unknown as ObservingQuotaSource;
+    let generation = 1;
+    try {
+      generation = (await observing.observe()).generation;
+    } catch {
+      // 失敗した観測も 1 回の実行（世代 1）として扱う
+    }
+    observing.bindLaunchObservation?.(request.attemptId, generation);
+  }
+}
+
+async function launchError(ctx: LiveContext, request: AgentLaunchRequest, options: { evaluate?: boolean } = {}): Promise<unknown> {
+  if (options.evaluate !== false) await evaluateLikeService(ctx, request);
   try {
     await ctx.agentRunner.launch(request);
   } catch (error) {
     return error;
   }
   assert.fail('launch should have been rejected');
+}
+
+/** サービスが評価した起動として `launch` し、成功を期待する。 */
+async function launchEvaluated(ctx: LiveContext, request: AgentLaunchRequest): Promise<Awaited<ReturnType<AgentRunner['launch']>>> {
+  await evaluateLikeService(ctx, request);
+  return ctx.agentRunner.launch(request);
 }
 
 describe('R1-3 / R2-3: codex 認証方式の判定は出力全体に対する厳格な許可リストだけを採用する（fail-closed）', () => {
@@ -989,25 +1016,25 @@ describe('R2-1: 観測の世代・最小間隔・失敗バックオフは LivePr
     assert.equal(usageRuns(calls), failedRuns + 1);
   });
 
-  it('起動直前: 消費側へ渡していない新しい観測があれば quota-observation-changed で起動前確定拒否する（直接利用では拒否しない）', async () => {
+  it('起動直前: サービスが評価した世代より新しい観測があれば quota-observation-changed で起動前確定拒否する（記録した世代が基準）', async () => {
     const { ctx, calls, c } = makeContext(providerHandler());
     submit(ctx, c);
-    await ctx.catalogProvider.getCatalog(); // 世代 1（まだ誰にも渡していない）
-    const direct = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
-    assert.ok(!(direct instanceof T3AdapterRejectedError && direct.reason === 'quota-observation-changed'), '消費側が無いなら拒否しない');
-
-    await claudeSource(ctx).observe(); // 消費側（サービス）が世代 1 を受け取る
+    const src = claudeSource(ctx);
+    const first = await src.observe(); // 世代 1（サービスが予約を評価した観測）
+    src.bindLaunchObservation?.('attempt-1', first.generation);
     c.advance(MIN + 1);
     submit(ctx, c);
-    await ctx.catalogProvider.getCatalog(); // 世代 2（消費側へは未配送）
+    await ctx.catalogProvider.getCatalog(); // 世代 2（サービスの評価より新しい観測）
     const before = calls.filter((x) => x.command.endsWith('/t3')).length;
-    const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'), { evaluate: false });
     assert.ok(error instanceof T3AdapterRejectedError);
     assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['quota-observation-changed', true]);
     assert.equal(calls.filter((x) => x.command.endsWith('/t3')).length, before, '外部起動（t3）はしない');
 
-    await claudeSource(ctx).observe(); // 消費側が世代 2 を受け取れば、同じ起動は観測ゲートを通る
-    const after = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    // サービスが世代 2 で予約を再評価して記録し直せば、同じ起動は観測ゲートを通る
+    const second = await src.observe();
+    src.bindLaunchObservation?.('attempt-1', second.generation);
+    const after = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'), { evaluate: false });
     assert.ok(!(after instanceof T3AdapterRejectedError && after.reason === 'quota-observation-changed'));
   });
 });
@@ -1080,7 +1107,7 @@ describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の�
     const h = sectionHarness();
     const { ctx, calls, c } = makeContext(h.handler, { resolver: h.resolver });
     submit(ctx, c);
-    const launched = await ctx.agentRunner.launch(launchRequest('provider-a', 'model-a', 'low'));
+    const launched = await launchEvaluated(ctx, launchRequest('provider-a', 'model-a', 'low'));
     assert.equal(launched.routeCheck, 'matched');
     assert.equal(calls.filter(isT3Start).length, 1);
     assert.deepEqual(h.probesInSection, []);
@@ -1170,38 +1197,104 @@ describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の�
     assert.equal(launchedA.routeCheck, 'matched', 'A は自分の評価した世代のまま起動できる');
     // B は世代 1 のまま。A の観測（世代 2）はモニター全体では配送済みだが、B の予約は評価していない
     const before = calls.filter(isT3Start).length;
-    const error = await launchError(ctx, { ...a, attemptId: 'attempt-b', idempotencyKeyHash: 'idk_00000000000000000000000000000002' });
+    const error = await launchError(ctx, { ...a, attemptId: 'attempt-b', idempotencyKeyHash: 'idk_00000000000000000000000000000002' }, { evaluate: false });
     assert.ok(error instanceof T3AdapterRejectedError);
     assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['quota-observation-changed', true]);
     assert.equal(calls.filter(isT3Start).length, before, 'B は t3 を起動しない');
   });
 
-  it('起動ごとの記録は最終検証の基準になり（食い違えば拒否・プローブしない）、unbind で破棄される', async () => {
+  it('起動ごとの記録は最終検証の基準になり（食い違えば拒否・プローブしない）、unbind で破棄される（破棄後は記録なしとして拒否）', async () => {
     const { ctx, calls, c } = makeContext(withT3(providerHandler()));
     submit(ctx, c);
     const src = claudeSource(ctx);
-    await src.observe();
+    const observed = await src.observe();
     const usageRuns = (): number => calls.filter((x) => x.args.includes('/usage')).length;
     assert.equal(usageRuns(), 1);
     const request = { ...launchRequest('provider-a', 'model-a', 'low'), attemptId: 'attempt-x' };
     src.bindLaunchObservation?.('attempt-x', 99); // 実在しない世代（サービスが評価した世代と現在の観測が食い違う状況）
-    const rejected = await launchError(ctx, request);
+    const rejected = await launchError(ctx, request, { evaluate: false });
     assert.ok(rejected instanceof T3AdapterRejectedError);
     assert.deepEqual([rejected.reason, isPreLaunchRejection(rejected)], ['quota-observation-changed', true]);
     assert.equal(calls.filter(isT3Start).length, 0);
 
     src.unbindLaunchObservation?.('attempt-x');
+    const unbound = await launchError(ctx, request, { evaluate: false });
+    assert.ok(unbound instanceof T3AdapterRejectedError);
+    assert.deepEqual([unbound.reason, isPreLaunchRejection(unbound)], ['launch-not-evaluated', true], 'unbind 後は記録が残らない');
+
+    src.bindLaunchObservation?.('attempt-x', observed.generation); // サービスが評価した世代で記録し直せば起動できる
     const launched = await ctx.agentRunner.launch(request);
-    assert.equal(launched.routeCheck, 'matched', 'unbind 後は記録が残らない');
+    assert.equal(launched.routeCheck, 'matched');
     assert.equal(usageRuns(), 1, '最終検証・起動区間でプローブしていない（最小間隔内のキャッシュを使う）');
   });
 
-  it('記録が無い直接利用（サービスを介さない）は、最終検証の中で一度だけプローブして世代の基準にする', async () => {
+  it('R4-2 再現: サービスの評価（予約）を経ない直接の launch は、使用量が両窓 0% でも起動せず launch-not-evaluated で事前拒否する（プローブも t3 も 0 回）', async () => {
+    const { ctx, calls, c } = makeContext(withT3(providerHandler({ claudeUsedPercent: { session: 100, weekly: 100 } })));
+    submit(ctx, c);
+    await ctx.catalogProvider.getCatalog(); // 計画時のカタログ取得（プローブはここで行われ得る）。以降の呼び出し数を数える
+    const before = calls.length;
+    const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'), { evaluate: false });
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['launch-not-evaluated', true]);
+    assert.equal(calls.length, before, '起動の試行がプローブ・バイナリ起動（t3 を含む）を一切しない');
+    assert.equal(calls.filter(isT3Start).length, 0);
+  });
+
+  it('R4-2: 記録が無い直接利用は、観測の新旧・プローブの状態によらず常に拒否する（初回でも・最小間隔を過ぎても）', async () => {
     const { ctx, calls, c } = makeContext(withT3(providerHandler()));
     submit(ctx, c);
-    const launched = await ctx.agentRunner.launch(launchRequest('provider-a', 'model-a', 'low'));
-    assert.equal(launched.routeCheck, 'matched');
-    assert.equal(calls.filter((x) => x.args.includes('/usage')).length, 1);
+    for (const advance of [0, MIN + 1]) {
+      c.advance(advance);
+      submit(ctx, c);
+      const usageBefore = calls.filter((x) => x.args.includes('/usage')).length;
+      const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'), { evaluate: false });
+      assert.ok(error instanceof T3AdapterRejectedError);
+      assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['launch-not-evaluated', true]);
+      assert.equal(calls.filter((x) => x.args.includes('/usage')).length, usageBefore, '/usage を実行しない');
+    }
+    assert.equal(calls.filter(isT3Start).length, 0);
+  });
+
+  it('R4-1: サービスが渡した起動許可が撤回されていれば、最終検証・外部プロセス起動の直前の双方で事前拒否する（t3 は起動しない）', async () => {
+    // 凍結時点（最終検証）で撤回済み
+    const early = makeContext(withT3(providerHandler()));
+    submit(early.ctx, early.c);
+    const earlySrc = claudeSource(early.ctx);
+    const e1 = await earlySrc.observe();
+    earlySrc.bindLaunchObservation?.('attempt-1', e1.generation, () => 'run-cancelled');
+    const earlyError = await launchError(early.ctx, launchRequest('provider-a', 'model-a', 'low'), { evaluate: false });
+    assert.ok(earlyError instanceof T3AdapterRejectedError);
+    assert.deepEqual([earlyError.reason, isPreLaunchRejection(earlyError)], ['launch-revoked', true]);
+    assert.equal(early.calls.filter(isT3Start).length, 0);
+
+    // 凍結後・外部プロセス起動の直前（バイナリ解決の中）に撤回される
+    let revoke = false;
+    const h = sectionHarness(() => {
+      revoke = true;
+    });
+    const late = makeContext(h.handler, { resolver: h.resolver });
+    submit(late.ctx, late.c);
+    const lateSrc = claudeSource(late.ctx);
+    const l1 = await lateSrc.observe();
+    lateSrc.bindLaunchObservation?.('attempt-1', l1.generation, () => (revoke ? 'run-cancelled' : null));
+    const lateError = await launchError(late.ctx, launchRequest('provider-a', 'model-a', 'low'), { evaluate: false });
+    assert.ok(lateError instanceof T3AdapterRejectedError);
+    assert.deepEqual([lateError.reason, isPreLaunchRejection(lateError)], ['launch-revoked', true]);
+    assert.equal(late.calls.filter(isT3Start).length, 0, '撤回は外部プロセス起動の直前の同期ガードで効く');
+
+    // 許可が出ている間は起動できる（対照）。許可の確認が例外を投げたら撤回扱い（fail-closed）
+    const ok = makeContext(withT3(providerHandler()));
+    submit(ok.ctx, ok.c);
+    const okSrc = claudeSource(ok.ctx);
+    const o1 = await okSrc.observe();
+    okSrc.bindLaunchObservation?.('attempt-1', o1.generation, () => null);
+    assert.equal((await ok.ctx.agentRunner.launch(launchRequest('provider-a', 'model-a', 'low'))).routeCheck, 'matched');
+    okSrc.bindLaunchObservation?.('attempt-2', o1.generation, () => {
+      throw new Error('guard failed');
+    });
+    const thrown = await launchError(ok.ctx, { ...launchRequest('provider-a', 'model-a', 'low'), attemptId: 'attempt-2' }, { evaluate: false });
+    assert.ok(thrown instanceof T3AdapterRejectedError);
+    assert.deepEqual([thrown.reason, isPreLaunchRejection(thrown)], ['launch-revoked', true]);
   });
 });
 

@@ -29,6 +29,7 @@ import {
   EstimatedDemandSchema,
   ExecutionModeDecisionSchema,
   FailureKindSchema,
+  ModelProfileSchema,
   ModelsConfigSchema,
   PolicyConfigSchema,
   PoolSnapshotSchema,
@@ -239,6 +240,50 @@ describe('PolicyConfigSchema の拒否条件', () => {
     rejects((p) => delete p.permissions, 'missing permissions');
   });
 
+  it('AO-022: routing.costMultipliers は正の有限値・既知キー・単調非減少のみ受け入れる', () => {
+    const p = base();
+    assert.ok(PolicyConfigSchema.safeParse(p).success);
+    const withTable = (table: unknown): boolean => {
+      const q = base();
+      q.routing.costMultipliers = table;
+      return PolicyConfigSchema.safeParse(q).success;
+    };
+    assert.equal(withTable(undefined), true, '省略可（未設定は 1.0 扱い）');
+    assert.equal(withTable({}), true);
+    assert.equal(withTable({ tier: { 1: 0.5, 4: 2 } }), true, '一部のキーだけでもよい');
+    assert.equal(withTable({ effort: { low: 1, max: 1 } }), true, '同値は単調非減少として許可');
+    assert.equal(withTable({ tier: { 0: 0 } }), false, '0 は不可');
+    assert.equal(withTable({ tier: { 0: -1 } }), false, '負値は不可');
+    assert.equal(withTable({ effort: { low: Number.POSITIVE_INFINITY } }), false, 'Infinity は不可');
+    assert.equal(withTable({ effort: { low: Number.NaN } }), false, 'NaN は不可');
+    assert.equal(withTable({ tier: { 5: 1 } }), false, '未知の tier キーは不可');
+    assert.equal(withTable({ effort: { ultra: 1 } }), false, '未知の推論強度キーは不可');
+    assert.equal(withTable({ model: { 'model-a': 1 } }), false, 'モデル ID 等の未知の表は不可');
+    assert.equal(withTable({ tier: { 2: 1, 3: 0.9 } }), false, '高 tier ほど小さい係数は不可');
+    assert.equal(withTable({ tier: { 0: 0.5, 4: 0.4 } }), false, '飛び飛びのキーでも逆転は不可');
+    assert.equal(withTable({ effort: { low: 2, medium: 1 } }), false, '高い推論強度ほど小さい係数は不可');
+  });
+
+  it('AO-022: 同梱の policies.yaml の既定係数は単調非減少で、tier 3 / medium を基準 1.0 とする', () => {
+    const policy = loadPolicyConfig(configPath('policies.yaml'));
+    const table = policy.routing.costMultipliers;
+    assert.ok(table?.tier !== undefined && table.effort !== undefined);
+    const tiers = ['0', '1', '2', '3', '4'] as const;
+    const efforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+    for (let i = 1; i < tiers.length; i += 1) assert.ok((table.tier[tiers[i] as '0'] ?? 1) >= (table.tier[tiers[i - 1] as '0'] ?? 1));
+    for (let i = 1; i < efforts.length; i += 1) assert.ok((table.effort[efforts[i] as 'low'] ?? 1) >= (table.effort[efforts[i - 1] as 'low'] ?? 1));
+    assert.equal(table.tier['3'], 1);
+    assert.equal(table.effort.medium, 1);
+  });
+
+  it('AO-022: 下位層の上書きでも係数は検証される（逆転は ZodError、緩和対象ではない）', () => {
+    const basePolicy = loadPolicyConfig(configPath('policies.yaml'));
+    const merged = mergePolicies(basePolicy, { routing: { costMultipliers: { effort: { low: 0.5 } } } });
+    assert.equal(merged.routing.costMultipliers?.effort?.low, 0.5);
+    assert.equal(merged.routing.costMultipliers?.effort?.max, 2, '指定しないキーは上位の値を保持');
+    assert.throws(() => mergePolicies(basePolicy, { routing: { costMultipliers: { effort: { low: 3 } } } }), ZodError);
+  });
+
   it('重みの合計は 1e-6 の許容内なら受け入れる', () => {
     const p = base();
     p.routing.weightPresets.default.suitability = 0.35 + 5e-7;
@@ -249,6 +294,10 @@ describe('PolicyConfigSchema の拒否条件', () => {
 });
 
 describe('ModelsConfigSchema / TaskPacketTemplateSchema の拒否条件', () => {
+  const tempDirs: string[] = [];
+  after(() => {
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+  });
   const models = () => clone(loadYamlFile(configPath('models.example.yaml'))) as LooseObject;
   const template = () => clone(loadYamlFile(configPath('task-packet.template.yaml'))) as LooseObject;
 
@@ -272,6 +321,40 @@ describe('ModelsConfigSchema / TaskPacketTemplateSchema の拒否条件', () => 
     const badKey = models();
     badKey.estimatePriors.byImplementationLoad['9'] = badKey.estimatePriors.byImplementationLoad['1'];
     assert.equal(ModelsConfigSchema.safeParse(badKey).success, false);
+  });
+
+  it('AO-022: suitabilityPriors のキーは TaskKind に限定する（未知キーは固定文言でキー名のみ報告）', () => {
+    const valid = models();
+    valid.profiles[0].suitabilityPriors = { documentation: 80, research: 60, feature: 70 };
+    assert.equal(ModelsConfigSchema.safeParse(valid).success, true, 'TaskKind の全キーは受け入れる');
+
+    for (const badKey of ['docs', 'chore', 'Feature', '']) {
+      const bad = models();
+      bad.profiles[1].suitabilityPriors = { feature: 61.5, [badKey]: 77 };
+      const parsed = ModelsConfigSchema.safeParse(bad);
+      assert.equal(parsed.success, false, `key '${badKey}'`);
+      if (parsed.success) continue;
+      const issue = parsed.error.issues.find((i) => i.path.join('.') === `profiles.1.suitabilityPriors.${badKey}`);
+      assert.ok(issue, `issue path names the bad key '${badKey}'`);
+      assert.match(issue.message, /^suitabilityPriors key must be a TaskKind \(research \| documentation \| ui \| feature \| bugfix \| refactor \| migration \| review \| ops\)$/);
+      assert.ok(!JSON.stringify(parsed.error.issues).includes('77'), 'values are not echoed');
+    }
+
+    // ルート側のプロファイル契約（ModelProfileSchema）も同じ検証を共有する
+    const profile = { tier: 3, capabilities: [], suitabilityPriors: { docs: 50 }, providerInstanceId: 'p' };
+    assert.equal(ModelProfileSchema.safeParse(profile).success, false);
+    assert.equal(ModelProfileSchema.safeParse({ ...profile, suitabilityPriors: { documentation: 50 } }).success, true);
+  });
+
+  it('AO-022: 未知の種別キーを含む models.yaml は loadModelsConfig が ZodError で拒否する', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mochiya-ao022-'));
+    tempDirs.push(dir);
+    const file = join(dir, 'models.yaml');
+    writeFileSync(file, readFileSync(configPath('models.example.yaml'), 'utf8').replace('suitabilityPriors: { ui: 65 }', 'suitabilityPriors: { docs: 65 }'));
+    assert.throws(
+      () => loadModelsConfig(file),
+      (error: unknown) => error instanceof ZodError && error.issues.some((i) => i.path.join('.') === 'profiles.3.suitabilityPriors.docs'),
+    );
   });
 
   it('template: permissions を true にする・基準を空にする・構造を欠くと拒否する', () => {
@@ -775,6 +858,16 @@ describe('scripts/validate-config.ts', () => {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /FAIL config\/task-packet\.template\.yaml/);
     assert.match(result.stderr, /permissions\.delegate/);
+  });
+
+  it('AO-022: models の suitabilityPriors に未知の種別キーがあると exit 1（check:config 経路）', () => {
+    const root = makeSandbox();
+    const modelsPath = join(root, 'config', 'models.example.yaml');
+    writeFileSync(modelsPath, readFileSync(modelsPath, 'utf8').replace('suitabilityPriors: { ui: 65 }', 'suitabilityPriors: { chore: 65 }'));
+    const result = run(root);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /FAIL config\/models\.example\.yaml/);
+    assert.match(result.stderr, /profiles\.3\.suitabilityPriors\.chore: suitabilityPriors key must be a TaskKind/);
   });
 
   it('YAML 構文エラーでも exit 1 で FAIL を報告する', () => {

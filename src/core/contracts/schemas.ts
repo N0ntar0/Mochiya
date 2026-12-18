@@ -836,6 +836,44 @@ export function weightsSumToOne(w: z.infer<typeof WeightSetSchema>): boolean {
   return Math.abs(sum - 1) <= 1e-6;
 }
 
+/** 相対コスト係数 1 件。正の有限値のみ（0・負値・NaN・Infinity は拒否）。 */
+const CostMultiplierValue = z.number().finite().positive();
+
+/** `routing.costMultipliers` の tier キー（0〜4）。昇順に評価するため定義順を固定する。 */
+export const COST_MULTIPLIER_TIER_KEYS = ['0', '1', '2', '3', '4'] as const;
+/** `routing.costMultipliers` の抽象推論強度キー。昇順に評価するため定義順を固定する。 */
+export const COST_MULTIPLIER_EFFORT_KEYS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/**
+ * 相対コスト係数（AO-005 §6.2）。tier（0〜4）と抽象推論強度ごとの係数で、モデル ID・契約名は使わない。
+ * 未設定の表・キーは 1.0 として扱う（後方互換）。
+ */
+export const CostMultipliersSchema = z
+  .object({
+    tier: z
+      .object({
+        '0': CostMultiplierValue.optional(),
+        '1': CostMultiplierValue.optional(),
+        '2': CostMultiplierValue.optional(),
+        '3': CostMultiplierValue.optional(),
+        '4': CostMultiplierValue.optional(),
+      })
+      .strict()
+      .optional(),
+    effort: z
+      .object({
+        low: CostMultiplierValue.optional(),
+        medium: CostMultiplierValue.optional(),
+        high: CostMultiplierValue.optional(),
+        xhigh: CostMultiplierValue.optional(),
+        max: CostMultiplierValue.optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+export type CostMultipliers = z.infer<typeof CostMultipliersSchema>;
+
 /**
  * 構造のみ（相互制約なし）の policies スキーマ。`deepPartial()` で階層上書き用スキーマを作るために分離している。
  * 相互制約は `PolicyConfigSchema` の superRefine で検証する。
@@ -896,6 +934,7 @@ export const PolicyConfigBaseSchema = z
           .object({ minImprovementMargin: z.number().finite().min(0), cooldownSeconds: z.number().int().min(0) })
           .strict(),
         autoEffortLevels: z.array(ReasoningEffortSchema).min(1),
+        costMultipliers: CostMultipliersSchema.optional(),
       })
       .strict(),
     review: z.object({ independentFor: z.array(RiskLevelSchema) }).strict(),
@@ -919,6 +958,21 @@ export const PolicyConfigSchema = PolicyConfigBaseSchema.superRefine((p, ctx) =>
   if (!(p.routing.weightPreset in p.routing.weightPresets)) {
     issue(`weightPreset '${p.routing.weightPreset}' is not defined in weightPresets`, ['routing', 'weightPreset']);
   }
+  // 相対コスト係数は高い tier・高い推論強度ほど小さくならない（逆転すると高コスト経路が有利になる）
+  const monotonic = <K extends string>(table: Partial<Record<K, number>> | undefined, keys: readonly K[], name: string): void => {
+    if (table === undefined) return;
+    let prev: number | undefined;
+    for (const key of keys) {
+      const value = table[key];
+      if (value === undefined) continue;
+      if (prev !== undefined && value < prev) {
+        issue(`costMultipliers.${name} must be non-decreasing in ascending order`, ['routing', 'costMultipliers', name, key]);
+      }
+      prev = value;
+    }
+  };
+  monotonic(p.routing.costMultipliers?.tier, COST_MULTIPLIER_TIER_KEYS, 'tier');
+  monotonic(p.routing.costMultipliers?.effort, COST_MULTIPLIER_EFFORT_KEYS, 'effort');
   // economy は閾値を引き上げる方向のみ、quality は Mode B 下限を下げる方向のみ許す
   if (p.modePolicy.economy.minConsumptionSaving < p.modePolicy.minConsumptionSaving) {
     issue('economy.minConsumptionSaving must be >= minConsumptionSaving', ['modePolicy', 'economy', 'minConsumptionSaving']);
@@ -932,6 +986,23 @@ export type PolicyConfig = z.infer<typeof PolicyConfigSchema>;
 // ---------------------------------------------------------------------------
 // 設定スキーマ — models.example.yaml（AO-005 §3 / §12）
 // ---------------------------------------------------------------------------
+
+/**
+ * タスク種別ごとの適性の事前値（0–100）。キーは `TaskKind` に限定する。未知のキー（例: 存在しない種別名）は
+ * 適性が全経路で既定の 50 になる設定ミスを招くため、`check:config` / `doctor` / 設定読込のすべてで拒否する。
+ * エラーにはキー名のみ含め、値は含めない。
+ */
+export const SuitabilityPriorsSchema = z.record(Percent).superRefine((priors, ctx) => {
+  for (const key of Object.keys(priors)) {
+    if (!TaskKindSchema.safeParse(key).success) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key],
+        message: `suitabilityPriors key must be a TaskKind (${TaskKindSchema.options.join(' | ')})`,
+      });
+    }
+  }
+});
 
 const EstimateTriple = z
   .tuple([Percent, Percent, Percent])
@@ -982,7 +1053,7 @@ export const ModelsConfigSchema = z
           modelFamilyKey: NonEmptyString.optional(),
           tier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
           capabilities: z.array(NonEmptyString),
-          suitabilityPriors: z.record(Percent),
+          suitabilityPriors: SuitabilityPriorsSchema,
         })
         .strict(),
     ),
@@ -1179,7 +1250,7 @@ export const ModelProfileSchema = z
   .object({
     tier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
     capabilities: z.array(NonEmptyString),
-    suitabilityPriors: z.record(Percent),
+    suitabilityPriors: SuitabilityPriorsSchema,
     providerInstanceId: NonEmptyString,
   })
   .strict();

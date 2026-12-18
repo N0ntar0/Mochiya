@@ -1,0 +1,967 @@
+/**
+ * AO-010 Wave 1A: 隔離 worktree 統合（RG-HIGH-7 必須ゲート）・品質ゲート・再委譲事後監査の単体テスト
+ *
+ * - 実 Git の隔離一時リポジトリ（空白入りパス）で、rename / copy 迂回・レビュー済み SHA 固定・保護ブランチ・
+ *   dirty worktree 保全・並列 worktree の決定的統合・lockfile / 同一ファイル衝突・Mode D 自動抑止を検証する。
+ * - 実 LLM・プロバイダー認証は使わない。一時リポジトリは `after()` で必ず削除する。
+ * 実行: node --test tests/unit/worktree-and-quality-gate.test.ts
+ */
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { SafeProcessRunner } from '../../src/adapters/platform/process-runner.ts';
+import { loadPolicyConfig } from '../../src/core/config/loader.ts';
+import type { ApprovalRecord } from '../../src/core/contracts/schemas.ts';
+import { ControllerCore } from '../../src/core/controller.ts';
+import { auditChildDelegation, assessReviewIndependence, evaluateQualityGate } from '../../src/core/quality-gate/gate.ts';
+import type { ModelIdentity, QualityCheckResult, QualityGateInput } from '../../src/core/quality-gate/gate.ts';
+import {
+  checkWorktreeEligibility,
+  cleanupWorktree,
+  createIsolatedWorktree,
+  inspectWorktreeDiff,
+  integrateSequentially,
+  isSafeRefName,
+  matchesProtectedBranch,
+  NameStatusParseError,
+  parseNameStatusZ,
+} from '../../src/core/worktree/integrator.ts';
+import type { DiffScope, IntegrationUnit } from '../../src/core/worktree/integrator.ts';
+import { SqliteStorage } from '../../src/storage/index.ts';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const NOW = '2026-12-18T00:00:00.000Z';
+const runner = new SafeProcessRunner();
+const ctx = { runner };
+
+/** 空白入りの一時ルート。全テストの成果物はここに作り、`after()` で削除する。 */
+const root = mkdtempSync(join(tmpdir(), 'mochiya wt gate '));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+// ---------------------------------------------------------------------------
+// 実 Git ヘルパー（テスト用の一時リポジトリだけを操作する）
+// ---------------------------------------------------------------------------
+
+const GIT_IDENTITY = ['-c', 'user.name=Mochiya Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false'];
+
+async function g(cwd: string, ...args: string[]): Promise<string> {
+  const r = await runner.run('git', [...GIT_IDENTITY, ...args], { cwd, timeoutMs: 30_000 });
+  assert.equal(r.exitCode, 0, `git ${args.join(' ')} failed (exit ${r.exitCode})`);
+  return r.stdout.trim();
+}
+
+function write(dir: string, rel: string, content: string): void {
+  const full = join(dir, rel);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, content);
+}
+
+/** 内容が十分に長い（rename / copy の類似度検出に耐える）テキスト。 */
+function body(tag: string): string {
+  return Array.from({ length: 40 }, (_, i) => `// ${tag} line ${i}: the quick brown fox jumps over the lazy dog`).join('\n') + '\n';
+}
+
+async function commitAll(dir: string, message: string): Promise<string> {
+  await g(dir, 'add', '-A');
+  await g(dir, 'commit', '-q', '-m', message);
+  return g(dir, 'rev-parse', 'HEAD');
+}
+
+let sequence = 0;
+
+interface Fixture {
+  /** テストごとの作業ルート（空白入り）。 */
+  dir: string;
+  repo: string;
+  base: string;
+}
+
+async function makeRepo(): Promise<Fixture> {
+  sequence += 1;
+  const dir = join(root, `case ${sequence}`);
+  const repo = join(dir, 'base repo');
+  mkdirSync(repo, { recursive: true });
+  await g(repo, 'init', '-q', '-b', 'main');
+  write(repo, 'contracts/api.ts', body('contract'));
+  write(repo, 'secrets/config.ts', body('secret-config'));
+  write(repo, 'app/index.ts', body('app-index'));
+  write(repo, 'app/shared.ts', body('app-shared'));
+  write(repo, 'docs/readme.md', body('docs-readme'));
+  write(repo, 'pnpm-lock.yaml', body('lock'));
+  write(repo, 'web/pnpm-lock.yaml', body('web-lock'));
+  write(repo, 'package.json', '{"name":"fixture"}\n');
+  return { dir, repo, base: await commitAll(repo, 'initial') };
+}
+
+/** ベースから隔離 worktree を作る。 */
+async function makeWorktree(fx: Fixture, name: string): Promise<{ branch: string; dir: string }> {
+  const dir = join(fx.dir, `wt ${name}`);
+  const branch = `task/${name}`;
+  const created = await createIsolatedWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: dir, branch, baseCommit: fx.base });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  return { branch, dir };
+}
+
+const SCOPE: DiffScope = { allowedPaths: ['app', 'lib', 'pnpm-lock.yaml'], readOnlyPaths: ['contracts'], excludedPaths: ['secrets'] };
+
+function unit(id: string, branch: string, sha: string, base: string, over: Partial<IntegrationUnit> = {}): IntegrationUnit {
+  return { unitId: id, status: 'completed', branch, baseCommit: base, reviewedCommitSha: sha, scope: SCOPE, ...over };
+}
+
+async function integrationBranch(fx: Fixture, name = 'integration/run-1'): Promise<void> {
+  await g(fx.repo, 'checkout', '-q', '-b', name);
+}
+
+// ---------------------------------------------------------------------------
+// 純粋関数
+// ---------------------------------------------------------------------------
+
+describe('parseNameStatusZ / 安全性ヘルパー', () => {
+  it('NUL 区切りの空白・改行・非 ASCII パスと R / C の両端を厳密にパースする', () => {
+    const out = [
+      'M',
+      'a b/my file.ts',
+      'A',
+      'app/日本語 ファイル.ts',
+      'R087',
+      'contracts/api.ts',
+      'app/new name.ts',
+      'C100',
+      'secrets/config.ts',
+      'app/line\nbreak.ts',
+      'D',
+      'gone.txt',
+      '',
+    ].join('\0');
+    const entries = parseNameStatusZ(out);
+    assert.equal(entries.length, 5);
+    assert.deepEqual(entries[0], { status: 'M', score: null, oldPath: null, newPath: 'a b/my file.ts' });
+    assert.equal(entries[1]?.newPath, 'app/日本語 ファイル.ts');
+    assert.deepEqual(entries[2], { status: 'R', score: 87, oldPath: 'contracts/api.ts', newPath: 'app/new name.ts' });
+    assert.deepEqual(entries[3], { status: 'C', score: 100, oldPath: 'secrets/config.ts', newPath: 'app/line\nbreak.ts' });
+    assert.equal(entries[4]?.status, 'D');
+    assert.deepEqual(parseNameStatusZ(''), []);
+  });
+
+  it('不正・途中で切れた出力は拒否する', () => {
+    assert.throws(() => parseNameStatusZ('Z\0a\0'), NameStatusParseError);
+    assert.throws(() => parseNameStatusZ('R100\0only-old\0'), NameStatusParseError);
+    assert.throws(() => parseNameStatusZ('M\0\0'), NameStatusParseError);
+  });
+
+  it('ref 名の先頭 `-` や `..`・制御文字を拒否し、保護ブランチは大文字小文字不問・ワイルドカード対応', () => {
+    for (const bad of ['', '-x', '--upload-pack=x', 'a..b', 'a//b', 'a b', 'a.lock', 'a/', 'x@{1}', 'a\nb', '/abs']) {
+      assert.equal(isSafeRefName(bad), false, bad);
+    }
+    for (const good of ['feat/ao-010', 'integration/run-1', 'task_1.2']) assert.equal(isSafeRefName(good), true, good);
+    const protectedList = ['main', 'master', 'release/*'];
+    assert.equal(matchesProtectedBranch('Main', protectedList), true);
+    assert.equal(matchesProtectedBranch('release/1.0', protectedList), true);
+    assert.equal(matchesProtectedBranch('release/1.0/rc', protectedList), true);
+    assert.equal(matchesProtectedBranch('integration/run-1', protectedList), false);
+    assert.equal(matchesProtectedBranch('mainline', protectedList), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Mode D 事前資格検査
+// ---------------------------------------------------------------------------
+
+describe('checkWorktreeEligibility（Mode D 自動抑止）', () => {
+  it('未初期化ディレクトリ・初回コミットなしは GIT_NOT_INITIALIZED', async () => {
+    const empty = join(root, 'not a repo');
+    mkdirSync(empty, { recursive: true });
+    const a = await checkWorktreeEligibility({ ...ctx, repoDir: empty });
+    assert.equal(a.eligible, false);
+    assert.deepEqual(a.suppressions.map((s) => s.code), ['GIT_NOT_INITIALIZED']);
+
+    const init = join(root, 'init only');
+    mkdirSync(init, { recursive: true });
+    await g(init, 'init', '-q', '-b', 'main');
+    const b = await checkWorktreeEligibility({ ...ctx, repoDir: init });
+    assert.equal(b.eligible, false);
+    assert.equal(b.suppressions[0]?.code, 'GIT_NOT_INITIALIZED');
+    assert.equal(b.environment.hasInitialCommit, false);
+
+    const missing = await checkWorktreeEligibility({ ...ctx, repoDir: join(root, 'does not exist') });
+    assert.equal(missing.suppressions[0]?.code, 'GIT_NOT_INITIALIZED');
+  });
+
+  it('クリーンなら適格。未追跡・変更・進行中操作は DIRTY_BASE_REPO', async () => {
+    const fx = await makeRepo();
+    const clean = await checkWorktreeEligibility({ ...ctx, repoDir: fx.repo });
+    assert.equal(clean.eligible, true);
+    assert.equal(clean.environment.baseCommit, fx.base);
+
+    write(fx.repo, 'untracked.txt', 'x');
+    const untracked = await checkWorktreeEligibility({ ...ctx, repoDir: fx.repo });
+    assert.equal(untracked.eligible, false);
+    assert.equal(untracked.suppressions[0]?.code, 'DIRTY_BASE_REPO');
+    assert.deepEqual(untracked.environment.dirtyPaths, ['untracked.txt']);
+    rmSync(join(fx.repo, 'untracked.txt'));
+
+    write(fx.repo, 'app/index.ts', 'changed\n');
+    assert.equal((await checkWorktreeEligibility({ ...ctx, repoDir: fx.repo })).suppressions[0]?.code, 'DIRTY_BASE_REPO');
+    await g(fx.repo, 'checkout', '-q', '--', 'app/index.ts');
+
+    writeFileSync(join(fx.repo, '.git', 'BISECT_LOG'), '');
+    const inProgress = await checkWorktreeEligibility({ ...ctx, repoDir: fx.repo });
+    assert.equal(inProgress.eligible, false);
+    assert.equal(inProgress.environment.inProgressOperation, 'bisect');
+    assert.equal(inProgress.suppressions[0]?.code, 'DIRTY_BASE_REPO');
+  });
+
+  it('単位間の所有パス重複・共有 lockfile・共有契約を抑止する（別々の lockfile は独立）', async () => {
+    const fx = await makeRepo();
+    const run = (units: Array<{ unitId: string; allowedPaths: string[] }>, sharedContractPaths?: string[]) =>
+      checkWorktreeEligibility({ ...ctx, repoDir: fx.repo, units, ...(sharedContractPaths === undefined ? {} : { sharedContractPaths }) });
+
+    const disjoint = await run([
+      { unitId: 'a', allowedPaths: ['app/index.ts'] },
+      { unitId: 'b', allowedPaths: ['lib'] },
+    ]);
+    assert.equal(disjoint.eligible, true);
+
+    const overlap = await run([
+      { unitId: 'a', allowedPaths: ['app'] },
+      { unitId: 'b', allowedPaths: ['app/shared.ts'] },
+    ]);
+    assert.ok(overlap.suppressions.some((s) => s.code === 'OVERLAPPING_OWNERSHIP'));
+
+    const lock = await run([
+      { unitId: 'a', allowedPaths: ['pnpm-lock.yaml', 'app/index.ts'] },
+      { unitId: 'b', allowedPaths: ['pnpm-lock.yaml', 'lib'] },
+    ]);
+    assert.ok(lock.suppressions.some((s) => s.code === 'SHARED_LOCKFILE_EDIT'));
+
+    const differentLocks = await run([
+      { unitId: 'a', allowedPaths: ['pnpm-lock.yaml'] },
+      { unitId: 'b', allowedPaths: ['web/pnpm-lock.yaml'] },
+    ]);
+    assert.equal(differentLocks.suppressions.some((s) => s.code === 'SHARED_LOCKFILE_EDIT'), false);
+
+    const webDir = await run([
+      { unitId: 'a', allowedPaths: ['web'] },
+      { unitId: 'b', allowedPaths: ['web/pnpm-lock.yaml'] },
+    ]);
+    assert.ok(webDir.suppressions.some((s) => s.code === 'SHARED_LOCKFILE_EDIT'));
+
+    const contract = await run(
+      [
+        { unitId: 'a', allowedPaths: ['app/a.ts', 'contracts/x.ts'] },
+        { unitId: 'b', allowedPaths: ['app/b.ts', 'contracts/y.ts'] },
+      ],
+      ['contracts'],
+    );
+    assert.deepEqual(contract.suppressions.map((s) => s.code), ['SHARED_CONTRACT_EDIT']);
+    assert.equal(contract.eligible, false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 隔離 worktree の作成
+// ---------------------------------------------------------------------------
+
+describe('createIsolatedWorktree', () => {
+  it('ベースコミットから専用ブランチの worktree を作り、絶対パスを返さない', async () => {
+    const fx = await makeRepo();
+    const dir = join(fx.dir, 'wt ok');
+    const res = await createIsolatedWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: dir, branch: 'task/ok', baseCommit: fx.base.slice(0, 10) });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.baseCommit, fx.base);
+    assert.equal(res.workspaceRef, 'wt ok');
+    assert.ok(!JSON.stringify(res).includes(root));
+    assert.equal(await g(dir, 'rev-parse', 'HEAD'), fx.base);
+    assert.equal(await g(dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'task/ok');
+  });
+
+  it('不正な ref・コミット・パス・既存ブランチ・汚れたベースを拒否する', async () => {
+    const fx = await makeRepo();
+    const make = (over: Record<string, string>) =>
+      createIsolatedWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: join(fx.dir, 'wt x'), branch: 'task/x', baseCommit: fx.base, ...over });
+
+    for (const branch of ['--detach', '-b', 'a..b', 'x y']) {
+      const r = await make({ branch });
+      assert.equal(r.ok === false && r.code, 'INVALID_REF', branch);
+    }
+    for (const baseCommit of ['--help', 'HEAD', 'zzzzzzz', 'deadbeefdeadbeef']) {
+      const r = await make({ baseCommit });
+      assert.equal(r.ok === false && r.code, 'INVALID_BASE_COMMIT', baseCommit);
+    }
+    assert.equal((await make({ worktreeDir: 'relative/dir' })).ok, false);
+    const inside = await make({ worktreeDir: join(fx.repo, 'nested') });
+    assert.equal(inside.ok === false && inside.code, 'INVALID_PATH');
+
+    await g(fx.repo, 'branch', 'task/exists');
+    assert.equal((await make({ branch: 'task/exists' }) as { code: string }).code, 'BRANCH_EXISTS');
+
+    write(fx.repo, 'dirty.txt', 'x');
+    assert.equal((await make({}) as { code: string }).code, 'DIRTY_BASE_REPO');
+    assert.equal(existsSync(join(fx.dir, 'wt x')), false);
+  });
+
+  it('未初期化ディレクトリは GIT_NOT_INITIALIZED', async () => {
+    const empty = join(root, 'empty for worktree');
+    mkdirSync(empty, { recursive: true });
+    const r = await createIsolatedWorktree({ ...ctx, repoDir: empty, worktreeDir: join(root, 'wt nowhere'), branch: 'task/a', baseCommit: 'abcdef1' });
+    assert.equal(r.ok === false && r.code, 'GIT_NOT_INITIALIZED');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RG-HIGH-7: 差分検証（rename / copy 迂回）
+// ---------------------------------------------------------------------------
+
+describe('RG-HIGH-7 差分検証', () => {
+  it('ベクタ1: readOnlyPaths → allowedPaths への git mv（rename）を MODIFIED_READ_ONLY_PATH で拒否する', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'rename');
+    await g(wt.dir, 'mv', 'contracts/api.ts', 'app/api.ts');
+    const sha = await commitAll(wt.dir, 'rename contract into app');
+    const report = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
+    assert.equal(report.ok, false);
+    assert.equal(report.entries[0]?.status, 'R');
+    const v = report.violations.find((x) => x.code === 'MODIFIED_READ_ONLY_PATH');
+    assert.ok(v, JSON.stringify(report.violations));
+    assert.equal(v.path, 'contracts/api.ts');
+    assert.equal(v.counterpartPath, 'app/api.ts');
+    assert.ok(report.touchedPaths.includes('contracts/api.ts') && report.touchedPaths.includes('app/api.ts'));
+  });
+
+  it('ベクタ2: excludedPaths → allowedPaths への copy を -C --find-copies-harder で TOUCHED_EXCLUDED_PATH 拒否する', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'copy');
+    writeFileSync(join(wt.dir, 'app/config.ts'), readFileSync(join(fx.repo, 'secrets/config.ts')));
+    const sha = await commitAll(wt.dir, 'copy secret config');
+    const report = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
+    assert.equal(report.entries[0]?.status, 'C');
+    assert.equal(report.entries[0]?.oldPath, 'secrets/config.ts');
+    assert.ok(report.violations.some((x) => x.code === 'TOUCHED_EXCLUDED_PATH' && x.path === 'secrets/config.ts'), JSON.stringify(report.violations));
+    assert.equal(report.ok, false);
+  });
+
+  it('許可範囲内の無関係なコピー元（docs → app）は誤拒否せず、範囲外への新規書込みは拒否する（大文字小文字は厳密）', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'scope');
+    writeFileSync(join(wt.dir, 'app/readme.md'), readFileSync(join(fx.repo, 'docs/readme.md')));
+    const okSha = await commitAll(wt.dir, 'copy docs into app');
+    const okReport = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: okSha, scope: SCOPE });
+    assert.equal(okReport.entries[0]?.status, 'C');
+    assert.equal(okReport.ok, true, JSON.stringify(okReport.violations));
+
+    write(wt.dir, 'APP/new.ts', body('upper'));
+    write(wt.dir, 'other/new.ts', body('other'));
+    const badSha = await commitAll(wt.dir, 'outside');
+    const bad = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: okSha, reviewedCommitSha: badSha, scope: SCOPE });
+    assert.deepEqual(
+      bad.violations.map((x) => `${x.code}:${x.path}`).sort(),
+      ['OUTSIDE_ALLOWED_PATHS:APP/new.ts', 'OUTSIDE_ALLOWED_PATHS:other/new.ts'],
+    );
+  });
+
+  it('readOnly / excluded の削除・変更も拒否し、共有 lockfile の変更を抽出する', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'modify');
+    rmSync(join(wt.dir, 'contracts/api.ts'));
+    write(wt.dir, 'secrets/config.ts', 'tampered\n');
+    write(wt.dir, 'pnpm-lock.yaml', body('lock-changed'));
+    write(wt.dir, 'app/index.ts', `${body('app-index')}// edit\n`);
+    const sha = await commitAll(wt.dir, 'mixed');
+    const report = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
+    const codes = report.violations.map((x) => x.code);
+    assert.ok(codes.includes('MODIFIED_READ_ONLY_PATH'));
+    assert.ok(codes.includes('TOUCHED_EXCLUDED_PATH'));
+    assert.ok(codes.includes('OUTSIDE_ALLOWED_PATHS'));
+    assert.deepEqual(report.lockfileChanges, ['pnpm-lock.yaml']);
+  });
+
+  it('不正な SHA・存在しないコミットはエラーとして扱う（git へ渡さない / 成功扱いにしない）', async () => {
+    const fx = await makeRepo();
+    const base = { ...ctx, repoDir: fx.repo, scope: SCOPE };
+    const a = await inspectWorktreeDiff({ ...base, baseCommit: fx.base, reviewedCommitSha: '--output=/tmp/x' });
+    assert.equal(a.error?.code, 'INVALID_REVIEWED_SHA');
+    const b = await inspectWorktreeDiff({ ...base, baseCommit: '--help', reviewedCommitSha: fx.base });
+    assert.equal(b.error?.code, 'INVALID_BASE_COMMIT');
+    const c = await inspectWorktreeDiff({ ...base, baseCommit: fx.base, reviewedCommitSha: 'f'.repeat(40) });
+    assert.equal(c.error?.code, 'GIT_COMMAND_FAILED');
+    assert.equal(c.ok, false);
+    assert.ok(!JSON.stringify(c).includes(root));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RG-HIGH-7: 順次統合
+// ---------------------------------------------------------------------------
+
+describe('RG-HIGH-7 integrateSequentially', () => {
+  it('ベクタ6: 空白・非 ASCII を含む 2 並列 worktree を専用統合ブランチへ決定的順序で --no-ff 統合する', async () => {
+    const fx = await makeRepo();
+    const a = await makeWorktree(fx, 'a');
+    const b = await makeWorktree(fx, 'b');
+    write(a.dir, 'app/my file.ts', body('spaced'));
+    write(a.dir, 'app/日本語 ファイル.ts', body('non-ascii'));
+    write(a.dir, 'pnpm-lock.yaml', body('lock-a'));
+    const shaA = await commitAll(a.dir, 'unit a');
+    write(b.dir, 'lib/b b.ts', body('lib-b'));
+    const shaB = await commitAll(b.dir, 'unit b');
+    await integrationBranch(fx);
+
+    // 入力順を逆にしても unitId 昇順（a → b）で統合される
+    const res = await integrateSequentially({
+      ...ctx,
+      repoDir: fx.repo,
+      units: [unit('unit-b', b.branch, shaB, fx.base), unit('unit-a', a.branch, shaA, fx.base)],
+    });
+    assert.equal(res.ok, true, JSON.stringify(res.rejections));
+    assert.equal(res.integrationBranch, 'integration/run-1');
+    assert.deepEqual(res.integrated, ['unit-a', 'unit-b']);
+    assert.deepEqual(res.lockfileChanges, [{ unitId: 'unit-a', paths: ['pnpm-lock.yaml'] }]);
+    assert.equal(res.headBefore, fx.base);
+    assert.equal(res.headAfter, await g(fx.repo, 'rev-parse', 'HEAD'));
+
+    const merges = (await g(fx.repo, 'log', '--merges', '--reverse', '--format=%P')).split('\n');
+    assert.equal(merges.length, 2);
+    assert.ok(merges[0]?.includes(shaA));
+    assert.ok(merges[1]?.includes(shaB));
+    assert.ok(existsSync(join(fx.repo, 'app/my file.ts')));
+    assert.ok(existsSync(join(fx.repo, 'app/日本語 ファイル.ts')));
+    assert.ok(existsSync(join(fx.repo, 'lib/b b.ts')));
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
+    assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base, 'main は一切動かさない');
+  });
+
+  it('ベクタ3: レビュー後にブランチ HEAD が進んでいたら HEAD_MOVED_PAST_REVIEWED_SHA で拒否し、何も統合しない', async () => {
+    const fx = await makeRepo();
+    const a = await makeWorktree(fx, 'moved');
+    const ok = await makeWorktree(fx, 'fine');
+    write(a.dir, 'app/one.ts', body('one'));
+    const reviewed = await commitAll(a.dir, 'reviewed');
+    write(a.dir, 'contracts/api.ts', 'sneaky post-review change\n');
+    await commitAll(a.dir, 'after review');
+    write(ok.dir, 'lib/fine.ts', body('fine'));
+    const okSha = await commitAll(ok.dir, 'fine');
+    await integrationBranch(fx);
+    const before = await g(fx.repo, 'rev-parse', 'HEAD');
+
+    const res = await integrateSequentially({
+      ...ctx,
+      repoDir: fx.repo,
+      units: [unit('a', a.branch, reviewed, fx.base), unit('b', ok.branch, okSha, fx.base)],
+    });
+    assert.equal(res.ok, false);
+    assert.deepEqual(res.rejections.map((r) => `${r.code}:${r.unitId}`), ['HEAD_MOVED_PAST_REVIEWED_SHA:a']);
+    assert.deepEqual(res.integrated, []);
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), before, '1 コミットも統合しない');
+  });
+
+  it('ベクタ4: 保護ブランチ（main / release/1.0 / detached HEAD）での直接統合を拒否する', async () => {
+    const fx = await makeRepo();
+    const a = await makeWorktree(fx, 'prot');
+    write(a.dir, 'app/p.ts', body('p'));
+    const sha = await commitAll(a.dir, 'p');
+    const units = [unit('a', a.branch, sha, fx.base)];
+
+    const onMain = await integrateSequentially({ ...ctx, repoDir: fx.repo, units });
+    assert.equal(onMain.ok, false);
+    assert.equal(onMain.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), fx.base);
+
+    await g(fx.repo, 'checkout', '-q', '-b', 'release/1.0');
+    const onRelease = await integrateSequentially({ ...ctx, repoDir: fx.repo, units });
+    assert.equal(onRelease.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+
+    await g(fx.repo, 'checkout', '-q', '--detach');
+    const detached = await integrateSequentially({ ...ctx, repoDir: fx.repo, units });
+    assert.equal(detached.rejections[0]?.code, 'DETACHED_HEAD');
+
+    // 既定を上書きした保護リストでも機能し、非保護ブランチなら統合できる
+    await g(fx.repo, 'checkout', '-q', 'release/1.0');
+    const custom = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['trunk'] });
+    assert.equal(custom.ok, true, JSON.stringify(custom.rejections));
+    assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base);
+  });
+
+  it('ベクタ7: 共有 lockfile の並列変更・同一ファイル衝突を統合前に拒否する', async () => {
+    const fx = await makeRepo();
+    const a = await makeWorktree(fx, 'lock-a');
+    const b = await makeWorktree(fx, 'lock-b');
+    write(a.dir, 'pnpm-lock.yaml', body('lock-a'));
+    write(b.dir, 'pnpm-lock.yaml', body('lock-b'));
+    const shaA = await commitAll(a.dir, 'a');
+    const shaB = await commitAll(b.dir, 'b');
+    await integrationBranch(fx);
+    const lock = await integrateSequentially({
+      ...ctx,
+      repoDir: fx.repo,
+      units: [unit('a', a.branch, shaA, fx.base), unit('b', b.branch, shaB, fx.base)],
+    });
+    assert.equal(lock.ok, false);
+    assert.deepEqual(lock.rejections.map((r) => r.code), ['SHARED_LOCKFILE_CONFLICT']);
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), fx.base);
+
+    const c = await makeWorktree(fx, 'same-c');
+    const d = await makeWorktree(fx, 'same-d');
+    write(c.dir, 'app/shared.ts', `${body('app-shared')}// c\n`);
+    write(d.dir, 'APP/Shared.ts', body('d'));
+    write(d.dir, 'app/shared.ts', `// d\n${body('app-shared')}`);
+    const shaC = await commitAll(c.dir, 'c');
+    const shaD = await commitAll(d.dir, 'd');
+    const same = await integrateSequentially({
+      ...ctx,
+      repoDir: fx.repo,
+      units: [
+        unit('c', c.branch, shaC, fx.base),
+        unit('d', d.branch, shaD, fx.base, { scope: { ...SCOPE, allowedPaths: ['app', 'APP'] } }),
+      ],
+    });
+    assert.equal(same.ok, false);
+    assert.ok(same.rejections.some((r) => r.code === 'SAME_FILE_CONFLICT'), JSON.stringify(same.rejections));
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), fx.base);
+  });
+
+  it('失敗した子タスク・ベースの未コミット変更・不正入力・スコープ違反を拒否し、1 コミットも統合しない', async () => {
+    const fx = await makeRepo();
+    const good = await makeWorktree(fx, 'good');
+    const bad = await makeWorktree(fx, 'bad');
+    write(good.dir, 'app/good.ts', body('good'));
+    const goodSha = await commitAll(good.dir, 'good');
+    write(bad.dir, 'secrets/leak.ts', body('leak'));
+    const badSha = await commitAll(bad.dir, 'bad');
+    await integrationBranch(fx);
+    const goodUnit = unit('a-good', good.branch, goodSha, fx.base);
+    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+
+    const failed = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [{ ...goodUnit, status: 'failed' }] });
+    assert.equal(failed.rejections[0]?.code, 'CHILD_TASK_FAILED');
+
+    const violation = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [goodUnit, unit('b-bad', bad.branch, badSha, fx.base)] });
+    assert.equal(violation.ok, false);
+    assert.deepEqual(violation.rejections.map((r) => `${r.code}:${r.unitId}`), ['SCOPE_VIOLATION:b-bad']);
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, 'a-good も統合されない');
+
+    const invalid = await integrateSequentially({
+      ...ctx,
+      repoDir: fx.repo,
+      units: [
+        { ...goodUnit, unitId: 'x1', reviewedCommitSha: goodSha.slice(0, 12) },
+        { ...goodUnit, unitId: 'x2', branch: '--upload-pack=evil' },
+        { ...goodUnit, unitId: 'x3', branch: 'task/does-not-exist' },
+        { ...goodUnit, unitId: 'x4', baseCommit: '--help' },
+      ],
+    });
+    assert.deepEqual(
+      invalid.rejections.map((r) => r.code),
+      ['INVALID_REVIEWED_SHA', 'INVALID_REF', 'BRANCH_NOT_FOUND', 'INVALID_BASE_COMMIT'],
+    );
+
+    const dup = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [goodUnit, goodUnit] });
+    assert.ok(dup.rejections.some((r) => r.code === 'DUPLICATE_UNIT'));
+    assert.equal((await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [] })).rejections[0]?.code, 'NO_UNITS');
+
+    write(fx.repo, 'stray.txt', 'uncommitted');
+    const dirty = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [goodUnit] });
+    assert.equal(dirty.rejections[0]?.code, 'DIRTY_BASE_REPO');
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+  });
+
+  it('ベースの子孫でないコミットは BASE_NOT_ANCESTOR で拒否する', async () => {
+    const fx = await makeRepo();
+    const a = await makeWorktree(fx, 'anc');
+    write(a.dir, 'app/x.ts', body('x'));
+    const sha = await commitAll(a.dir, 'x');
+    write(fx.repo, 'docs/more.md', body('more'));
+    const newer = await commitAll(fx.repo, 'main moves on');
+    await integrationBranch(fx);
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', a.branch, sha, newer)] });
+    assert.equal(res.rejections[0]?.code, 'BASE_NOT_ANCESTOR');
+  });
+
+  it('マージ衝突時は git merge --abort でベースをクリーンに戻して失敗を返す', async () => {
+    const fx = await makeRepo();
+    const a = await makeWorktree(fx, 'dup-file');
+    const b = await makeWorktree(fx, 'dup-dir');
+    write(a.dir, 'app/dup', body('file'));
+    write(b.dir, 'app/dup/inner.txt', body('dir'));
+    const shaA = await commitAll(a.dir, 'file');
+    const shaB = await commitAll(b.dir, 'dir');
+    await integrationBranch(fx);
+    const res = await integrateSequentially({
+      ...ctx,
+      repoDir: fx.repo,
+      units: [unit('a', a.branch, shaA, fx.base), unit('b', b.branch, shaB, fx.base)],
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'MERGE_CONFLICT');
+    assert.equal(res.rejections[0]?.unitId, 'b');
+    assert.deepEqual(res.integrated, ['a']);
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '', 'ベースはクリーン');
+    assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
+    assert.ok(!JSON.stringify(res).includes(root));
+  });
+
+  it('baseCommit が統合先 HEAD の祖先でない（別系統ブランチの commit）ときは BASE_NOT_ANCESTOR で拒否する', async () => {
+    const fx = await makeRepo();
+    await integrationBranch(fx);
+    const integrationHead = await g(fx.repo, 'rev-parse', 'HEAD');
+    // main から分岐した別系統コミットを baseCommit に指定する（統合ブランチ HEAD の祖先ではない）
+    const orphan = await makeWorktree(fx, 'orphan-base');
+    write(orphan.dir, 'app/unrelated.ts', body('unrelated'));
+    const unrelatedBase = await commitAll(orphan.dir, 'unrelated base');
+    write(orphan.dir, 'app/child.ts', body('child'));
+    const childSha = await commitAll(orphan.dir, 'child change');
+
+    const res = await integrateSequentially({
+      ...ctx,
+      repoDir: fx.repo,
+      units: [unit('orphan', orphan.branch, childSha, unrelatedBase, { scope: { allowedPaths: ['app/child.ts'], readOnlyPaths: [], excludedPaths: [] } })],
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'BASE_NOT_ANCESTOR');
+    assert.deepEqual(res.integrated, []);
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), integrationHead);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// RG-HIGH-7: worktree の片付け
+// ---------------------------------------------------------------------------
+
+describe('cleanupWorktree', () => {
+  it('ベクタ5: dirty な worktree（変更・未追跡）は削除せず保全し、クリーンになれば除去する', async () => {
+    const fx = await makeRepo();
+    const w = await makeWorktree(fx, 'dirty');
+    write(w.dir, 'app/index.ts', 'modified but uncommitted\n');
+    write(w.dir, 'notes/untracked.txt', 'precious');
+
+    const kept = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir });
+    assert.equal(kept.removed, false);
+    assert.equal(kept.preservedDirty, true);
+    assert.equal(kept.dirtyCount, 2);
+    assert.equal(readFileSync(join(w.dir, 'notes/untracked.txt'), 'utf8'), 'precious');
+    assert.equal(readFileSync(join(w.dir, 'app/index.ts'), 'utf8'), 'modified but uncommitted\n');
+    assert.ok(!JSON.stringify(kept).includes(root));
+
+    await g(w.dir, 'checkout', '-q', '--', 'app/index.ts');
+    rmSync(join(w.dir, 'notes'), { recursive: true });
+    const removed = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir });
+    assert.equal(removed.removed, true);
+    assert.equal(removed.preservedDirty, false);
+    assert.equal(existsSync(w.dir), false);
+  });
+
+  it('ベースリポジトリ・未登録パス・相対パスは対象にしない', async () => {
+    const fx = await makeRepo();
+    const stray = join(fx.dir, 'stray dir');
+    mkdirSync(stray);
+    assert.equal((await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: fx.repo })).code, 'NOT_A_WORKTREE');
+    assert.equal((await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: stray })).code, 'NOT_A_WORKTREE');
+    assert.equal((await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: 'rel/path' })).code, 'INVALID_PATH');
+    assert.ok(existsSync(fx.repo) && existsSync(stray));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 品質ゲート
+// ---------------------------------------------------------------------------
+
+const IMPL: ModelIdentity = { modelId: 'impl-model', modelFamilyKey: 'family-x', threadId: 'thread-impl' };
+const DESIGNER: ModelIdentity = { modelId: 'design-model', modelFamilyKey: 'family-d', threadId: 'thread-design' };
+const INDEPENDENT = { reviewer: { modelId: 'review-model', modelFamilyKey: 'family-r', threadId: 'thread-review' }, completed: true } as const;
+
+const pass = (name: string, category: QualityCheckResult['category']): QualityCheckResult => ({ name, category, result: 'pass' });
+const LOW_CHECKS = [pass('git diff', 'diff'), pass('tsc', 'typecheck')];
+const NORMAL_CHECKS = [...LOW_CHECKS, pass('unit', 'unit')];
+const HIGH_CHECKS = [...NORMAL_CHECKS, pass('integration', 'integration')];
+
+function gate(over: Partial<QualityGateInput> & Pick<QualityGateInput, 'risk' | 'checks'>) {
+  return evaluateQualityGate({ implementerModels: [IMPL], ...over });
+}
+
+function approval(gate: ApprovalRecord['gate'], status: ApprovalRecord['status'], at = NOW): ApprovalRecord {
+  return { approvalId: `${gate}-${status}-${at}`, runId: 'run-1', gate, status, requestedAt: NOW, decidedAt: status === 'pending' ? null : at, note: null };
+}
+
+describe('evaluateQualityGate', () => {
+  it('low: diff と typecheck/lint が揃えば合格。欠落は不合格', () => {
+    assert.equal(gate({ risk: 'low', checks: LOW_CHECKS }).passed, true);
+    assert.equal(gate({ risk: 'low', checks: [pass('git diff', 'diff'), pass('eslint', 'lint')] }).passed, true);
+    const missing = gate({ risk: 'low', checks: [pass('git diff', 'diff')] });
+    assert.equal(missing.passed, false);
+    assert.deepEqual(missing.missingCategories, ['typecheck|lint']);
+    assert.equal(gate({ risk: 'low', checks: [] }).passed, false);
+  });
+
+  it('not-run を PASS 扱いにしない（必須はもちろん、カテゴリを満たす pass が無い場合も）', () => {
+    const r = gate({ risk: 'normal', checks: [...LOW_CHECKS, { name: 'unit', category: 'unit', result: 'not-run' }] });
+    assert.equal(r.passed, false);
+    assert.deepEqual(r.notRun, ['unit']);
+    assert.ok(r.failures.some((f) => f.code === 'CHECK_NOT_RUN'));
+    assert.ok(r.failures.some((f) => f.code === 'MISSING_REQUIRED_CATEGORY'));
+    // 他のチェックが pass でも、必須の not-run が 1 つあれば不合格
+    const extra = gate({ risk: 'low', checks: [...LOW_CHECKS, { name: 'lint', category: 'lint', result: 'not-run' }] });
+    assert.equal(extra.passed, false);
+    // 必須でないものは助言として報告するだけ
+    const optional = gate({ risk: 'low', checks: [...LOW_CHECKS, { name: 'lint', category: 'lint', result: 'not-run', required: false }] });
+    assert.equal(optional.passed, true);
+    assert.deepEqual(optional.advisory, ['lint:not-run']);
+  });
+
+  it('基準コミットの既存失敗を新規失敗と切り分けて報告する（新規失敗は不合格）', () => {
+    const base = [...NORMAL_CHECKS, { name: 'legacy-suite', category: 'unit' as const, result: 'fail' as const }];
+    const onlyBaseline = gate({ risk: 'normal', checks: base, baselineFailures: ['legacy-suite'] });
+    assert.equal(onlyBaseline.passed, true);
+    assert.deepEqual(onlyBaseline.baselineFailures, ['legacy-suite']);
+    assert.deepEqual(onlyBaseline.requiredBaselineFailures, ['legacy-suite'], '必須チェックの既存失敗を隠さない');
+    assert.deepEqual(onlyBaseline.newFailures, []);
+
+    const regression = gate({
+      risk: 'normal',
+      checks: [...base, { name: 'new-suite', category: 'unit', result: 'fail' }],
+      baselineFailures: ['legacy-suite'],
+    });
+    assert.equal(regression.passed, false);
+    assert.deepEqual(regression.newFailures, ['new-suite']);
+    assert.deepEqual(regression.baselineFailures, ['legacy-suite']);
+
+    // 既存失敗の check が未実行のときは既存失敗として免責しない
+    const baselineNotRun = gate({
+      risk: 'low',
+      checks: [...LOW_CHECKS, { name: 'legacy-suite', category: 'other', result: 'not-run' }],
+      baselineFailures: ['legacy-suite'],
+    });
+    assert.equal(baselineNotRun.passed, false);
+  });
+
+  it('normal は関連テスト（unit）を要求し、high は統合テストと独立レビューを要求する', () => {
+    assert.equal(gate({ risk: 'normal', checks: LOW_CHECKS }).passed, false);
+    assert.equal(gate({ risk: 'normal', checks: NORMAL_CHECKS }).passed, true);
+
+    assert.equal(gate({ risk: 'high', checks: NORMAL_CHECKS, review: INDEPENDENT }).passed, false);
+    const unreviewed = gate({ risk: 'high', checks: HIGH_CHECKS });
+    assert.equal(unreviewed.passed, false);
+    assert.equal(unreviewed.reviewIndependence, 'unreviewed');
+    assert.ok(unreviewed.failures.some((f) => f.code === 'REVIEW_REQUIRED'));
+    const ok = gate({ risk: 'high', checks: HIGH_CHECKS, review: INDEPENDENT });
+    assert.equal(ok.passed, true);
+    assert.equal(ok.reviewIndependence, 'independent');
+    const incomplete = gate({ risk: 'high', checks: HIGH_CHECKS, review: { ...INDEPENDENT, completed: false } });
+    assert.equal(incomplete.reviewIndependence, 'unreviewed');
+    assert.equal(incomplete.passed, false);
+  });
+
+  it('同一 modelId・同一 modelFamilyKey・同一スレッドのレビュアーは非独立で拒否する（designer も関与者）', () => {
+    const sameModel = gate({ risk: 'high', checks: HIGH_CHECKS, review: { reviewer: { modelId: 'IMPL-model' }, completed: true } });
+    assert.equal(sameModel.reviewIndependence, 'non-independent');
+    assert.equal(sameModel.passed, false);
+    assert.ok(sameModel.failures.some((f) => f.code === 'REVIEW_NOT_INDEPENDENT'));
+
+    const sameFamily = gate({ risk: 'critical', checks: HIGH_CHECKS, review: { reviewer: { modelId: 'other', modelFamilyKey: 'family-x' }, completed: true }, approvals: [approval('G-RESULT', 'approved')] });
+    assert.equal(sameFamily.reviewIndependence, 'non-independent');
+    assert.equal(sameFamily.passed, false);
+
+    const sameThread = gate({ risk: 'high', checks: HIGH_CHECKS, review: { reviewer: { modelId: 'other', threadId: 'thread-impl' }, completed: true } });
+    assert.equal(sameThread.reviewIndependence, 'non-independent');
+
+    const designerOverlap = gate({
+      risk: 'high',
+      checks: HIGH_CHECKS,
+      designerModels: [DESIGNER],
+      review: { reviewer: { modelId: 'design-model' }, completed: true },
+    });
+    assert.equal(designerOverlap.reviewIndependence, 'non-independent');
+
+    // modelFamilyKey が片側だけなら比較しない。関与者が不明（空）のときは独立と認めない
+    assert.equal(assessReviewIndependence([{ modelId: 'a' }], [], { reviewer: { modelId: 'b', modelFamilyKey: 'k' }, completed: true }), 'independent');
+    assert.equal(assessReviewIndependence([], [], INDEPENDENT), 'non-independent');
+    assert.equal(assessReviewIndependence([IMPL], [], null), 'unreviewed');
+  });
+
+  it('レビューに未解決の重大指摘があれば不合格', () => {
+    const r = gate({ risk: 'high', checks: HIGH_CHECKS, review: { ...INDEPENDENT, blockingFindings: 1 } });
+    assert.equal(r.passed, false);
+    assert.ok(r.failures.some((f) => f.code === 'REVIEW_BLOCKING_FINDINGS'));
+  });
+
+  it('critical は必須承認ゲート（既定 G-RESULT）の approved を要求する。最新の判断が優先される', () => {
+    const base = { risk: 'critical' as const, checks: HIGH_CHECKS, review: INDEPENDENT };
+    const none = gate(base);
+    assert.equal(none.passed, false);
+    assert.deepEqual(none.approvals, { required: ['G-RESULT'], missing: ['G-RESULT'] });
+    assert.ok(none.failures.some((f) => f.code === 'APPROVAL_MISSING'));
+
+    assert.equal(gate({ ...base, approvals: [approval('G-RESULT', 'pending')] }).passed, false);
+    assert.equal(gate({ ...base, approvals: [approval('G-PLAN', 'approved')] }).passed, false);
+    const rejected = gate({ ...base, approvals: [approval('G-RESULT', 'rejected')] });
+    assert.ok(rejected.failures.some((f) => f.code === 'APPROVAL_REJECTED'));
+    assert.equal(gate({ ...base, approvals: [approval('G-RESULT', 'approved')] }).passed, true);
+    // 却下の後に承認が出ていれば最新（承認）を採用する
+    assert.equal(
+      gate({ ...base, approvals: [approval('G-RESULT', 'rejected', '2026-12-18T00:00:00.000Z'), approval('G-RESULT', 'approved', '2026-12-18T01:00:00.000Z')] }).passed,
+      true,
+    );
+    // 追加の必須ゲート
+    const two = gate({ ...base, requiredApprovalGates: ['G-RESULT', 'G-OPERATE'], approvals: [approval('G-RESULT', 'approved')] });
+    assert.deepEqual(two.approvals.missing, ['G-OPERATE']);
+    assert.equal(two.passed, false);
+
+    // critical では requiredApprovalGates: [] を渡しても G-RESULT は緩和されない
+    const emptyGates = gate({ ...base, requiredApprovalGates: [] });
+    assert.equal(emptyGates.passed, false);
+    assert.deepEqual(emptyGates.approvals, { required: ['G-RESULT'], missing: ['G-RESULT'] });
+
+    // 古い approved より新しい pending（再承認要求）が優先され、タイムゾーン付き ISO でも時刻順比較する
+    const reRequested = gate({
+      ...base,
+      approvals: [
+        { approvalId: 'g-old', runId: 'run-1', gate: 'G-RESULT', status: 'approved', requestedAt: '2026-12-18T09:00:00+09:00', decidedAt: '2026-12-18T09:05:00+09:00', note: null },
+        { approvalId: 'g-new', runId: 'run-1', gate: 'G-RESULT', status: 'pending', requestedAt: '2026-12-18T00:10:00.000Z', decidedAt: null, note: null },
+      ],
+    });
+    assert.equal(reRequested.passed, false);
+    assert.deepEqual(reRequested.approvals.missing, ['G-RESULT']);
+    assert.ok(reRequested.failures.some((f) => f.code === 'APPROVAL_MISSING'));
+  });
+
+  it('UI 変更は ui 検証の pass を要求する（欠落・not-run・fail は UI_VERIFICATION_MISSING）', () => {
+    assert.equal(gate({ risk: 'low', checks: LOW_CHECKS, hasUiChange: true }).failures[0]?.code, 'UI_VERIFICATION_MISSING');
+    const notRun = gate({ risk: 'low', checks: [...LOW_CHECKS, { name: 'browser', category: 'ui', result: 'not-run' }], hasUiChange: true });
+    assert.equal(notRun.passed, false);
+    assert.ok(notRun.failures.some((f) => f.code === 'UI_VERIFICATION_MISSING'));
+    const failed = gate({ risk: 'low', checks: [...LOW_CHECKS, { name: 'browser', category: 'ui', result: 'fail' }], hasUiChange: true });
+    assert.equal(failed.passed, false);
+    assert.equal(gate({ risk: 'low', checks: [...LOW_CHECKS, pass('browser', 'ui')], hasUiChange: true }).passed, true);
+    assert.equal(gate({ risk: 'low', checks: LOW_CHECKS, hasUiChange: false }).passed, true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 再委譲の事後監査
+// ---------------------------------------------------------------------------
+
+describe('auditChildDelegation', () => {
+  const base = { runId: 'run-x', taskId: 'task-x', attemptId: 'attempt-x', childThreadId: 'thread-child' };
+
+  it('禁止ツール（大小文字不問・名前空間付き）を検知し、正常な活動は検知しない', () => {
+    const detect = (name: string, kind: 'tool_call' | 'subagent' | 'event' = 'tool_call') =>
+      auditChildDelegation({ ...base, events: [{ kind, name }] }).violated;
+    for (const name of [
+      'delegate_task',
+      'mcp__t3-code__delegate_task',
+      'DELEGATE_TASK',
+      't3_thread_launch',
+      'mcp__t3-code__t3_thread_launch',
+      'mcp__t3-code__create_threads',
+      'Agent',
+      'agent',
+      'spawn_agent',
+      'invoke_subagent',
+      'task_delegate',
+      'functions.spawn_agent',
+    ]) {
+      assert.equal(detect(name), true, name);
+    }
+    assert.equal(detect('whatever', 'subagent'), true);
+    for (const name of ['Read', 'Bash', 'user-agent-parser', 'mcp__t3-code__report_result', 'delegate_taskforce', 'agent_notes']) {
+      assert.equal(detect(name), false, name);
+    }
+    const clean = auditChildDelegation({ ...base, events: [{ kind: 'tool_call', name: 'Read' }, { kind: 'event', name: 'turn.completed' }] });
+    assert.deepEqual(clean, {
+      violated: false,
+      violations: [],
+      action: 'none',
+      checkpointId: null,
+      approvalId: null,
+      runPaused: false,
+      alreadyRecorded: false,
+    });
+  });
+
+  it('違反を重複排除・伏せ字化して報告し、controller / storage が無ければ永続化しない', () => {
+    const res = auditChildDelegation({
+      ...base,
+      events: [
+        { kind: 'tool_call', name: 'delegate_task' },
+        { kind: 'tool_call', name: 'delegate_task' },
+        { kind: 'subagent', name: 'helper token=SECRETVALUE123456' },
+      ],
+    });
+    assert.equal(res.violated, true);
+    assert.equal(res.action, 'halt_and_require_approval');
+    assert.equal(res.violations.length, 2);
+    assert.ok(!JSON.stringify(res).includes('SECRETVALUE123456'));
+    assert.equal(res.checkpointId, null);
+  });
+
+  it('controller 経由でチェックポイント（伏せ字化済み）・Run の PAUSED・G-OPERATE 承認要求を記録し、二重記録しない', () => {
+    const storage = new SqliteStorage({ dbPath: ':memory:' });
+    try {
+      const policy = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
+      const controller = new ControllerCore({ storage, policy, now: () => new Date(NOW) });
+      const run = controller.createRun({ modifier: 'default' });
+      for (const next of ['ANALYZED', 'PLANNED', 'RESERVED', 'RUNNING'] as const) controller.transitionRun(run.runId, next);
+      const task = controller.createTask({ runId: run.runId, objective: 'child work' });
+      const input = {
+        runId: run.runId,
+        taskId: task.taskId,
+        attemptId: 'attempt-1',
+        childThreadId: 'thread-child',
+        controller,
+        storage,
+        events: [
+          { kind: 'tool_call' as const, name: 'mcp__t3-code__delegate_task' },
+          { kind: 'subagent' as const, name: 'sub token=SECRETVALUE123456' },
+        ],
+      };
+
+      const res = auditChildDelegation(input);
+      assert.equal(res.violated, true);
+      assert.equal(res.runPaused, true);
+      assert.equal(storage.runs.get(run.runId)?.status, 'PAUSED');
+      const checkpoints = storage.checkpoints.listByRun(run.runId).filter((c) => c.reason === 'unauthorized-child-delegation');
+      assert.equal(checkpoints.length, 1);
+      assert.equal(checkpoints[0]?.taskId, task.taskId);
+      assert.ok(!checkpoints[0]?.summary.includes('SECRETVALUE123456'));
+      const approvals = storage.approvals.listByRun(run.runId);
+      assert.equal(approvals.length, 1);
+      assert.equal(approvals[0]?.gate, 'G-OPERATE');
+      assert.equal(approvals[0]?.status, 'pending');
+      assert.equal(res.approvalId, approvals[0]?.approvalId);
+
+      const again = auditChildDelegation(input);
+      assert.equal(again.alreadyRecorded, true);
+      assert.equal(storage.approvals.listByRun(run.runId).length, 1);
+      assert.equal(storage.checkpoints.listByRun(run.runId).filter((c) => c.reason === 'unauthorized-child-delegation').length, 1);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it('終端の Run は PAUSED にせず（遷移不可）、承認要求とチェックポイントだけを残す。storage のみでも記録できる', () => {
+    const storage = new SqliteStorage({ dbPath: ':memory:' });
+    try {
+      const policy = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
+      const controller = new ControllerCore({ storage, policy, now: () => new Date(NOW) });
+      const done = controller.createRun({ modifier: 'default' });
+      controller.transitionRun(done.runId, 'CANCELLED');
+      const res = auditChildDelegation({ ...base, runId: done.runId, controller, storage, events: [{ kind: 'tool_call', name: 'Agent' }] });
+      assert.equal(res.violated, true);
+      assert.equal(res.runPaused, false);
+      assert.equal(storage.runs.get(done.runId)?.status, 'CANCELLED');
+      assert.equal(storage.approvals.listByRun(done.runId)[0]?.gate, 'G-OPERATE');
+
+      const solo = controller.createRun({ modifier: 'default' });
+      controller.transitionRun(solo.runId, 'ANALYZED');
+      const res2 = auditChildDelegation({ ...base, runId: solo.runId, storage, now: () => new Date(NOW), events: [{ kind: 'tool_call', name: 'spawn_agent' }] });
+      assert.equal(res2.runPaused, true);
+      assert.equal(storage.runs.get(solo.runId)?.status, 'PAUSED');
+      assert.equal(storage.checkpoints.listByRun(solo.runId)[0]?.reason, 'unauthorized-child-delegation');
+      assert.equal(storage.approvals.listByRun(solo.runId)[0]?.gate, 'G-OPERATE');
+    } finally {
+      storage.close();
+    }
+  });
+});

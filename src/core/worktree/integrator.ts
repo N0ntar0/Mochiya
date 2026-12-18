@@ -1,0 +1,885 @@
+/**
+ * 隔離 worktree の作成・差分検証・順次統合・片付け（AO-010 Phase 3 Wave 1A / RG-HIGH-7 必須ゲート）。
+ *
+ * 設計方針:
+ * - `ProcessRunner` ポートだけに依存する（`shell: false` 相当の引数配列で `git` を直接起動）。
+ *   `node:sqlite` や `src/adapters/` には依存しない。
+ * - ユーザー・子由来の ref / ブランチ名 / パスは、先頭 `-` を許さない安全文字チェックと `--` 分離で
+ *   オプション注入を防ぐ。コミット ID は 16 進のみ許可する。
+ * - 統合は「全単位を事前検証 → 1 件でも違反があれば 1 コミットも統合しない → 決定的順序で `--no-ff` マージ」。
+ *   レビュー済み SHA（`reviewedCommitSha`）に固定し、レビュー後にブランチが進んでいたら拒否する。
+ * - `main` 等の保護ブランチへの直接統合・force push・自動 push は行わない（push 自体を実装しない）。
+ * - dirty な worktree は `--force` で壊さず、保全して報告する。
+ * - 返却値・詳細文字列に生 stderr・実機絶対パス・秘密値を含めない（終了コードと固定文言のみ。名前は `redactText`）。
+ */
+import { existsSync, realpathSync } from 'node:fs';
+import { basename, isAbsolute, join, resolve, sep } from 'node:path';
+import type { ProcessRunner } from '../contracts/ports.ts';
+import { isPathWithin, isPathWithinInsensitive, normalizeRepoRelPath, pathsOverlap } from '../contracts/schemas.ts';
+import type { SuppressionCode } from '../contracts/schemas.ts';
+import { redactText } from '../redaction/redact.ts';
+
+// ---------------------------------------------------------------------------
+// 定数
+// ---------------------------------------------------------------------------
+
+/** 並列変更を許さない共有 lockfile のファイル名（小文字比較）。 */
+export const SHARED_LOCKFILE_NAMES: readonly string[] = [
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+  'Cargo.lock',
+  'go.sum',
+  'poetry.lock',
+  'composer.lock',
+  'Gemfile.lock',
+  'uv.lock',
+];
+
+const LOCKFILE_NAME_SET: ReadonlySet<string> = new Set(SHARED_LOCKFILE_NAMES.map((n) => n.toLowerCase()));
+
+/** 直接統合を拒否する既定の保護ブランチ。`*` は任意文字列（`/` を含む）に一致する。 */
+export const DEFAULT_PROTECTED_BRANCHES: readonly string[] = ['main', 'master', 'release/*'];
+
+const DEFAULT_GIT_TIMEOUT_MS = 60_000;
+const DEFAULT_GIT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_DIRTY_PATHS_REPORTED = 20;
+
+/** `git` の実行コンテキスト。`runner` はシェルを介さず引数配列をそのまま渡す実装であること。 */
+export interface GitContext {
+  runner: ProcessRunner;
+  /** 既定は `git`（PATH 解決）。 */
+  gitCommand?: string;
+  timeoutMs?: number;
+}
+
+// ---------------------------------------------------------------------------
+// 低レベル: git 実行・入力検証
+// ---------------------------------------------------------------------------
+
+interface GitOutcome {
+  /** 終了コード 0・タイムアウト無し・出力切り捨て無しのときだけ true（切り捨てた差分は信用しない）。 */
+  ok: boolean;
+  exitCode: number | null;
+  stdout: string;
+}
+
+async function git(ctx: GitContext, cwd: string, args: readonly string[]): Promise<GitOutcome> {
+  try {
+    const result = await ctx.runner.run(ctx.gitCommand ?? 'git', args, {
+      cwd,
+      timeoutMs: ctx.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+      maxOutputBytes: DEFAULT_GIT_MAX_OUTPUT_BYTES,
+    });
+    return { ok: result.exitCode === 0 && !result.timedOut && !result.truncated, exitCode: result.exitCode, stdout: result.stdout };
+  } catch {
+    // 起動失敗（ENOENT・不正引数等）。例外の内容（パス・引数を含み得る）は破棄する。
+    return { ok: false, exitCode: null, stdout: '' };
+  }
+}
+
+function gitFailureDetail(operation: string, outcome: GitOutcome): string {
+  return `git ${operation} failed (exit ${outcome.exitCode === null ? 'n/a' : outcome.exitCode})`;
+}
+
+const SAFE_REF = /^[A-Za-z0-9_][A-Za-z0-9._/+-]*$/;
+
+/** ブランチ名・ref 名として安全か（先頭 `-` 不可・制御文字や `@{` 等を含まない・`..` / `//` / `.lock` 末尾を拒否）。 */
+export function isSafeRefName(name: string): boolean {
+  if (name.length === 0 || name.length > 200) return false;
+  if (!SAFE_REF.test(name)) return false;
+  if (name.includes('..') || name.includes('//') || name.includes('/.')) return false;
+  return !(name.endsWith('/') || name.endsWith('.') || name.endsWith('.lock'));
+}
+
+const HEX_COMMIT = /^[0-9a-f]{7,64}$/;
+const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** 16 進のコミット ID（短縮可、7–64 桁、小文字）。 */
+export function isHexCommitId(value: string): boolean {
+  return HEX_COMMIT.test(value);
+}
+
+/** 完全な SHA-1（40 桁）または SHA-256（64 桁）の小文字 16 進。 */
+export function isFullCommitSha(value: string): boolean {
+  return FULL_SHA.test(value);
+}
+
+/** パスが共有 lockfile を指すか（ファイル名の大文字小文字は区別しない）。 */
+export function isSharedLockfilePath(path: string): boolean {
+  const name = path.split('/').pop() ?? path;
+  return LOCKFILE_NAME_SET.has(name.toLowerCase());
+}
+
+function pathKey(path: string): string {
+  return path.normalize('NFC').toLowerCase();
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** ブランチが保護対象に一致するか（大文字小文字不問。`*` はワイルドカード）。 */
+export function matchesProtectedBranch(branch: string, patterns: readonly string[]): boolean {
+  const target = branch.toLowerCase();
+  return patterns.some((pattern) => {
+    const lowered = pattern.toLowerCase();
+    if (!lowered.includes('*')) return target === lowered;
+    const regex = new RegExp(`^${lowered.split('*').map(escapeRegExp).join('.*')}$`);
+    return regex.test(target);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ベースリポジトリの状態検査
+// ---------------------------------------------------------------------------
+
+export type InProgressOperation = 'merge' | 'rebase' | 'cherry-pick' | 'revert' | 'bisect';
+
+const IN_PROGRESS_MARKERS: ReadonlyArray<readonly [string, InProgressOperation]> = [
+  ['MERGE_HEAD', 'merge'],
+  ['REBASE_HEAD', 'rebase'],
+  ['rebase-merge', 'rebase'],
+  ['rebase-apply', 'rebase'],
+  ['CHERRY_PICK_HEAD', 'cherry-pick'],
+  ['REVERT_HEAD', 'revert'],
+  ['BISECT_LOG', 'bisect'],
+];
+
+interface BaseRepoState {
+  isGitRepo: boolean;
+  headSha: string | null;
+  /** `git status --porcelain=v1` の非空行（取得失敗時は安全側に 1 件の擬似行）。 */
+  dirtyLines: string[];
+  inProgress: InProgressOperation | null;
+}
+
+async function inspectBaseRepo(ctx: GitContext, repoDir: string): Promise<BaseRepoState> {
+  const inside = await git(ctx, repoDir, ['rev-parse', '--is-inside-work-tree']);
+  if (!inside.ok || inside.stdout.trim() !== 'true') {
+    return { isGitRepo: false, headSha: null, dirtyLines: [], inProgress: null };
+  }
+  const head = await git(ctx, repoDir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+  const headSha = head.ok && isFullCommitSha(head.stdout.trim()) ? head.stdout.trim() : null;
+  const status = await git(ctx, repoDir, ['status', '--porcelain=v1', '--untracked-files=all']);
+  // 状態が取れないときは「汚れている」とみなす（不明を安全側に倒す）。
+  const dirtyLines = status.ok ? status.stdout.split(/\r?\n/).filter((line) => line.length > 0) : ['?? (status unavailable)'];
+  return { isGitRepo: true, headSha, dirtyLines, inProgress: await detectInProgress(ctx, repoDir) };
+}
+
+async function detectInProgress(ctx: GitContext, cwd: string): Promise<InProgressOperation | null> {
+  const gitDir = await git(ctx, cwd, ['rev-parse', '--absolute-git-dir']);
+  if (!gitDir.ok) return null;
+  const dir = gitDir.stdout.replace(/\r?\n$/, '');
+  if (dir === '') return null;
+  for (const [marker, operation] of IN_PROGRESS_MARKERS) {
+    if (existsSync(join(dir, marker))) return operation;
+  }
+  return null;
+}
+
+function dirtyPathsOf(lines: readonly string[]): string[] {
+  return lines.slice(0, MAX_DIRTY_PATHS_REPORTED).map((line) => redactText(line.slice(3)));
+}
+
+// ---------------------------------------------------------------------------
+// Mode D 事前資格検査
+// ---------------------------------------------------------------------------
+
+export interface EligibilityUnit {
+  unitId: string;
+  /** 書込みを許可するパス（`TaskPacket.allowedPaths` / `ExecutionUnit.ownedPaths`）。 */
+  allowedPaths: readonly string[];
+}
+
+export interface WorktreeSuppression {
+  code: SuppressionCode;
+  detail: string;
+}
+
+export interface WorktreeEligibilityInput extends GitContext {
+  repoDir: string;
+  /** 並列に動かす書込み単位。重複判定に使う（1 件以下なら重複判定はしない）。 */
+  units?: readonly EligibilityUnit[];
+  /** 共有契約（共有型・API 契約等）とみなすパス。呼出し側の設定値（コアには埋め込まない）。 */
+  sharedContractPaths?: readonly string[];
+}
+
+export interface WorktreeEligibilityResult {
+  eligible: boolean;
+  suppressions: WorktreeSuppression[];
+  environment: {
+    isGitRepo: boolean;
+    hasInitialCommit: boolean;
+    baseCommit: string | null;
+    dirty: boolean;
+    dirtyPaths: string[];
+    inProgressOperation: InProgressOperation | null;
+  };
+}
+
+/**
+ * Mode D（並列 worktree）の事前資格を検査する。抑止コードが 1 つでもあれば `eligible: false`（自動抑止・免除不可）。
+ * 読み取り専用の git コマンドだけを実行し、ベースリポジトリを一切変更しない。
+ */
+export async function checkWorktreeEligibility(input: WorktreeEligibilityInput): Promise<WorktreeEligibilityResult> {
+  const state = await inspectBaseRepo(input, input.repoDir);
+  const suppressions: WorktreeSuppression[] = [];
+  const environment: WorktreeEligibilityResult['environment'] = {
+    isGitRepo: state.isGitRepo,
+    hasInitialCommit: state.headSha !== null,
+    baseCommit: state.headSha,
+    dirty: state.dirtyLines.length > 0,
+    dirtyPaths: dirtyPathsOf(state.dirtyLines),
+    inProgressOperation: state.inProgress,
+  };
+
+  if (!state.isGitRepo) {
+    suppressions.push({ code: 'GIT_NOT_INITIALIZED', detail: 'not inside a git work tree' });
+  } else if (state.headSha === null) {
+    suppressions.push({ code: 'GIT_NOT_INITIALIZED', detail: 'repository has no initial commit' });
+  } else {
+    if (state.dirtyLines.length > 0) {
+      suppressions.push({ code: 'DIRTY_BASE_REPO', detail: `${state.dirtyLines.length} uncommitted or untracked change(s) in the base repository` });
+    }
+    if (state.inProgress !== null) {
+      suppressions.push({ code: 'DIRTY_BASE_REPO', detail: `a ${state.inProgress} operation is in progress in the base repository` });
+    }
+    const units = input.units ?? [];
+    if (units.length >= 2) {
+      suppressions.push(...(await detectOwnershipSuppressions(input, input.repoDir, units, input.sharedContractPaths ?? [])));
+    }
+  }
+
+  return { eligible: suppressions.length === 0, suppressions, environment };
+}
+
+async function listTrackedLockfiles(ctx: GitContext, repoDir: string): Promise<string[]> {
+  const specs = SHARED_LOCKFILE_NAMES.map((name) => `:(glob)**/${name}`);
+  const listed = await git(ctx, repoDir, ['ls-files', '-z', '--', ...specs]);
+  if (!listed.ok) return [];
+  return listed.stdout.split('\0').filter((p) => p.length > 0);
+}
+
+async function detectOwnershipSuppressions(
+  ctx: GitContext,
+  repoDir: string,
+  units: readonly EligibilityUnit[],
+  sharedContractPaths: readonly string[],
+): Promise<WorktreeSuppression[]> {
+  const out: WorktreeSuppression[] = [];
+
+  let overlapping = false;
+  for (let i = 0; i < units.length && !overlapping; i += 1) {
+    for (let j = i + 1; j < units.length && !overlapping; j += 1) {
+      const a = units[i];
+      const b = units[j];
+      if (a === undefined || b === undefined) continue;
+      overlapping = a.allowedPaths.some((pa) => b.allowedPaths.some((pb) => pathsOverlap(pa, pb)));
+    }
+  }
+  if (overlapping) out.push({ code: 'OVERLAPPING_OWNERSHIP', detail: 'allowedPaths overlap between parallel units' });
+
+  // 同じ lockfile を変更し得る単位が 2 つ以上あるか（別々の lockfile は独立なので抑止しない）
+  const tracked = await listTrackedLockfiles(ctx, repoDir);
+  const candidates = new Map<string, string>();
+  for (const lock of tracked) candidates.set(pathKey(lock), lock);
+  for (const unit of units) {
+    for (const allowed of unit.allowedPaths) {
+      const normalized = normalizeRepoRelPath(allowed);
+      if (normalized !== null && isSharedLockfilePath(normalized)) candidates.set(pathKey(normalized), normalized);
+    }
+  }
+  const sharedLockfile = [...candidates.values()].some(
+    (lock) => units.filter((u) => u.allowedPaths.some((allowed) => isPathWithinInsensitive(lock, allowed))).length >= 2,
+  );
+  if (sharedLockfile) out.push({ code: 'SHARED_LOCKFILE_EDIT', detail: 'multiple parallel units may edit the same shared lockfile' });
+
+  if (sharedContractPaths.length > 0) {
+    const contractUnits = units.filter((u) => u.allowedPaths.some((allowed) => sharedContractPaths.some((contract) => pathsOverlap(allowed, contract))));
+    if (contractUnits.length >= 2) out.push({ code: 'SHARED_CONTRACT_EDIT', detail: 'multiple parallel units may edit a shared contract path' });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 隔離 worktree の作成
+// ---------------------------------------------------------------------------
+
+export type WorktreeRejectionCode =
+  | 'GIT_NOT_INITIALIZED'
+  | 'DIRTY_BASE_REPO'
+  | 'INVALID_REF'
+  | 'INVALID_PATH'
+  | 'INVALID_BASE_COMMIT'
+  | 'BRANCH_EXISTS'
+  | 'GIT_COMMAND_FAILED';
+
+export interface CreateIsolatedWorktreeInput extends GitContext {
+  repoDir: string;
+  /** 作成先（絶対パス・ベースリポジトリの外）。 */
+  worktreeDir: string;
+  branch: string;
+  baseCommit: string;
+}
+
+export type CreateIsolatedWorktreeResult =
+  | {
+      ok: true;
+      branch: string;
+      /** 完全な SHA に解決したベースコミット。 */
+      baseCommit: string;
+      /** 絶対パスを含まない論理参照（ディレクトリ名）。 */
+      workspaceRef: string;
+    }
+  | { ok: false; code: WorktreeRejectionCode; detail: string };
+
+function reject(code: WorktreeRejectionCode, detail: string): { ok: false; code: WorktreeRejectionCode; detail: string } {
+  return { ok: false, code, detail };
+}
+
+/** `child` が `parent` の配下（同一含む）か（実パスを解決して比較）。 */
+function isInsideDir(child: string, parent: string): boolean {
+  const canon = (p: string): string => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  const c = canon(child);
+  const p = canon(parent);
+  const norm = (s: string): string => (process.platform === 'win32' ? s.toLowerCase() : s);
+  const nc = norm(c);
+  const np = norm(p);
+  return nc === np || nc.startsWith(np.endsWith(sep) ? np : `${np}${sep}`);
+}
+
+/**
+ * ベースコミットから隔離 worktree（専用ブランチ）を作る。ベースリポジトリが汚れている・進行中操作がある・
+ * ブランチ名やパスが不正・ベースコミットが存在しない場合は何も作らずに拒否する。
+ */
+export async function createIsolatedWorktree(input: CreateIsolatedWorktreeInput): Promise<CreateIsolatedWorktreeResult> {
+  const { repoDir, worktreeDir, branch, baseCommit } = input;
+  if (!isSafeRefName(branch)) return reject('INVALID_REF', 'branch name is not a safe ref name');
+  if (!isHexCommitId(baseCommit)) return reject('INVALID_BASE_COMMIT', 'baseCommit must be a lowercase hex commit id');
+  if (!isAbsolute(worktreeDir) || worktreeDir.includes('\0') || worktreeDir.startsWith('-')) {
+    return reject('INVALID_PATH', 'worktreeDir must be an absolute path');
+  }
+  if (isInsideDir(worktreeDir, repoDir)) return reject('INVALID_PATH', 'worktreeDir must be outside the base repository');
+
+  const state = await inspectBaseRepo(input, repoDir);
+  if (!state.isGitRepo || state.headSha === null) return reject('GIT_NOT_INITIALIZED', 'base repository is not initialized');
+  if (state.dirtyLines.length > 0) return reject('DIRTY_BASE_REPO', `${state.dirtyLines.length} uncommitted or untracked change(s) in the base repository`);
+  if (state.inProgress !== null) return reject('DIRTY_BASE_REPO', `a ${state.inProgress} operation is in progress in the base repository`);
+
+  const resolved = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${baseCommit}^{commit}`]);
+  const fullBase = resolved.stdout.trim();
+  if (!resolved.ok || !isFullCommitSha(fullBase)) return reject('INVALID_BASE_COMMIT', 'baseCommit does not exist in the repository');
+
+  const format = await git(input, repoDir, ['check-ref-format', `refs/heads/${branch}`]);
+  if (!format.ok) return reject('INVALID_REF', 'branch name is rejected by git check-ref-format');
+  const existing = await git(input, repoDir, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (existing.ok) return reject('BRANCH_EXISTS', 'branch already exists');
+
+  const added = await git(input, repoDir, ['worktree', 'add', '-b', branch, '--', worktreeDir, fullBase]);
+  if (!added.ok) return reject('GIT_COMMAND_FAILED', gitFailureDetail('worktree add', added));
+  return { ok: true, branch, baseCommit: fullBase, workspaceRef: basename(worktreeDir) };
+}
+
+// ---------------------------------------------------------------------------
+// 差分検証（RG-HIGH-7 核心）
+// ---------------------------------------------------------------------------
+
+export type NameStatusLetter = 'A' | 'C' | 'D' | 'M' | 'R' | 'T' | 'U' | 'X' | 'B';
+
+export interface NameStatusEntry {
+  status: NameStatusLetter;
+  /** `R` / `C` の類似度（0–100）。それ以外は null。 */
+  score: number | null;
+  /** `R`（改名元）/ `C`（コピー元）のパス。それ以外は null。 */
+  oldPath: string | null;
+  /** 変更後のパス。`D` では削除されたパス。 */
+  newPath: string;
+}
+
+export class NameStatusParseError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NameStatusParseError';
+  }
+}
+
+const NAME_STATUS_TOKEN = /^([ACDMRTUXB])(\d{0,3})$/;
+
+/**
+ * `git diff --name-status -z` の出力を NUL 区切りで厳密にパースする（空白・改行・非 ASCII のパスに対応）。
+ * 形式が不正（状態不明・パス欠落・空パス）なら `NameStatusParseError` を投げる。
+ */
+export function parseNameStatusZ(stdout: string): NameStatusEntry[] {
+  const tokens = stdout.split('\0');
+  if (tokens[tokens.length - 1] === '') tokens.pop();
+  const entries: NameStatusEntry[] = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const statusToken = tokens[index] ?? '';
+    index += 1;
+    const match = NAME_STATUS_TOKEN.exec(statusToken);
+    if (match === null) throw new NameStatusParseError('unrecognized name-status record');
+    const status = match[1] as NameStatusLetter;
+    const hasPair = status === 'R' || status === 'C';
+    const paths = tokens.slice(index, index + (hasPair ? 2 : 1));
+    index += paths.length;
+    if (paths.length !== (hasPair ? 2 : 1) || paths.some((p) => p === '')) throw new NameStatusParseError('truncated name-status record');
+    const score = match[2] === '' ? null : Number(match[2]);
+    entries.push(
+      hasPair
+        ? { status, score, oldPath: paths[0] as string, newPath: paths[1] as string }
+        : { status, score, oldPath: null, newPath: paths[0] as string },
+    );
+  }
+  return entries;
+}
+
+export interface DiffScope {
+  allowedPaths: readonly string[];
+  readOnlyPaths: readonly string[];
+  excludedPaths: readonly string[];
+}
+
+export type DiffViolationCode = 'MODIFIED_READ_ONLY_PATH' | 'TOUCHED_EXCLUDED_PATH' | 'OUTSIDE_ALLOWED_PATHS' | 'INVALID_PATH';
+
+export interface DiffViolation {
+  code: DiffViolationCode;
+  status: NameStatusLetter;
+  /** 違反の原因になったパス（伏せ字化済み）。 */
+  path: string;
+  /** `R` / `C` のもう一方の端（伏せ字化済み）。 */
+  counterpartPath: string | null;
+}
+
+export type DiffErrorCode = 'INVALID_BASE_COMMIT' | 'INVALID_REVIEWED_SHA' | 'GIT_COMMAND_FAILED' | 'DIFF_PARSE_ERROR';
+
+export interface WorktreeDiffReport {
+  /** エラーも違反も無いときだけ true。 */
+  ok: boolean;
+  entries: NameStatusEntry[];
+  /** 変更に関与した正規化済みパス（`R` / `C` は両端、重複なし）。 */
+  touchedPaths: string[];
+  /** 共有 lockfile に触れたパス。 */
+  lockfileChanges: string[];
+  violations: DiffViolation[];
+  error: { code: DiffErrorCode; detail: string } | null;
+}
+
+export interface InspectWorktreeDiffInput extends GitContext {
+  repoDir: string;
+  baseCommit: string;
+  /** レビュー済みの完全 SHA。ブランチ名ではなく SHA に固定して検査する。 */
+  reviewedCommitSha: string;
+  scope: DiffScope;
+}
+
+function failedReport(code: DiffErrorCode, detail: string): WorktreeDiffReport {
+  return { ok: false, entries: [], touchedPaths: [], lockfileChanges: [], violations: [], error: { code, detail } };
+}
+
+/**
+ * `baseCommit..reviewedCommitSha` の差分を検査する。
+ * rename / copy は両端のパスを検証し、`readOnlyPaths` / `excludedPaths` → `allowedPaths` への迂回を遮断する。
+ * 許可範囲（`allowedPaths`）は、書込みが起きるパス（`R` は両端、`C` は新パスのみ）に対して大文字小文字を厳密に区別して判定する。
+ */
+export async function inspectWorktreeDiff(input: InspectWorktreeDiffInput): Promise<WorktreeDiffReport> {
+  const { repoDir, baseCommit, reviewedCommitSha, scope } = input;
+  if (!isHexCommitId(baseCommit)) return failedReport('INVALID_BASE_COMMIT', 'baseCommit must be a lowercase hex commit id');
+  if (!isFullCommitSha(reviewedCommitSha)) return failedReport('INVALID_REVIEWED_SHA', 'reviewedCommitSha must be a full 40/64-digit hex SHA');
+
+  const diff = await git(input, repoDir, [
+    'diff',
+    '--no-ext-diff',
+    '--name-status',
+    '-z',
+    '-M',
+    '-C',
+    '--find-copies-harder',
+    // 大量の変更でも rename / copy 検出を打ち切らせない（打ち切りは迂回経路になる）
+    '-l0',
+    `${baseCommit}..${reviewedCommitSha}`,
+    '--',
+  ]);
+  if (!diff.ok) return failedReport('GIT_COMMAND_FAILED', gitFailureDetail('diff', diff));
+
+  let entries: NameStatusEntry[];
+  try {
+    entries = parseNameStatusZ(diff.stdout);
+  } catch {
+    return failedReport('DIFF_PARSE_ERROR', 'git diff output could not be parsed');
+  }
+
+  const violations: DiffViolation[] = [];
+  const touched = new Map<string, string>();
+  const lockfiles = new Set<string>();
+
+  for (const entry of entries) {
+    const rawEnds = entry.oldPath === null ? [entry.newPath] : [entry.oldPath, entry.newPath];
+    const normalizedEnds: string[] = [];
+    let invalid = false;
+    for (const raw of rawEnds) {
+      const normalized = raw === raw.trim() ? normalizeRepoRelPath(raw) : null;
+      if (normalized === null) {
+        invalid = true;
+        violations.push({
+          code: 'INVALID_PATH',
+          status: entry.status,
+          path: redactText(raw),
+          counterpartPath: rawEnds.length === 2 ? redactText(raw === rawEnds[0] ? (rawEnds[1] as string) : (rawEnds[0] as string)) : null,
+        });
+      } else {
+        normalizedEnds.push(normalized);
+        touched.set(pathKey(normalized), normalized);
+        if (isSharedLockfilePath(normalized)) lockfiles.add(normalized);
+      }
+    }
+    if (invalid) continue;
+
+    const [first, second] = normalizedEnds;
+    const oldNorm = entry.oldPath === null ? null : (first as string);
+    const newNorm = entry.oldPath === null ? (first as string) : (second as string);
+    // 書込みが起きるパス: R は両端（旧パスは削除）、C は新パスのみ（コピー元は変更されない）
+    const writtenPaths = entry.status === 'C' ? [newNorm] : normalizedEnds;
+
+    const pushViolation = (code: DiffViolationCode, path: string): void => {
+      const counterpart = path === newNorm ? oldNorm : newNorm;
+      violations.push({ code, status: entry.status, path: redactText(path), counterpartPath: oldNorm === null || counterpart === null ? null : redactText(counterpart) });
+    };
+
+    for (const path of normalizedEnds) {
+      if (scope.readOnlyPaths.some((ro) => isPathWithinInsensitive(path, ro))) pushViolation('MODIFIED_READ_ONLY_PATH', path);
+      if (scope.excludedPaths.some((ex) => isPathWithinInsensitive(path, ex))) pushViolation('TOUCHED_EXCLUDED_PATH', path);
+    }
+    for (const path of writtenPaths) {
+      if (!scope.allowedPaths.some((allowed) => isPathWithin(path, allowed))) pushViolation('OUTSIDE_ALLOWED_PATHS', path);
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    entries,
+    touchedPaths: [...touched.values()],
+    lockfileChanges: [...lockfiles],
+    violations,
+    error: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 順次統合（RG-HIGH-7 核心）
+// ---------------------------------------------------------------------------
+
+export type ChildTaskStatus = 'completed' | 'failed' | 'cancelled' | 'running' | 'unknown';
+
+export interface IntegrationUnit {
+  unitId: string;
+  status: ChildTaskStatus;
+  branch: string;
+  baseCommit: string;
+  /** レビューした時点の完全 SHA。統合はこの SHA に固定する。 */
+  reviewedCommitSha: string;
+  scope: DiffScope;
+}
+
+export type IntegrationRejectionCode =
+  | 'NO_UNITS'
+  | 'DUPLICATE_UNIT'
+  | 'GIT_NOT_INITIALIZED'
+  | 'DETACHED_HEAD'
+  | 'PROTECTED_BRANCH_BLOCKED'
+  | 'DIRTY_BASE_REPO'
+  | 'CHILD_TASK_FAILED'
+  | 'INVALID_REF'
+  | 'INVALID_REVIEWED_SHA'
+  | 'INVALID_BASE_COMMIT'
+  | 'BRANCH_NOT_FOUND'
+  | 'HEAD_MOVED_PAST_REVIEWED_SHA'
+  | 'BASE_NOT_ANCESTOR'
+  | 'SCOPE_VIOLATION'
+  | 'DIFF_FAILED'
+  | 'SHARED_LOCKFILE_CONFLICT'
+  | 'SAME_FILE_CONFLICT'
+  | 'MERGE_CONFLICT'
+  | 'MERGE_ABORT_FAILED'
+  | 'GIT_COMMAND_FAILED';
+
+export interface IntegrationRejection {
+  code: IntegrationRejectionCode;
+  unitId: string | null;
+  detail: string;
+}
+
+export interface IntegrateSequentiallyInput extends GitContext {
+  repoDir: string;
+  units: readonly IntegrationUnit[];
+  /** 既定は `main` / `master` / `release/*`。 */
+  protectedBranches?: readonly string[];
+}
+
+export interface IntegrateSequentiallyResult {
+  ok: boolean;
+  /** 統合先ブランチ（保護ブランチ拒否・検出不能なら null）。 */
+  integrationBranch: string | null;
+  /** 統合済みの単位 ID（統合した順）。 */
+  integrated: string[];
+  headBefore: string | null;
+  headAfter: string | null;
+  /** 共有 lockfile を変更した単位とそのパス（統合は許可された単位のみ。報告用）。 */
+  lockfileChanges: Array<{ unitId: string; paths: string[] }>;
+  rejections: IntegrationRejection[];
+}
+
+function rejected(
+  rejections: IntegrationRejection[],
+  extra: Partial<IntegrateSequentiallyResult> = {},
+): IntegrateSequentiallyResult {
+  return { ok: false, integrationBranch: null, integrated: [], headBefore: null, headAfter: null, lockfileChanges: [], rejections, ...extra };
+}
+
+interface ValidatedUnit {
+  unit: IntegrationUnit;
+  report: WorktreeDiffReport;
+}
+
+/**
+ * 隔離 worktree のブランチを、専用の統合ブランチへ決定的順序（`unitId` の昇順）で `--no-ff` 統合する。
+ *
+ * 事前検証（1 件でも失敗すれば 1 コミットも統合しない）:
+ * - 現在のブランチが保護ブランチ・detached HEAD でない / ベースリポジトリが汚れていない
+ * - 各単位が `completed`、レビュー済み SHA が完全 SHA で、ブランチ先頭と完全一致、ベースの子孫
+ * - 差分がスコープ内（rename / copy の両端検証）、単位間で同一ファイル・共有 lockfile が衝突しない
+ *
+ * マージが衝突したら `git merge --abort` でベースを元に戻し、以降は統合しない。push・force は行わない。
+ */
+export async function integrateSequentially(input: IntegrateSequentiallyInput): Promise<IntegrateSequentiallyResult> {
+  const { repoDir } = input;
+  if (input.units.length === 0) return rejected([{ code: 'NO_UNITS', unitId: null, detail: 'no units to integrate' }]);
+
+  // --- 統合先ブランチ（保護ブランチへの直接統合を禁止） ---
+  const state = await inspectBaseRepo(input, repoDir);
+  if (!state.isGitRepo || state.headSha === null) {
+    return rejected([{ code: 'GIT_NOT_INITIALIZED', unitId: null, detail: 'base repository is not initialized' }]);
+  }
+  const symbolic = await git(input, repoDir, ['symbolic-ref', '-q', 'HEAD']);
+  const headRef = symbolic.stdout.trim();
+  if (!symbolic.ok || !headRef.startsWith('refs/heads/')) {
+    return rejected([{ code: 'DETACHED_HEAD', unitId: null, detail: 'HEAD is detached; refusing to integrate' }], { headBefore: state.headSha });
+  }
+  const integrationBranch = headRef.slice('refs/heads/'.length);
+  if (matchesProtectedBranch(integrationBranch, input.protectedBranches ?? DEFAULT_PROTECTED_BRANCHES)) {
+    return rejected(
+      [{ code: 'PROTECTED_BRANCH_BLOCKED', unitId: null, detail: `refusing to integrate directly into protected branch ${redactText(integrationBranch)}` }],
+      { integrationBranch, headBefore: state.headSha },
+    );
+  }
+  if (state.dirtyLines.length > 0 || state.inProgress !== null) {
+    const detail =
+      state.inProgress === null
+        ? `${state.dirtyLines.length} uncommitted or untracked change(s) in the base repository`
+        : `a ${state.inProgress} operation is in progress in the base repository`;
+    return rejected([{ code: 'DIRTY_BASE_REPO', unitId: null, detail }], { integrationBranch, headBefore: state.headSha });
+  }
+
+  // --- 単位の事前検証（統合前にすべて） ---
+  const units = [...input.units].sort((a, b) => (a.unitId < b.unitId ? -1 : a.unitId > b.unitId ? 1 : 0));
+  const rejections: IntegrationRejection[] = [];
+  const validated: ValidatedUnit[] = [];
+  const seen = new Set<string>();
+
+  for (const unit of units) {
+    if (seen.has(unit.unitId)) {
+      rejections.push({ code: 'DUPLICATE_UNIT', unitId: redactText(unit.unitId), detail: 'duplicate unitId' });
+      continue;
+    }
+    seen.add(unit.unitId);
+    const report = await validateUnit(input, unit, state.headSha, rejections);
+    if (report !== null) validated.push({ unit, report });
+  }
+
+  if (rejections.length === 0) rejections.push(...detectCrossUnitConflicts(validated));
+  if (rejections.length > 0) return rejected(rejections, { integrationBranch, headBefore: state.headSha });
+
+  const lockfileChanges = validated
+    .filter((v) => v.report.lockfileChanges.length > 0)
+    .map((v) => ({ unitId: v.unit.unitId, paths: v.report.lockfileChanges }));
+
+  // --- 順次統合 ---
+  const integrated: string[] = [];
+  for (const { unit } of validated) {
+    const merged = await git(input, repoDir, ['merge', '--no-ff', '--no-edit', unit.reviewedCommitSha]);
+    if (!merged.ok) {
+      const aborted = await git(input, repoDir, ['merge', '--abort']);
+      const after = await inspectBaseRepo(input, repoDir);
+      const clean = after.dirtyLines.length === 0 && after.inProgress === null;
+      const failures: IntegrationRejection[] = [
+        { code: 'MERGE_CONFLICT', unitId: redactText(unit.unitId), detail: gitFailureDetail('merge', merged) },
+      ];
+      if (!aborted.ok && !clean) {
+        failures.push({ code: 'MERGE_ABORT_FAILED', unitId: redactText(unit.unitId), detail: 'base repository could not be restored automatically' });
+      }
+      return rejected(failures, { integrationBranch, integrated, headBefore: state.headSha, headAfter: after.headSha, lockfileChanges });
+    }
+    integrated.push(redactText(unit.unitId));
+  }
+
+  const final = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+  return {
+    ok: true,
+    integrationBranch,
+    integrated,
+    headBefore: state.headSha,
+    headAfter: final.ok ? final.stdout.trim() : null,
+    lockfileChanges,
+    rejections: [],
+  };
+}
+
+/** 単位 1 件を検証し、拒否理由を `rejections` へ追加する。検査に通れば差分レポートを返す。 */
+async function validateUnit(
+  ctx: GitContext & { repoDir: string },
+  unit: IntegrationUnit,
+  integrationHeadSha: string,
+  rejections: IntegrationRejection[],
+): Promise<WorktreeDiffReport | null> {
+  const unitId = redactText(unit.unitId);
+  const add = (code: IntegrationRejectionCode, detail: string): null => {
+    rejections.push({ code, unitId, detail });
+    return null;
+  };
+
+  if (unit.status !== 'completed') return add('CHILD_TASK_FAILED', `child task status is ${unit.status}, not completed`);
+  if (!isSafeRefName(unit.branch)) return add('INVALID_REF', 'branch name is not a safe ref name');
+  if (!isFullCommitSha(unit.reviewedCommitSha)) return add('INVALID_REVIEWED_SHA', 'reviewedCommitSha must be a full 40/64-digit hex SHA');
+  if (!isHexCommitId(unit.baseCommit)) return add('INVALID_BASE_COMMIT', 'baseCommit must be a lowercase hex commit id');
+
+  const tip = await git(ctx, ctx.repoDir, ['rev-parse', '--verify', '--quiet', `refs/heads/${unit.branch}^{commit}`]);
+  if (!tip.ok) return add('BRANCH_NOT_FOUND', 'unit branch does not exist');
+  if (tip.stdout.trim() !== unit.reviewedCommitSha) {
+    return add('HEAD_MOVED_PAST_REVIEWED_SHA', 'branch head differs from the reviewed commit SHA; re-review required');
+  }
+
+  const base = await git(ctx, ctx.repoDir, ['rev-parse', '--verify', '--quiet', `${unit.baseCommit}^{commit}`]);
+  if (!base.ok) return add('INVALID_BASE_COMMIT', 'baseCommit does not exist in the repository');
+  const baseSha = base.stdout.trim();
+  const ancestor = await git(ctx, ctx.repoDir, ['merge-base', '--is-ancestor', baseSha, unit.reviewedCommitSha]);
+  if (!ancestor.ok) return add('BASE_NOT_ANCESTOR', 'reviewed commit does not descend from baseCommit');
+  // 統合先ブランチが baseCommit を含まない場合は、差分検査に現れない変更が混入し得るため拒否する。
+  const baseOnIntegration = await git(ctx, ctx.repoDir, ['merge-base', '--is-ancestor', baseSha, integrationHeadSha]);
+  if (!baseOnIntegration.ok) return add('BASE_NOT_ANCESTOR', 'baseCommit is not an ancestor of the integration branch HEAD');
+
+  const report = await inspectWorktreeDiff({ ...ctx, baseCommit: unit.baseCommit, reviewedCommitSha: unit.reviewedCommitSha, scope: unit.scope });
+  if (report.error !== null) return add('DIFF_FAILED', `${report.error.code}: ${report.error.detail}`);
+  if (report.violations.length > 0) {
+    const summary = report.violations
+      .slice(0, 5)
+      .map((v) => `${v.code}:${v.path}`)
+      .join(', ');
+    return add('SCOPE_VIOLATION', `${report.violations.length} scope violation(s): ${summary}`);
+  }
+  return report;
+}
+
+/** 単位間で同一ファイル・共有 lockfile を変更していないか検査する（統合前に拒否する）。 */
+function detectCrossUnitConflicts(validated: readonly ValidatedUnit[]): IntegrationRejection[] {
+  const owners = new Map<string, { path: string; unitIds: string[] }>();
+  for (const { unit, report } of validated) {
+    for (const path of report.touchedPaths) {
+      const key = pathKey(path);
+      const entry = owners.get(key) ?? { path, unitIds: [] };
+      entry.unitIds.push(unit.unitId);
+      owners.set(key, entry);
+    }
+  }
+  const conflicts: IntegrationRejection[] = [];
+  for (const { path, unitIds } of owners.values()) {
+    if (unitIds.length < 2) continue;
+    conflicts.push({
+      code: isSharedLockfilePath(path) ? 'SHARED_LOCKFILE_CONFLICT' : 'SAME_FILE_CONFLICT',
+      unitId: null,
+      detail: `${redactText(path)} is changed by ${unitIds.length} units: ${unitIds.map((id) => redactText(id)).join(', ')}`,
+    });
+  }
+  return conflicts;
+}
+
+// ---------------------------------------------------------------------------
+// worktree の片付け（dirty は非破壊保全）
+// ---------------------------------------------------------------------------
+
+export type CleanupCode = 'NOT_A_WORKTREE' | 'WORKTREE_MISSING' | 'INVALID_PATH' | 'GIT_COMMAND_FAILED';
+
+export interface CleanupWorktreeInput extends GitContext {
+  repoDir: string;
+  worktreeDir: string;
+}
+
+export interface CleanupWorktreeResult {
+  removed: boolean;
+  /** 未コミット変更・未追跡ファイルがあるため削除せずに保全した。 */
+  preservedDirty: boolean;
+  dirtyCount: number;
+  code: CleanupCode | null;
+  detail: string | null;
+}
+
+function cleanupResult(partial: Partial<CleanupWorktreeResult>): CleanupWorktreeResult {
+  return { removed: false, preservedDirty: false, dirtyCount: 0, code: null, detail: null, ...partial };
+}
+
+function canonicalPath(path: string): string {
+  let canon: string;
+  try {
+    canon = realpathSync.native(path);
+  } catch {
+    canon = resolve(path);
+  }
+  return process.platform === 'win32' ? canon.toLowerCase() : canon;
+}
+
+/**
+ * 隔離 worktree を片付ける。未コミット変更・未追跡ファイルが 1 件でもあれば `--force` や破壊的削除をせず保全する。
+ * クリーンな worktree だけを `git worktree remove`（`--force` なし）で外す。ベースリポジトリ自体は対象にしない。
+ */
+export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<CleanupWorktreeResult> {
+  const { repoDir, worktreeDir } = input;
+  if (!isAbsolute(worktreeDir) || worktreeDir.includes('\0')) return cleanupResult({ code: 'INVALID_PATH', detail: 'worktreeDir must be an absolute path' });
+
+  // 登録済みの「追加」worktree（先頭のメイン worktree は除く）であることを確認する（CRLF 安全）
+  const listed = await git(input, repoDir, ['worktree', 'list', '--porcelain']);
+  if (!listed.ok) return cleanupResult({ code: 'GIT_COMMAND_FAILED', detail: gitFailureDetail('worktree list', listed) });
+  const registered = listed.stdout
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => canonicalPath(line.slice('worktree '.length)));
+  const target = canonicalPath(worktreeDir);
+  if (!registered.slice(1).includes(target)) return cleanupResult({ code: 'NOT_A_WORKTREE', detail: 'path is not a linked worktree of the repository' });
+  if (!existsSync(worktreeDir)) return cleanupResult({ code: 'WORKTREE_MISSING', detail: 'worktree directory no longer exists' });
+
+  const status = await git(input, worktreeDir, ['status', '--porcelain=v1', '--untracked-files=all']);
+  if (!status.ok) return cleanupResult({ code: 'GIT_COMMAND_FAILED', detail: gitFailureDetail('status', status) });
+  const dirtyCount = status.stdout.split(/\r?\n/).filter((line) => line.length > 0).length;
+  const inProgress = await detectInProgress(input, worktreeDir);
+  if (dirtyCount > 0 || inProgress !== null) {
+    return cleanupResult({
+      preservedDirty: true,
+      dirtyCount: Math.max(dirtyCount, inProgress !== null ? 1 : 0),
+      detail:
+        inProgress !== null
+          ? `in-progress ${inProgress} operation preserved; worktree not removed`
+          : `${dirtyCount} uncommitted or untracked change(s) preserved; worktree not removed`,
+    });
+  }
+
+  const removed = await git(input, repoDir, ['worktree', 'remove', '--', worktreeDir]);
+  if (!removed.ok) return cleanupResult({ code: 'GIT_COMMAND_FAILED', detail: gitFailureDetail('worktree remove', removed) });
+  return cleanupResult({ removed: true });
+}

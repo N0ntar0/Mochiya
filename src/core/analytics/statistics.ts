@@ -176,6 +176,12 @@ function consumptionOf(records: readonly ExecutionRecord[]): WindowConsumptionSu
       acc.upper.push(p.upperPercent);
       byWindow.set(key, acc);
     }
+    const observedKeys = new Set(r.observed.map((o) => windowKey(o.poolId, o.windowId)));
+    // 予測した窓に観測自体が無い記録も、その窓の「不明」に数える（ルート全体の集計と件数をそろえる。AO-012 R2-3）
+    for (const p of r.predicted) {
+      const key = windowKey(p.poolId, p.windowId);
+      if (!observedKeys.has(key)) (byWindow.get(key) as Acc).attribution.unknown += 1;
+    }
     for (const o of r.observed) {
       const acc = byWindow.get(windowKey(o.poolId, o.windowId));
       if (acc === undefined) continue;

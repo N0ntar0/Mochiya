@@ -28,9 +28,12 @@ export interface RecordEvidence {
   apiListPriceUsd?: number | undefined;
 }
 
-/** 永続化してよい識別子（単一行・長さ制限・伏せ字化で変わらない）だけを返す。それ以外は null（記録の失敗にしない）。 */
+/**
+ * 永続化してよい識別子（識別子形式・長さ制限・伏せ字化で変わらない）だけを返す。それ以外は null（記録の失敗にしない）。
+ * 空白を含む自由文（人名など）を識別子として保存・表示しないよう、英数字で始まり英数字と `._:@/+-` だけからなる値に限る（AO-012 R2-1）。
+ */
 export function allowListedId(value: string | null | undefined): string | null {
-  if (typeof value !== 'string' || value === '' || value.length > 200 || /[\r\n\t]/.test(value)) return null;
+  if (typeof value !== 'string' || value === '' || value.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9._:@/+-]*$/.test(value)) return null;
   return redactText(value) === value ? value : null;
 }
 

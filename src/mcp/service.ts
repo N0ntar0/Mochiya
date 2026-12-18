@@ -969,6 +969,8 @@ export class MochiyaOrchestratorService {
   readonly #launchStages: LaunchStageStorage | null;
   /** 実績・ポリシー調整履歴（AO-012）を扱えるストレージ。扱えなければ null（実績は記録されず、統計は空）。 */
   readonly #analytics: AnalyticsRepository | null;
+  /** 観測待ちの走査を、前回の続きから再開する位置（末尾まで走査したら undefined に戻して先頭から。AO-012 R2-2）。 */
+  #observationCursor: { endedAt: string; attemptId: string } | undefined;
   readonly #tokenMinter: LaunchTokenMinter;
   readonly #now: () => Date;
   readonly #newId: (prefix: string) => string;
@@ -3019,9 +3021,12 @@ export class MochiyaOrchestratorService {
       let attached = 0;
       // R1-6: 保留の記録は確定の古い順にカーソルで最後まで走査する。先頭の固定件数だけを見ると、観測が止まったプールの古い保留が
       // 他のプールの観測可能な記録を（7 日の観測断念まで）塞ぐ。1 回の呼び出しの走査量は OBSERVATION_SCAN_MAX_BATCHES 回分に抑える。
-      let cursor: { endedAt: string; attemptId: string } | undefined;
+      // R2-2: 上限まで走査して終わったときは続きの位置を次回へ引き継ぎ、末尾まで走査したら先頭へ戻る（大量の保留でも後続が必ず巡ってくる）
+      let cursor = this.#observationCursor;
+      let reachedEnd = false;
       for (let batchNo = 0; batchNo < OBSERVATION_SCAN_MAX_BATCHES; batchNo += 1) {
         const pending = analytics.listRecordsAwaitingObservation(OBSERVATION_SCAN_BATCH, cursor);
+        if (pending.length < OBSERVATION_SCAN_BATCH) reachedEnd = true;
         if (pending.length === 0) break;
         const last = pending[pending.length - 1] as ExecutionRecord;
         cursor = { endedAt: last.endedAt, attemptId: last.attemptId };
@@ -3045,6 +3050,7 @@ export class MochiyaOrchestratorService {
         }
         if (pending.length < OBSERVATION_SCAN_BATCH) break;
       }
+      this.#observationCursor = reachedEnd ? undefined : cursor;
       return attached;
     } catch {
       return 0;

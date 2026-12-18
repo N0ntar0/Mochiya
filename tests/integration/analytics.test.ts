@@ -1293,4 +1293,21 @@ describe('R1-6: 観測の反映待ちの走査は、観測が止まったプー�
     assert.equal(h.storage.analytics.listRecordsAwaitingObservation(3, { endedAt: first?.endedAt ?? '', attemptId: first?.attemptId ?? '' })[0]?.attemptId, pending[1]?.attemptId);
     h.storage.close();
   });
+
+  it('R2-2: 1 回の走査上限（50 × 200 件）を超える古い保留があっても、走査位置を次回へ引き継ぐので、後続の観測可能な記録は数回の走査で反映される', async () => {
+    const h = harness();
+    h.storage.transaction(() => {
+      for (let i = 0; i < 10_000; i += 1) seed(h.storage, { id: `bulk-${String(i).padStart(5, '0')}`, kind: 'feature', complexity: 1, ok: true, poolId: 'pool-stalled' });
+    });
+    seed(h.storage, { id: 'live-r22', kind: 'feature', complexity: 1, ok: true, at: minutes(1).toISOString() });
+    h.clock.t = minutes(20);
+    h.service.quotaManager.ingestSnapshot(snapshot(minutes(20).toISOString(), 75, 85));
+    const first = h.service.collectObservedConsumption();
+    const second = h.service.collectObservedConsumption();
+    assert.equal(first + second, 1, `2 回の走査のうちに反映される（first=${first}, second=${second}）`);
+    assert.equal(h.storage.analytics.getExecutionRecord('attempt-live-r22')?.observedAttribution, 'aggregate-delta');
+    // 末尾まで走査したら先頭へ戻る（次の走査も例外なく動く）
+    assert.equal(h.service.collectObservedConsumption(), 0);
+    h.storage.close();
+  });
 });

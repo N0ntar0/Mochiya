@@ -266,7 +266,8 @@ describe('stratifyRecords: 難易度の異なる集団を混ぜない', () => {
     assert.equal(window?.observed?.mean, 5);
     assert.equal(window?.observed?.median, 4);
     assert.ok(Math.abs((window?.observed?.stdDev as number) - Math.sqrt(13)) < 1e-9);
-    assert.deepEqual(window?.attribution, { exact: 0, 'aggregate-delta': 3, unknown: 0 });
+    // 観測自体が無い 4 件目は、窓別でも unknown に数える（R2-3。ルート全体の不明件数とそろえる）
+    assert.deepEqual(window?.attribution, { exact: 0, 'aggregate-delta': 3, unknown: 1 });
   });
 
   it('サブスクの % ポイントと API 定価換算（USD）は別の項目で、混ざらない', () => {
@@ -619,5 +620,20 @@ describe('fingerprintPolicy / stableStringify / changedSections', () => {
     });
     assert.ok(!JSON.stringify(fp).includes('secretname'));
     assert.equal(stableStringify({ b: 1, a: [2, undefined, Number.NaN], c: undefined }), '{"a":[2,null,null],"b":1}');
+  });
+});
+
+describe('AO-012 R2-1 / R2-3', () => {
+  it('R2-1: allowListedId は空白を含む自由文（人名など）を識別子として通さない', () => {
+    for (const bad of ['Jane Doe', ' model-a', 'model a', 'model\ta', 'モデル', '-leading-dash', 'a,b']) assert.equal(allowListedId(bad), null, bad);
+    for (const ok of ['claude-opus-5-5', 'gpt-6.3-astra', 'claudeAgent', 'provider-a', 'high', 'rt_0123456789abcdef0123456789abcdef', 'org/model:tag+1@v2']) assert.equal(allowListedId(ok), ok, ok);
+  });
+
+  it('R2-3: 予測した窓に観測自体が無い記録（observed: []）は、窓別の集計でも unknown に数え、ルート全体の不明件数とそろう', () => {
+    const [stratum] = stratifyRecords([record({ observed: [], observedAttribution: 'unknown' })], { minSampleSize: 1 });
+    const route = stratum?.routes[0];
+    const window = route?.consumption[0];
+    assert.equal(window?.predicted.n, 1);
+    assert.equal(window?.attribution.unknown, 1);
   });
 });

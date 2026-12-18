@@ -241,6 +241,35 @@
 
 ---
 
+## AO-017（Issue #26）Codex 実機 CLI 互換修正 委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（実機測定・G-PLAN 記録・統合・R1 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | 実機 `codex login status`・`codex app-server` の出力形式を 0 トークンで測定。修正後に実機で `CodexQuotaSource`（`schemaStatus: ok`）と `doctor --live`（codex `subscription-verified`・`chatgpt_plus: fresh`）を確認 | Claude Max | **PASS** |
+| Wave 1（実装） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。実行先一致を確認。親が範囲照合・全テスト再実行 | Claude Max | **PASS**（`d8d35f1`） |
+| 独立レビュー Round 1（`d8d35f1`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり（`reviewIndependence: independent`） | ChatGPT Plus | **Conditional Go**（HIGH 0 / MEDIUM 0 / LOW 2） |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (LOW) | stdout が出力上限とちょうど同じ長さのとき stdin が閉じず、タイムアウトまで待つ | **採用・親が修正**。上限到達（`>=`）で閉じる。境界値テストを追加し、修正を外すと失敗することを確認 |
+| R1-2 (LOW) | 細かいチャンクごとに出力全体を連結・再解析して処理量が二次的に増える | **採用・親が修正**。`StringDecoder` による差分復号と、判定済みの行を記録する検出器。マルチバイト分割・伸びる出力のテストを追加 |
+
+- レビュアーの条件（R1-1 の修正と境界値テスト）を満たし **Go**。
+## AO-018（Issue #27）照合後の Run / Task 前進 委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（不具合の実機観測・統合・R1 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | 初回 `--live` 実行で、照合後に Run / Task が `RUNNING` のまま残ることを観測。範囲照合・全テスト再実行 | Claude Max | **PASS** |
+| Wave 1（実装） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。実行先一致を確認 | Claude Max | **PASS**（`58f2800`） |
+| 独立レビュー Round 1（`58f2800`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり（`reviewIndependence: independent`） | ChatGPT Plus | **No-Go**（HIGH 1 / LOW 1） |
+| 独立レビュー Round 2（`10fb838`） | 同上 | 独自再現で R1 解消を確認 | ChatGPT Plus | **Go**（新規指摘 0 件） |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (HIGH) | 古い attempt への再報告で、後続 attempt が実行中・失敗済みでも Task / Run を成功にできた | **採用・親が修正**（`10fb838`）。検証待ちの一覧と再報告の適格性を共通の判定（最新 attempt が成功・未解決の attempt なし）に統一し、それ以外は `notLatestAttempt` で拒否 |
+| R1-2 (LOW) | 停止中の Run に、実行できない検証待ちが表示された | **採用・親が修正**（`10fb838`）。停止中は一覧に出さない |
+
+- 未解決: `RECONCILED_FAILED` 後の `replan_task` が例外になる（別 Issue 候補）。DAG runner 独自の復旧は対象外。
 ## AO-019（Issue #28）タスクファイルから run 入力を組み立てる補助 委譲・検証・独立レビュー記録（2026-12-18）
 
 | 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |

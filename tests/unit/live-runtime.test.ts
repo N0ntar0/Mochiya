@@ -805,7 +805,21 @@ describe('R1-3 / R2-3: codex 認証方式の判定は出力全体に対する厳
     ['前置: 未知の語', 'OK: Logged in using ChatGPT', '', null],
     ['前置: 別行の警告', 'warning: token refresh pending\nLogged in using ChatGPT', '', null],
     ['後置行: 別行の付記', 'Logged in using ChatGPT\nplan: unknown', '', null],
-    ['stderr だけに肯定行', '', 'Logged in using ChatGPT', null],
+    // AO-017: 実機（2026-12-18 計測）は成功行を stderr へ 1 行だけ出し、stdout は空。どちらか一方だけなら受け付ける
+    ['AO-017 実機形式: stdout 空 + stderr に成功行（末尾改行つき）', '', 'Logged in using ChatGPT\n', 'chatgpt'],
+    ['AO-017: stderr の改行コード・空白・大文字小文字・空行', '  \n', '\r\n  LOGGED IN USING chatgpt  \r\n\r\n', 'chatgpt'],
+    ['AO-017: stderr の成功行 + stdout が空白だけ', ' \r\n\n', 'Logged in using ChatGPT', 'chatgpt'],
+    ['AO-017: stderr の成功行に付記（ピリオド）', '', 'Logged in using ChatGPT.', null],
+    ['AO-017: stderr の成功行に付記（失効）', '', 'Logged in using ChatGPT (expired)', null],
+    ['AO-017: stderr の成功行に付記（メール・トークン様）', '', `Logged in using ChatGPT as ${EMAIL} (${TOKEN})`, null],
+    ['AO-017: stderr の成功行が 2 行', '', 'Logged in using ChatGPT\nLogged in using ChatGPT', null],
+    ['AO-017: stderr の成功行 + 別行の警告', '', 'warning: deprecated\nLogged in using ChatGPT', null],
+    ['AO-017: stderr の成功行 + stdout に別の行', 'auth_method=unknown', 'Logged in using ChatGPT', null],
+    ['AO-017: stderr の成功行 + stdout に別方式（SSO）', 'Logged in using SSO', 'Logged in using ChatGPT', null],
+    ['AO-017: stderr の成功行 + stdout に API キー', 'Logged in using an API key', 'Logged in using ChatGPT', null],
+    ['AO-017: stderr だけの否定', '', 'Not logged in using ChatGPT', null],
+    ['AO-017: stderr だけの未知の形式', '', 'Authenticated via oauth', null],
+    ['AO-017: stderr だけの別語に埋め込まれた chatgpt', '', 'Logged in using ChatGPTX', null],
     ['stdout と stderr に同じ肯定行（stderr が非空）', 'Logged in using ChatGPT', 'Logged in using ChatGPT', null],
     ['肯定行の重複（出力が複数行）', 'Logged in using ChatGPT\nLogged in using ChatGPT', '', null],
     ['stderr に警告だけ', 'Logged in using ChatGPT', 'warning: deprecated', null],
@@ -825,6 +839,15 @@ describe('R1-3 / R2-3: codex 認証方式の判定は出力全体に対する厳
     // 使用量の取得自体は成功しても、課金は subscription-verified にならない
     const diag = await ctx.diagnose();
     assert.notEqual(diag.billingEvidence.find((e) => e.routeId === 'provider-b')?.billing.class, 'subscription-verified');
+  });
+
+  it('AO-017: 実機形式（stdout 空・stderr に成功行 1 行）なら codex のルートが作られ、課金が subscription-verified になる', async () => {
+    const { ctx, c } = makeContext(providerHandler({ codexLogin: '', codexLoginStderr: 'Logged in using ChatGPT\n' }));
+    submit(ctx, c);
+    const ids = routeIds((await ctx.catalogProvider.getCatalog()).routes);
+    assert.ok(ids.some((id) => id.startsWith('provider-b::')), ids.join(','));
+    const diag = await ctx.diagnose();
+    assert.equal(diag.billingEvidence.find((e) => e.routeId === 'provider-b')?.billing.class, 'subscription-verified');
   });
 });
 

@@ -9,12 +9,15 @@
  * - 子プロセスへは最小の許可リストにある環境変数だけを渡す。API キー・トークン・Cookie 等の秘密値は継承しない。
  * - タイムアウト時はプロセスグループごと SIGKILL（Windows は `child.kill()`）し `timedOut: true` で解決する。
  * - 標準出力・標準エラーは各 `maxOutputBytes` まで取り込み、超過分は捨てて `truncated: true` にする。
+ * - `closeStdinWhen` 指定時は、`input` を書いた後も標準入力を開けたままにし、判定関数が `true` を返す（または出力が
+ *   上限に達する）まで閉じない。子プロセスが応答前に EOF で終了する CLI（`codex app-server` 等）向け。
  *
  * エラー・結果に生の秘密値を載せない責任は呼び出し側（`redact.ts` 経由）にあるが、本ランナー自身は
  * 例外メッセージへ引数・環境変数の値を含めない。
  */
 import { spawn } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import type { ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../core/contracts/ports.ts';
 
 export const DEFAULT_TIMEOUT_MS = 120_000;
@@ -300,8 +303,33 @@ export class SafeProcessRunner implements ProcessRunner {
         chunks.push(chunk);
         return used + chunk.length;
       };
+      const stdin = child.stdin;
+      let stdinEnded = false;
+      const endStdin = (): void => {
+        if (stdinEnded || stdin === null || stdin === undefined) return;
+        stdinEnded = true;
+        stdin.end();
+      };
+      const closeWhen = options.closeStdinWhen;
+      // 判定に渡す取り込み済みの全文は、チャンクごとに差分だけを復号して伸ばす（毎回の全体連結・再復号をしない。R1-2）。
+      // マルチバイト文字がチャンク境界で分かれても StringDecoder が次のチャンクとつなぐ。
+      const decoder = new StringDecoder('utf8');
+      let stdoutText = '';
       child.stdout?.on('data', (chunk: Buffer) => {
+        const before = stdoutBytes;
         stdoutBytes = collect(stdout, stdoutBytes, chunk);
+        if (closeWhen === undefined || stdinEnded) return;
+        if (stdoutBytes > before) stdoutText += decoder.write(stdout[stdout.length - 1] as Buffer);
+        // 出力上限に達したら（ちょうど上限の場合も含む。R1-1）、それ以上は読めないので待たずに閉じる
+        let done = truncated || stdoutBytes >= maxBytes;
+        if (!done) {
+          try {
+            done = closeWhen(stdoutText);
+          } catch {
+            done = true; // 判定に失敗したら待たずに閉じる（子が終了できなくなるのを防ぐ）。
+          }
+        }
+        if (done) endStdin();
       });
       child.stderr?.on('data', (chunk: Buffer) => {
         stderrBytes = collect(stderr, stderrBytes, chunk);
@@ -321,11 +349,17 @@ export class SafeProcessRunner implements ProcessRunner {
         }, FORCE_SETTLE_MS);
       }, timeoutMs);
 
-      const stdin = child.stdin;
       if (stdin !== null && stdin !== undefined) {
         stdin.on('error', () => undefined); // 子が先に終了した場合の EPIPE は結果（終了コード）で表現する。
-        if (options.input !== undefined) stdin.end(options.input);
-        else stdin.end();
+        if (closeWhen !== undefined) {
+          // 応答を待ってから閉じる。入力が空でも開けたままにし、閉じるのは判定関数・出力上限・タイムアウトに任せる。
+          if (options.input !== undefined) stdin.write(options.input);
+        } else if (options.input !== undefined) {
+          stdin.end(options.input);
+          stdinEnded = true;
+        } else {
+          endStdin();
+        }
       }
     });
   }

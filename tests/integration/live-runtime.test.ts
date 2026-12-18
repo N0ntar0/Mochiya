@@ -71,7 +71,15 @@ const OBS_MODEL_MARKER = 'OBSERVEDMODELMARKER77abcdef0123';
 const OBS_PROVIDER_MARKER = 'OBSERVEDPROVIDERMARKER77abcdef01';
 const OBS_EFFORT_MARKER = 'OBSERVEDEFFORTMARKER77abcdef0123';
 const OBSERVED_MARKERS = [OBS_MODEL_MARKER, OBS_PROVIDER_MARKER, OBS_EFFORT_MARKER] as const;
-const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT, PLAN_MARKER, LIMIT_KEY_MARKER, SCOPE_LABEL_MARKER, MALFORMED_KEY_MARKER] as const;
+/** AO-017: 実機の app-server 応答にある外部由来の新項目（アカウント ID・リセットクレジットの ID / タイトル / 説明・枠の表示名・モデル slug）。永続化・出力されないこと。 */
+const ACCOUNT_ID_MARKER = 'ACCOUNTIDMARKER017abcdef0123';
+const CREDIT_ID_MARKER = 'CREDITIDMARKER017abcdef0123';
+const CREDIT_TITLE_MARKER = 'CREDITTITLEMARKER017abcdef01';
+const CREDIT_DESC_MARKER = 'CREDITDESCMARKER017abcdef012';
+const LIMIT_NAME_MARKER = 'LIMITNAMEMARKER017abcdef0123';
+const MODEL_SLUG_MARKER = 'MODELSLUGMARKER017abcdef0123';
+const APP_SERVER_MARKERS = [ACCOUNT_ID_MARKER, CREDIT_ID_MARKER, CREDIT_TITLE_MARKER, CREDIT_DESC_MARKER, LIMIT_NAME_MARKER, MODEL_SLUG_MARKER] as const;
+const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT, PLAN_MARKER, LIMIT_KEY_MARKER, SCOPE_LABEL_MARKER, MALFORMED_KEY_MARKER, ...APP_SERVER_MARKERS] as const;
 
 // ---------------------------------------------------------------------------
 // 設定・fixture
@@ -254,29 +262,49 @@ function usageStdout(used: { session: number; weekly: number } = { session: 2, w
   return events.map((e) => JSON.stringify(e)).join('\n') + '\n';
 }
 
-function codexStdout(planType = 'plus', extra: { limitKey?: string; malformedKey?: string } = {}): string {
+/**
+ * `codex app-server` の標準出力（実機 2026-12-18 計測と同形の匿名 fixture）を、到着順のチャンクで返す。
+ * 現スキーマにない項目（`accountId` / `rateLimitResetCredits` / `individualLimit` 等）に、永続化されてはならない秘密値マーカーを入れる。
+ */
+function codexChunks(planType = 'plus', extra: { limitKey?: string; malformedKey?: string } = {}): string[] {
   const limit = {
     limitId: 'main_limit',
+    limitName: LIMIT_NAME_MARKER,
+    normalModelSlug: MODEL_SLUG_MARKER,
     primary: { usedPercent: 32, windowDurationMins: 300, resetsAt: 1797562800 },
     secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: 1797724800 },
     credits: { hasCredits: false, unlimited: false, balance: '0' },
+    individualLimit: null,
+    spendControlReached: false,
     planType,
+    rateLimitReachedType: null,
   };
-  return [
-    JSON.stringify({ id: 1, result: { userAgent: 'synthetic/0.0.0' } }),
-    JSON.stringify({
-      id: 2,
-      result: {
-        ordinaryUsageAllowed: true,
-        rateLimits: limit,
-        rateLimitsByLimitId: {
-          main_limit: limit,
-          ...(extra.limitKey === undefined ? {} : { [extra.limitKey]: { ...limit, limitId: extra.limitKey, primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1797562800 }, secondary: null } }),
-          ...(extra.malformedKey === undefined ? {} : { [extra.malformedKey]: { primary: 'not-an-object', secondary: null } }),
-        },
+  const notification = JSON.stringify({ method: 'account/updated', params: { authMode: 'chatgpt', planType, reason: 'placeholder' }, emittedAtMs: 1797000000000 });
+  const response = JSON.stringify({
+    id: 2,
+    result: {
+      ordinaryUsageAllowed: true,
+      rateLimits: limit,
+      rateLimitsByLimitId: {
+        main_limit: limit,
+        ...(extra.limitKey === undefined ? {} : { [extra.limitKey]: { ...limit, limitId: extra.limitKey, primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1797562800 }, secondary: null } }),
+        ...(extra.malformedKey === undefined ? {} : { [extra.malformedKey]: { primary: 'not-an-object', secondary: null } }),
       },
-    }),
-  ].join('\n') + '\n';
+      rateLimitResetCredits: {
+        availableCount: 1,
+        credits: [{ id: CREDIT_ID_MARKER, resetType: 'placeholder', status: 'available', grantedAt: 1797000000, expiresAt: 1799000000, title: CREDIT_TITLE_MARKER, description: CREDIT_DESC_MARKER }],
+      },
+      accountId: ACCOUNT_ID_MARKER,
+      rateLimitUpsell: null,
+    },
+  });
+  const half = Math.floor(response.length / 2);
+  return [
+    `${JSON.stringify({ id: 1, result: { userAgent: 'synthetic/0.0.0', codexHome: '/synthetic/codex-home', platformFamily: 'placeholder', platformOs: 'placeholder' } })}\n${notification}\n`,
+    `${notification}\n${response.slice(0, half)}`,
+    `${response.slice(half)}\n`,
+    `${notification}\n`,
+  ];
 }
 
 class World {
@@ -325,9 +353,30 @@ class World {
         if (!command.endsWith('/t3')) this.probesInLaunchSection.push(call);
         else if (args[1] === 'start') this.#inLaunchSection = false;
       }
+      if (command.endsWith('/codex') && args[0] === 'app-server') return Promise.resolve(this.#appServer(options));
       return Promise.resolve(this.#handle(command, args));
     },
   };
+
+  /**
+   * 実機の `codex app-server` の再現（AO-017）。標準入力を `input` の直後に閉じる呼び出し（`closeStdinWhen` なし）は、
+   * `id: 2` の応答を返す前に終了する。`closeStdinWhen` がある呼び出しは応答（分割して到着）を出し、判定が true になって
+   * 標準入力が閉じた後に残りの通知を出して終了コード 0 で終わる。判定が true にならなければタイムアウト。
+   */
+  #appServer(options: ProcessRunOptions | undefined): ProcessRunResult {
+    const chunks = codexChunks(this.behavior.codexPlan, {
+      ...(this.behavior.codexExtraLimitKey === undefined ? {} : { limitKey: this.behavior.codexExtraLimitKey }),
+      ...(this.behavior.codexMalformedKey === undefined ? {} : { malformedKey: this.behavior.codexMalformedKey }),
+    });
+    const closeWhen = options?.closeStdinWhen;
+    if (closeWhen === undefined) return this.#reply({ stdout: chunks[0] ?? '' });
+    let stdout = '';
+    for (const [index, chunk] of chunks.entries()) {
+      stdout += chunk;
+      if (closeWhen(stdout)) return this.#reply({ stdout: stdout + chunks.slice(index + 1).join('') });
+    }
+    return this.#reply({ stdout, exitCode: null, signal: 'SIGKILL', timedOut: true });
+  }
 
   /** 起動済みスレッドの観測値を書き換える（再起動後の照合・取消時の照合で外部観測が変わった状況を再現する）。 */
   mutateThreads(patch: { providerInstanceId?: string; model?: string }): void {
@@ -368,7 +417,6 @@ class World {
         const login = this.behavior.codexLogin ?? { stdout: 'Logged in using ChatGPT', stderr: '' };
         return this.#reply({ stdout: login.stdout, stderr: login.stderr });
       }
-      if (args[0] === 'app-server') return this.#reply({ stdout: codexStdout(this.behavior.codexPlan, { ...(this.behavior.codexExtraLimitKey === undefined ? {} : { limitKey: this.behavior.codexExtraLimitKey }), ...(this.behavior.codexMalformedKey === undefined ? {} : { malformedKey: this.behavior.codexMalformedKey }) }) });
     }
     if (command.endsWith('/t3')) return this.#handleT3(args);
     return this.#reply({ exitCode: 1, stderr: `unsupported ${EMAIL}` });
@@ -988,6 +1036,37 @@ describe('R2-3: codex 認証方式は出力全体が許可リストに一致し�
     });
   });
 
+  it('AO-017: 実機形式（login は stdout 空・stderr に成功行 1 行 / app-server は早期 EOF で応答前に終了）でも、課金は subscription-verified・使用量は fresh で、ルートが選択・起動できる', async () => {
+    const dir = tempDir('ao017 real cli shape');
+    const world = new World({ codexLogin: { stdout: '', stderr: 'Logged in using ChatGPT\n' } });
+    const file = join(dir, 'caps.json');
+    writeCatalogFile(file, JSON.stringify({ capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() }));
+    const doctor = await cli(['doctor', '--live', '--json', '--catalog', file, ...COMMON], world);
+    const report = JSON.parse(doctor.out) as { checks: Array<{ id: string; details: string[] }> };
+    assert.ok(report.checks.find((c) => c.id === 'billing')?.details.includes('provider-b: subscription-verified'));
+    const quotaDetails = report.checks.find((c) => c.id === 'liveQuota')?.details ?? [];
+    assert.ok(quotaDetails.includes('pool-b: fresh (ok)'), quotaDetails.join('|'));
+    const appServer = world.calls.find((c) => c.command.endsWith('/codex') && c.args[0] === 'app-server');
+    assert.equal(typeof appServer?.options?.closeStdinWhen, 'function', 'app-server は応答を待ってから標準入力を閉じる');
+    assertNoSecrets('doctor ao017', doctor.out + doctor.err);
+    await withMcp(world, { live: true }, async (s) => {
+      await s.submit(caps({ bEnabled: true }));
+      await s.client.call('get_capabilities', {});
+      const selected = await s.plan('task-ao017', { refreshQuota: true, requestedRouteId: CODEX_ROUTE });
+      assert.equal(selected.outcome, 'selected', JSON.stringify(exclusionReasons(selected)));
+      assert.equal((await s.dispatch(selected, 'task-ao017', 'ao017-key')).launched, true);
+    });
+  });
+
+  it('AO-017: モックの再現性 — app-server は標準入力を早期に閉じられると応答前に終了し、応答を待てば新項目（秘密値マーカー）つきの応答を返す', async () => {
+    const world = new World();
+    const early = await world.runner.run('/opt/bin/codex', ['app-server'], { input: 'x\n' });
+    assert.ok(!early.stdout.includes('"id":2'), '早期 EOF では id: 2 の応答が出ない');
+    const full = await world.runner.run('/opt/bin/codex', ['app-server'], { input: 'x\n', closeStdinWhen: (out) => out.includes('"id":2') });
+    assert.ok(full.stdout.includes('"id":2') && full.exitCode === 0);
+    for (const marker of APP_SERVER_MARKERS) assert.ok(full.stdout.includes(marker), `fixture に ${marker} が含まれる（残留検査が空振りしない）`);
+  });
+
   for (const [label, login] of variants) {
     it(`${label}: 課金は unknown になり、codex のルートは現れず選択も起動もされない（t3 start ゼロ）`, async () => {
       const dir = tempDir('r23 variant');
@@ -1487,6 +1566,7 @@ describe('秘密値非残留: 課金確認コマンドの出力（メール・�
     assert.ok(identities.length >= 2 && identities.every((id) => /^plan_[0-9a-f]{32}$/.test(id)), identities.join(','));
     // R2-2: 外部由来の窓 ID は不可逆ハッシュとしてだけ残る（追加 limitId / モデル固有枠は実際に窓として取り込まれている）
     const windowIds = dbQuery(dbPath, 'SELECT DISTINCT window_id AS id FROM quota_windows').map((r) => String(r.id));
+    assert.ok(windowIds.includes('primary') && windowIds.includes('secondary'), `Codex の主枠が取り込まれていない（新項目つきの応答が有効なスナップショットになった）: ${windowIds.join(',')}`);
     assert.ok(windowIds.some((id) => /^win_[0-9a-f]{32}$/.test(id)), `Codex の追加枠が win_ ハッシュで取り込まれていない: ${windowIds.join(',')}`);
     assert.ok(windowIds.some((id) => /^weekly_scoped:h[0-9a-f]{16}$/.test(id)), `Claude のモデル固有枠がハッシュで取り込まれていない: ${windowIds.join(',')}`);
     assert.ok(windowIds.every((id) => ['session', 'weekly_all', 'primary', 'secondary'].includes(id) || /^(?:win_[0-9a-f]{32}|weekly_scoped:h[0-9a-f]{16})$/.test(id)), windowIds.join(','));

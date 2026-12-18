@@ -450,13 +450,14 @@ function normalizeOutputLines(text: string): string[] {
  * `codex login status` の出力からログイン方式を判定する（純粋関数。生の出力は保持しない）。
  *
  * 判定は出力全体に対する fail-closed の許可リスト方式:
- * - `chatgpt`: stderr が（正規化後に）空で、stdout の空でない行が**ちょうど 1 行**かつ既知の成功行
- *   （`Logged in using ChatGPT`）と完全一致するときだけ。付記・追加行・stderr の出力・未知の行が 1 つでもあれば `null`。
+ * - `chatgpt`: stdout と stderr のうち**一方だけ**が（正規化後に）空でない行をちょうど 1 行持ち、もう一方が空で、その行が
+ *   既知の成功行（`Logged in using ChatGPT`）と完全一致するときだけ。実機の `codex login status` は成功行を stderr へ出す
+ *   （2026-12-18 計測）ため、どちらの出力先も受け付ける。付記・追加行・両方への出力・未知の行が 1 つでもあれば `null`。
  * - `api-key`（従量課金側）: API キー系の表記があり、ChatGPT への言及も否定語も無いとき。
  * - それ以外（否定・矛盾・複数方式・未知の形式・空出力）はすべて `null`（= unknown。自動委譲しない）。
  *
- * **注意**: ここで許す出力形式は実 CLI に対して未検証（匿名 fixture のみ）。実機での表記は G-OPERATE で確認し、
- * 異なる場合は `CODEX_CHATGPT_SUCCESS_LINES` を更新すること（更新までは `null` に倒れて自動委譲されない）。
+ * **注意**: ここで許す出力形式は 2026-12-18 の実機計測（成功行 1 行が stderr、stdout は空）に基づく。CLI の更新で表記・出力先が
+ * 変わった場合は `doctor --live` で再確認し、`CODEX_CHATGPT_SUCCESS_LINES` を更新すること（更新までは `null` に倒れて自動委譲されない）。
  */
 export function parseCodexAuthMethod(stdout: string, stderr: string): 'chatgpt' | 'api-key' | null {
   const out = normalizeOutputLines(stdout);
@@ -467,8 +468,9 @@ export function parseCodexAuthMethod(stdout: string, stderr: string): 'chatgpt' 
     if (all.some((line) => CHATGPT_MENTION.test(line) || AUTH_NEGATION.test(line))) return null;
     return 'api-key';
   }
-  if (err.length > 0 || out.length !== 1) return null;
-  const line = out[0] ?? '';
+  // 成功行は stdout / stderr のどちらか一方に 1 行だけ（もう一方は空）。両方への出力・複数行は未知の形式として拒否する。
+  if (all.length !== 1) return null;
+  const line = all[0] ?? '';
   return CODEX_CHATGPT_SUCCESS_LINES.includes(line.toLowerCase()) ? 'chatgpt' : null;
 }
 

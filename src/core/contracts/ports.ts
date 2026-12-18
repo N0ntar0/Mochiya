@@ -39,6 +39,13 @@ export interface ProcessRunOptions {
   env?: Record<string, string | undefined>;
   /** 標準入力へ渡す文字列。 */
   input?: string;
+  /**
+   * 指定すると、`input` を書き込んだ後も標準入力を**閉じず**、標準出力がこれまでに取り込んだ全文（UTF-8 デコード後）を
+   * 渡して `true` を返した時点で閉じる（要求への応答を待ってから EOF を送りたい stdio JSON-RPC 向け）。
+   * 標準出力が `maxOutputBytes` に達した場合は、判定に関わらず閉じる（子プロセスが終了できるようにする）。
+   * タイムアウトは従来どおり有効。判定関数が例外を投げた場合は閉じる。未指定なら従来どおり `input` の直後に閉じる。
+   */
+  closeStdinWhen?: (stdoutSoFar: string) => boolean;
   timeoutMs?: number;
   /** 取り込む標準出力・標準エラーの最大バイト数（超過分は切り捨て、`truncated` を立てる）。 */
   maxOutputBytes?: number;

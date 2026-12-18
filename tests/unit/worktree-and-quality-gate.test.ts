@@ -121,8 +121,15 @@ function unit(id: string, branch: string, sha: string, base: string, over: Parti
   return { unitId: id, status: 'completed', branch, baseCommit: base, reviewedCommitSha: sha, scope: SCOPE, ...over };
 }
 
-async function integrationBranch(fx: Fixture, name = 'integration/run-1'): Promise<void> {
-  await g(fx.repo, 'checkout', '-q', '-b', name);
+async function integrationBranch(fx: Fixture, name = 'integration/run-1', startPoint = 'HEAD'): Promise<string> {
+  await g(fx.repo, 'branch', name, startPoint);
+  return name;
+}
+
+/** 非チェックアウト統合ブランチのツリー内にファイルが存在するかを検証する。 */
+async function branchHasPath(repoDir: string, branch: string, relPath: string): Promise<boolean> {
+  const out = await g(repoDir, 'ls-tree', '-r', '--name-only', branch, '--', relPath);
+  return out.split(/\r?\n/).includes(relPath);
 }
 
 // ---------------------------------------------------------------------------
@@ -512,13 +519,13 @@ describe('RG-HIGH-7 差分検証', () => {
     const wt = await makeWorktree(fx, 'copy-outside');
     writeFileSync(join(wt.dir, 'app/copy.md'), readFileSync(join(fx.repo, 'docs/readme.md')));
     const sha = await commitAll(wt.dir, 'copy docs into app');
-    await integrationBranch(fx);
-    const head = await g(fx.repo, 'rev-parse', 'HEAD');
-    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    const targetBranch = await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', targetBranch);
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
     assert.ok(res.rejections[0]?.detail.includes('OUTSIDE_ALLOWED_PATHS:docs/readme.md'), res.rejections[0]?.detail);
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), head);
   });
 
   it('R1-4: POSIX の実ファイル名 `app\\outside.ts`（バックスラッシュ入り）は allowedPaths: [app] をすり抜けず拒否する', async () => {
@@ -537,12 +544,12 @@ describe('RG-HIGH-7 差分検証', () => {
     assert.deepEqual(report.violations.map((x) => x.code), ['AMBIGUOUS_PATH']);
     assert.equal(report.entries[0]?.newPath, 'app\\outside.ts');
 
-    await integrationBranch(fx);
-    const head = await g(fx.repo, 'rev-parse', 'HEAD');
-    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base, { scope })] });
+    const targetBranch = await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', targetBranch);
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', wt.branch, sha, fx.base, { scope })] });
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), head);
   });
 
   it('readOnly / excluded の削除・変更も拒否し、共有 lockfile の変更を抽出する', async () => {
@@ -580,7 +587,7 @@ describe('RG-HIGH-7 差分検証', () => {
 // ---------------------------------------------------------------------------
 
 describe('RG-HIGH-7 integrateSequentially', () => {
-  it('ベクタ6: 空白・非 ASCII を含む 2 並列 worktree を専用統合ブランチへ決定的順序で --no-ff 統合する', async () => {
+  it('ベクタ6: 空白・非 ASCII を含む 2 並列 worktree を非チェックアウト専用統合ブランチへ決定的順序で --no-ff 統合する', async () => {
     const fx = await makeRepo();
     const a = await makeWorktree(fx, 'a');
     const b = await makeWorktree(fx, 'b');
@@ -590,12 +597,13 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const shaA = await commitAll(a.dir, 'unit a');
     write(b.dir, 'lib/b b.ts', body('lib-b'));
     const shaB = await commitAll(b.dir, 'unit b');
-    await integrationBranch(fx);
+    const targetBranch = await integrationBranch(fx);
 
     // 入力順を逆にしても unitId 昇順（a → b）で統合される
     const res = await integrateSequentially({
       ...ctx,
       repoDir: fx.repo,
+      targetBranch,
       units: [unit('unit-b', b.branch, shaB, fx.base), unit('unit-a', a.branch, shaA, fx.base)],
     });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
@@ -603,15 +611,16 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.deepEqual(res.integrated, ['unit-a', 'unit-b']);
     assert.deepEqual(res.lockfileChanges, [{ unitId: 'unit-a', paths: ['pnpm-lock.yaml'] }]);
     assert.equal(res.headBefore, fx.base);
-    assert.equal(res.headAfter, await g(fx.repo, 'rev-parse', 'HEAD'));
+    assert.equal(res.headAfter, await g(fx.repo, 'rev-parse', targetBranch));
 
-    const merges = (await g(fx.repo, 'log', '--merges', '--reverse', '--format=%P')).split('\n');
+    const merges = (await g(fx.repo, 'log', targetBranch, '--merges', '--reverse', '--format=%P')).split('\n');
     assert.equal(merges.length, 2);
     assert.ok(merges[0]?.includes(shaA));
     assert.ok(merges[1]?.includes(shaB));
-    assert.ok(existsSync(join(fx.repo, 'app/my file.ts')));
-    assert.ok(existsSync(join(fx.repo, 'app/日本語 ファイル.ts')));
-    assert.ok(existsSync(join(fx.repo, 'lib/b b.ts')));
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/my file.ts'), true);
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/日本語 ファイル.ts'), true);
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'lib/b b.ts'), true);
+    assert.equal(existsSync(join(fx.repo, 'app/my file.ts')), false, 'ベース作業ツリーには一切触れない');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
     assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base, 'main は一切動かさない');
   });
@@ -626,60 +635,82 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     await commitAll(a.dir, 'after review');
     write(ok.dir, 'lib/fine.ts', body('fine'));
     const okSha = await commitAll(ok.dir, 'fine');
-    await integrationBranch(fx);
-    const before = await g(fx.repo, 'rev-parse', 'HEAD');
+    const targetBranch = await integrationBranch(fx);
+    const before = await g(fx.repo, 'rev-parse', targetBranch);
 
     const res = await integrateSequentially({
       ...ctx,
       repoDir: fx.repo,
+      targetBranch,
       units: [unit('a', a.branch, reviewed, fx.base), unit('b', ok.branch, okSha, fx.base)],
     });
     assert.equal(res.ok, false);
     assert.deepEqual(res.rejections.map((r) => `${r.code}:${r.unitId}`), ['HEAD_MOVED_PAST_REVIEWED_SHA:a']);
     assert.deepEqual(res.integrated, []);
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), before, '1 コミットも統合しない');
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), before, '1 コミットも統合しない');
   });
 
-  it('ベクタ4 / R1-3: 保護ブランチ（main / release/1.0 / detached HEAD）での直接統合を拒否し、既定保護は解除できない', async () => {
+  it('ベクタ4 / R1-3: 保護ブランチ（main / release/1.0 / production / 追加指定）・シンボリック ref・チェックアウト中ブランチを拒否し、既定保護は解除できない', async () => {
     const fx = await makeRepo();
     const a = await makeWorktree(fx, 'prot');
     write(a.dir, 'app/p.ts', body('p'));
     const sha = await commitAll(a.dir, 'p');
     const units = [unit('a', a.branch, sha, fx.base)];
 
-    const onMain = await integrateSequentially({ ...ctx, repoDir: fx.repo, units });
+    const onMain = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'main', units });
     assert.equal(onMain.ok, false);
     assert.equal(onMain.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), fx.base);
-
-    await g(fx.repo, 'checkout', '-q', '-b', 'release/1.0');
-    const onRelease = await integrateSequentially({ ...ctx, repoDir: fx.repo, units });
-    assert.equal(onRelease.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
-
-    await g(fx.repo, 'checkout', '-q', '--detach');
-    const detached = await integrateSequentially({ ...ctx, repoDir: fx.repo, units });
-    assert.equal(detached.rejections[0]?.code, 'DETACHED_HEAD');
-
-    // R1-3: protectedBranches は追加のみ。既定保護（main / release/*）は呼出し側から解除できない
-    await g(fx.repo, 'checkout', '-q', 'release/1.0');
-    const releaseOverride = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['trunk'] });
-    assert.equal(releaseOverride.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
-    await g(fx.repo, 'checkout', '-q', 'main');
-    const mainOverride = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['prod'] });
-    assert.equal(mainOverride.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
     assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base);
 
-    // 追加指定したブランチ（prod）も保護される。指定が無ければ prod は既定保護の対象外
-    await g(fx.repo, 'checkout', '-q', '-b', 'prod');
-    const prodExtra = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['prod'] });
-    assert.equal(prodExtra.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
-    await g(fx.repo, 'checkout', '-q', '-b', 'production');
-    const production = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: [] });
+    await g(fx.repo, 'branch', 'release/1.0');
+    const onRelease = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'release/1.0', units });
+    assert.equal(onRelease.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+
+    // R1-3: protectedBranches は追加のみ。既定保護（main / release/* / production）は呼出し側から解除できない
+    const releaseOverride = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'release/1.0', units, protectedBranches: ['trunk'] });
+    assert.equal(releaseOverride.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    const mainOverride = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'main', units, protectedBranches: ['prod'] });
+    assert.equal(mainOverride.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    await g(fx.repo, 'branch', 'production');
+    const production = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'production', units, protectedBranches: [] });
     assert.equal(production.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
 
-    // 保護対象外のブランチなら（追加リストがあっても）統合できる
-    await g(fx.repo, 'checkout', '-q', '-b', 'integration/free');
-    const free = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['trunk'] });
+    // 追加指定したブランチ（prod）も保護される
+    await g(fx.repo, 'branch', 'prod');
+    const prodExtra = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'prod', units, protectedBranches: ['prod'] });
+    assert.equal(prodExtra.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+
+    // シンボリック ref（refs/heads/integration/alias -> refs/heads/main）は INVALID_REF で拒否
+    await g(fx.repo, 'symbolic-ref', 'refs/heads/integration/alias', 'refs/heads/main');
+    const symRef = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'integration/alias', units });
+    assert.equal(symRef.ok, false);
+    assert.equal(symRef.rejections[0]?.code, 'INVALID_REF');
+
+    // 存在しない targetBranch は BRANCH_NOT_FOUND
+    const missing = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'integration/does-not-exist', units });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.rejections[0]?.code, 'BRANCH_NOT_FOUND');
+
+    // 不正 ref 名の targetBranch は INVALID_REF
+    const badName = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: '--evil', units });
+    assert.equal(badName.ok, false);
+    assert.equal(badName.rejections[0]?.code, 'INVALID_REF');
+
+    // メイン worktree にチェックアウト中の専用ブランチは TARGET_BRANCH_CHECKED_OUT で拒否
+    await g(fx.repo, 'checkout', '-q', '-b', 'integration/checked-main');
+    const checkedMain = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: 'integration/checked-main', units });
+    assert.equal(checkedMain.ok, false);
+    assert.equal(checkedMain.rejections[0]?.code, 'TARGET_BRANCH_CHECKED_OUT');
+    await g(fx.repo, 'checkout', '-q', 'main');
+
+    // 連結 worktree にチェックアウト中のブランチも TARGET_BRANCH_CHECKED_OUT で拒否
+    const checkedLinked = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: a.branch, units });
+    assert.equal(checkedLinked.ok, false);
+    assert.equal(checkedLinked.rejections[0]?.code, 'TARGET_BRANCH_CHECKED_OUT');
+
+    // 非チェックアウトかつ保護対象外の専用ブランチなら（追加リストがあっても）統合できる
+    const freeBranch = await integrationBranch(fx, 'integration/free');
+    const free = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch: freeBranch, units, protectedBranches: ['trunk'] });
     assert.equal(free.ok, true, JSON.stringify(free.rejections));
     assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base);
   });
@@ -692,15 +723,16 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     write(b.dir, 'pnpm-lock.yaml', body('lock-b'));
     const shaA = await commitAll(a.dir, 'a');
     const shaB = await commitAll(b.dir, 'b');
-    await integrationBranch(fx);
+    const targetBranch = await integrationBranch(fx);
     const lock = await integrateSequentially({
       ...ctx,
       repoDir: fx.repo,
+      targetBranch,
       units: [unit('a', a.branch, shaA, fx.base), unit('b', b.branch, shaB, fx.base)],
     });
     assert.equal(lock.ok, false);
     assert.deepEqual(lock.rejections.map((r) => r.code), ['SHARED_LOCKFILE_CONFLICT']);
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), fx.base);
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), fx.base);
 
     const c = await makeWorktree(fx, 'same-c');
     const d = await makeWorktree(fx, 'same-d');
@@ -712,6 +744,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const same = await integrateSequentially({
       ...ctx,
       repoDir: fx.repo,
+      targetBranch,
       units: [
         unit('c', c.branch, shaC, fx.base),
         unit('d', d.branch, shaD, fx.base, { scope: { ...SCOPE, allowedPaths: ['app', 'APP'] } }),
@@ -719,10 +752,10 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     });
     assert.equal(same.ok, false);
     assert.ok(same.rejections.some((r) => r.code === 'SAME_FILE_CONFLICT'), JSON.stringify(same.rejections));
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), fx.base);
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), fx.base);
   });
 
-  it('失敗した子タスク・ベースの未コミット変更・不正入力・スコープ違反を拒否し、1 コミットも統合しない', async () => {
+  it('失敗した子タスク・不正入力・重複単位・スコープ違反を拒否し、1 コミットも統合しない', async () => {
     const fx = await makeRepo();
     const good = await makeWorktree(fx, 'good');
     const bad = await makeWorktree(fx, 'bad');
@@ -730,21 +763,22 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const goodSha = await commitAll(good.dir, 'good');
     write(bad.dir, 'secrets/leak.ts', body('leak'));
     const badSha = await commitAll(bad.dir, 'bad');
-    await integrationBranch(fx);
+    const targetBranch = await integrationBranch(fx);
     const goodUnit = unit('a-good', good.branch, goodSha, fx.base);
-    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+    const head = await g(fx.repo, 'rev-parse', targetBranch);
 
-    const failed = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [{ ...goodUnit, status: 'failed' }] });
+    const failed = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [{ ...goodUnit, status: 'failed' }] });
     assert.equal(failed.rejections[0]?.code, 'CHILD_TASK_FAILED');
 
-    const violation = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [goodUnit, unit('b-bad', bad.branch, badSha, fx.base)] });
+    const violation = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [goodUnit, unit('b-bad', bad.branch, badSha, fx.base)] });
     assert.equal(violation.ok, false);
     assert.deepEqual(violation.rejections.map((r) => `${r.code}:${r.unitId}`), ['SCOPE_VIOLATION:b-bad']);
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, 'a-good も統合されない');
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), head, 'a-good も統合されない');
 
     const invalid = await integrateSequentially({
       ...ctx,
       repoDir: fx.repo,
+      targetBranch,
       units: [
         { ...goodUnit, unitId: 'x1', reviewedCommitSha: goodSha.slice(0, 12) },
         { ...goodUnit, unitId: 'x2', branch: '--upload-pack=evil' },
@@ -757,14 +791,9 @@ describe('RG-HIGH-7 integrateSequentially', () => {
       ['INVALID_REVIEWED_SHA', 'INVALID_REF', 'BRANCH_NOT_FOUND', 'INVALID_BASE_COMMIT'],
     );
 
-    const dup = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [goodUnit, goodUnit] });
+    const dup = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [goodUnit, goodUnit] });
     assert.ok(dup.rejections.some((r) => r.code === 'DUPLICATE_UNIT'));
-    assert.equal((await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [] })).rejections[0]?.code, 'NO_UNITS');
-
-    write(fx.repo, 'stray.txt', 'uncommitted');
-    const dirty = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [goodUnit] });
-    assert.equal(dirty.rejections[0]?.code, 'DIRTY_BASE_REPO');
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+    assert.equal((await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [] })).rejections[0]?.code, 'NO_UNITS');
   });
 
   it('R1-2: 統合先側の rename（app/index.ts → contracts/moved.ts）で子の編集が readOnlyPaths へ着地するマージ結果を SCOPE_VIOLATION で拒否し、統合先を無傷に保つ', async () => {
@@ -773,28 +802,27 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     write(child.dir, 'app/index.ts', `${body('app-index')}// child edit\n`);
     const sha = await commitAll(child.dir, 'child edits app/index.ts');
 
-    // 統合先ブランチ側で app/index.ts を readOnlyPaths（contracts）へ移動しておく
-    await integrationBranch(fx);
+    // 統合先ブランチ側で app/index.ts を readOnlyPaths（contracts）へ移動し、main へ戻して非チェックアウトにする
+    const targetBranch = 'integration/run-1';
+    await g(fx.repo, 'checkout', '-q', '-b', targetBranch);
     await g(fx.repo, 'mv', 'app/index.ts', 'contracts/moved.ts');
     const head = await commitAll(fx.repo, 'integration moves index into contracts');
-    // Windows（core.autocrlf=true）では git merge --abort の再チェックアウトで CRLF に変換され得るため、
-    // 改行を LF に揃えた内容比較 + git status クリーン確認 + git show HEAD 確認で無傷を検証する
-    const movedLf = readFileSync(join(fx.repo, 'contracts/moved.ts'), 'utf8').replace(/\r\n/g, '\n');
+    const movedLf = (await g(fx.repo, 'show', `${targetBranch}:contracts/moved.ts`)).replace(/\r\n/g, '\n');
+    await g(fx.repo, 'checkout', '-q', 'main');
 
     // 子の base..reviewed 差分だけを見れば app/index.ts の変更に過ぎず、スコープ内に見える
     const childOnly = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
     assert.equal(childOnly.ok, true, JSON.stringify(childOnly.violations));
 
-    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', child.branch, sha, fx.base)] });
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', child.branch, sha, fx.base)] });
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
     assert.ok(res.rejections[0]?.detail.includes('MODIFIED_READ_ONLY_PATH:contracts/moved.ts'), res.rejections[0]?.detail);
     assert.deepEqual(res.integrated, []);
     assert.equal(res.headAfter, head);
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, '統合先 HEAD は元のまま');
-    assert.equal(readFileSync(join(fx.repo, 'contracts/moved.ts'), 'utf8').replace(/\r\n/g, '\n'), movedLf, 'contracts/moved.ts は無傷');
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), head, '統合先 ref は元のまま');
+    assert.equal((await g(fx.repo, 'show', `${targetBranch}:contracts/moved.ts`)).replace(/\r\n/g, '\n'), movedLf, 'contracts/moved.ts は無傷');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '', '作業ツリー・インデックスはクリーン');
-    assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
   });
 
   it('R2-1: diff.relative=true + サブディレクトリ repoDir でも、ディレクトリ外・readOnly の変更を inspectWorktreeDiff / integrateSequentially が検知して拒否する', async () => {
@@ -820,92 +848,73 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.ok(report.touchedPaths.includes('other/outside.ts'));
     assert.ok(!JSON.stringify(report).includes(root), '絶対パスを返さない');
 
-    await integrationBranch(fx);
-    const head = await g(fx.repo, 'rev-parse', 'HEAD');
-    const res = await integrateSequentially({ ...ctx, repoDir: sub, units: [unit('a', wt.branch, sha, fx.base)] });
+    const targetBranch = await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', targetBranch);
+    const res = await integrateSequentially({ ...ctx, repoDir: sub, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
     assert.deepEqual(res.integrated, []);
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, 'コミットされない');
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), head, 'コミットされない');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
     assert.ok(!JSON.stringify(res).includes(root), '絶対パスを返さない');
   });
 
-  it('R2-1: サブディレクトリ repoDir でもスコープ内の変更は統合でき、マージ結果検査（--cached）もルートで実行される', async () => {
+  it('R2-1: サブディレクトリ repoDir でもスコープ内の変更は統合でき、マージ結果検査もルートで実行される', async () => {
     const fx = await makeRepo();
     await g(fx.repo, 'config', 'diff.relative', 'true');
     const wt = await makeWorktree(fx, 'relative-ok');
     write(wt.dir, 'app/ok.ts', body('ok'));
     const sha = await commitAll(wt.dir, 'ok');
-    await integrationBranch(fx);
-    const res = await integrateSequentially({ ...ctx, repoDir: join(fx.repo, 'app'), units: [unit('a', wt.branch, sha, fx.base)] });
+    const targetBranch = await integrationBranch(fx);
+    const res = await integrateSequentially({ ...ctx, repoDir: join(fx.repo, 'app'), targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.deepEqual(res.integrated, ['a']);
-    assert.ok(existsSync(join(fx.repo, 'app/ok.ts')));
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/ok.ts'), true);
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
 
     const cleaned = await cleanupWorktree({ ...ctx, repoDir: join(fx.repo, 'app'), worktreeDir: wt.dir });
     assert.equal(cleaned.removed, true, JSON.stringify(cleaned));
   });
 
-  it('R2-2: マージ計算後の状態取得（rev-parse --absolute-git-dir）が失敗しても「既統合」とみなさず GIT_COMMAND_FAILED で失敗し、マージ状態を残さない', async () => {
-    for (const mode of ['once', 'always'] as const) {
-      const fx = await makeRepo();
-      const wt = await makeWorktree(fx, `statefail-${mode}`);
-      write(wt.dir, 'app/new-file.ts', body('new'));
-      const sha = await commitAll(wt.dir, 'new');
-      await integrationBranch(fx);
-      const head = await g(fx.repo, 'rev-parse', 'HEAD');
-
-      let mergedTree = false;
-      let failures = 0;
-      const flaky: ProcessRunner = {
-        async run(command, args, options) {
-          const result = await runner.run(command, args, options);
-          if (args[0] === 'merge-tree') {
-            mergedTree = true;
-            return result;
-          }
-          const isStateProbe = args[0] === 'rev-parse' && (args.includes('--absolute-git-dir') || args.includes('--git-dir'));
-          if (mergedTree && isStateProbe && (mode === 'always' || failures === 0)) {
-            failures += 1;
-            return { ...result, exitCode: 128, stdout: '' };
-          }
-          return result;
-        },
-      };
-
-      const res = await integrateSequentially({ runner: flaky, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-      assert.ok(failures >= 1, mode);
-      assert.equal(res.ok, false, mode);
-      assert.equal(res.rejections[0]?.code, 'GIT_COMMAND_FAILED', mode);
-      assert.deepEqual(res.integrated, [], mode);
-      assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, `${mode}: コミットされない`);
-      assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false, `${mode}: MERGE_HEAD が残らない`);
-      assert.equal(await g(fx.repo, 'status', '--porcelain'), '', `${mode}: ステージ済み変更が残らない`);
-      assert.equal(existsSync(join(fx.repo, 'app/new-file.ts')), false, mode);
-      assert.ok(!JSON.stringify(res).includes(root), mode);
-    }
-  });
-
-  it('R2-2: 統合先がレビュー済み SHA を既に含む（Already up to date）場合は、祖先確認とステージ差分空の確認を経て取り込み済みとして扱う', async () => {
+  it('R2-2: 統合先がレビュー済み SHA を既に含む（Already up to date）場合は新たなコミットを作らず統合済みとし、merge-base 異常は GIT_COMMAND_FAILED で失敗する', async () => {
     const fx = await makeRepo();
     const wt = await makeWorktree(fx, 'already');
     write(wt.dir, 'app/already.ts', body('already'));
     const sha = await commitAll(wt.dir, 'already');
-    await g(fx.repo, 'checkout', '-q', '-b', 'integration/already', sha);
-    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    const targetBranch = await integrationBranch(fx, 'integration/already', sha);
+
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.deepEqual(res.integrated, ['a']);
     assert.equal(res.headAfter, sha, '新たなコミットは作らない');
+
+    // merge-base --is-ancestor が 0/1 以外の異常終了コード（128）を返した場合は既統合扱いせず GIT_COMMAND_FAILED
+    let mergeBaseCalls = 0;
+    const flaky: ProcessRunner = {
+      async run(command, args, options) {
+        if (args[0] === 'merge-base' && args.includes('--is-ancestor')) {
+          mergeBaseCalls += 1;
+          // validateUnit の 2 回は通して、統合ループ内の既統合確認（3 回目）で 128 を返す
+          if (mergeBaseCalls === 3) {
+            return { exitCode: 128, signal: null, stdout: '', stderr: 'injected', timedOut: false, truncated: false, durationMs: 0 };
+          }
+        }
+        return runner.run(command, args, options);
+      },
+    };
+    const failed = await integrateSequentially({ runner: flaky, repoDir: fx.repo, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.rejections[0]?.code, 'GIT_COMMAND_FAILED');
+    assert.deepEqual(failed.integrated, []);
+    assert.ok(!JSON.stringify(failed).includes(root));
   });
 
-  it('R1-13: グローバル Git 設定の無い空の HOME でも integrateSequentially（内部の git commit）が成功する', async () => {
+  it('R1-13: グローバル Git 設定の無い空の HOME でも integrateSequentially（内部の commit-tree）が成功する', async () => {
     const fx = await makeRepo();
     const a = await makeWorktree(fx, 'nohome');
     write(a.dir, 'app/nohome.ts', body('nohome'));
     const sha = await commitAll(a.dir, 'nohome');
-    await integrationBranch(fx);
+    const targetBranch = await integrationBranch(fx);
 
     const emptyHome = join(fx.dir, 'empty home');
     mkdirSync(emptyHome, { recursive: true });
@@ -923,10 +932,10 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const globalName = await isolated.run('git', ['config', '--global', '--get', 'user.name'], { cwd: emptyHome, timeoutMs: 30_000 });
     assert.notEqual(globalName.exitCode, 0);
 
-    const res = await integrateSequentially({ runner: isolated, repoDir: fx.repo, units: [unit('a', a.branch, sha, fx.base)] });
+    const res = await integrateSequentially({ runner: isolated, repoDir: fx.repo, targetBranch, units: [unit('a', a.branch, sha, fx.base)] });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.deepEqual(res.integrated, ['a']);
-    assert.equal(await g(fx.repo, 'log', '-1', '--format=%an'), 'Mochiya Test');
+    assert.equal(await g(fx.repo, 'log', targetBranch, '-1', '--format=%an'), 'Mochiya Test');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
   });
 
@@ -937,8 +946,8 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const sha = await commitAll(a.dir, 'x');
     write(fx.repo, 'docs/more.md', body('more'));
     const newer = await commitAll(fx.repo, 'main moves on');
-    await integrationBranch(fx);
-    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', a.branch, sha, newer)] });
+    const targetBranch = await integrationBranch(fx);
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', a.branch, sha, newer)] });
     assert.equal(res.rejections[0]?.code, 'BASE_NOT_ANCESTOR');
   });
 
@@ -958,304 +967,156 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(report.ok, false);
     assert.ok(report.violations.some((v) => v.code === 'MODIFIED_READ_ONLY_PATH' && v.path === 'contracts/sub'), JSON.stringify(report.violations));
 
-    await integrationBranch(fx);
-    const head = await g(fx.repo, 'rev-parse', 'HEAD');
-    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    const targetBranch = await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', targetBranch);
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
-    assert.equal(await g(fx.repo, 'ls-tree', 'HEAD', 'contracts/sub'), '', 'gitlink は混入していない');
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), head);
+    assert.equal(await g(fx.repo, 'ls-tree', targetBranch, 'contracts/sub'), '', 'gitlink は混入していない');
   });
 
-  it('R4-1 / R5-1 / R6-1: 隔離 merge-tree 統合では、マージ計算中や反映直前の並行編集（ステージ済み既存/新規・未ステージ）を一切消去しない', async () => {
-    // ケース 1 (R6-1 / R5-1): スコープ違反や状態取得失敗と同時に、利用者が既存ファイルと新規ファイルを編集・git add しても両方保全される
-    for (const scenario of ['state-fail', 'scope-violation'] as const) {
-      const fx = await makeRepo();
-      const wt = await makeWorktree(fx, `r61-${scenario}`);
-      if (scenario === 'scope-violation') {
-        write(wt.dir, 'app/index.ts', `${body('app-index')}// child edit\n`);
-        const sha = await commitAll(wt.dir, 'child edits app/index.ts');
-        await integrationBranch(fx);
-        await g(fx.repo, 'mv', 'app/index.ts', 'contracts/moved.ts');
-        const head = await commitAll(fx.repo, 'move to contracts');
+  it('R4-1〜R9-3 根本解消: オブジェクトストア統合は利用者の作業ツリー編集・ステージ済み変更・ignore ファイル・ブランチ切替を一切変更・上書き・混入させない', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'pure-obj');
+    write(wt.dir, 'app/index.ts', `${body('app-index')}// reviewed child edit\n`);
+    write(wt.dir, 'app/new-a.ts', body('reviewed-new-a'));
+    write(wt.dir, 'app/new-b.ts', body('reviewed-new-b'));
+    const sha = await commitAll(wt.dir, 'child modifies index and adds a & b');
+    const targetBranch = await integrationBranch(fx);
+    const mainBefore = await g(fx.repo, 'rev-parse', 'main');
 
-        const existingUserEdit = `${body('docs-readme')}// staged existing edit\n`;
-        const newUserEdit = '// staged brand new user file\n';
-        let injected = false;
-        const r61Runner: ProcessRunner = {
-          async run(command, args, opts) {
-            const out = await runner.run(command, args, opts);
-            if (!injected && args[0] === 'merge-tree') {
-              injected = true;
-              write(fx.repo, 'docs/readme.md', existingUserEdit);
-              write(fx.repo, 'docs/user-new.md', newUserEdit);
-              await g(fx.repo, 'add', 'docs/readme.md', 'docs/user-new.md');
-            }
-            return out;
-          },
-        };
-        const res = await integrateSequentially({ runner: r61Runner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-        assert.equal(res.ok, false);
-        assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
-        assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
-        assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
-        assert.equal(readFileSync(join(fx.repo, 'docs/readme.md'), 'utf8').replace(/\r\n/g, '\n'), existingUserEdit, '既存ステージ編集が保全されている');
-        assert.equal(readFileSync(join(fx.repo, 'docs/user-new.md'), 'utf8').replace(/\r\n/g, '\n'), newUserEdit, '新規ステージファイルが保全されている');
-      } else {
-        write(wt.dir, 'app/new-r61.ts', body('new-r61'));
-        const sha = await commitAll(wt.dir, 'add app/new-r61.ts');
-        await integrationBranch(fx);
-        const head = await g(fx.repo, 'rev-parse', 'HEAD');
+    // 利用者が main チェックアウト上で以下をすべて同時保持している状態を作る:
+    // (1) 同じ追跡ファイル app/index.ts の未コミット編集 (R9-1)
+    // (2) 許可範囲内 app/shared.ts のステージ済み編集 + 新規ファイル docs/user-new.md のステージ済み追加 (R5-1 / R6-1 / R6-2)
+    // (3) .git/info/exclude で無視された app/new-a.ts と、.gitignore で無視された app/new-b.ts (R7-2 / R8-1 / R9-3)
+    const userTrackedEdit = `${body('app-index')}// precious uncommitted tracked edit\n`;
+    const userStagedEdit = `${body('app-shared')}// UNREVIEWED STAGED EDIT\n`;
+    const userNewStaged = '// staged brand new user file\n';
+    const userIgnoredA = '// precious ignored file via info/exclude\n';
+    const userIgnoredB = '// precious ignored file via .gitignore\n';
+    const excludeFile = join(fx.repo, '.git', 'info', 'exclude');
+    writeFileSync(excludeFile, `${readFileSync(excludeFile, 'utf8')}\napp/new-a.ts\n`);
+    write(fx.repo, '.gitignore', 'app/new-b.ts\n');
+    write(fx.repo, 'app/index.ts', userTrackedEdit);
+    write(fx.repo, 'app/shared.ts', userStagedEdit);
+    write(fx.repo, 'docs/user-new.md', userNewStaged);
+    write(fx.repo, 'app/new-a.ts', userIgnoredA);
+    write(fx.repo, 'app/new-b.ts', userIgnoredB);
+    await g(fx.repo, 'add', 'app/shared.ts', 'docs/user-new.md');
+    const statusBefore = await g(fx.repo, 'status', '--porcelain=v1');
 
-        const existingUserEdit = `${body('docs-readme')}// staged during state fail\n`;
-        const newUserEdit = '// new staged during state fail\n';
-        let injected = false;
-        let failedOnce = false;
-        const r61Runner: ProcessRunner = {
-          async run(command, args, opts) {
-            if (injected && !failedOnce && args[0] === 'rev-parse' && args.includes('--absolute-git-dir')) {
-              failedOnce = true;
-              return { exitCode: 128, signal: null, stdout: '', stderr: 'injected', timedOut: false, truncated: false, durationMs: 0 };
-            }
-            const out = await runner.run(command, args, opts);
-            if (!injected && args[0] === 'merge-tree') {
-              injected = true;
-              write(fx.repo, 'docs/readme.md', existingUserEdit);
-              write(fx.repo, 'docs/user-new.md', newUserEdit);
-              await g(fx.repo, 'add', 'docs/readme.md', 'docs/user-new.md');
-            }
-            return out;
-          },
-        };
-        const res = await integrateSequentially({ runner: r61Runner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-        assert.equal(res.ok, false);
-        assert.equal(res.rejections[0]?.code, 'GIT_COMMAND_FAILED');
-        assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
-        assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
-        assert.equal(readFileSync(join(fx.repo, 'docs/readme.md'), 'utf8').replace(/\r\n/g, '\n'), existingUserEdit);
-        assert.equal(readFileSync(join(fx.repo, 'docs/user-new.md'), 'utf8').replace(/\r\n/g, '\n'), newUserEdit);
-      }
-    }
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, true, JSON.stringify(res.rejections));
+    assert.deepEqual(res.integrated, ['a']);
 
-    // ケース 2 (R4-1): read-tree 実行直前に利用者が衝突する未コミット編集を加えても、編集を消去せず ref をロールバックして失敗する
-    const fx2 = await makeRepo();
-    const wt2 = await makeWorktree(fx2, 'r4-user-edit');
-    write(wt2.dir, 'app/index.ts', `${body('app-index')}// child change\n`);
-    const sha2 = await commitAll(wt2.dir, 'child edits app/index.ts');
-    await integrationBranch(fx2);
-    const head2 = await g(fx2.repo, 'rev-parse', 'HEAD');
-    const userContent = `${body('app-index')}// precious uncommitted user edit\n`;
-    let injectedBeforeSync = false;
-    const raceRunner: ProcessRunner = {
-      async run(command, args, opts) {
-        if (!injectedBeforeSync && args[0] === 'read-tree') {
-          injectedBeforeSync = true;
-          write(fx2.repo, 'app/index.ts', userContent);
-        }
-        return runner.run(command, args, opts);
-      },
-    };
-    const res2 = await integrateSequentially({ runner: raceRunner, repoDir: fx2.repo, units: [unit('a', wt2.branch, sha2, fx2.base)] });
-    assert.equal(res2.ok, false);
-    assert.equal(res2.rejections[0]?.code, 'GIT_COMMAND_FAILED');
-    assert.equal(await g(fx2.repo, 'rev-parse', 'HEAD'), head2);
-    assert.equal(readFileSync(join(fx2.repo, 'app/index.ts'), 'utf8').replace(/\r\n/g, '\n'), userContent, '利用者の未コミット編集が破壊されていない');
+    // 1. main・HEAD・index・作業ツリー・ignore ファイルは 1 バイトも変化していない
+    assert.equal(await g(fx.repo, 'rev-parse', 'main'), mainBefore, 'main は不変');
+    assert.equal(await g(fx.repo, 'symbolic-ref', '--short', 'HEAD'), 'main', 'HEAD は main のまま');
+    assert.equal(await g(fx.repo, 'status', '--porcelain=v1'), statusBefore, 'index と作業ツリーの状態は完全一致');
+    assert.equal(readFileSync(join(fx.repo, 'app/index.ts'), 'utf8').replace(/\r\n/g, '\n'), userTrackedEdit);
+    assert.equal(readFileSync(join(fx.repo, 'app/shared.ts'), 'utf8').replace(/\r\n/g, '\n'), userStagedEdit);
+    assert.equal(readFileSync(join(fx.repo, 'docs/user-new.md'), 'utf8').replace(/\r\n/g, '\n'), userNewStaged);
+    assert.equal(readFileSync(join(fx.repo, 'app/new-a.ts'), 'utf8').replace(/\r\n/g, '\n'), userIgnoredA);
+    assert.equal(readFileSync(join(fx.repo, 'app/new-b.ts'), 'utf8').replace(/\r\n/g, '\n'), userIgnoredB);
+
+    // 2. 統合ブランチにはレビュー済み変更だけが正確に反映され、未レビューのステージ変更は一切混入しない
+    const committedFiles = (await g(fx.repo, 'diff', '--name-only', `${fx.base}..${targetBranch}`)).split(/\r?\n/).filter(Boolean).sort();
+    assert.deepEqual(committedFiles, ['app/index.ts', 'app/new-a.ts', 'app/new-b.ts']);
   });
 
-  it('R6-2: 統合処理中に利用者が許可範囲内ファイル（app/shared.ts）をステージしても、未レビュー変更は統合コミットへ絶対に混入しない', async () => {
-    // 経路 A: merge-tree 直後にステージ → 反映前検査で DIRTY_BASE_REPO 拒否、0 コミット、利用者編集保全
-    const fxA = await makeRepo();
-    const wtA = await makeWorktree(fxA, 'r62-a');
-    write(wtA.dir, 'app/new-a.ts', body('new-a'));
-    const shaA = await commitAll(wtA.dir, 'add app/new-a.ts');
-    await integrationBranch(fxA);
-    const headA = await g(fxA.repo, 'rev-parse', 'HEAD');
-    const unreviewedEdit = `${body('app-shared')}// UNREVIEWED USER EDIT\n`;
-    let injectedA = false;
-    const runnerA: ProcessRunner = {
-      async run(command, args, opts) {
-        const out = await runner.run(command, args, opts);
-        if (!injectedA && args[0] === 'merge-tree') {
-          injectedA = true;
-          write(fxA.repo, 'app/shared.ts', unreviewedEdit);
-          await g(fxA.repo, 'add', 'app/shared.ts');
-        }
-        return out;
-      },
-    };
-    const resA = await integrateSequentially({ runner: runnerA, repoDir: fxA.repo, units: [unit('a', wtA.branch, shaA, fxA.base)] });
-    assert.equal(resA.ok, false);
-    assert.equal(resA.rejections[0]?.code, 'DIRTY_BASE_REPO');
-    assert.equal(await g(fxA.repo, 'rev-parse', 'HEAD'), headA);
-    assert.equal(readFileSync(join(fxA.repo, 'app/shared.ts'), 'utf8').replace(/\r\n/g, '\n'), unreviewedEdit);
+  it('R9-4: ファイル削除（D）・通常改名（R）・大文字小文字のみの改名（case-only rename）をすべて正しく統合できる', async () => {
+    const fx = await makeRepo();
+    // 1. 通常削除（D）と通常改名（R）
+    const wt1 = await makeWorktree(fx, 'del-ren');
+    await g(wt1.dir, 'rm', '-q', 'app/shared.ts');
+    await g(wt1.dir, 'mv', 'app/index.ts', 'app/renamed-index.ts');
+    const sha1 = await commitAll(wt1.dir, 'delete shared and rename index');
+    const targetBranch = await integrationBranch(fx);
 
-    // 経路 B: 反映前検査を通過した直後（read-tree 直前）にステージされても、commit-tree は隔離ツリーのみをコミットするため
-    // 統合コミットに app/shared.ts は混入せず、利用者のステージ済み編集も保全される
-    const fxB = await makeRepo();
-    const wtB = await makeWorktree(fxB, 'r62-b');
-    write(wtB.dir, 'app/new-b.ts', body('new-b'));
-    const shaB = await commitAll(wtB.dir, 'add app/new-b.ts');
-    await integrationBranch(fxB);
-    const headB = await g(fxB.repo, 'rev-parse', 'HEAD');
-    let injectedB = false;
-    const runnerB: ProcessRunner = {
-      async run(command, args, opts) {
-        if (!injectedB && args[0] === 'read-tree') {
-          injectedB = true;
-          write(fxB.repo, 'app/shared.ts', unreviewedEdit);
-          await g(fxB.repo, 'add', 'app/shared.ts');
-        }
-        return runner.run(command, args, opts);
-      },
-    };
-    const resB = await integrateSequentially({ runner: runnerB, repoDir: fxB.repo, units: [unit('a', wtB.branch, shaB, fxB.base)] });
-    assert.equal(resB.ok, true, JSON.stringify(resB.rejections));
-    const committedFiles = (await g(fxB.repo, 'diff', '--name-only', `${headB}..HEAD`)).split(/\r?\n/).filter(Boolean);
-    assert.deepEqual(committedFiles, ['app/new-b.ts'], '未レビューの app/shared.ts は統合コミットに混入しない');
-    assert.equal(readFileSync(join(fxB.repo, 'app/shared.ts'), 'utf8').replace(/\r\n/g, '\n'), unreviewedEdit, '利用者のステージ済み編集は保全されている');
+    const res1 = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('u1', wt1.branch, sha1, fx.base)] });
+    assert.equal(res1.ok, true, JSON.stringify(res1.rejections));
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/shared.ts'), false, '削除ファイルが統合ツリーから消えている');
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/index.ts'), false, '改名元が統合ツリーから消えている');
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/renamed-index.ts'), true, '改名先が統合ツリーに存在する');
+
+    // 2. 大文字小文字のみの改名（case-only rename: app/renamed-index.ts -> app/Renamed-Index.ts）
+    const base2 = res1.headAfter!;
+    const wt2Dir = join(fx.dir, 'wt case-ren');
+    const created2 = await createIsolatedWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: wt2Dir, branch: 'task/case-ren', baseCommit: base2 });
+    assert.equal(created2.ok, true, JSON.stringify(created2));
+    // macOS / Windows の大文字小文字非区別 FS でも確実に case-only rename できるよう -f を付けて git mv する
+    await g(wt2Dir, 'mv', '-f', 'app/renamed-index.ts', 'app/Renamed-Index.ts');
+    const sha2 = await commitAll(wt2Dir, 'case-only rename');
+
+    const res2 = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('u2', 'task/case-ren', sha2, base2)] });
+    assert.equal(res2.ok, true, JSON.stringify(res2.rejections));
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/renamed-index.ts'), false, '旧大文字小文字パスが残らない');
+    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/Renamed-Index.ts'), true, '新大文字小文字パスが統合ツリーに存在する');
   });
 
-  it('R7-1 / R8-2: 反映途中に git switch main を試みても HEAD.lock で遮断され、main の ref も index も一切汚染されない', async () => {
-    // 経路 1 (R7-1): HEAD.lock 取得前（update-ref 前の commit-tree 直後）に git switch main → 事前検査で PROTECTED_BRANCH_BLOCKED
+  it('R7-1 / R8-2 / R8-3: update-ref 直前・直後に targetBranch がチェックアウトされた場合は TARGET_BRANCH_CHECKED_OUT で拒否・ロールバックし、ロールバック不能時は MERGE_ABORT_FAILED を報告する', async () => {
+    // 経路 1: update-ref 直前（preChecked 前）に git switch <targetBranch> → 事前検出で TARGET_BRANCH_CHECKED_OUT、0 更新
     const fx1 = await makeRepo();
-    const wt1 = await makeWorktree(fx1, 'r71-switch');
-    write(wt1.dir, 'app/new-r71.ts', body('new-r71'));
-    const sha1 = await commitAll(wt1.dir, 'add app/new-r71.ts');
-    await integrationBranch(fx1);
-    const mainBefore1 = await g(fx1.repo, 'rev-parse', 'main');
-    const integrationBefore1 = await g(fx1.repo, 'rev-parse', 'integration/run-1');
-
+    const wt1 = await makeWorktree(fx1, 'r82-pre');
+    write(wt1.dir, 'app/new-pre.ts', body('new-pre'));
+    const sha1 = await commitAll(wt1.dir, 'add pre');
+    const targetBranch = await integrationBranch(fx1);
+    const tipBefore1 = await g(fx1.repo, 'rev-parse', targetBranch);
     let switched1 = false;
-    const switchBeforeLock: ProcessRunner = {
+    const preSwitchRunner: ProcessRunner = {
       async run(command, args, opts) {
         const out = await runner.run(command, args, opts);
         if (!switched1 && args[0] === 'commit-tree') {
           switched1 = true;
-          await g(fx1.repo, 'switch', '-q', 'main');
+          await g(fx1.repo, 'switch', '-q', targetBranch);
         }
         return out;
       },
     };
-    const res1 = await integrateSequentially({ runner: switchBeforeLock, repoDir: fx1.repo, units: [unit('a', wt1.branch, sha1, fx1.base)] });
+    const res1 = await integrateSequentially({ runner: preSwitchRunner, repoDir: fx1.repo, targetBranch, units: [unit('a', wt1.branch, sha1, fx1.base)] });
     assert.equal(res1.ok, false);
-    assert.equal(res1.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
-    assert.equal(await g(fx1.repo, 'rev-parse', 'main'), mainBefore1, 'main は一切更新されない');
-    assert.equal(await g(fx1.repo, 'rev-parse', 'integration/run-1'), integrationBefore1);
+    assert.equal(res1.rejections[0]?.code, 'TARGET_BRANCH_CHECKED_OUT');
+    assert.equal(await g(fx1.repo, 'rev-parse', targetBranch), tipBefore1);
     assert.equal(await g(fx1.repo, 'status', '--porcelain'), '');
 
-    // 経路 2 (R8-2): HEAD.lock 保持中（read-tree -m 直前）に git switch main を試みる
-    // → Git 自身が HEAD.lock で switch を拒否するため main の ref も index も汚染されず、統合ブランチ側のみ正常完了する
+    // 経路 2: preChecked 通過後・update-ref 直前に git switch <targetBranch> → update-ref 後の再検証で検知し、逆方向 update-ref でクリーンにロールバック
     const fx2 = await makeRepo();
-    const wt2 = await makeWorktree(fx2, 'r82-switch');
-    write(wt2.dir, 'app/added-r82.ts', body('added-r82'));
-    const sha2 = await commitAll(wt2.dir, 'add app/added-r82.ts');
-    await integrationBranch(fx2);
-    const mainBefore2 = await g(fx2.repo, 'rev-parse', 'main');
-    let switchAttemptExit: number | null = null;
-    const switchDuringLock: ProcessRunner = {
+    const wt2 = await makeWorktree(fx2, 'r82-post');
+    write(wt2.dir, 'app/new-post.ts', body('new-post'));
+    const sha2 = await commitAll(wt2.dir, 'add post');
+    const targetBranch2 = await integrationBranch(fx2);
+    const tipBefore2 = await g(fx2.repo, 'rev-parse', targetBranch2);
+    let switched2 = false;
+    const postSwitchRunner: ProcessRunner = {
       async run(command, args, opts) {
-        if (switchAttemptExit === null && args[0] === 'read-tree' && !args.includes('-n')) {
-          const sw = await runner.run('git', ['switch', '-q', 'main'], { cwd: fx2.repo, timeoutMs: 10_000 });
-          switchAttemptExit = sw.exitCode;
+        if (!switched2 && args[0] === 'update-ref') {
+          switched2 = true;
+          await g(fx2.repo, 'switch', '-q', targetBranch2);
         }
         return runner.run(command, args, opts);
       },
     };
-    const res2 = await integrateSequentially({ runner: switchDuringLock, repoDir: fx2.repo, units: [unit('a', wt2.branch, sha2, fx2.base)] });
-    assert.notEqual(switchAttemptExit, 0, 'HEAD.lock により git switch main は拒否される');
-    assert.equal(res2.ok, true, JSON.stringify(res2.rejections));
-    assert.equal(await g(fx2.repo, 'rev-parse', 'main'), mainBefore2, 'main のコミットは不変');
-    assert.equal(await g(fx2.repo, 'symbolic-ref', '--short', 'HEAD'), 'integration/run-1');
-    assert.equal(await g(fx2.repo, 'status', '--porcelain'), '');
-    await g(fx2.repo, 'switch', '-q', 'main');
-    assert.equal(await g(fx2.repo, 'status', '--porcelain'), '', 'main の index にも一切混入なし');
+    const res2 = await integrateSequentially({ runner: postSwitchRunner, repoDir: fx2.repo, targetBranch: targetBranch2, units: [unit('a', wt2.branch, sha2, fx2.base)] });
+    assert.equal(res2.ok, false);
+    assert.deepEqual(res2.rejections.map((r) => r.code), ['TARGET_BRANCH_CHECKED_OUT']);
+    assert.match(res2.rejections[0]?.detail ?? '', /rolled back cleanly/);
+    assert.equal(await g(fx2.repo, 'rev-parse', targetBranch2), tipBefore2, 'ref が元の SHA にロールバックされている');
+    assert.equal(await g(fx2.repo, 'status', '--porcelain'), '', 'チェックアウト直後の作業ツリー・index は無傷');
 
-    // 経路 3 (R8-2): HEAD.lock 解放直後（update-ref 直前）に git switch main が割り込んでも、
-    // main の ref は不変・統合 ref と index/worktree の両方がロールバックされ main の index 汚染ゼロで拒否する
+    // 経路 3 (R8-3): ロールバック時に ref ロック競合で逆方向 update-ref が失敗したら MERGE_ABORT_FAILED を明示報告
     const fx3 = await makeRepo();
-    const wt3 = await makeWorktree(fx3, 'r82-switch-before-updateref');
-    write(wt3.dir, 'app/added-r82-3.ts', body('added-r82-3'));
-    const sha3 = await commitAll(wt3.dir, 'add app/added-r82-3.ts');
-    await integrationBranch(fx3);
-    const mainBefore3 = await g(fx3.repo, 'rev-parse', 'main');
-    const integrationBefore3 = await g(fx3.repo, 'rev-parse', 'integration/run-1');
-    let switched3 = false;
-    const switchBeforeUpdateRef: ProcessRunner = {
-      async run(command, args, opts) {
-        if (!switched3 && args[0] === 'update-ref') {
-          switched3 = true;
-          await g(fx3.repo, 'switch', '-q', 'main');
-        }
-        return runner.run(command, args, opts);
-      },
-    };
-    const res3 = await integrateSequentially({ runner: switchBeforeUpdateRef, repoDir: fx3.repo, units: [unit('a', wt3.branch, sha3, fx3.base)] });
-    assert.equal(res3.ok, false);
-    assert.equal(res3.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
-    assert.equal(await g(fx3.repo, 'rev-parse', 'main'), mainBefore3, 'main のコミットは不変');
-    assert.equal(await g(fx3.repo, 'rev-parse', 'integration/run-1'), integrationBefore3, '統合 ref もロールバック済み');
-    assert.equal(await g(fx3.repo, 'status', '--porcelain'), '', 'main の index・作業ツリーに一切残留なし');
-    assert.equal(existsSync(join(fx3.repo, 'app/added-r82-3.ts')), false);
-  });
-
-  it('R7-2 / R8-1: .git/info/exclude と .gitignore の ignore ファイルは事前存在でも書込み直前割込みでも絶対に上書きしない', async () => {
-    for (const ignoreKind of ['info-exclude', 'gitignore'] as const) {
-      for (const timing of ['before', 'race-before-checkout'] as const) {
-        const fx = await makeRepo();
-        const wt = await makeWorktree(fx, `r81-${ignoreKind}-${timing}`);
-        write(wt.dir, 'app/new-r81.ts', body('reviewed-new'));
-        const sha = await commitAll(wt.dir, 'add app/new-r81.ts');
-        await integrationBranch(fx);
-        if (ignoreKind === 'info-exclude') {
-          const excludeFile = join(fx.repo, '.git', 'info', 'exclude');
-          writeFileSync(excludeFile, `${readFileSync(excludeFile, 'utf8')}\napp/new-r81.ts\n`);
-        } else {
-          write(fx.repo, '.gitignore', 'app/new-r81.ts\n');
-          await commitAll(fx.repo, 'ignore app/new-r81.ts');
-        }
-        const head = await g(fx.repo, 'rev-parse', 'HEAD');
-        const preciousIgnored = '// mine: precious ignored file\n';
-        if (timing === 'before') write(fx.repo, 'app/new-r81.ts', preciousIgnored);
-
-        let injected = false;
-        const r81Runner: ProcessRunner = {
-          async run(command, args, opts) {
-            if (timing === 'race-before-checkout' && !injected && args[0] === 'checkout-index' && !args.includes('-f')) {
-              injected = true;
-              write(fx.repo, 'app/new-r81.ts', preciousIgnored);
-            }
-            return runner.run(command, args, opts);
-          },
-        };
-        const res = await integrateSequentially({ runner: r81Runner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-        assert.equal(res.ok, false, `${ignoreKind}/${timing}`);
-        assert.equal(res.rejections[0]?.code, 'GIT_COMMAND_FAILED', `${ignoreKind}/${timing}`);
-        assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, `${ignoreKind}/${timing}: HEAD 不変`);
-        assert.equal(
-          readFileSync(join(fx.repo, 'app/new-r81.ts'), 'utf8').replace(/\r\n/g, '\n'),
-          preciousIgnored,
-          `${ignoreKind}/${timing}: ignore ファイルが保全されている`,
-        );
-        assert.equal(await g(fx.repo, 'status', '--porcelain'), '', `${ignoreKind}/${timing}: インデックスもロールバック済み`);
-      }
-    }
-  });
-
-  it('R8-3: 反映後検証失敗時の ref ロールバックがロック競合で失敗したら MERGE_ABORT_FAILED を明示報告する', async () => {
-    const fx = await makeRepo();
-    const wt = await makeWorktree(fx, 'r83-rollback-fail');
-    write(wt.dir, 'app/new-r83.ts', body('new-r83'));
-    const sha = await commitAll(wt.dir, 'add app/new-r83.ts');
-    await integrationBranch(fx);
-    const refLockPath = join(fx.repo, '.git', 'refs', 'heads', 'integration', 'run-1.lock');
-
+    const wt3 = await makeWorktree(fx3, 'r83-lock');
+    write(wt3.dir, 'app/new-r83.ts', body('new-r83'));
+    const sha3 = await commitAll(wt3.dir, 'add r83');
+    const targetBranch3 = await integrationBranch(fx3);
+    const refLockPath = join(fx3.repo, '.git', 'refs', 'heads', 'integration', 'run-1.lock');
     let updatedOnce = false;
     const lockFailRunner: ProcessRunner = {
       async run(command, args, opts) {
-        // 反映後の HEAD 検証を失敗させてロールバック経路へ入れ、同時に ref lock を置いてロールバック用 update-ref を失敗させる
-        if (updatedOnce && args[0] === 'rev-parse' && args.includes('HEAD^{commit}')) {
+        if (updatedOnce && args[0] === 'rev-parse' && args.includes(`refs/heads/${targetBranch3}^{commit}`)) {
           writeFileSync(refLockPath, 'locked');
-          return { exitCode: 128, signal: null, stdout: '', stderr: 'injected head verify failure', timedOut: false, truncated: false, durationMs: 0 };
+          return { exitCode: 128, signal: null, stdout: '', stderr: 'injected verify failure', timedOut: false, truncated: false, durationMs: 0 };
         }
         const out = await runner.run(command, args, opts);
         if (args[0] === 'update-ref' && out.exitCode === 0) updatedOnce = true;
@@ -1263,35 +1124,36 @@ describe('RG-HIGH-7 integrateSequentially', () => {
       },
     };
     try {
-      const res = await integrateSequentially({ runner: lockFailRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-      assert.equal(res.ok, false);
-      assert.ok(res.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res.rejections));
-      assert.ok(res.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res.rejections));
-      assert.match(res.rejections[0]?.detail ?? '', /rollback incomplete/);
+      const res3 = await integrateSequentially({ runner: lockFailRunner, repoDir: fx3.repo, targetBranch: targetBranch3, units: [unit('a', wt3.branch, sha3, fx3.base)] });
+      assert.equal(res3.ok, false);
+      assert.ok(res3.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res3.rejections));
+      assert.ok(res3.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res3.rejections));
+      assert.match(res3.rejections[0]?.detail ?? '', /rollback incomplete/);
     } finally {
       rmSync(refLockPath, { force: true });
     }
   });
 
-  it('R7-3: branch.<integration>.mergeOptions=--squash が設定されていても squash にならず、ref と HEAD の両方が構築済みコミット SHA へ更新される', async () => {
+  it('R7-3: branch.<integration>.mergeOptions=--squash が設定されていても squash にならず、2 親の --no-ff コミットへ正確に更新される', async () => {
     const fx = await makeRepo();
     const wt = await makeWorktree(fx, 'r73-squash');
     write(wt.dir, 'app/new-r73.ts', body('new-r73'));
     const sha = await commitAll(wt.dir, 'add app/new-r73.ts');
-    await integrationBranch(fx);
-    const headBefore = await g(fx.repo, 'rev-parse', 'HEAD');
+    const targetBranch = await integrationBranch(fx);
+    const headBefore = await g(fx.repo, 'rev-parse', targetBranch);
     await g(fx.repo, 'config', 'branch.integration/run-1.mergeOptions', '--squash');
 
-    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.deepEqual(res.integrated, ['a']);
     assert.notEqual(res.headAfter, headBefore);
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), res.headAfter);
-    assert.equal(await g(fx.repo, 'rev-parse', 'refs/heads/integration/run-1'), res.headAfter);
-    assert.equal(await g(fx.repo, 'status', '--porcelain'), '', 'ステージ残留なし');
+    assert.equal(await g(fx.repo, 'rev-parse', `refs/heads/${targetBranch}`), res.headAfter);
+    const parents = (await g(fx.repo, 'log', targetBranch, '-1', '--format=%P')).split(' ');
+    assert.deepEqual(parents, [headBefore, sha], '2 親の --no-ff マージコミット');
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '', 'ベース作業ツリーにステージ残留なし');
   });
 
-  it('マージ衝突時は git merge --abort でベースをクリーンに戻して失敗を返す', async () => {
+  it('マージ衝突時はベース作業ツリーを一切汚さず MERGE_CONFLICT を返す', async () => {
     const fx = await makeRepo();
     const a = await makeWorktree(fx, 'dup-file');
     const b = await makeWorktree(fx, 'dup-dir');
@@ -1299,10 +1161,11 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     write(b.dir, 'app/dup/inner.txt', body('dir'));
     const shaA = await commitAll(a.dir, 'file');
     const shaB = await commitAll(b.dir, 'dir');
-    await integrationBranch(fx);
+    const targetBranch = await integrationBranch(fx);
     const res = await integrateSequentially({
       ...ctx,
       repoDir: fx.repo,
+      targetBranch,
       units: [unit('a', a.branch, shaA, fx.base), unit('b', b.branch, shaB, fx.base)],
     });
     assert.equal(res.ok, false);
@@ -1316,8 +1179,8 @@ describe('RG-HIGH-7 integrateSequentially', () => {
 
   it('baseCommit が統合先 HEAD の祖先でない（別系統ブランチの commit）ときは BASE_NOT_ANCESTOR で拒否する', async () => {
     const fx = await makeRepo();
-    await integrationBranch(fx);
-    const integrationHead = await g(fx.repo, 'rev-parse', 'HEAD');
+    const targetBranch = await integrationBranch(fx);
+    const integrationHead = await g(fx.repo, 'rev-parse', targetBranch);
     // main から分岐した別系統コミットを baseCommit に指定する（統合ブランチ HEAD の祖先ではない）
     const orphan = await makeWorktree(fx, 'orphan-base');
     write(orphan.dir, 'app/unrelated.ts', body('unrelated'));
@@ -1328,12 +1191,13 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const res = await integrateSequentially({
       ...ctx,
       repoDir: fx.repo,
+      targetBranch,
       units: [unit('orphan', orphan.branch, childSha, unrelatedBase, { scope: { allowedPaths: ['app/child.ts'], readOnlyPaths: [], excludedPaths: [] } })],
     });
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'BASE_NOT_ANCESTOR');
     assert.deepEqual(res.integrated, []);
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), integrationHead);
+    assert.equal(await g(fx.repo, 'rev-parse', targetBranch), integrationHead);
   });
 });
 

@@ -12,7 +12,7 @@
  * - dirty な worktree は `--force` で壊さず、保全して報告する。
  * - 返却値・詳細文字列に生 stderr・実機絶対パス・秘密値を含めない（終了コードと固定文言のみ。名前は `redactText`）。
  */
-import { closeSync, existsSync, lstatSync, openSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, sep } from 'node:path';
 import type { ProcessRunner } from '../contracts/ports.ts';
 import { isPathWithin, isPathWithinInsensitive, normalizeRepoRelPath, pathsOverlap } from '../contracts/schemas.ts';
@@ -714,6 +714,7 @@ export type IntegrationRejectionCode =
   | 'GIT_NOT_INITIALIZED'
   | 'DETACHED_HEAD'
   | 'PROTECTED_BRANCH_BLOCKED'
+  | 'TARGET_BRANCH_CHECKED_OUT'
   | 'DIRTY_BASE_REPO'
   | 'CHILD_TASK_FAILED'
   | 'INVALID_REF'
@@ -738,6 +739,12 @@ export interface IntegrationRejection {
 
 export interface IntegrateSequentiallyInput extends GitContext {
   repoDir: string;
+  /**
+   * 統合先の非チェックアウト専用ブランチ名（例: `integration/run-1`）。
+   * 利用者の checkout・index・保護ブランチを一切巻き込まないよう、どの worktree にもチェックアウトされていない
+   * 専用統合ブランチのみを受け入れ、マージ計算・差分検証・コミット構築・原子的 ref 更新をオブジェクトストア上で完結させる。
+   */
+  targetBranch: string;
   units: readonly IntegrationUnit[];
   /** 追加で保護するブランチ。`DEFAULT_PROTECTED_BRANCHES`（`main` / `master` / `release/*` / `production`）との和集合で評価し、既定は解除できない。 */
   protectedBranches?: readonly string[];
@@ -768,53 +775,92 @@ interface ValidatedUnit {
   report: WorktreeDiffReport;
 }
 
+/** 指定 ref（`refs/heads/...`）がいずれかの worktree（メイン含む）にチェックアウトされているか検査する。 */
+async function isRefCheckedOut(
+  ctx: GitContext,
+  repoDir: string,
+  targetRef: string,
+): Promise<{ ok: true; checkedOut: boolean } | { ok: false; detail: string }> {
+  const listed = await git(ctx, repoDir, ['worktree', 'list', '--porcelain', '-z']);
+  if (!listed.ok) return { ok: false, detail: gitFailureDetail('worktree list', listed) };
+  const needle = `branch ${targetRef}`;
+  const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
+  const needleLower = needle.toLowerCase();
+  const checkedOut = listed.stdout
+    .split('\0')
+    .some((record) => (caseInsensitive ? record.toLowerCase() === needleLower : record === needle));
+  return { ok: true, checkedOut };
+}
+
+/** 指定 ref がシンボリック ref でないことを確認する（`refs/heads/alias -> refs/heads/main` のような迂回を遮断）。 */
+async function checkNotSymbolicRef(
+  ctx: GitContext,
+  repoDir: string,
+  targetRef: string,
+): Promise<{ ok: true } | { ok: false; code: 'INVALID_REF' | 'GIT_COMMAND_FAILED'; detail: string }> {
+  const sym = await git(ctx, repoDir, ['symbolic-ref', '--quiet', targetRef]);
+  if (sym.ok) return { ok: false, code: 'INVALID_REF', detail: 'targetBranch must not be a symbolic ref' };
+  if (sym.exitCode !== 1) return { ok: false, code: 'GIT_COMMAND_FAILED', detail: gitFailureDetail('symbolic-ref', sym) };
+  return { ok: true };
+}
+
 /**
- * 隔離 worktree のブランチを、専用の統合ブランチへ決定的順序（`unitId` の昇順）で `--no-ff` 統合する。
- *
- * 事前検証（1 件でも失敗すれば 1 コミットも統合しない）:
- * - 現在のブランチが保護ブランチ・detached HEAD でない / ベースリポジトリが汚れていない
- * - 各単位が `completed`、レビュー済み SHA が完全 SHA で、ブランチ先頭と完全一致、ベースの子孫
- * - 差分がスコープ内（rename / copy の両端検証）、単位間で同一ファイル・共有 lockfile が衝突しない
- *
- * 各単位は `git merge --no-commit --no-ff` で統合先 HEAD へ実際にマージし、ステージ済みのマージ結果にもスコープ
- * （`R` / `C` は両端）を適用してから `git commit` で確定する。衝突・スコープ違反時は `git merge --abort` で
- * ベースを元に戻し、以降は統合しない。push・force は行わない。
+ * 隔離 worktree のブランチを、非チェックアウトの専用統合ブランチ（`targetBranch`）へ決定的順序（`unitId` 昇順）で
+ * `--no-ff` 統合する。作業ツリー・`.git/index`・`HEAD` を一切変更せずオブジェクトストアと原子的 `update-ref` のみで
+ * 完結するため、利用者の並行編集・ignore ファイル・保護ブランチ切替を一切巻き込まない（RG-HIGH-7 / R6〜R9 根本解消）。
  */
 export async function integrateSequentially(input: IntegrateSequentiallyInput): Promise<IntegrateSequentiallyResult> {
   if (input.units.length === 0) return rejected([{ code: 'NO_UNITS', unitId: null, detail: 'no units to integrate' }]);
 
-  // --- 統合先ブランチ（保護ブランチへの直接統合を禁止） ---
-  const state = await inspectBaseRepo(input, input.repoDir);
-  if (!state.isGitRepo || state.root === null || state.headSha === null) {
-    return rejected([{ code: 'GIT_NOT_INITIALIZED', unitId: null, detail: 'base repository is not initialized' }]);
+  const integrationBranch = input.targetBranch;
+  if (!isSafeRefName(integrationBranch)) {
+    return rejected([{ code: 'INVALID_REF', unitId: null, detail: 'targetBranch is not a safe ref name' }]);
   }
-  // R2-1: `repoDir` がサブディレクトリでも、以降の git 実行はすべて確定したリポジトリルートで行う。
-  const repoDir = state.root;
-  const symbolic = await git(input, repoDir, ['symbolic-ref', '-q', 'HEAD']);
-  const headRef = symbolic.stdout.trim();
-  if (!symbolic.ok || !headRef.startsWith('refs/heads/')) {
-    return rejected([{ code: 'DETACHED_HEAD', unitId: null, detail: 'HEAD is detached; refusing to integrate' }], { headBefore: state.headSha });
-  }
-  const integrationBranch = headRef.slice('refs/heads/'.length);
   const protectedBranches = [...DEFAULT_PROTECTED_BRANCHES, ...(input.protectedBranches ?? [])];
   if (matchesProtectedBranch(integrationBranch, protectedBranches)) {
     return rejected(
       [{ code: 'PROTECTED_BRANCH_BLOCKED', unitId: null, detail: `refusing to integrate directly into protected branch ${redactText(integrationBranch)}` }],
-      { integrationBranch, headBefore: state.headSha },
+      { integrationBranch },
     );
   }
-  if (!state.inProgress.ok) {
-    return rejected([{ code: 'GIT_COMMAND_FAILED', unitId: null, detail: state.inProgress.detail }], { integrationBranch, headBefore: state.headSha });
+
+  // R2-1: `repoDir` がサブディレクトリでも、以降の git 実行はすべて確定したリポジトリルートで行う。
+  const top = await resolveRepoRoot(input, input.repoDir);
+  if (!top.ok) {
+    return rejected([{ code: 'GIT_NOT_INITIALIZED', unitId: null, detail: 'base repository is not initialized' }], { integrationBranch });
   }
-  if (state.dirtyLines.length > 0 || state.inProgress.op !== null) {
-    const detail =
-      state.inProgress.op === null
-        ? `${state.dirtyLines.length} uncommitted or untracked change(s) in the base repository`
-        : `a ${state.inProgress.op} operation is in progress in the base repository`;
-    return rejected([{ code: 'DIRTY_BASE_REPO', unitId: null, detail }], { integrationBranch, headBefore: state.headSha });
+  const repoDir = top.root;
+
+  const targetRef = `refs/heads/${integrationBranch}`;
+  const initialSym = await checkNotSymbolicRef(input, repoDir, targetRef);
+  if (!initialSym.ok) {
+    return rejected([{ code: initialSym.code, unitId: null, detail: initialSym.detail }], { integrationBranch });
+  }
+  const targetTip = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
+  const headBefore = targetTip.stdout.trim();
+  if (!targetTip.ok || !isFullCommitSha(headBefore)) {
+    return rejected([{ code: 'BRANCH_NOT_FOUND', unitId: null, detail: 'targetBranch does not exist in the repository' }], { integrationBranch });
   }
 
-  // --- 単位の事前検証（統合前にすべて） ---
+  // 非チェックアウト制約: どの worktree にもチェックアウトされていない専用統合ブランチだけを受け入れる
+  const initialChecked = await isRefCheckedOut(input, repoDir, targetRef);
+  if (!initialChecked.ok) {
+    return rejected([{ code: 'GIT_COMMAND_FAILED', unitId: null, detail: initialChecked.detail }], { integrationBranch, headBefore });
+  }
+  if (initialChecked.checkedOut) {
+    return rejected(
+      [
+        {
+          code: 'TARGET_BRANCH_CHECKED_OUT',
+          unitId: null,
+          detail: `targetBranch ${redactText(integrationBranch)} is currently checked out in a worktree; use an un-checked-out integration branch`,
+        },
+      ],
+      { integrationBranch, headBefore },
+    );
+  }
+
+  // --- 単位の事前検証（統合前にすべて。1 件でも違反があれば 1 コミットも統合しない） ---
   const units = [...input.units].sort((a, b) => (a.unitId < b.unitId ? -1 : a.unitId > b.unitId ? 1 : 0));
   const rejections: IntegrationRejection[] = [];
   const validated: ValidatedUnit[] = [];
@@ -826,28 +872,29 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
       continue;
     }
     seen.add(unit.unitId);
-    const report = await validateUnit({ ...input, repoDir }, unit, state.headSha, rejections);
+    const report = await validateUnit({ ...input, repoDir }, unit, headBefore, rejections);
     if (report !== null) validated.push({ unit, report });
   }
 
   if (rejections.length === 0) rejections.push(...detectCrossUnitConflicts(validated));
-  if (rejections.length > 0) return rejected(rejections, { integrationBranch, headBefore: state.headSha });
+  if (rejections.length > 0) return rejected(rejections, { integrationBranch, headBefore });
 
   const lockfileChanges = validated
     .filter((v) => v.report.lockfileChanges.length > 0)
     .map((v) => ({ unitId: v.unit.unitId, paths: v.report.lockfileChanges }));
 
-  // --- 順次統合（隔離マージツリー上でマージ・スコープ検証・コミット構築を完結させ、利用者の index を共有しない: R6-1・R6-2） ---
-  let currentHead = state.headSha;
+  // --- 順次統合（オブジェクトストア完結: merge-tree → diff → commit-tree → 原子的 update-ref） ---
+  let currentHead = headBefore;
   const integrated: string[] = [];
   for (const { unit } of validated) {
     const unitId = redactText(unit.unitId);
     const fail = async (failures: IntegrationRejection[]): Promise<IntegrateSequentiallyResult> => {
-      const after = await inspectBaseRepo(input, repoDir);
-      return rejected(failures, { integrationBranch, integrated, headBefore: state.headSha, headAfter: after.headSha, lockfileChanges });
+      const tipNow = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
+      const headAfter = tipNow.ok && isFullCommitSha(tipNow.stdout.trim()) ? tipNow.stdout.trim() : null;
+      return rejected(failures, { integrationBranch, integrated, headBefore, headAfter, lockfileChanges });
     };
 
-    // 1. 既統合（Already up to date）確認: レビュー済み SHA が既に currentHead の祖先なら新規コミット不要
+    // 1. 既統合（Already up to date）確認
     const already = await git(input, repoDir, ['merge-base', '--is-ancestor', unit.reviewedCommitSha, currentHead]);
     if (already.ok) {
       integrated.push(unitId);
@@ -857,7 +904,7 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
       return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('merge-base --is-ancestor', already) }]);
     }
 
-    // 2. 作業ツリー・インデックスに一切触れずに、オブジェクトストア上で 3-way マージツリーを計算する
+    // 2. 作業ツリー・index に一切触れずオブジェクトストア上で 3-way マージツリーを計算
     const mergedTree = await git(input, repoDir, ['merge-tree', '--write-tree', '--no-messages', currentHead, unit.reviewedCommitSha]);
     if (!mergedTree.ok) {
       const conflict = mergedTree.exitCode === 1;
@@ -868,8 +915,7 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
       return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'merge-tree did not produce a valid tree SHA' }]);
     }
 
-    // 3. R1-2 / R3-1 / R6-2: 統合直前 HEAD と不変の隔離マージツリーの差分へスコープ検証を適用する
-    // （利用者の index を一切共有しないため、並行ステージされた未レビュー変更が検査やコミットに混入しない）
+    // 3. R1-2 / R3-1 / R6-2: 統合直前コミットと不変マージツリーの差分へスコープ検証を適用
     const result = await git(input, repoDir, ['diff', ...NAME_STATUS_DIFF_FLAGS, currentHead, treeSha, '--']);
     if (!result.ok) return fail([{ code: 'DIFF_FAILED', unitId, detail: gitFailureDetail('diff', result) }]);
     let resultEntries: NameStatusEntry[];
@@ -887,7 +933,7 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
       return fail([{ code: 'SCOPE_VIOLATION', unitId, detail: redactText(`merge result has ${resultEvaluation.violations.length} scope violation(s): ${summary}`) }]);
     }
 
-    // 4. 検証済みの不変マージツリーだけから --no-ff マージコミットを構築する（利用者の index は参照しない: R6-2）
+    // 4. 検証済みの不変マージツリーだけから --no-ff マージコミットを構築（利用者の index は一切参照しない）
     const safeUnitLabel = unitId.replace(/[\r\n]+/g, ' ');
     const commitMsg = `Merge unit ${safeUnitLabel} (${unit.reviewedCommitSha.slice(0, 12)})`;
     const created = await git(input, repoDir, ['commit-tree', treeSha, '-p', currentHead, '-p', unit.reviewedCommitSha, '-m', commitMsg]);
@@ -897,295 +943,66 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
       return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'commit-tree did not produce a valid commit SHA' }]);
     }
 
-    // 5. HEAD.lock（O_CREAT|O_EXCL）を取得し、反映完了まで `git switch main` 等のブランチ切替を OS/Git レベルで遮断する（R7-1・R8-2）
-    const headPathRes = await git(input, repoDir, ['rev-parse', '--path-format=absolute', '--git-path', 'HEAD']);
-    const headFilePath = headPathRes.stdout.replace(/\r?\n$/, '');
-    if (!headPathRes.ok || headFilePath === '') {
-      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('rev-parse --git-path HEAD', headPathRes) }]);
-    }
-    const headLockPath = `${headFilePath}.lock`;
-    let headLockAcquired = false;
-    const releaseHeadLock = (): void => {
-      if (!headLockAcquired) return;
-      headLockAcquired = false;
-      try {
-        rmSync(headLockPath, { force: true });
-      } catch {
-        // 既に削除済みなら無視
-      }
-    };
-    try {
-      const fd = openSync(headLockPath, 'wx');
-      closeSync(fd);
-      headLockAcquired = true;
-    } catch {
-      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'HEAD is locked by another git operation' }]);
+    // 5. ref 更新直前にシンボリック ref でないこと・非チェックアウト状態を再確認
+    const preSym = await checkNotSymbolicRef(input, repoDir, targetRef);
+    if (!preSym.ok) return fail([{ code: preSym.code, unitId, detail: preSym.detail }]);
+    const preChecked = await isRefCheckedOut(input, repoDir, targetRef);
+    if (!preChecked.ok) return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: preChecked.detail }]);
+    if (preChecked.checkedOut) {
+      return fail([
+        {
+          code: 'TARGET_BRANCH_CHECKED_OUT',
+          unitId,
+          detail: `targetBranch ${redactText(integrationBranch)} became checked out before ref update`,
+        },
+      ]);
     }
 
-    try {
-      // HEAD.lock 保持下でブランチ・HEAD・クリーン状態・進行中操作・ignored/未追跡衝突を再検証（R2-2・R4-1・R5-1・R6-1・R7-1・R7-2）
-      const preApply = await inspectBaseRepo(input, repoDir);
-      const preBranch = await git(input, repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-      if (!preApply.isGitRepo || !preApply.inProgress.ok || preApply.headSha !== currentHead || !preBranch.ok || preBranch.stdout.trim() !== integrationBranch) {
-        const switched = preBranch.ok ? preBranch.stdout.trim() : null;
-        const code: IntegrationRejectionCode =
-          switched !== null && matchesProtectedBranch(switched, protectedBranches) ? 'PROTECTED_BRANCH_BLOCKED' : 'GIT_COMMAND_FAILED';
-        return fail([{ code, unitId, detail: 'base repository state changed or became unreadable before applying merge' }]);
-      }
-      if (preApply.dirtyLines.length > 0 || preApply.inProgress.op !== null) {
-        return fail([{ code: 'DIRTY_BASE_REPO', unitId, detail: 'base repository became dirty before applying merge; concurrent edits preserved' }]);
-      }
-      const preCollision = await detectUntrackedOrIgnoredCollision(input, repoDir, resultEntries);
-      if (!preCollision.ok) return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: preCollision.detail }]);
-      if (preCollision.collidedPath !== null) {
-        return fail([
-          {
-            code: 'GIT_COMMAND_FAILED',
-            unitId,
-            detail: `untracked or ignored file would be overwritten: ${preCollision.collidedPath}`,
-          },
-        ]);
-      }
-
-      // ドライラン（ファイル・index ともに非変更）で未コミット衝突・未追跡衝突を事前確認
-      const drySync = await git(input, repoDir, ['read-tree', '-n', '-u', '-m', currentHead, mergeCommitSha]);
-      if (!drySync.ok) {
-        return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('read-tree --dry-run', drySync) }]);
-      }
-
-      // 6. R8-1: インデックスだけ先に 2-way 更新（作業ツリー非変更・無関係なステージ編集は保全）し、
-      // 新規追加ファイルは `git checkout-index`（--force なし = O_EXCL）で 1 件ずつ作成することで、
-      // 最終検査と書込みの間の割り込みで作成された ignore ファイル（.git/info/exclude / .gitignore）も原子的に保全する。
-      const indexUpdated = await git(input, repoDir, ['read-tree', '-m', currentHead, mergeCommitSha]);
-      if (!indexUpdated.ok) {
-        return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('read-tree -m', indexUpdated) }]);
-      }
-
-      const addedPaths: string[] = [];
-      const modifiedPaths: string[] = [];
-      const deletedPaths: string[] = [];
-      for (const e of resultEntries) {
-        if (e.status === 'A' || e.status === 'C') {
-          addedPaths.push(e.newPath);
-        } else if (e.status === 'R') {
-          if (e.oldPath !== null && e.oldPath.toLowerCase() === e.newPath.toLowerCase()) {
-            modifiedPaths.push(e.newPath);
-          } else {
-            addedPaths.push(e.newPath);
-            if (e.oldPath !== null) deletedPaths.push(e.oldPath);
-          }
-        } else if (e.status === 'D') {
-          deletedPaths.push(e.newPath);
-        } else {
-          modifiedPaths.push(e.newPath);
-        }
-      }
-
-      const createdByUs: string[] = [];
-      const rollbackIndexAndWorktree = async (restoreTracked: boolean): Promise<boolean> => {
-        for (const p of createdByUs) {
-          try {
-            rmSync(join(repoDir, p), { force: true });
-          } catch {
-            // 後続の状態確認で検知する
-          }
-        }
-        // 新規追加パスは currentHead には存在しないため、作業ツリー（利用者の ignore ファイル等）に触れずに index からのみ除去する
-        if (addedPaths.length > 0) {
-          const rmIdx = await git(input, repoDir, ['rm', '--cached', '-f', '-q', '--ignore-unmatch', '--', ...addedPaths]);
-          if (!rmIdx.ok) return false;
-        }
-        const trackedToRevert = [...new Set([...modifiedPaths, ...deletedPaths])];
-        if (trackedToRevert.length > 0) {
-          const revertedIdx = await git(input, repoDir, ['read-tree', '-m', mergeCommitSha, currentHead]);
-          if (!revertedIdx.ok) return false;
-          if (restoreTracked) {
-            const restored = await git(input, repoDir, ['checkout-index', '-f', '--', ...trackedToRevert]);
-            if (!restored.ok) return false;
-          }
-        }
-        return true;
-      };
-
-      // 6a. 新規追加先を O_EXCL（--force なし）で原子的に作成（既存・ignore ファイルは決して上書きしない: R8-1）
-      for (const p of addedPaths) {
-        const co = await git(input, repoDir, ['checkout-index', '--', p]);
-        if (!co.ok) {
-          const rolledBack = await rollbackIndexAndWorktree(false);
-          const failures: IntegrationRejection[] = [
-            { code: 'GIT_COMMAND_FAILED', unitId, detail: `file already exists or checkout-index failed for ${redactText(p)}` },
-          ];
-          if (!rolledBack) {
-            failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'index rollback after checkout-index failure did not complete' });
-          }
-          return fail(failures);
-        }
-        createdByUs.push(p);
-      }
-
-      // 6b. 既存追跡ファイルの変更・削除を反映する前に、作業ツリーが currentHead と一致（並行未ステージ編集ゼロ）しているか再確認
-      const trackedTargets = [...new Set([...modifiedPaths, ...deletedPaths])];
-      if (trackedTargets.length > 0) {
-        const wtDiff = await git(input, repoDir, ['diff', '--name-only', '--no-relative', '--ignore-submodules=none', currentHead, '--', ...trackedTargets]);
-        if (!wtDiff.ok || wtDiff.stdout.trim() !== '') {
-          const rolledBack = await rollbackIndexAndWorktree(false);
-          const failures: IntegrationRejection[] = [
-            {
-              code: 'GIT_COMMAND_FAILED',
-              unitId,
-              detail: 'tracked target file was modified concurrently before worktree update; user edit preserved',
-            },
-          ];
-          if (!rolledBack) {
-            failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'index rollback after concurrent edit did not complete' });
-          }
-          return fail(failures);
-        }
-      }
-
-      // 6c. 変更対象（既存追跡ファイル）の書出し・削除対象の除去
-      if (modifiedPaths.length > 0) {
-        const coMod = await git(input, repoDir, ['checkout-index', '-f', '--', ...modifiedPaths]);
-        if (!coMod.ok) {
-          const rolledBack = await rollbackIndexAndWorktree(true);
-          const failures: IntegrationRejection[] = [{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('checkout-index -f', coMod) }];
-          if (!rolledBack) failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'worktree rollback did not complete' });
-          return fail(failures);
-        }
-      }
-      for (const p of deletedPaths) {
-        try {
-          rmSync(join(repoDir, p), { force: true });
-        } catch {
-          const rolledBack = await rollbackIndexAndWorktree(true);
-          const failures: IntegrationRejection[] = [{ code: 'GIT_COMMAND_FAILED', unitId, detail: `failed to remove deleted path ${redactText(p)}` }];
-          if (!rolledBack) failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'worktree rollback did not complete' });
-          return fail(failures);
-        }
-      }
-
-      // 7. R7-1・R7-3・R8-3: 作業ツリー・インデックス反映完了後に HEAD.lock を解放し、
-      // 統合先 ref（refs/heads/<integrationBranch>）を旧 SHA 照合付きで原子的に更新する。
-      // （Git 仕様上、チェックアウト中のブランチへの update-ref 自身が HEAD.lock を取得するため解放が必要）
-      releaseHeadLock();
-      const targetRef = `refs/heads/${integrationBranch}`;
-      const updated = await git(input, repoDir, ['update-ref', '--no-deref', targetRef, mergeCommitSha, currentHead]);
-      if (!updated.ok) {
-        const wtRolledBack = await rollbackIndexAndWorktree(true);
-        const refCheck = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
-        const refStillOriginal = refCheck.ok && refCheck.stdout.trim() === currentHead;
-        const failures: IntegrationRejection[] = [{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('update-ref', updated) }];
-        if (!wtRolledBack || !refStillOriginal) {
-          failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'rollback after update-ref failure did not restore repository state' });
-        }
-        return fail(failures);
-      }
-
-      // R7-3・R8-2・R8-3: 対象 ref・HEAD・現在ブランチのすべてが構築済みコミット SHA と一致することを成功判定前に検証
-      const refAfter = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
-      const headAfter = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
-      const branchAfter = await git(input, repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-      if (
-        !refAfter.ok ||
-        refAfter.stdout.trim() !== mergeCommitSha ||
-        !headAfter.ok ||
-        headAfter.stdout.trim() !== mergeCommitSha ||
-        !branchAfter.ok ||
-        branchAfter.stdout.trim() !== integrationBranch
-      ) {
-        const switched = branchAfter.ok ? branchAfter.stdout.trim() : null;
-        const refRb = await git(input, repoDir, ['update-ref', '--no-deref', targetRef, currentHead, mergeCommitSha]);
-        const wtRb = await rollbackIndexAndWorktree(true);
-        const refVerify = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
-        const rollbackVerified = refRb.ok && wtRb && refVerify.ok && refVerify.stdout.trim() === currentHead;
-        const primaryCode: IntegrationRejectionCode =
-          switched !== null && matchesProtectedBranch(switched, protectedBranches) ? 'PROTECTED_BRANCH_BLOCKED' : 'GIT_COMMAND_FAILED';
-        const failures: IntegrationRejection[] = [
-          {
-            code: primaryCode,
-            unitId,
-            detail: rollbackVerified
-              ? 'integration ref or HEAD mismatch after apply; rolled back cleanly'
-              : 'integration ref or HEAD mismatch after apply; rollback incomplete',
-          },
-        ];
-        if (!rollbackVerified) {
-          failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'ref rollback failed or target ref was not restored to previous SHA' });
-        }
-        return fail(failures);
-      }
-
-      currentHead = mergeCommitSha;
-      integrated.push(unitId);
-    } finally {
-      releaseHeadLock();
+    // 6. R7-1 / R7-3: `refs/heads/<targetBranch>` のみを旧 SHA 照合付きで原子的に更新（HEAD・保護ブランチ・index・作業ツリーには一切触れない）
+    const updated = await git(input, repoDir, ['update-ref', '--no-deref', targetRef, mergeCommitSha, currentHead]);
+    if (!updated.ok) {
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('update-ref', updated) }]);
     }
+
+    // 7. R7-3 / R8-2 / R8-3: 更新後の対象 ref 一致と非チェックアウト状態を再検証。
+    // 並行切替等で異常があれば逆方向 update-ref でロールバックし、終了結果と復旧後 SHA を実測検証する。
+    const refAfter = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
+    const postChecked = await isRefCheckedOut(input, repoDir, targetRef);
+    const refMatched = refAfter.ok && refAfter.stdout.trim() === mergeCommitSha;
+    const stillUnchecked = postChecked.ok && !postChecked.checkedOut;
+    if (!refMatched || !stillUnchecked) {
+      const rb = await git(input, repoDir, ['update-ref', '--no-deref', targetRef, currentHead, mergeCommitSha]);
+      const rbVerify = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
+      const rollbackVerified = rb.ok && rbVerify.ok && rbVerify.stdout.trim() === currentHead;
+      const primaryCode: IntegrationRejectionCode = postChecked.ok && postChecked.checkedOut ? 'TARGET_BRANCH_CHECKED_OUT' : 'GIT_COMMAND_FAILED';
+      const failures: IntegrationRejection[] = [
+        {
+          code: primaryCode,
+          unitId,
+          detail: rollbackVerified
+            ? 'targetBranch state changed concurrently after update-ref; rolled back cleanly'
+            : 'targetBranch state changed concurrently after update-ref; rollback incomplete',
+        },
+      ];
+      if (!rollbackVerified) {
+        failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'ref rollback failed or target ref was not restored to previous SHA' });
+      }
+      return fail(failures);
+    }
+
+    currentHead = mergeCommitSha;
+    integrated.push(unitId);
   }
 
-  const final = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
   return {
     ok: true,
     integrationBranch,
     integrated,
-    headBefore: state.headSha,
-    headAfter: final.ok ? final.stdout.trim() : null,
+    headBefore,
+    headAfter: currentHead,
     lockfileChanges,
     rejections: [],
   };
-}
-
-/**
- * 変更対象パスと作業ツリー上の未追跡・ignore 対象ファイル（`.gitignore` / `.git/info/exclude` 等）の衝突を検知する（R7-2）。
- * `git ls-files --others -z -- <paths>` により巨大 ignore ディレクトリ（`node_modules/` 等）全体を走査せず高速に検査する。
- */
-async function detectUntrackedOrIgnoredCollision(
-  ctx: GitContext,
-  repoDir: string,
-  entries: readonly NameStatusEntry[],
-): Promise<{ ok: true; collidedPath: string | null } | { ok: false; detail: string }> {
-  const targets = new Set<string>();
-  const addedPaths = new Set<string>();
-  const ancestorPrefixes = new Set<string>();
-
-  for (const e of entries) {
-    targets.add(e.newPath);
-    if (e.oldPath !== null) targets.add(e.oldPath);
-    if (e.status === 'A' || e.status === 'C' || (e.status === 'R' && e.oldPath?.toLowerCase() !== e.newPath.toLowerCase())) {
-      addedPaths.add(e.newPath);
-    }
-    const parts = e.newPath.split('/');
-    for (let i = 1; i < parts.length; i += 1) {
-      ancestorPrefixes.add(parts.slice(0, i).join('/'));
-    }
-  }
-  if (targets.size === 0) return { ok: true, collidedPath: null };
-
-  // 1. 親ディレクトリ位置に既存の通常ファイル・symlink がある（file-vs-dir 衝突）
-  for (const prefix of ancestorPrefixes) {
-    try {
-      const st = lstatSync(join(repoDir, prefix));
-      if (!st.isDirectory()) return { ok: true, collidedPath: redactText(prefix) };
-    } catch {
-      // 存在しないディレクトリは正常
-    }
-  }
-
-  // 2. 新規追加先（A / C / R の newPath）に未追跡・ignore ファイルが既に存在するか（大文字小文字非区別 FS を含む）
-  for (const added of addedPaths) {
-    try {
-      lstatSync(join(repoDir, added));
-      return { ok: true, collidedPath: redactText(added) };
-    } catch {
-      // 存在しないのが正常
-    }
-  }
-
-  // 3. Git の ls-files --others（未追跡 + ignore 両方）で対象パスおよびその配下の衝突を検知
-  const listed = await git(ctx, repoDir, ['ls-files', '--others', '-z', '--', ...targets]);
-  if (!listed.ok) return { ok: false, detail: gitFailureDetail('ls-files --others', listed) };
-  const others = listed.stdout.split('\0').filter((s) => s.length > 0);
-  if (others.length > 0) return { ok: true, collidedPath: redactText(others[0]!) };
-  return { ok: true, collidedPath: null };
 }
 
 /** 単位 1 件を検証し、拒否理由を `rejections` へ追加する。検査に通れば差分レポートを返す。 */
@@ -1295,13 +1112,13 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
   if (!top.ok) return cleanupResult({ code: 'GIT_COMMAND_FAILED', detail: top.detail });
   const root = top.root;
 
-  // 登録済みの「追加」worktree（先頭のメイン worktree は除く）であることを確認する（CRLF 安全）
-  const listed = await git(input, root, ['worktree', 'list', '--porcelain']);
+  // 登録済みの「追加」worktree（先頭のメイン worktree は除く）であることを確認する（NUL 区切りで改行・CRLF 安全）
+  const listed = await git(input, root, ['worktree', 'list', '--porcelain', '-z']);
   if (!listed.ok) return cleanupResult({ code: 'GIT_COMMAND_FAILED', detail: gitFailureDetail('worktree list', listed) });
   const registered = listed.stdout
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith('worktree '))
-    .map((line) => comparableKey(line.slice('worktree '.length)));
+    .split('\0')
+    .filter((record) => record.startsWith('worktree '))
+    .map((record) => comparableKey(record.slice('worktree '.length)));
   const target = comparableKey(worktreeDir);
   if (!registered.slice(1).includes(target)) return cleanupResult({ code: 'NOT_A_WORKTREE', detail: 'path is not a linked worktree of the repository' });
   if (!existsSync(worktreeDir)) return cleanupResult({ code: 'WORKTREE_MISSING', detail: 'worktree directory no longer exists' });

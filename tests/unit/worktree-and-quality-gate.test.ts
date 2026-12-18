@@ -27,6 +27,7 @@ import {
   cleanupWorktree,
   createIsolatedWorktree,
   evaluateDiffEntries,
+  INTEGRATION_REF_PREFIX,
   inspectWorktreeDiff,
   integrateSequentially,
   isSafeRefName,
@@ -126,15 +127,28 @@ function gitSubcommand(args: readonly string[]): string | undefined {
   return args[0] === '--no-replace-objects' ? args[1] : args[0];
 }
 
-/** 非チェックアウト統合ブランチのツリー内にファイルが存在するかを検証する（`-z` で非 ASCII パスのクォートを無効化）。 */
-async function branchHasPath(repoDir: string, branch: string, relPath: string): Promise<boolean> {
-  const out = await g(repoDir, 'ls-tree', '-r', '--name-only', '-z', branch, '--', relPath);
+function integrationRefOf(targetBranch: string): string {
+  return `${INTEGRATION_REF_PREFIX}${targetBranch}`;
+}
+
+/** 統合結果 ref のツリー内にファイルが存在するかを検証する（`-z` で非 ASCII パスのクォートを無効化）。 */
+async function branchHasPath(repoDir: string, ref: string, relPath: string): Promise<boolean> {
+  const out = await g(repoDir, 'ls-tree', '-r', '--name-only', '-z', ref, '--', relPath);
   return out.split('\0').includes(relPath);
 }
 
-async function branchExists(repoDir: string, branch: string): Promise<boolean> {
-  const r = await runner.run('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repoDir, timeoutMs: 10_000 });
+async function integrationRefExists(repoDir: string, targetBranch: string): Promise<boolean> {
+  const r = await runner.run('git', ['show-ref', '--verify', '--quiet', integrationRefOf(targetBranch)], { cwd: repoDir, timeoutMs: 10_000 });
   return r.exitCode === 0;
+}
+
+/** R13-3: 直接 spawn する git が親環境の GIT_CONFIG_*（core.autocrlf 等）を継承しないようにする。 */
+function sanitizedGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_CONFIG_')) delete env[key];
+  }
+  return env;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,7 +543,7 @@ describe('RG-HIGH-7 差分検証', () => {
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
     assert.ok(res.rejections[0]?.detail.includes('OUTSIDE_ALLOWED_PATHS:docs/readme.md'), res.rejections[0]?.detail);
-    assert.equal(await branchExists(fx.repo, targetBranch), false);
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false);
   });
 
   it('R1-4: POSIX の実ファイル名 `app\\outside.ts`（バックスラッシュ入り）は allowedPaths: [app] をすり抜けず拒否する', async () => {
@@ -552,7 +566,7 @@ describe('RG-HIGH-7 差分検証', () => {
     const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch, units: [unit('a', wt.branch, sha, fx.base, { scope })] });
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
-    assert.equal(await branchExists(fx.repo, targetBranch), false);
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false);
   });
 
   it('readOnly / excluded の削除・変更も拒否し、共有 lockfile の変更を抽出する', async () => {
@@ -612,18 +626,21 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.equal(res.integrationBranch, 'integration/run-1');
+    const ref = integrationRefOf(targetBranch);
+    assert.equal(res.integrationRef, ref);
     assert.deepEqual(res.integrated, ['unit-a', 'unit-b']);
     assert.deepEqual(res.lockfileChanges, [{ unitId: 'unit-a', paths: ['pnpm-lock.yaml'] }]);
     assert.equal(res.headBefore, fx.base);
-    assert.equal(res.headAfter, await g(fx.repo, 'rev-parse', targetBranch));
+    assert.equal(res.headAfter, await g(fx.repo, 'rev-parse', ref));
+    assert.equal(await g(fx.repo, 'branch', '--list', targetBranch), '', 'refs/heads/* は直接作成・変更しない');
 
-    const merges = (await g(fx.repo, 'log', targetBranch, '--merges', '--reverse', '--format=%P')).split('\n');
+    const merges = (await g(fx.repo, 'log', ref, '--merges', '--reverse', '--format=%P')).split('\n');
     assert.equal(merges.length, 2);
     assert.ok(merges[0]?.includes(shaA));
     assert.ok(merges[1]?.includes(shaB));
-    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/my file.ts'), true);
-    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/日本語 ファイル.ts'), true);
-    assert.equal(await branchHasPath(fx.repo, targetBranch, 'lib/b b.ts'), true);
+    assert.equal(await branchHasPath(fx.repo, ref, 'app/my file.ts'), true);
+    assert.equal(await branchHasPath(fx.repo, ref, 'app/日本語 ファイル.ts'), true);
+    assert.equal(await branchHasPath(fx.repo, ref, 'lib/b b.ts'), true);
     assert.equal(existsSync(join(fx.repo, 'app/my file.ts')), false, 'ベース作業ツリーには一切触れない');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
     assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base, 'main は一切動かさない');
@@ -651,10 +668,10 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(res.ok, false);
     assert.deepEqual(res.rejections.map((r) => `${r.code}:${r.unitId}`), ['HEAD_MOVED_PAST_REVIEWED_SHA:a']);
     assert.deepEqual(res.integrated, []);
-    assert.equal(await branchExists(fx.repo, targetBranch), false, '1 コミットも公開しない');
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false, '1 コミットも公開しない');
   });
 
-  it('ベクタ4 / R1-3 / R12-1: 保護ブランチ・シンボリック ref・既存ブランチ・unborn orphan チェックアウトを拒否し、既定保護は解除できない', async () => {
+  it('ベクタ4 / R1-3 / R12-1 / R13-1: 保護ブランチ・シンボリック ref・既存統合 ref を拒否し、既定保護は解除できない', async () => {
     const fx = await makeRepo();
     const a = await makeWorktree(fx, 'prot');
     write(a.dir, 'app/p.ts', body('p'));
@@ -681,8 +698,8 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const prodExtra = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch: 'prod', units, protectedBranches: ['prod'] });
     assert.equal(prodExtra.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
 
-    // シンボリック ref（refs/heads/integration/alias -> refs/heads/main）は INVALID_REF で拒否
-    await g(fx.repo, 'symbolic-ref', 'refs/heads/integration/alias', 'refs/heads/main');
+    // シンボリック ref（refs/mochiya/integrations/integration/alias -> refs/heads/main）は INVALID_REF で拒否
+    await g(fx.repo, 'symbolic-ref', integrationRefOf('integration/alias'), 'refs/heads/main');
     const symRef = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch: 'integration/alias', units });
     assert.equal(symRef.ok, false);
     assert.equal(symRef.rejections[0]?.code, 'INVALID_REF');
@@ -695,27 +712,16 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(badBase.ok, false);
     assert.equal(badBase.rejections[0]?.code, 'INVALID_BASE_COMMIT');
 
-    // R12-1: 既存ブランチ（チェックアウト中含む）は BRANCH_EXISTS で拒否し、直接書き換えない
-    await g(fx.repo, 'branch', 'integration/already-exists', fx.base);
+    // R12-1 / R13-1: 既に公開済みの統合 ref は BRANCH_EXISTS で拒否し、直接書き換えない
+    await g(fx.repo, 'update-ref', integrationRefOf('integration/already-exists'), fx.base);
     const existing = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch: 'integration/already-exists', units });
     assert.equal(existing.ok, false);
     assert.equal(existing.rejections[0]?.code, 'BRANCH_EXISTS');
 
-    // 連結 worktree の既存ブランチも BRANCH_EXISTS で拒否
-    const linked = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch: a.branch, units });
-    assert.equal(linked.ok, false);
-    assert.equal(linked.rejections[0]?.code, 'BRANCH_EXISTS');
-
-    // unborn orphan ブランチ（refs/heads/ は未作成だが HEAD が指している）は TARGET_BRANCH_CHECKED_OUT で拒否
-    await g(fx.repo, 'switch', '-q', '--orphan', 'integration/unborn');
-    const unborn = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch: 'integration/unborn', units });
-    assert.equal(unborn.ok, false);
-    assert.equal(unborn.rejections[0]?.code, 'TARGET_BRANCH_CHECKED_OUT');
-    await g(fx.repo, 'switch', '-q', 'main');
-
-    // 未存在かつ保護対象外の新規専用ブランチなら（追加リストがあっても）統合できる
+    // 未存在かつ保護対象外の新規専用 ref なら（追加リストがあっても）統合できる
     const free = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch: 'integration/free', units, protectedBranches: ['trunk'] });
     assert.equal(free.ok, true, JSON.stringify(free.rejections));
+    assert.equal(free.integrationRef, integrationRefOf('integration/free'));
     assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base);
   });
 
@@ -736,7 +742,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     });
     assert.equal(lock.ok, false);
     assert.deepEqual(lock.rejections.map((r) => r.code), ['SHARED_LOCKFILE_CONFLICT']);
-    assert.equal(await branchExists(fx.repo, 'integration/lock-test'), false);
+    assert.equal(await integrationRefExists(fx.repo, 'integration/lock-test'), false);
 
     const c = await makeWorktree(fx, 'same-c');
     const d = await makeWorktree(fx, 'same-d');
@@ -757,10 +763,10 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     });
     assert.equal(same.ok, false);
     assert.ok(same.rejections.some((r) => r.code === 'SAME_FILE_CONFLICT'), JSON.stringify(same.rejections));
-    assert.equal(await branchExists(fx.repo, 'integration/same-test'), false);
+    assert.equal(await integrationRefExists(fx.repo, 'integration/same-test'), false);
   });
 
-  it('失敗した子タスク・不正入力・重複単位・スコープ違反を拒否し、統合ブランチを作成しない', async () => {
+  it('失敗した子タスク・不正入力・重複単位・スコープ違反を拒否し、統合 ref を作成しない', async () => {
     const fx = await makeRepo();
     const good = await makeWorktree(fx, 'good');
     const bad = await makeWorktree(fx, 'bad');
@@ -777,7 +783,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const violation = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch, units: [goodUnit, unit('b-bad', bad.branch, badSha, fx.base)] });
     assert.equal(violation.ok, false);
     assert.deepEqual(violation.rejections.map((r) => `${r.code}:${r.unitId}`), ['SCOPE_VIOLATION:b-bad']);
-    assert.equal(await branchExists(fx.repo, targetBranch), false, 'a-good も公開されない');
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false, 'a-good も公開されない');
 
     const invalid = await integrateSequentially({
       ...ctx,
@@ -801,7 +807,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal((await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch, units: [] })).rejections[0]?.code, 'NO_UNITS');
   });
 
-  it('R1-2: 統合起点側の rename（app/index.ts → contracts/moved.ts）で子の編集が readOnlyPaths へ着地するマージ結果を SCOPE_VIOLATION で拒否し、統合ブランチを作成しない', async () => {
+  it('R1-2: 統合起点側の rename（app/index.ts → contracts/moved.ts）で子の編集が readOnlyPaths へ着地するマージ結果を SCOPE_VIOLATION で拒否し、統合 ref を作成しない', async () => {
     const fx = await makeRepo();
     const child = await makeWorktree(fx, 'rename-target');
     write(child.dir, 'app/index.ts', `${body('app-index')}// child edit\n`);
@@ -823,7 +829,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.ok(res.rejections[0]?.detail.includes('MODIFIED_READ_ONLY_PATH:contracts/moved.ts'), res.rejections[0]?.detail);
     assert.deepEqual(res.integrated, []);
     assert.equal(res.headAfter, null);
-    assert.equal(await branchExists(fx.repo, targetBranch), false, '違反時は統合ブランチを作成しない');
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false, '違反時は統合 ref を作成しない');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '', '作業ツリー・インデックスはクリーン');
   });
 
@@ -855,7 +861,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
     assert.deepEqual(res.integrated, []);
-    assert.equal(await branchExists(fx.repo, targetBranch), false, 'コミット・公開されない');
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false, 'コミット・公開されない');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
     assert.ok(!JSON.stringify(res).includes(root), '絶対パスを返さない');
   });
@@ -870,7 +876,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const res = await integrateSequentially({ ...ctx, repoDir: join(fx.repo, 'app'), baseCommit: fx.base, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.deepEqual(res.integrated, ['a']);
-    assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/ok.ts'), true);
+    assert.equal(await branchHasPath(fx.repo, integrationRefOf(targetBranch), 'app/ok.ts'), true);
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
 
     const cleaned = await cleanupWorktree({ ...ctx, repoDir: join(fx.repo, 'app'), worktreeDir: wt.dir, writerStopped: true });
@@ -906,7 +912,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(failed.ok, false);
     assert.equal(failed.rejections[0]?.code, 'GIT_COMMAND_FAILED');
     assert.deepEqual(failed.integrated, []);
-    assert.equal(await branchExists(fx.repo, 'integration/already-2'), false);
+    assert.equal(await integrationRefExists(fx.repo, 'integration/already-2'), false);
     assert.ok(!JSON.stringify(failed).includes(root));
   });
 
@@ -936,7 +942,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const res = await integrateSequentially({ runner: isolated, repoDir: fx.repo, baseCommit: fx.base, targetBranch, units: [unit('a', a.branch, sha, fx.base)] });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.deepEqual(res.integrated, ['a']);
-    assert.equal(await g(fx.repo, 'log', targetBranch, '-1', '--format=%an'), 'Mochiya Test');
+    assert.equal(await g(fx.repo, 'log', integrationRefOf(targetBranch), '-1', '--format=%an'), 'Mochiya Test');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
   });
 
@@ -971,7 +977,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
-    assert.equal(await branchExists(fx.repo, targetBranch), false, 'gitlink 違反時は統合ブランチを作成しない');
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false, 'gitlink 違反時は統合 ref を作成しない');
   });
 
   it('R4-1〜R9-3 根本解消: オブジェクトストア統合は利用者の作業ツリー編集・ステージ済み変更・ignore ファイル・ブランチ切替を一切変更・上書き・混入させない', async () => {
@@ -984,10 +990,6 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const targetBranch = 'integration/pure-obj';
     const mainBefore = await g(fx.repo, 'rev-parse', 'main');
 
-    // 利用者が main チェックアウト上で以下をすべて同時保持している状態を作る:
-    // (1) 同じ追跡ファイル app/index.ts の未コミット編集 (R9-1)
-    // (2) 許可範囲内 app/shared.ts のステージ済み編集 + 新規ファイル docs/user-new.md のステージ済み追加 (R5-1 / R6-1 / R6-2)
-    // (3) .git/info/exclude で無視された app/new-a.ts と、.gitignore で無視された app/new-b.ts (R7-2 / R8-1 / R9-3)
     const userTrackedEdit = `${body('app-index')}// precious uncommitted tracked edit\n`;
     const userStagedEdit = `${body('app-shared')}// UNREVIEWED STAGED EDIT\n`;
     const userNewStaged = '// staged brand new user file\n';
@@ -1018,14 +1020,13 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(readFileSync(join(fx.repo, 'app/new-a.ts'), 'utf8').replace(/\r\n/g, '\n'), userIgnoredA);
     assert.equal(readFileSync(join(fx.repo, 'app/new-b.ts'), 'utf8').replace(/\r\n/g, '\n'), userIgnoredB);
 
-    // 2. 統合ブランチにはレビュー済み変更だけが正確に反映され、未レビューのステージ変更は一切混入しない
-    const committedFiles = (await g(fx.repo, 'diff', '--name-only', `${fx.base}..${targetBranch}`)).split(/\r?\n/).filter(Boolean).sort();
+    // 2. 統合 ref にはレビュー済み変更だけが正確に反映され、未レビューのステージ変更は一切混入しない
+    const committedFiles = (await g(fx.repo, 'diff', '--name-only', `${fx.base}..${integrationRefOf(targetBranch)}`)).split(/\r?\n/).filter(Boolean).sort();
     assert.deepEqual(committedFiles, ['app/index.ts', 'app/new-a.ts', 'app/new-b.ts']);
   });
 
   it('R9-4: ファイル削除（D）・通常改名（R）・大文字小文字のみの改名（case-only rename）をすべて正しく統合できる', async () => {
     const fx = await makeRepo();
-    // 1. 通常削除（D）と通常改名（R）
     const wt1 = await makeWorktree(fx, 'del-ren');
     await g(wt1.dir, 'rm', '-q', 'app/shared.ts');
     await g(wt1.dir, 'mv', 'app/index.ts', 'app/renamed-index.ts');
@@ -1034,105 +1035,109 @@ describe('RG-HIGH-7 integrateSequentially', () => {
 
     const res1 = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch: targetBranch1, units: [unit('u1', wt1.branch, sha1, fx.base)] });
     assert.equal(res1.ok, true, JSON.stringify(res1.rejections));
-    assert.equal(await branchHasPath(fx.repo, targetBranch1, 'app/shared.ts'), false, '削除ファイルが統合ツリーから消えている');
-    assert.equal(await branchHasPath(fx.repo, targetBranch1, 'app/index.ts'), false, '改名元が統合ツリーから消えている');
-    assert.equal(await branchHasPath(fx.repo, targetBranch1, 'app/renamed-index.ts'), true, '改名先が統合ツリーに存在する');
+    const ref1 = integrationRefOf(targetBranch1);
+    assert.equal(await branchHasPath(fx.repo, ref1, 'app/shared.ts'), false, '削除ファイルが統合ツリーから消えている');
+    assert.equal(await branchHasPath(fx.repo, ref1, 'app/index.ts'), false, '改名元が統合ツリーから消えている');
+    assert.equal(await branchHasPath(fx.repo, ref1, 'app/renamed-index.ts'), true, '改名先が統合ツリーに存在する');
 
-    // 2. 大文字小文字のみの改名（case-only rename: app/renamed-index.ts -> app/Renamed-Index.ts）
     const base2 = res1.headAfter!;
     const wt2Dir = join(fx.dir, 'wt case-ren');
     const created2 = await createIsolatedWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: wt2Dir, branch: 'task/case-ren', baseCommit: base2 });
     assert.equal(created2.ok, true, JSON.stringify(created2));
-    // macOS / Windows の大文字小文字非区別 FS でも確実に case-only rename できるよう -f を付けて git mv する
     await g(wt2Dir, 'mv', '-f', 'app/renamed-index.ts', 'app/Renamed-Index.ts');
     const sha2 = await commitAll(wt2Dir, 'case-only rename');
 
     const targetBranch2 = 'integration/del-ren-2';
     const res2 = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: base2, targetBranch: targetBranch2, units: [unit('u2', 'task/case-ren', sha2, base2)] });
     assert.equal(res2.ok, true, JSON.stringify(res2.rejections));
-    assert.equal(await branchHasPath(fx.repo, targetBranch2, 'app/renamed-index.ts'), false, '旧大文字小文字パスが残らない');
-    assert.equal(await branchHasPath(fx.repo, targetBranch2, 'app/Renamed-Index.ts'), true, '新大文字小文字パスが統合ツリーに存在する');
+    const ref2 = integrationRefOf(targetBranch2);
+    assert.equal(await branchHasPath(fx.repo, ref2, 'app/renamed-index.ts'), false, '旧大文字小文字パスが残らない');
+    assert.equal(await branchHasPath(fx.repo, ref2, 'app/Renamed-Index.ts'), true, '新大文字小文字パスが統合ツリーに存在する');
   });
 
-  it('R11-2 / R12-1: create-only ゼロ OID 公開は進行中 git switch（post-index-change フック停止含む）と競合せず、公開直前の並行作成は BRANCH_EXISTS、公開後検証異常は自動巻き戻しせず要手動確認とする', async () => {
-    // 経路 1 (R12-1 核心): post-index-change フックで一時停止中の既存ブランチ切替があっても、
-    // 既存ブランチへの統合は BRANCH_EXISTS で拒否され index 不整合を起こさず、新規ブランチへの統合は並行完了して切替もクリーン
-    const fx1 = await makeRepo();
-    const wt1 = await makeWorktree(fx1, 'r121-hook');
-    write(wt1.dir, 'app/new-r121.ts', body('new-r121'));
-    const sha1 = await commitAll(wt1.dir, 'add r121');
-
-    // 既存ブランチに差分を持たせて post-index-change フックで停止させる（POSIX のみ実シェル実行）
-    const existingBranch = 'integration/existing-hook';
-    await g(fx1.repo, 'checkout', '-q', '-b', existingBranch);
-    write(fx1.repo, 'docs/diff.md', 'diff on existing\n');
-    const existingTip = await commitAll(fx1.repo, 'diff on existing');
-    await g(fx1.repo, 'checkout', '-q', 'main');
-
+  it('R11-2 / R12-1 / R13-1 / R13-3: 専用名前空間 refs/mochiya/integrations/* 公開は同名 switch / switch --orphan（post-index-change 停止含む）と一切競合せず index 不整合ゼロ', async () => {
+    // 経路 1 (R12-1 / R13-1 / R13-3): 通常 switch と同名 switch --orphan の双方を post-index-change フックで停止させても
+    // refs/mochiya/integrations/* は refs/heads/* へ一切書き込まないため、どちらの index も汚染されない
     if (process.platform !== 'win32') {
-      const pauseMarker = join(fx1.dir, 'hook-paused');
-      const resumeMarker = join(fx1.dir, 'hook-resume');
-      const hookPath = join(fx1.repo, '.git', 'hooks', 'post-index-change');
-      writeFileSync(
-        hookPath,
-        `#!/bin/sh\ntouch "${pauseMarker}"\nwhile [ ! -f "${resumeMarker}" ]; do sleep 0.02; done\n`,
-      );
-      chmodSync(hookPath, 0o755);
+      for (const switchKind of ['existing', 'orphan'] as const) {
+        const fx = await makeRepo();
+        const wt = await makeWorktree(fx, `r131-${switchKind}`);
+        write(wt.dir, 'app/new-r131.ts', body('new-r131'));
+        const sha = await commitAll(wt.dir, 'add r131');
 
-      const switchChild = spawn('git', ['switch', '-q', existingBranch], { cwd: fx1.repo, stdio: 'ignore' });
-      const switchDone = new Promise<number | null>((res) => switchChild.on('close', res));
-      // フックが停止するまで待機
-      const deadline = Date.now() + 10_000;
-      while (!existsSync(pauseMarker) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 20));
+        const branchName = `integration/hook-${switchKind}`;
+        let expectedHeadAfterSwitch: string | null = null;
+        if (switchKind === 'existing') {
+          await g(fx.repo, 'checkout', '-q', '-b', branchName);
+          write(fx.repo, 'docs/diff.md', 'diff on existing\n');
+          expectedHeadAfterSwitch = await commitAll(fx.repo, 'diff on existing');
+          await g(fx.repo, 'checkout', '-q', 'main');
+        }
+
+        const pauseMarker = join(fx.dir, `hook-paused-${switchKind}`);
+        const resumeMarker = join(fx.dir, `hook-resume-${switchKind}`);
+        const hookPath = join(fx.repo, '.git', 'hooks', 'post-index-change');
+        writeFileSync(
+          hookPath,
+          `#!/bin/sh\ntouch "${pauseMarker}"\nwhile [ ! -f "${resumeMarker}" ]; do sleep 0.02; done\n`,
+        );
+        chmodSync(hookPath, 0o755);
+
+        // R13-3: 直接 spawn する git は GIT_CONFIG_* を除去し core.autocrlf=false でテスト環境と揃える
+        const switchArgs =
+          switchKind === 'orphan'
+            ? ['-c', 'core.autocrlf=false', 'switch', '-q', '--orphan', branchName]
+            : ['-c', 'core.autocrlf=false', 'switch', '-q', branchName];
+        const switchChild = spawn('git', switchArgs, { cwd: fx.repo, stdio: 'ignore', env: sanitizedGitEnv() });
+        const switchDone = new Promise<number | null>((res) => switchChild.on('close', res));
+        const deadline = Date.now() + 10_000;
+        while (!existsSync(pauseMarker) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(existsSync(pauseMarker), true, `${switchKind}: post-index-change フックで switch が停止`);
+
+        // 停止中に同名 targetBranch を refs/mochiya/integrations/* へ公開しても refs/heads/* とは完全に独立
+        const res = await integrateSequentially({
+          ...ctx,
+          repoDir: fx.repo,
+          baseCommit: fx.base,
+          targetBranch: branchName,
+          units: [unit('a', wt.branch, sha, fx.base)],
+        });
+        assert.equal(res.ok, true, `${switchKind}: ${JSON.stringify(res.rejections)}`);
+        assert.equal(res.integrationRef, integrationRefOf(branchName));
+
+        writeFileSync(resumeMarker, 'go');
+        assert.equal(await switchDone, 0, switchKind);
+        rmSync(hookPath, { force: true });
+
+        assert.equal(await g(fx.repo, 'symbolic-ref', '--short', 'HEAD'), branchName, switchKind);
+        if (switchKind === 'existing') {
+          assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), expectedHeadAfterSwitch);
+          assert.equal(await g(fx.repo, 'diff', '--cached', '--name-status'), '', 'existing: staged deletion ゼロ');
+          assert.equal(await g(fx.repo, 'status', '--porcelain'), '', 'existing: クリーン');
+        } else {
+          // orphan は未誕生（unborn）のまま保持され、HEAD の ref が勝手に誕生して 9 件削除の staged deletion にならない
+          const headCheck = await runner.run('git', ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { cwd: fx.repo, timeoutMs: 10_000 });
+          assert.notEqual(headCheck.exitCode, 0, 'orphan: HEAD は未誕生（unborn）のまま維持される');
+          assert.equal(await g(fx.repo, 'status', '--porcelain'), '', 'orphan: staged deletion 等の index 汚染ゼロ');
+        }
       }
-      assert.equal(existsSync(pauseMarker), true, 'post-index-change フックで switch が停止した');
-
-      // 停止中に既存ブランチへの統合は BRANCH_EXISTS で拒否される（直接更新しない）
-      const blockedExisting = await integrateSequentially({
-        ...ctx,
-        repoDir: fx1.repo,
-        baseCommit: fx1.base,
-        targetBranch: existingBranch,
-        units: [unit('a', wt1.branch, sha1, fx1.base)],
-      });
-      assert.equal(blockedExisting.ok, false);
-      assert.equal(blockedExisting.rejections[0]?.code, 'BRANCH_EXISTS');
-
-      // 停止中に新規ブランチへ統合しても既存 switch の index には一切影響しない
-      const freshOk = await integrateSequentially({
-        ...ctx,
-        repoDir: fx1.repo,
-        baseCommit: fx1.base,
-        targetBranch: 'integration/fresh-during-hook',
-        units: [unit('a', wt1.branch, sha1, fx1.base)],
-      });
-      assert.equal(freshOk.ok, true, JSON.stringify(freshOk.rejections));
-
-      // switch を再開して完了を確認（staged deletion ゼロ・完全一致）
-      writeFileSync(resumeMarker, 'go');
-      assert.equal(await switchDone, 0);
-      assert.equal(await g(fx1.repo, 'rev-parse', 'HEAD'), existingTip);
-      assert.equal(await g(fx1.repo, 'diff', '--cached', '--name-status'), '', 'staged deletion 等の index 汚染なし');
-      assert.equal(await g(fx1.repo, 'status', '--porcelain'), '');
-      rmSync(hookPath, { force: true });
-      await g(fx1.repo, 'switch', '-q', 'integration/fresh-during-hook');
-      assert.equal(await g(fx1.repo, 'diff', '--cached', '--name-status'), '');
-      assert.equal(await g(fx1.repo, 'status', '--porcelain'), '');
     }
 
-    // 経路 2: 公開直前（update-ref 直前）に同名ブランチが並行作成された場合、ゼロ OID CAS update-ref が原子的に BRANCH_EXISTS で拒否する
+    // 経路 2: 公開直前（update-ref 直前）に同名の専用 ref が並行作成された場合、ゼロ OID CAS update-ref が原子的に BRANCH_EXISTS で拒否する
     const fx2 = await makeRepo();
     const wt2 = await makeWorktree(fx2, 'r121-race-create');
     write(wt2.dir, 'app/new-race.ts', body('new-race'));
     const sha2 = await commitAll(wt2.dir, 'add race');
     const targetBranch2 = 'integration/raced-create';
+    const ref2 = integrationRefOf(targetBranch2);
     let racedCreate = false;
     const raceCreateRunner: ProcessRunner = {
       async run(command, args, opts) {
         if (!racedCreate && gitSubcommand(args) === 'update-ref') {
           racedCreate = true;
-          await g(fx2.repo, 'branch', targetBranch2, fx2.base);
+          await g(fx2.repo, 'update-ref', ref2, fx2.base);
         }
         return runner.run(command, args, opts);
       },
@@ -1141,7 +1146,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(racedCreate, true);
     assert.equal(res2.ok, false);
     assert.deepEqual(res2.rejections.map((r) => r.code), ['BRANCH_EXISTS']);
-    assert.equal(await g(fx2.repo, 'rev-parse', targetBranch2), fx2.base, '並行作成された既存ブランチを上書きしない');
+    assert.equal(await g(fx2.repo, 'rev-parse', ref2), fx2.base, '並行作成された既存統合 ref を上書きしない');
 
     // 経路 3 (R11-2): 公開後の rev-parse 検証が失敗した場合、自動巻き戻しを行わず要手動確認と MERGE_ABORT_FAILED を明示報告する
     const fx3 = await makeRepo();
@@ -1149,11 +1154,12 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     write(wt3.dir, 'app/new-r112.ts', body('new-r112'));
     const sha3 = await commitAll(wt3.dir, 'add r112');
     const targetBranch3 = 'integration/r112-verify';
+    const ref3 = integrationRefOf(targetBranch3);
     let updateRefCalls = 0;
     let verifyFailedOnce = false;
     const noRollbackRunner: ProcessRunner = {
       async run(command, args, opts) {
-        if (updateRefCalls === 1 && !verifyFailedOnce && gitSubcommand(args) === 'rev-parse' && args.includes(`refs/heads/${targetBranch3}^{commit}`)) {
+        if (updateRefCalls === 1 && !verifyFailedOnce && gitSubcommand(args) === 'rev-parse' && args.includes(`${ref3}^{commit}`)) {
           verifyFailedOnce = true;
           return { exitCode: 128, signal: null, stdout: '', stderr: 'injected verify failure', timedOut: false, truncated: false, durationMs: 0 };
         }
@@ -1177,13 +1183,11 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     write(wtA.dir, 'app/reviewed.ts', '// reviewed content\n');
     const shaA = await commitAll(wtA.dir, 'reviewed commit A');
 
-    // 同じ親（fx.base）から未レビュー内容＋readOnly 改ざんを含むコミット B を作り、git replace A B を設定する
     const wtB = await makeWorktree(fx, 'replace-b');
     write(wtB.dir, 'app/reviewed.ts', '// UNREVIEWED TAMPERED CONTENT\n');
     const shaB = await commitAll(wtB.dir, 'unreviewed commit B');
     await g(fx.repo, 'replace', shaA, shaB);
 
-    // 前提: --no-replace-objects 無しの素の git show は置換先 B の内容を返す（これが迂回経路）
     assert.equal((await g(fx.repo, 'show', `${shaA}:app/reviewed.ts`)).replace(/\r\n/g, '\n'), '// UNREVIEWED TAMPERED CONTENT');
     assert.equal((await g(fx.repo, '--no-replace-objects', 'show', `${shaA}:app/reviewed.ts`)).replace(/\r\n/g, '\n'), '// reviewed content');
 
@@ -1191,12 +1195,11 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch, units: [unit('a', wtA.branch, shaA, fx.base)] });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.equal(
-      (await g(fx.repo, '--no-replace-objects', 'show', `${targetBranch}:app/reviewed.ts`)).replace(/\r\n/g, '\n'),
+      (await g(fx.repo, '--no-replace-objects', 'show', `${integrationRefOf(targetBranch)}:app/reviewed.ts`)).replace(/\r\n/g, '\n'),
       '// reviewed content',
       '統合結果は必ず元のレビュー済みコミット A の内容になる（置換先 B は混入しない）',
     );
 
-    // 逆に、A 自身が readOnlyPaths を改ざんしており、無害な B へ git replace して隠蔽しようとしても、実体 A の違反を検出して拒否する
     const wtEvil = await makeWorktree(fx, 'replace-evil');
     write(wtEvil.dir, 'contracts/api.ts', '// tampered readOnly\n');
     const shaEvil = await commitAll(wtEvil.dir, 'evil commit');
@@ -1212,19 +1215,20 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     write(wt.dir, 'app/new-r73.ts', body('new-r73'));
     const sha = await commitAll(wt.dir, 'add app/new-r73.ts');
     const targetBranch = 'integration/r73-squash';
+    const ref = integrationRefOf(targetBranch);
     await g(fx.repo, 'config', `branch.${targetBranch}.mergeOptions`, '--squash');
 
     const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, targetBranch, units: [unit('a', wt.branch, sha, fx.base)] });
     assert.equal(res.ok, true, JSON.stringify(res.rejections));
     assert.deepEqual(res.integrated, ['a']);
     assert.notEqual(res.headAfter, fx.base);
-    assert.equal(await g(fx.repo, 'rev-parse', `refs/heads/${targetBranch}`), res.headAfter);
-    const parents = (await g(fx.repo, 'log', targetBranch, '-1', '--format=%P')).split(' ');
+    assert.equal(await g(fx.repo, 'rev-parse', ref), res.headAfter);
+    const parents = (await g(fx.repo, 'log', ref, '-1', '--format=%P')).split(' ');
     assert.deepEqual(parents, [fx.base, sha], '2 親の --no-ff マージコミット');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '', 'ベース作業ツリーにステージ残留なし');
   });
 
-  it('マージ衝突時はベース作業ツリーを一切汚さず、統合ブランチを作成せず MERGE_CONFLICT を返す', async () => {
+  it('マージ衝突時はベース作業ツリーを一切汚さず、統合 ref を作成せず MERGE_CONFLICT を返す', async () => {
     const fx = await makeRepo();
     const a = await makeWorktree(fx, 'dup-file');
     const b = await makeWorktree(fx, 'dup-dir');
@@ -1244,7 +1248,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(res.rejections[0]?.code, 'MERGE_CONFLICT');
     assert.equal(res.rejections[0]?.unitId, 'b');
     assert.deepEqual(res.integrated, []);
-    assert.equal(await branchExists(fx.repo, targetBranch), false, '衝突時は中途半端な統合ブランチを作らない');
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false, '衝突時は中途半端な統合 ref を作らない');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '', 'ベースはクリーン');
     assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
     assert.ok(!JSON.stringify(res).includes(root));
@@ -1253,7 +1257,6 @@ describe('RG-HIGH-7 integrateSequentially', () => {
   it('baseCommit が統合起点の祖先でない（別系統ブランチの commit）ときは BASE_NOT_ANCESTOR で拒否する', async () => {
     const fx = await makeRepo();
     const targetBranch = 'integration/orphan-check';
-    // main から分岐した別系統コミットを baseCommit に指定する（統合起点 fx.base の祖先ではない）
     const orphan = await makeWorktree(fx, 'orphan-base');
     write(orphan.dir, 'app/unrelated.ts', body('unrelated'));
     const unrelatedBase = await commitAll(orphan.dir, 'unrelated base');
@@ -1270,7 +1273,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(res.ok, false);
     assert.equal(res.rejections[0]?.code, 'BASE_NOT_ANCESTOR');
     assert.deepEqual(res.integrated, []);
-    assert.equal(await branchExists(fx.repo, targetBranch), false);
+    assert.equal(await integrationRefExists(fx.repo, targetBranch), false);
   });
 });
 
@@ -1395,56 +1398,68 @@ describe('cleanupWorktree', () => {
     assert.equal(readFileSync(join(w.dir, 'x.local'), 'utf8'), 'precious-before-move');
     rmSync(join(w.dir, 'x.local'));
 
-    // 3. R12-2 核心（POSIX 実 cwd 保持プロセス）: 退避先の再検査完了後（ls-files -z 完了直後、削除直前）に
-    //    worktree を cwd とする別プロセスが相対パスで late.local を作成しても、非再帰 rmdir(2) が ENOTEMPTY で拒否し
-    //    late.local を元パスへ無傷保全する（Windows は open cwd ハンドルで worktree move 自体を OS が拒否して保全）
+    // 3. R12-2 & R13-2 核心（POSIX 実 cwd 保持プロセス）:
+    //    退避後の再検査・ls-files -s -z 完了直後に、cwd 保持プロセスが
+    //    (a) ignore ファイル late.local を新規作成、または (b) 追跡ファイル app/index.ts を遅延上書きしても
+    //    vault 隔離＋blob SHA 照合＋非再帰 rmdir(2) により両方とも 100% 無傷保全される
     if (process.platform !== 'win32') {
-      const childScript = `
-        const fs = require('node:fs');
-        process.stdin.setEncoding('utf8');
-        process.stdout.write('READY\\n');
-        process.stdin.once('data', () => {
-          fs.writeFileSync('late.local', 'precious-late');
-          process.stdout.write('WRITTEN\\n');
-          process.exit(0);
-        });
-      `;
-      const holder = spawn(process.execPath, ['-e', childScript], { cwd: w.dir, stdio: ['pipe', 'pipe', 'ignore'] });
-      const waitLine = (expected: string): Promise<void> =>
-        new Promise((res, rej) => {
-          let buf = '';
-          const onData = (chunk: Buffer) => {
-            buf += chunk.toString('utf8');
-            if (buf.includes(expected)) {
-              holder.stdout.off('data', onData);
-              res();
-            }
-          };
-          holder.stdout.on('data', onData);
-          holder.once('error', rej);
-        });
-      await waitLine('READY');
+      for (const lateKind of ['ignored-file', 'tracked-edit'] as const) {
+        const targetRel = lateKind === 'ignored-file' ? 'late.local' : 'app/index.ts';
+        const expectedContent = lateKind === 'ignored-file' ? 'precious-late' : 'precious-tracked-late\n';
+        const childScript = `
+          const fs = require('node:fs');
+          process.stdin.setEncoding('utf8');
+          process.stdout.write('READY\\n');
+          process.stdin.once('data', () => {
+            fs.writeFileSync(${JSON.stringify(targetRel)}, ${JSON.stringify(expectedContent)});
+            process.stdout.write('WRITTEN\\n');
+            process.exit(0);
+          });
+        `;
+        const holder = spawn(process.execPath, ['-e', childScript], { cwd: w.dir, stdio: ['pipe', 'pipe', 'ignore'] });
+        const waitLine = (expected: string): Promise<void> =>
+          new Promise((res, rej) => {
+            let buf = '';
+            const onData = (chunk: Buffer) => {
+              buf += chunk.toString('utf8');
+              if (buf.includes(expected)) {
+                holder.stdout.off('data', onData);
+                res();
+              }
+            };
+            holder.stdout.on('data', onData);
+            holder.once('error', rej);
+          });
+        await waitLine('READY');
 
-      let lateInjected = false;
-      const lateRunner: ProcessRunner = {
-        async run(command, args, opts) {
-          const out = await runner.run(command, args, opts);
-          // 退避先での追跡ファイル列挙（`ls-files -z`、`-v` 無し）直後に cwd 保持プロセスへ late.local を書かせる
-          if (!lateInjected && gitSubcommand(args) === 'ls-files' && args.includes('-z') && !args.includes('-v')) {
-            lateInjected = true;
-            holder.stdin.write('go\n');
-            await waitLine('WRITTEN');
-          }
-          return out;
-        },
-      };
-      const keptLate = await cleanupWorktree({ runner: lateRunner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
-      assert.equal(lateInjected, true);
-      assert.equal(keptLate.removed, false);
-      assert.equal(keptLate.preservedDirty, true);
-      assert.equal(readFileSync(join(w.dir, 'late.local'), 'utf8'), 'precious-late', '退避後再検査の直後に書かれた late.local も絶対に消失しない');
-      assert.equal(existsSync(join(w.dir, 'app/index.ts')), true, '追跡ファイルも復元されている');
-      rmSync(join(w.dir, 'late.local'));
+        let lateInjected = false;
+        const lateRunner: ProcessRunner = {
+          async run(command, args, opts) {
+            const out = await runner.run(command, args, opts);
+            // 退避先での追跡ファイル列挙（`ls-files -s -z`）直後に cwd 保持プロセスへ書かせる
+            if (!lateInjected && gitSubcommand(args) === 'ls-files' && args.includes('-s') && args.includes('-z')) {
+              lateInjected = true;
+              holder.stdin.write('go\n');
+              await waitLine('WRITTEN');
+            }
+            return out;
+          },
+        };
+        const keptLate = await cleanupWorktree({ runner: lateRunner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+        assert.equal(lateInjected, true, lateKind);
+        assert.equal(keptLate.removed, false, lateKind);
+        assert.equal(keptLate.preservedDirty, true, lateKind);
+        assert.equal(
+          readFileSync(join(w.dir, targetRel), 'utf8'),
+          expectedContent,
+          `${lateKind}: 退避後再検査の直後に書かれた ${targetRel} も絶対に消失しない`,
+        );
+        if (lateKind === 'ignored-file') {
+          rmSync(join(w.dir, 'late.local'));
+        } else {
+          await g(w.dir, 'checkout', '-q', '--', 'app/index.ts');
+        }
+      }
     }
 
     // 4. すべてクリーンかつ停止確認済みなら安全に片付けられる

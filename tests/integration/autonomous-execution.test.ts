@@ -394,10 +394,12 @@ describe('AO-010 フルスタック統合 E2E', () => {
         units,
       });
       assert.equal(integrated.ok, true, `integration failed: ${JSON.stringify(integrated)}`);
+      assert.equal(integrated.integrationRef, 'refs/mochiya/integrations/integration/ao010-e2e');
       assert.deepEqual(integrated.integrated, ['step-a', 'step-b']);
-      assert.equal((await git(fx.repoDir, 'show', 'integration/ao010-e2e:src/a/mod.ts')).replace(/\r\n/g, '\n'), 'export const a = 42;');
-      assert.equal((await git(fx.repoDir, 'show', 'integration/ao010-e2e:src/b/mod.ts')).replace(/\r\n/g, '\n'), 'export const b = 99;');
+      assert.equal((await git(fx.repoDir, 'show', `${integrated.integrationRef}:src/a/mod.ts`)).replace(/\r\n/g, '\n'), 'export const a = 42;');
+      assert.equal((await git(fx.repoDir, 'show', `${integrated.integrationRef}:src/b/mod.ts`)).replace(/\r\n/g, '\n'), 'export const b = 99;');
       assert.equal(await git(fx.repoDir, 'rev-parse', 'main'), mainBefore, 'main は未変更のまま');
+      assert.equal(await git(fx.repoDir, 'branch', '--list', 'integration/ao010-e2e'), '', 'refs/heads/ には直接書き込まない');
       assert.equal(readFileSync(join(fx.repoDir, 'src/a/mod.ts'), 'utf8').replace(/\r\n/g, '\n'), 'export const a = 1;\n', '利用者の作業ツリーは一切未変更');
 
       // クリーンかつ停止確認済みの worktree は安全に片付く

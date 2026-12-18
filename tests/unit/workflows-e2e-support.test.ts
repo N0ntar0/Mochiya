@@ -32,7 +32,7 @@ const tempDir = (label: string): string => {
 
 describe('AO-011 E2E 部品: 環境の隔離（R1-4）', () => {
   it('isolatedEnv は T3CODE_* をすべて除き、ほかの変数は保つ', () => {
-    const env = isolatedEnv({ PATH: '/bin', HOME: '/h', T3CODE_THREAD_ID: 'x', T3CODE_HOME: '/live', T3CODE_WORKFLOWS: '1', MOCHIYA_T3_BIN: '/t3', UNSET: undefined });
+    const env = isolatedEnv({ PATH: '/bin', HOME: '/h', T3CODE_THREAD_ID: 'x', T3CODE_HOME: '/live', T3CODE_WORKFLOWS: '1', T3Code_Home: '/live', t3code_thread_id: 'y', MOCHIYA_T3_BIN: '/t3', UNSET: undefined });
     assert.deepEqual(env, { PATH: '/bin', HOME: '/h', MOCHIYA_T3_BIN: '/t3' });
   });
 

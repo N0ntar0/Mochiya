@@ -9,10 +9,10 @@ import { join, posix, win32 } from 'node:path';
 import { nodeExec } from '../../workflows/lib/exec.ts';
 import type { ExecFn } from '../../workflows/lib/exec.ts';
 
-/** 親が T3 スレッドでも汚染されないよう、`T3CODE_*` をすべて除いた環境変数を作る。 */
+/** 親が T3 スレッドでも汚染されないよう、`T3CODE_*` をすべて除いた環境変数を作る。Windows は名前の大小文字を区別しないため大文字化して判定する。 */
 export function isolatedEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const [key, val] of Object.entries(source)) if (!key.startsWith('T3CODE_') && val !== undefined) env[key] = val;
+  for (const [key, val] of Object.entries(source)) if (!key.toUpperCase().startsWith('T3CODE_') && val !== undefined) env[key] = val;
   return env;
 }
 

@@ -12,7 +12,7 @@
  * 実行: node --test tests/integration/writer-lease.test.ts
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -30,7 +30,7 @@ import type { RouterRoute } from '../../src/core/router/router.ts';
 import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL, WriterLeaseHeldError } from '../../src/mcp/service.ts';
 import type { MochiyaToolResult, ObservingQuotaSource, QuotaObservation, WriterLeaseGuard } from '../../src/mcp/service.ts';
 import { QuotaReservationManager } from '../../src/core/quota/reservation.ts';
-import { SqliteStorage } from '../../src/storage/index.ts';
+import { SqliteStorage, WriterLeaseLostError } from '../../src/storage/index.ts';
 import type { WriterLeaseOptions } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -201,13 +201,17 @@ class ScriptedSource implements ObservingQuotaSource {
   /** 返す残量（%）。 */
   session = 90;
   weekly = 90;
+  /** true なら session の窓だけを返す（weekly_all を観測しない）。 */
+  onlySession = false;
   /** 起動の記録（bind）の直後に呼ぶフック（再検証の後・外部起動の直前の同期区間で状態を変える）。 */
   onBind: (() => void) | null = null;
   async observe(): Promise<QuotaObservation> {
     this.observes += 1;
     const hook = this.hooks.get(this.observes);
     if (hook !== undefined) await hook();
-    return { generation: 1, snapshots: [okSnapshot(`snap-r6-${this.observes}`, this.session, this.weekly)] };
+    const snap = okSnapshot(`snap-r6-${this.observes}`, this.session, this.weekly);
+    if (this.onlySession) snap.windows = snap.windows.filter((w) => w.windowId === 'session');
+    return { generation: 1, snapshots: [snap] };
   }
 
   fetchSnapshots(): Promise<PoolSnapshot[]> {
@@ -227,10 +231,12 @@ class ScriptedRunner implements AgentRunner {
   readonly cancels: string[] = [];
   lookupCalls = 0;
   lookupGate: Promise<void> | null = null;
+  launchGate: Promise<void> | null = null;
   readonly externalByHash = new Map<string, string>();
 
   async launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
     this.launches.push(request);
+    if (this.launchGate !== null) await this.launchGate;
     const externalRunId = `ext-${this.launches.length}`;
     this.externalByHash.set(request.idempotencyKeyHash, externalRunId);
     return { externalRunId, observedRoute: request.route, startedAt: T0 };
@@ -288,7 +294,7 @@ function deleteLeaseRow(dbPath: string): void {
  * 同じ DB ファイルを開くサービス 1 つ。起動可能ライターの DB 内リースをストレージの生成時に取りに行き（取れなければそのストレージは
  * 一切書かない）、確認口はそのストレージの保持確認を渡す。
  */
-function node(dbPath: string, leaseOptions: WriterLeaseOptions = {}): Node {
+function node(dbPath: string, leaseOptions: WriterLeaseOptions = {}, models: ModelsConfig = MODELS): Node {
   const storage = new SqliteStorage({ dbPath, writerLease: leaseOptions });
   const guard: WriterLeaseGuard = { isHeld: () => storage.holdsWriterLease() };
   const source = new ScriptedSource();
@@ -297,7 +303,7 @@ function node(dbPath: string, leaseOptions: WriterLeaseOptions = {}): Node {
   const service = new MochiyaOrchestratorService({
     storage,
     policy,
-    models: MODELS,
+    models,
     runner,
     quotaSources: [source],
     launchQuotaSources: () => [source],
@@ -736,5 +742,380 @@ describe('createLiveRuntime / CLI: 同じ DB の 2 つ目の --live プロセス
     assert.equal(leaseRows(dbPath).length, 1, '保持者のリースは、後から来たプロセスの終了で消えない');
     assert.match(String(leaseRows(dbPath)[0]?.owner_token), /^[0-9a-f]{32}$/);
     holder.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R7: DB 内のフェンス付きリース
+// ---------------------------------------------------------------------------
+
+/** DB の全テーブル（`sqlite_*` を除く）の全行を文字列にする（別の生の接続で読む）。「何も書かれていない」の比較用。 */
+function dumpDb(dbPath: string): string {
+  const raw = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const names = raw
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all()
+      .map((r) => String(r.name));
+    return JSON.stringify(Object.fromEntries(names.map((name) => [name, raw.prepare(`SELECT * FROM "${name}"`).all().map((r) => ({ ...r }))])));
+  } finally {
+    raw.close();
+  }
+}
+
+function symlinkAlias(dbPath: string): string {
+  const alias = `${dbPath}.alias`;
+  symlinkSync(dbPath, alias);
+  return alias;
+}
+
+/** 本体を始める前の状態を置く: 引き継ぎ（S2 が新しいライターになる）と、その直後の DB の内容。 */
+function takeoverHook(dbPath: string): { hook: () => Promise<void>; taker: () => Node; snapshot: () => string } {
+  let taker: Node | null = null;
+  let snapshot = '';
+  return {
+    hook: async () => {
+      taker = node(dbPath, DEAD);
+      snapshot = dumpDb(dbPath);
+    },
+    taker: () => {
+      assert.ok(taker !== null, '前提: 引き継ぎが起きた');
+      assert.equal((taker as Node).isWriter, true, '前提: 引き継いだ側が新しいライター');
+      return taker as Node;
+    },
+    snapshot: () => snapshot,
+  };
+}
+
+const lost = (r: MochiyaToolResult, tool: string): void => {
+  assert.equal(r.ok, false, JSON.stringify(r));
+  assert.equal(r.tool, tool);
+  assert.equal(r.reason, 'writer-lease-lost', JSON.stringify(r));
+};
+
+describe('R7-1: リースを保持しないサービスは DB を一切書かない（保持者のプール定義を弱められない）', () => {
+  const WEAK: ModelsConfig = { ...MODELS, pools: [{ id: POOL, requiredWindowIds: ['session'] }] };
+
+  it('R7-1 再現: 必須窓が緩い設定の S2（リース取得失敗）を同じ DB に作っても、DB は 1 バイトも変わらず、S1 は weekly_all を必須のまま。session だけの観測では計画も起動もできない', async () => {
+    const dbPath = join(tempDir('r7-1'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    assert.deepEqual(s1.storage.quota.getPool(POOL)?.requiredWindowIds, ['session', 'weekly_all']);
+    const before = dumpDb(dbPath);
+    const s2 = node(dbPath, {}, WEAK);
+    assert.deepEqual([s1.isWriter, s2.isWriter], [true, false]);
+    assert.equal(dumpDb(dbPath), before, 'S2 のコンストラクタは何も書かない（プール定義を上書きしない）');
+    assert.deepEqual(s1.storage.quota.getPool(POOL)?.requiredWindowIds, ['session', 'weekly_all'], 'S1 のプールは weekly_all を必須のまま');
+
+    s1.source.onlySession = true;
+    const planned = await s1.service.callTool('plan_task', planArgs('task-a', { refreshQuota: true }));
+    assert.notEqual(planned.outcome, 'selected', `weekly_all が無い観測では選択されない: ${JSON.stringify(planned)}`);
+    const dispatched = await s1.service.callTool('dispatch_task', { runId: str(planned.runId), taskId: 'task-a', planId: str(planned.planId), idempotencyKey: 'k', packet: packet('task-a') });
+    assert.equal(dispatched.launched, false, JSON.stringify(dispatched));
+    assert.equal(s1.runner.launches.length, 0, '外部起動しない');
+    s2.release();
+    s1.release();
+  });
+
+  it('多層防御: DB のプール定義（必須窓）が直接書き換えられても、ライターは設定との不一致を検出して起動せず、予約・スロットを解放する（pool-config-mismatch）', async () => {
+    const dbPath = join(tempDir('r7-1-mismatch'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const raw = new DatabaseSync(dbPath);
+    raw.prepare('UPDATE quota_pools SET required_window_ids_json = ? WHERE pool_id = ?').run('["session"]', POOL);
+    raw.close();
+    assert.deepEqual(s1.storage.quota.getPool(POOL)?.requiredWindowIds, ['session'], '前提: プール定義が弱められた');
+
+    const d = await dispatchOf(s1, 'task-a', pa);
+    assert.equal(d.launched, false, JSON.stringify(d));
+    assert.equal(d.reason, 'PRE_LAUNCH_REJECTED');
+    assert.deepEqual([rec(d.error).name, rec(d.error).message], ['LaunchPermissionRevoked', 'pool-config-mismatch']);
+    assert.equal(s1.runner.launches.length, 0);
+    assert.deepEqual(openReservations(s1), []);
+    assert.deepEqual(s1.storage.quota.listSlots('held'), []);
+    s1.release();
+  });
+
+  it('対照: 設定と一致するプール定義なら、同じ流れで起動する（不一致ガードが通常の起動を妨げない）', async () => {
+    const dbPath = join(tempDir('r7-1-control'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    assert.equal((await dispatchOf(s1, 'task-a', pa)).launched, true);
+    s1.release();
+  });
+});
+
+describe('R7-2: DB パスの別名（シンボリックリンク・ハードリンク）でも、起動可能ライターは 1 つだけ', () => {
+  it('シンボリックリンク経由で同じ DB を開いたサービスはライターにならない（実パスの S1 だけがライター）', () => {
+    const dbPath = join(tempDir('r7-2-sym'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(symlinkAlias(dbPath));
+    assert.deepEqual([s1.isWriter, s2.isWriter], [true, false]);
+    s2.release();
+    s1.release();
+  });
+
+  it('createLiveRuntime を実パスと別名で開いても held は 1 つだけ（2 つ目は not-held）', () => {
+    const dbPath = join(tempDir('r7-2-runtime'), 'state db.sqlite');
+    const open = (path: string) =>
+      createLiveRuntime({
+        dbPath: path,
+        policyPath: join(repoRoot, 'config', 'policies.yaml'),
+        modelsPath: join(repoRoot, 'config', 'models.example.yaml'),
+        repoRoot,
+        runner: { run: () => Promise.reject(new Error('no external process')) } as unknown as ProcessRunner,
+        offlineCatalog: () => ({ catalogVersion: 'offline', routes: [], runtimeModes: [] }),
+      });
+    const first = open(dbPath);
+    const alias = open(symlinkAlias(dbPath));
+    assert.deepEqual(first.writerLease, { status: 'held' });
+    assert.equal(alias.writerLease?.status, 'not-held');
+    alias.close();
+    first.close();
+  });
+
+  it('R6-1 を別名経由で再現: S2（別名）の cancel_run は writer-lease-held で拒否され、S1 の B の起動と交錯しない。取消は S1 が A・B の両方に対して一貫して処理する', async () => {
+    const dbPath = join(tempDir('r7-2-r61'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(symlinkAlias(dbPath));
+    assert.deepEqual([s1.isWriter, s2.isWriter], [true, false]);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const pb = await planOf(s1, 'task-b', pa.runId);
+    const a = await dispatchOf(s1, 'task-a', pa);
+    assert.equal(a.launched, true, JSON.stringify(a));
+
+    const gateB = deferred();
+    s1.source.hooks.set(s1.source.observes + 1, () => gateB.promise);
+    const bP = tracked(dispatchOf(s1, 'task-b', pb));
+    await settle();
+    assert.equal(bP.done(), false, 'B は再取得の途中');
+
+    refused(await s2.service.callTool('cancel_run', { runId: pa.runId }), 'cancel_run');
+    assert.equal(s2.runner.lookupCalls, 0, 'S2 は照合へ入らない');
+    assert.equal(s1.storage.runs.get(pa.runId)?.status, 'RUNNING');
+
+    gateB.resolve();
+    const b = await bP.promise;
+    assert.equal(b.launched, true, JSON.stringify(b));
+    const c1 = await s1.service.callTool('cancel_run', { runId: pa.runId });
+    assert.equal(c1.ok, true, JSON.stringify(c1));
+    assert.deepEqual([...(c1.cancelledIntents as string[])].sort(), [str(rec(a.intent).intentId), str(rec(b.intent).intentId)].sort());
+    assert.deepEqual(c1.unresolvedIntents, []);
+    assert.deepEqual(openReservations(s1), []);
+    assert.equal(s1.storage.runs.get(pa.runId)?.status, 'CANCELLED');
+    assert.ok(s1.storage.attempts.listByTask('task-b').every((x) => x.endedAt !== null), 'B の attempt も終端');
+    assert.deepEqual(s1.storage.quota.listSlots('held'), []);
+    s2.release();
+    s1.release();
+  });
+
+  it('R6-4 を別名経由で再現: S1 の起動クレーム後の再検証の途中に S2（別名）が recoverOnRestart() しても拒否され、S1 の意図は UNKNOWN_OUTCOME にならず DISPATCHED で完了する', async () => {
+    const dbPath = join(tempDir('r7-2-r64'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(symlinkAlias(dbPath));
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+
+    const gate = deferred();
+    s1.source.hooks.set(s1.source.observes + 2, () => gate.promise);
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    assert.equal(s1.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 1, '起動クレーム済み・外部起動前の意図がある');
+
+    await assert.rejects(() => s2.service.recoverOnRestart(), WriterLeaseHeldError);
+    assert.equal(s2.runner.lookupCalls, 0);
+    assert.equal(s1.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 0);
+
+    gate.resolve();
+    const d = await dP.promise;
+    assert.equal(d.launched, true, JSON.stringify(d));
+    assert.equal(rec(d.intent).status, 'DISPATCHED');
+    assert.equal(s1.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 0);
+    s2.release();
+    s1.release();
+  });
+
+  it('ハードリンクの別名: WAL モードの SQLite 自体が開くのを拒否するか、開けてもライターにならない（二重ライターにならない）。ハードリンクを作れない環境では not-run', (t) => {
+    const dbPath = join(tempDir('r7-2-hard'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const hard = `${dbPath}.hard`;
+    try {
+      linkSync(dbPath, hard);
+    } catch (error) {
+      s1.release();
+      t.skip(`not-run: hard links cannot be created on this platform/filesystem (${(error as NodeJS.ErrnoException).code ?? 'unknown'})`);
+      return;
+    }
+    let second: Node | null = null;
+    let openError: unknown = null;
+    try {
+      second = node(hard);
+    } catch (error) {
+      openError = error;
+    }
+    assert.ok(openError !== null || second?.isWriter === false, 'ハードリンク経由で 2 つ目のライターが生まれた');
+    second?.release();
+    s1.release();
+  });
+});
+
+describe('R7-3: 途中（await をまたいで）でリースを失ったライターは、以降何も書かず writer-lease-lost を返す', () => {
+  it('dispatch_task: 予約の前の使用量の再取得の await 中に引き継がれたら、予約・クレーム・意図を作らず、外部起動もしない', async () => {
+    const dbPath = join(tempDir('r7-3-dispatch'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const t = takeoverHook(dbPath);
+    s1.source.hooks.set(s1.source.observes + 1, t.hook);
+    const d = await dispatchOf(s1, 'task-a', pa);
+    lost(d, 'dispatch_task');
+    assert.equal(d.launched, false);
+    assert.equal(d.launchAttempted, false);
+    assert.equal(s1.runner.launches.length, 0);
+    const s2 = t.taker();
+    assert.equal(dumpDb(dbPath), t.snapshot(), 'S2 から見て、引き継ぎ後の S1 の書込みは 1 件もない');
+    assert.deepEqual(s2.storage.attempts.listByTask('task-a'), [], '新しい attempt がない');
+    assert.deepEqual(openReservations(s2), [], '予約がない');
+    assert.equal(s2.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 0);
+    assert.notEqual(s2.storage.runs.get(pa.runId)?.status, 'RESERVED', 'Run は RESERVED にならない');
+    s2.release();
+    s1.release();
+  });
+
+  it('dispatch_task: 外部起動（runner.launch）の await 中に引き継がれたら、起動後の記録は書かれず、launchAttempted/launched を載せて writer-lease-lost（新しいライターの照合に委ねる）', async () => {
+    const dbPath = join(tempDir('r7-3-launch'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const gate = deferred();
+    s1.runner.launchGate = gate.promise;
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    assert.equal(s1.runner.launches.length, 1, '前提: 外部起動の呼出し中');
+    const t = takeoverHook(dbPath);
+    await t.hook();
+    gate.resolve();
+    const d = await dP.promise;
+    lost(d, 'dispatch_task');
+    assert.equal(d.launchAttempted, true);
+    assert.equal(d.launched, true);
+    assert.equal(d.nextAction, 'reconcile-by-writer');
+    assert.equal(dumpDb(dbPath), t.snapshot(), '起動後の記録（DISPATCHED・予約の active 化・決定ログ）は 1 件も書かれない');
+    const s2 = t.taker();
+    assert.equal(s2.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 1, '意図は INTENT_RECORDED のまま新しいライターに引き継がれる');
+    s2.release();
+    s1.release();
+  });
+
+  it('plan_task（正式・使用量の再取得あり）: 再取得の await 中に引き継がれたら、Run / Task / 観測を作らない', async () => {
+    const dbPath = join(tempDir('r7-3-plan'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const t = takeoverHook(dbPath);
+    s1.source.hooks.set(1, t.hook);
+    const r = await s1.service.callTool('plan_task', planArgs('task-new', { refreshQuota: true }));
+    lost(r, 'plan_task');
+    assert.equal(dumpDb(dbPath), t.snapshot());
+    const s2 = t.taker();
+    assert.deepEqual(s2.storage.runs.list(), []);
+    assert.deepEqual(s2.storage.quota.listWindows([POOL]), [], '観測も取り込まれない');
+    s2.release();
+    s1.release();
+  });
+
+  it('get_quota_status({refresh:true}): 観測の取得の await 中に引き継がれたら、観測を取り込まず（成功を装わず）writer-lease-lost', async () => {
+    const dbPath = join(tempDir('r7-3-quota'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const t = takeoverHook(dbPath);
+    s1.source.hooks.set(1, t.hook);
+    const r = await s1.service.callTool('get_quota_status', { refresh: true });
+    lost(r, 'get_quota_status');
+    assert.equal(dumpDb(dbPath), t.snapshot());
+    const s2 = t.taker();
+    assert.deepEqual(s2.storage.quota.listWindows([POOL]), []);
+    s2.release();
+    s1.release();
+  });
+
+  it('cancel_run: 外部の照合（lookup）の await 中に引き継がれたら、外部の取消を呼ばず、意図・予約・Run を書かない', async () => {
+    const dbPath = join(tempDir('r7-3-cancel'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    assert.equal((await dispatchOf(s1, 'task-a', pa)).launched, true);
+    const gate = deferred();
+    s1.runner.lookupGate = gate.promise;
+    const cP = tracked(s1.service.callTool('cancel_run', { runId: pa.runId }));
+    await settle();
+    assert.equal(s1.runner.lookupCalls, 1, '前提: 照合の途中');
+    const t = takeoverHook(dbPath);
+    await t.hook();
+    gate.resolve();
+    lost(await cP.promise, 'cancel_run');
+    assert.deepEqual(s1.runner.cancels, [], '外部の取消を呼ばない');
+    assert.equal(dumpDb(dbPath), t.snapshot());
+    const s2 = t.taker();
+    assert.equal(s2.storage.runs.get(pa.runId)?.status, 'RUNNING', 'Run は取消されない（新しいライターが決める）');
+    s2.release();
+    s1.release();
+  });
+
+  it('recoverOnRestart: 照合の await 中に引き継がれたら WriterLeaseLostError で止まり、意図・予約・Run を書かない', async () => {
+    const dbPath = join(tempDir('r7-3-recover'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    assert.equal((await dispatchOf(s1, 'task-a', pa)).launched, true);
+    const gate = deferred();
+    s1.runner.lookupGate = gate.promise;
+    const rP = s1.service.recoverOnRestart().then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await settle();
+    assert.equal(s1.runner.lookupCalls, 1, '前提: 照合の途中');
+    const t = takeoverHook(dbPath);
+    await t.hook();
+    gate.resolve();
+    const error = await rP;
+    assert.ok(error instanceof WriterLeaseLostError, String(error));
+    assert.equal(dumpDb(dbPath), t.snapshot());
+    t.taker().release();
+    s1.release();
+  });
+
+  it('report_result / dispatch_task が Run のロックの待ち（別の dispatch が await 中）の間に引き継がれたら、どちらも何も書かず writer-lease-lost', async () => {
+    const dbPath = join(tempDir('r7-3-queued'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const pb = await planOf(s1, 'task-b', pa.runId);
+    const a = await dispatchOf(s1, 'task-a', pa);
+    assert.equal(a.launched, true, JSON.stringify(a));
+
+    const gate = deferred();
+    s1.source.hooks.set(s1.source.observes + 1, () => gate.promise);
+    const bP = tracked(dispatchOf(s1, 'task-b', pb));
+    await settle();
+    const report = tracked(
+      s1.service.callTool('report_result', {
+        runId: pa.runId,
+        taskId: 'task-a',
+        attemptId: str(rec(a.attempt).attemptId),
+        outcome: 'completed',
+        externalTerminationConfirmed: true,
+      }),
+    );
+    await settle();
+    assert.equal(report.done(), false, '前提: Run のロックの待ち');
+    const t = takeoverHook(dbPath);
+    await t.hook();
+    gate.resolve();
+    lost(await bP.promise, 'dispatch_task');
+    lost(await report.promise, 'report_result');
+    assert.equal(dumpDb(dbPath), t.snapshot());
+    t.taker().release();
+    s1.release();
   });
 });

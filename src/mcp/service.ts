@@ -1462,6 +1462,7 @@ export class MochiyaOrchestratorService {
   }
 
   async #dispatchTaskLocked(input: ToolInput<'dispatch_task'>, progress: DispatchProgress): Promise<MochiyaToolResult> {
+    this.#assertWriter(); // Run のロックの待ちの間にリースを失い得る（R7-3）
     // 生の冪等キーはここで 1 回だけハッシュ化する
     const idempotencyKeyHash = hashIdempotencyKey(input.idempotencyKey);
     const requestFp = computeDispatchFingerprint(input);
@@ -2231,6 +2232,7 @@ export class MochiyaOrchestratorService {
   }
 
   #reportResultLocked(input: ToolInput<'report_result'>): MochiyaToolResult {
+    this.#assertWriter(); // Run のロックの待ちの間にリースを失い得る（R7-3）
     const attempt = this.#storage.attempts.get(input.attemptId);
     if (attempt === null || attempt.runId !== input.runId || attempt.taskId !== input.taskId) {
       return this.#result('report_result', false, { reason: 'ATTEMPT_NOT_FOUND' });
@@ -2331,6 +2333,7 @@ export class MochiyaOrchestratorService {
   }
 
   #replanTaskLocked(input: ToolInput<'replan_task'>): MochiyaToolResult {
+    this.#assertWriter(); // Run のロックの待ちの間にリースを失い得る（R7-3）
     const attempt = this.#storage.attempts.get(input.attemptId);
     if (attempt === null || attempt.runId !== input.runId || attempt.taskId !== input.taskId) {
       return this.#result('replan_task', false, { reason: 'ATTEMPT_NOT_FOUND' });
@@ -2393,6 +2396,7 @@ export class MochiyaOrchestratorService {
   }
 
   async #cancelRunLocked(input: ToolInput<'cancel_run'>): Promise<MochiyaToolResult> {
+    this.#assertWriter(); // Run のロックの待ちの間にリースを失い得る（R7-3）
     const run = this.#storage.runs.get(input.runId);
     if (run === null) return this.#result('cancel_run', false, { reason: 'RUN_NOT_FOUND' });
     if (isTerminalRunStatus(run.status)) return this.#result('cancel_run', false, { reason: 'RUN_TERMINAL', runStatus: run.status });

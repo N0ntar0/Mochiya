@@ -1799,5 +1799,65 @@ describe('Round 1 独立レビュー回帰（R1-2 / R1-3 / R1-4 / R1-11 / R1-12 
       err4 = e;
     }
     assert.equal(isPreLaunchRejection(err4), false);
+
+    // 5) R4-1: 起動後の権限違反時に interruptThread が同期 throw（preLaunchRejected: true）しても本来の違反（false）を保持する
+    const syncInterruptThrow: ExternalT3McpClient = {
+      async listCapabilities() {
+        return CATALOG;
+      },
+      async launchThread() {
+        return { threadId: 'mcp:ext-r41-a' };
+      },
+      interruptThread() {
+        throw new T3AdapterRejectedError('interrupt-sync', true);
+      },
+      async readThread() {
+        return { status: 'running', activeRunId: 'r1', providerInstanceId: 'claudeAgent', model: 'claude-sonnet-5-5', runtimeMode: 'full-access', pendingRequestCount: 0 };
+      },
+    };
+    const ext5 = new ExternalT3McpAdapter({
+      client: syncInterruptThrow,
+      approved: true,
+      policy: { ...POLICY, maxRuntimeMode: 'workspace-write' },
+      now: () => NOW,
+    });
+    let err5: unknown;
+    try {
+      await ext5.launchThread({ project: 'proj', prompt: 'hi', runtimeMode: 'workspace-write', ...BASE });
+    } catch (e) {
+      err5 = e;
+    }
+    assert.ok(err5 instanceof T3AdapterRejectedError);
+    assert.equal(err5.reason, 'runtime-mode-escalation');
+    assert.equal(err5.preLaunchRejected, false);
+    assert.equal(isPreLaunchRejection(err5), false);
+
+    // 6) R4-1: launchThread 応答の threadId getter が safeParse 中に同期 throw（preLaunchRejected: true）しても false に正規化する
+    const getterThrowClient: ExternalT3McpClient = {
+      async listCapabilities() {
+        return CATALOG;
+      },
+      async launchThread() {
+        return {
+          get threadId() {
+            throw new T3AdapterRejectedError('getter-boom', true);
+          },
+        };
+      },
+      async interruptThread() {},
+      async readThread() {
+        return {};
+      },
+    };
+    const ext6 = new ExternalT3McpAdapter({ client: getterThrowClient, approved: true, policy: POLICY, now: () => NOW });
+    let err6: unknown;
+    try {
+      await ext6.launchThread({ project: 'proj', prompt: 'hi', ...BASE });
+    } catch (e) {
+      err6 = e;
+    }
+    assert.ok(err6 instanceof T3AdapterRejectedError);
+    assert.equal(err6.preLaunchRejected, false);
+    assert.equal(isPreLaunchRejection(err6), false);
   });
 });

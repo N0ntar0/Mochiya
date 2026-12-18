@@ -141,10 +141,10 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
       throw new T3AdapterRejectedError('unsafe-argument', true);
     }
 
-    // R2-3 / R3-1: 外部起動要求の送出以降はクライアント由来の例外も含め、未起動確定（preLaunchRejected: true）として伝播させない。
-    let rawLaunch: unknown;
+    // R2-3 / R3-1 / R4-1: 外部起動要求の送出から事後検証・中断・返却までを単一の try/catch で囲み、
+    // 同期 throw（getter / interruptThread 等）を含む一切の例外を未起動確定（preLaunchRejected: true）として伝播させない。
     try {
-      rawLaunch = await this.client.launchThread({
+      const rawLaunch = await this.client.launchThread({
         project: input.project,
         prompt: input.prompt,
         providerInstanceId: route.providerInstanceId,
@@ -153,25 +153,24 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
         ...(input.runtimeMode === undefined ? {} : { runtimeMode: input.runtimeMode }),
         ...(input.title === undefined ? {} : { title: input.title }),
       });
-    } catch (error) {
-      throw normalizePostLaunchError(error);
-    }
-    const launched = LaunchResponseSchema.safeParse(rawLaunch);
-    if (!launched.success) throw new T3AdapterRejectedError('external-response-invalid', false);
-    const threadId = launched.data.threadId;
+      const launched = LaunchResponseSchema.safeParse(rawLaunch);
+      if (!launched.success) throw new T3AdapterRejectedError('external-response-invalid', false);
+      const threadId = launched.data.threadId;
 
-    let state: ThreadState;
-    try {
-      state = await this.readThread(threadId);
+      const state = await this.readThread(threadId);
+      const violation = runtimeModeViolation({ actual: state.runtimeMode, requested: input.runtimeMode, max: ceiling });
+      if (violation !== null) {
+        try {
+          await this.client.interruptThread(threadId);
+        } catch {
+          // 中断自体の同期・非同期失敗は握り潰し、本来の権限違反（preLaunchRejected: false）を保持する。
+        }
+        throw new T3AdapterRejectedError(violation, false);
+      }
+      return { threadId, runtimeMode: state.runtimeMode, routeMatched: stateMatchesRoute(state, route) };
     } catch (error) {
       throw normalizePostLaunchError(error);
     }
-    const violation = runtimeModeViolation({ actual: state.runtimeMode, requested: input.runtimeMode, max: ceiling });
-    if (violation !== null) {
-      await this.client.interruptThread(threadId).catch(() => undefined);
-      throw new T3AdapterRejectedError(violation, false);
-    }
-    return { threadId, runtimeMode: state.runtimeMode, routeMatched: stateMatchesRoute(state, route) };
   }
 
   async interruptThread(threadId: string): Promise<void> {

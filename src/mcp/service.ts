@@ -16,7 +16,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { RUNTIME_MODES, isPreLaunchRejection, runtimeModeViolation } from '../core/contracts/ports.ts';
-import type { AgentLaunchResult, AgentRunner, ObservedModelRef, QuotaSource, QuotaStorage, RouteCheckOutcome } from '../core/contracts/ports.ts';
+import type { AgentLaunchResult, AgentRunner, AnalyticsRepository, ObservedModelRef, QuotaSource, QuotaStorage, RouteCheckOutcome } from '../core/contracts/ports.ts';
 import {
   DecisionRecordSchema,
   DispatchIntentStatusSchema,
@@ -24,6 +24,7 @@ import {
   ExecutionPlanCandidateSchema,
   InvocationKindSchema,
   ReasoningEffortSchema,
+  TaskKindSchema,
   ReservationStatusSchema,
   RouteKeySchema,
   SkillModifierSchema,
@@ -46,11 +47,14 @@ import type {
   DispatchIntentStatus,
   ExecutionMode,
   ExecutionPlanCandidate,
+  ExecutionRecord,
   FailureKind,
+  Level5,
   ModelsConfig,
   PolicyConfig,
   PoolSnapshot,
   QuotaReservationRecord,
+  ReasoningEffort,
   RiskLevel,
   RouteKey,
   RunRecord,
@@ -59,14 +63,26 @@ import type {
   TaskKind,
   TaskPacket,
   TaskRecord,
+  UnattributedDriftRecord,
   UsagePoolBinding,
-  ReasoningEffort,
 } from '../core/contracts/schemas.ts';
+import {
+  allowListedId,
+  buildExecutionRecord,
+  changedSections,
+  deriveObservation,
+  fingerprintPolicy,
+  isConclusiveGate,
+  mergeVerificationPatch,
+  observationWindowKey,
+  stratifyRecords,
+} from '../core/analytics/index.ts';
+import type { RecordEvidence } from '../core/analytics/index.ts';
 import { ControllerCore } from '../core/controller.ts';
 import type { FailureNextAction, FailureRecordResult, IntentReconciliation } from '../core/controller.ts';
 import { planExecutionMode } from '../core/mode-planner/planner.ts';
 import type { ModePlanResult } from '../core/mode-planner/planner.ts';
-import { QuotaRefreshCoordinator, displayRouteId, pressureBand, quotaSourceKey, windowCapacityReason, windowKeyOf, windowKeyString } from '../core/quota/cache.ts';
+import { QuotaRefreshCoordinator, displayRouteId, scopeKeyOf, pressureBand, quotaSourceKey, windowCapacityReason, windowKeyOf, windowKeyString } from '../core/quota/cache.ts';
 import type { RouteQuotaAssessment } from '../core/quota/cache.ts';
 import { QuotaReservationManager, poolRegistrationsFromConfig } from '../core/quota/reservation.ts';
 import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from '../core/recovery/failure-classifier.ts';
@@ -127,6 +143,10 @@ const RUNTIME_MODE_NAMES: ReadonlySet<string> = new Set(RUNTIME_MODES);
 
 /** モデル統計で「母数不足（低信頼）」とみなす既定のサンプル数。 */
 const DEFAULT_MIN_STATISTICS_SAMPLE = 5;
+
+/** 観測消費が未反映の記録を走査する 1 バッチの件数と、1 回の `collectObservedConsumption` で走査するバッチ数の上限（R1-6）。 */
+const OBSERVATION_SCAN_BATCH = 200;
+const OBSERVATION_SCAN_MAX_BATCHES = 50;
 
 // ---------------------------------------------------------------------------
 // 注入ポート
@@ -326,6 +346,11 @@ export interface MochiyaOrchestratorServiceOptions {
   now?: () => Date;
   idFactory?: (prefix: string) => string;
   minStatisticsSample?: number;
+  /**
+   * 起動時に、有効ポリシーが直近の記録と異なれば `policy_history` へ新しい版を追記するか（既定 true。AO-012）。
+   * リースを保持していない・読み取り専用の用途（`mochiya stats` の既定構成など）では追記しない。
+   */
+  recordPolicyHistory?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +383,22 @@ const FailureSignalSchema = z
     rateLimitResetAt: z.string().datetime({ offset: true }).nullable().optional(),
   })
   .strict();
+
+/** `get_model_statistics` のルート絞り込みに使える正規ルート ID（`canonicalRouteId` の形）。 */
+const CANONICAL_ROUTE_ID_PATTERN = /^rt_[0-9a-f]{32}$/;
+/** ルートの表示形 `<provider>::<model>::<effort>`（許可リスト済みの識別子の文字だけ。空白・日本語・引用符などは含められない）。 */
+const ROUTE_LABEL_PATTERN = /^[A-Za-z0-9._-]{1,100}::[A-Za-z0-9._:/@+-]{1,200}::[A-Za-z0-9._-]{1,50}$/;
+
+/**
+ * ルート絞り込みの指定として受け付けられる形か（R1-5）。正規ルート ID または `<provider>::<model>::<effort>` だけで、任意の文字列
+ * （人名などの自由入力）は入力検証の時点で拒否する。拒否時のエラーは `path:code` だけで、入力値を含まない。
+ */
+export function isValidRouteFilter(text: string): boolean {
+  return CANONICAL_ROUTE_ID_PATTERN.test(text) || ROUTE_LABEL_PATTERN.test(text);
+}
+
+/** 統計の絞り込みが 1 件の記録にも一致しなかったときに、入力値のかわりに出す固定の印（R1-5）。 */
+export const STATS_FILTER_UNMATCHED = 'unmatched';
 
 export const ToolInputSchemas = {
   get_capabilities: z.object({}).strict(),
@@ -421,6 +462,12 @@ export const ToolInputSchemas = {
           /** 検証の結果だけを受け取る（コマンド名・出力は保存しない）。 */
           checks: z.array(z.object({ name: z.string().max(200), result: z.enum(['pass', 'fail', 'not-run']) }).strict()).max(200).optional(),
           reviewed: z.boolean().optional(),
+          /** レビューの独立性（AO-012）。申告が無ければ実績では `unknown` として記録する。 */
+          reviewIndependence: z.enum(['independent', 'non-independent']).optional(),
+          /** 手直し（人手の修正）の有無（AO-012）。申告が無ければ `unknown`。 */
+          rework: z.boolean().optional(),
+          /** API 定価換算（USD。AO-012）。サブスクの % ポイントとは別の単位で、明示された場合だけ記録する。 */
+          apiListPriceUsd: z.number().finite().min(0).max(1e9).optional(),
         })
         .strict()
         .optional(),
@@ -444,6 +491,11 @@ export const ToolInputSchemas = {
       runId: IdentifierSchema.optional(),
       groupBy: z.enum(['task-kind', 'plan']).optional(),
       minSampleSize: z.number().int().min(1).max(1000).optional(),
+      /** 実績の層別統計（`strata`）の絞り込み（AO-012）。`routeId` は正規ルート ID（`rt_…`）または `<provider>::<model>::<effort>`。 */
+      kind: TaskKindSchema.optional(),
+      routeId: z.string().min(1).max(400).refine(isValidRouteFilter).optional(),
+      /** ポリシー調整履歴（版の降順）を結果に含める。 */
+      includePolicyHistory: z.boolean().optional(),
     })
     .strict(),
 } as const satisfies Record<MochiyaToolName, z.ZodTypeAny>;
@@ -553,6 +605,8 @@ interface PlanStepBinding {
   estimate: ConsumptionEstimate;
   billing: BillingEvidence;
   providerOptions: Record<string, string | boolean>;
+  /** ルートのモデル階層（AO-012 の実績記録用）。 */
+  tier: 0 | 1 | 2 | 3 | 4 | null;
 }
 
 interface PlanSnapshot {
@@ -564,6 +618,10 @@ interface PlanSnapshot {
   dryRun: boolean;
   invalidatedReason: string | null;
   kind: TaskKind;
+  /** 難易度（AO-012）。実績の層別のために、起動クレームで試行のプロファイルとして永続化する。 */
+  complexity: Level5;
+  implementationLoad: Level5;
+  review: 'none' | 'self' | 'independent' | null;
   risk: RiskLevel;
   mode: ExecutionMode | null;
   candidatePlanId: string | null;
@@ -869,6 +927,35 @@ interface RecoveryResult {
   releasedUnlaunched: Array<{ intentId: string; attemptId: string; taskId: string }>;
 }
 
+/** ストレージが実績リポジトリを持つか（持たない注入実装でも従来どおり動く）。 */
+function analyticsOf(storage: QuotaStorage): AnalyticsRepository | null {
+  const candidate = (storage as { analytics?: AnalyticsRepository }).analytics;
+  return candidate !== undefined && typeof candidate.recordPolicyIfChanged === 'function' ? candidate : null;
+}
+
+/** 記録のルートの表示形（`<provider>::<model>::<effort>`）。許可リスト済みの識別子が揃っているときだけ。`--route` の指定に使う。 */
+function routeLabelOf(record: { providerInstanceId: string | null; modelId: string | null; reasoningEffort: string | null }): string | null {
+  if (record.providerInstanceId === null || record.modelId === null || record.reasoningEffort === null) return null;
+  return `${record.providerInstanceId}::${record.modelId}::${record.reasoningEffort}`;
+}
+
+/** `report_result` の証跡から、実績記録に必要な部分（品質ゲート・検査件数・レビュー独立性・手直し・API 定価換算）を作る。 */
+function recordEvidenceOf(
+  input: ToolInput<'report_result'>,
+  gate: ReportedGate,
+  counts: { pass: number; fail: number; notRun: number },
+): RecordEvidence {
+  const checks = input.evidence?.checks ?? [];
+  return {
+    gate,
+    tests: checks.length === 0 ? null : counts,
+    reviewed: input.evidence?.reviewed,
+    reviewIndependence: input.evidence?.reviewIndependence,
+    rework: input.evidence?.rework,
+    apiListPriceUsd: input.evidence?.apiListPriceUsd,
+  };
+}
+
 export class MochiyaOrchestratorService {
   readonly #storage: QuotaStorage;
   readonly #policy: PolicyConfig;
@@ -880,6 +967,10 @@ export class MochiyaOrchestratorService {
   readonly #writerLease: WriterLeaseGuard | null;
   /** 外部起動の段階マーカー（R8-2）を扱えるストレージ。扱えなければ null（マーカーは書かれず、再起動照合は常に保守的）。 */
   readonly #launchStages: LaunchStageStorage | null;
+  /** 実績・ポリシー調整履歴（AO-012）を扱えるストレージ。扱えなければ null（実績は記録されず、統計は空）。 */
+  readonly #analytics: AnalyticsRepository | null;
+  /** 観測待ちの走査を、前回の続きから再開する位置（末尾まで走査したら undefined に戻して先頭から。AO-012 R2-2）。 */
+  #observationCursor: { endedAt: string; attemptId: string } | undefined;
   readonly #tokenMinter: LaunchTokenMinter;
   readonly #now: () => Date;
   readonly #newId: (prefix: string) => string;
@@ -907,6 +998,7 @@ export class MochiyaOrchestratorService {
     this.#launchSources = options.launchQuotaSources ?? null;
     this.#writerLease = options.writerLease ?? null;
     this.#launchStages = hasLaunchStageSupport(options.storage) ? options.storage : null;
+    this.#analytics = analyticsOf(options.storage);
     this.#tokenMinter = options.launchTokenIssuer ?? createLaunchTokenIssuer().minter;
     this.#now = options.now ?? (() => new Date());
     this.#newId = options.idFactory ?? defaultIdFactory;
@@ -919,10 +1011,12 @@ export class MochiyaOrchestratorService {
       now: this.#now,
       sink: (snapshots) => {
         for (const snap of snapshots) this.#quota.ingestSnapshot(snap);
+        this.collectObservedConsumption();
       },
     });
     // R7-1: リースを保持しないサービスは DB を一切書かない（プール定義の上書きで、保持者の必須窓を弱めない）
     if (this.#models !== null && !this.#leaseLost()) this.#quota.registerPools(poolRegistrationsFromConfig(this.#models));
+    if (options.recordPolicyHistory !== false) this.#recordPolicyHistory();
   }
 
   /** テスト・診断用: 使用枠マネージャー（プール登録・スナップショット取り込み）。 */
@@ -1085,6 +1179,7 @@ export class MochiyaOrchestratorService {
     // 世代の確認と取り込みの間に await を挟まない（同じ世代を並行する呼び出しが二重に取り込まない）
     if (observation.generation > (this.#ingestedGeneration.get(key) ?? 0)) {
       for (const snap of observation.snapshots) this.#quota.ingestSnapshot(snap);
+      this.collectObservedConsumption(); // AO-012: 新しい観測で、未反映の実績記録の観測消費を反映する（同期。await を挟まない）
       this.#ingestedGeneration.set(key, observation.generation);
       fresh = true;
     }
@@ -1248,6 +1343,8 @@ export class MochiyaOrchestratorService {
       taskId: analysis.taskId,
       decisionId,
       kind: analysis.kind,
+      complexity: analysis.complexity.score,
+      implementationLoad: analysis.implementationLoad.score,
       catalogVersion: catalog.catalogVersion,
       policyVersion: this.#policy.policyVersion,
       weightPreset: input.weightPreset ?? this.#policy.routing.weightPreset,
@@ -1285,7 +1382,7 @@ export class MochiyaOrchestratorService {
         outcome: 'paused',
         summary,
       });
-      snapshot = { ...base, outcome: 'paused', dryRun: dryRunRequested, risk: mode.riskLevel, mode: null, candidatePlanId: null, score: null, steps: [], approvalGates: [] };
+      snapshot = { ...base, outcome: 'paused', dryRun: dryRunRequested, review: null, risk: mode.riskLevel, mode: null, candidatePlanId: null, score: null, steps: [], approvalGates: [] };
       notes.push('clarify-required');
     } else {
       const d = mode.decision;
@@ -1352,12 +1449,14 @@ export class MochiyaOrchestratorService {
           estimate: step.estimate,
           billing: r.billing,
           providerOptions: r.providerOptions,
+          tier: r.profile?.tier ?? null,
         });
       }
       snapshot = {
         ...base,
         outcome,
         dryRun: dryRunRequested || mode.dryRunOnly,
+        review: d.requiredReview,
         risk: d.riskLevel,
         mode: d.mode,
         candidatePlanId: routed.selected?.plan.planId ?? null,
@@ -1645,6 +1744,24 @@ export class MochiyaOrchestratorService {
           // R8-2: この意図を記録したライター（フェンス付き・同じトランザクション）。外部起動の前にリースを失った場合に、
           // 新しいライターが「起動されていない」ことを証明するための記録
           this.#launchStages?.recordIntentStage(intentId, at);
+          // AO-012: 計画時プロファイル（種別・難易度・危険度・モード・ルート）を同じトランザクションで固定する。確定記録が再起動後も難易度を引き継ぐため。
+          this.#analytics?.insertProfile({
+            attemptId,
+            runId: input.runId,
+            taskId: input.taskId,
+            kind: plan.kind,
+            complexity: plan.complexity,
+            implementationLoad: plan.implementationLoad,
+            risk: plan.risk,
+            mode: plan.mode,
+            reviewRequired: plan.review,
+            routeId,
+            providerInstanceId: allowListedId(step.route.providerInstanceId),
+            modelId: allowListedId(step.route.modelId),
+            reasoningEffort: ReasoningEffortSchema.safeParse(step.route.reasoningEffort).success ? (step.route.reasoningEffort as ReasoningEffort) : null,
+            tier: step.tier,
+            recordedAt: at,
+          });
           // R1-5 / R1-9 / R2-1: 要求ルート・プロバイダー/モデル指紋・権限モード・要求フィンガープリントを同一トランザクションで永続化する。
           const pmId = canonicalProviderModelId(step.route.providerInstanceId, step.route.modelId);
           this.#storage.checkpoints.insert({
@@ -2207,6 +2324,8 @@ export class MochiyaOrchestratorService {
   async #recoverLocked(): Promise<RecoveryResult> {
     // R8-2: 外部起動の前に旧ライターがリースを失った（起動マーカーが無い）意図は、照合の前に「未起動」として解放する
     const releasedUnlaunched = this.#releaseUnlaunchedIntents();
+    // AO-012: 前回の照合の途中で止まって実績記録が欠けた確定済みの試行を補う
+    this.#healExecutionRecords();
     const report = await this.#controller.recoverOnRestart();
     const reservations: Array<{ reservationId: string; from: string; to: string }> = [];
     for (const r of this.#storage.quota.listReservationsByStatus(['claimed', 'active', 'unknown_outcome'])) {
@@ -2260,7 +2379,7 @@ export class MochiyaOrchestratorService {
   }
 
   /** 意図の確定状態に予約を合わせる（同一トランザクション）。変更後の予約状態を返す。 */
-  #syncReservation(attemptId: string): QuotaReservationRecord['status'] | null {
+  #syncReservation(attemptId: string, evidence: RecordEvidence | null = null): QuotaReservationRecord['status'] | null {
     return this.#storage.transaction(() => {
       const reservation = this.#storage.quota.listReservationsByStatus(ReservationStatusSchema.options).find((r) => r.attemptId === attemptId);
       if (reservation === undefined) return null;
@@ -2290,6 +2409,7 @@ export class MochiyaOrchestratorService {
             this.#quota.settle(reservation.reservationId);
             setAttempt('settled');
           }
+          this.#recordExecution(attemptId, evidence);
           break;
         case 'CANCELLED': {
           const status = this.#quota.getReservation(reservation.reservationId)?.status;
@@ -2304,6 +2424,7 @@ export class MochiyaOrchestratorService {
               setAttempt('settled');
             }
           }
+          this.#recordExecution(attemptId, evidence);
           break;
         }
         case 'INTENT_RECORDED':
@@ -2401,7 +2522,7 @@ export class MochiyaOrchestratorService {
           }
         });
       }
-      const reservationStatus = this.#syncReservation(input.attemptId);
+      const reservationStatus = this.#syncReservation(input.attemptId, recordEvidenceOf(input, gate, counts));
 
       let approval: unknown = null;
       const checkpoint = this.#storage.transaction(() => {
@@ -2777,18 +2898,164 @@ export class MochiyaOrchestratorService {
         const sampleSize = r.successes + r.failures;
         return { ...r, sampleSize, successRate: sampleSize === 0 ? null : Math.round((r.successes / sampleSize) * 1000) / 1000, lowConfidence: sampleSize < minSample };
       });
+    const analytics = this.#analytics;
+    const records = (analytics?.listExecutionRecords({ ...(input.kind === undefined ? {} : { kind: input.kind }), ...(input.runId === undefined ? {} : { runId: input.runId }) }) ?? []).filter(
+      (r) => input.routeId === undefined || r.routeId === input.routeId || routeLabelOf(r) === input.routeId,
+    );
+    // R1-5: 絞り込みの入力値はそのまま返さない。一致した記録の正規ルート ID（DB に保存された許可リスト済みの値）か、固定の `unmatched` だけを出す
+    const matchedRouteIds = [...new Set(records.map((r) => r.routeId ?? routeLabelOf(r)).filter((id): id is string => id !== null))].sort();
+    const routeFilter = input.routeId === undefined ? null : matchedRouteIds.length === 0 ? STATS_FILTER_UNMATCHED : matchedRouteIds.join(',');
+    const runFilter = input.runId === undefined ? null : runs.length === 0 ? STATS_FILTER_UNMATCHED : input.runId;
+    const history = input.includePolicyHistory === true ? this.#policyHistoryView() : null;
     return this.#result('get_model_statistics', true, {
       groupBy,
       minSampleSize: minSample,
       runsConsidered: runs.length,
       statistics,
       note: '成功率は同一グループ（タスク種別または計画）× ルート内の確定試行（成功 + 失敗）を母数とする。母数が minSampleSize 未満は低信頼。難易度の異なる集団を単純比較しない。',
+      // AO-012: 実績記録（確定した試行ごと）に基づく層別統計。`statistics`（上記）は従来どおり。
+      records: { total: records.length },
+      strata: stratifyRecords(records, { minSampleSize: minSample }),
+      statisticsMethod: {
+        stratification: 'taskKind × complexityBand(low=1-2, medium=3, high=4-5, unknown) × route。難易度の異なる層は合算しない。',
+        successRate: 'Wilson スコア区間（95%）。母数 = 成功 + 失敗（取消・検証待ちは除く）。',
+        consumption: '窓（pool/window）ごとに、予測（期待値・上側の平均）と観測（平均・中央値・標準偏差・最小・最大）を % ポイントで併記。API 定価換算（USD）は別の項目。',
+        attribution: "観測は使用枠の観測差分（aggregate-delta）で、並列・管理外の消費と分離できない。'inseparable-consumption' は集計差分を含むことを示す。",
+        flags: ['insufficient-sample', 'inseparable-consumption'],
+        filters: { kind: input.kind ?? null, routeId: routeFilter, runId: runFilter },
+      },
+      ...(history === null ? {} : { policyHistory: history }),
+    });
+  }
+
+  /** ポリシー調整履歴（版の降順）。各版に、直前の版から変わったセクション名を付ける。値そのものは持たない。 */
+  #policyHistoryView(): Array<Record<string, unknown>> {
+    const entries = this.#analytics?.listPolicyHistory(50) ?? [];
+    return entries.map((entry, i) => {
+      const previous = entries[i + 1];
+      return {
+        version: entry.version,
+        policyVersion: entry.policyVersion,
+        // 表示は先頭 12 桁。長い 16 進列は返却時の伏せ字化（`LONG_HEX`）の対象になるため、完全なハッシュは DB にだけ残す
+        policyHash: entry.policyHash.slice(0, 12),
+        tuningHash: entry.tuningHash === null ? null : entry.tuningHash.slice(0, 12),
+        recordedAt: entry.recordedAt,
+        changedSections: previous === undefined ? null : changedSections(previous.sections, entry.sections),
+        tuningChanged: previous === undefined ? null : previous.tuningHash !== entry.tuningHash,
+      };
     });
   }
 
   // -------------------------------------------------------------------------
   // 内部ヘルパー
   // -------------------------------------------------------------------------
+
+  // -------------------------------------------------------------------------
+  // 実績・ポリシー調整履歴（AO-012）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 有効ポリシー（とモデル設定の調整入力）の指紋が直近の記録と異なるときだけ、`policy_history` に新しい版を追記する。
+   * リースを保持していない間は書かない。履歴は補助的な証跡なので、追記の失敗（リース競合を含む）でサービスの起動を止めない。
+   */
+  #recordPolicyHistory(): void {
+    if (this.#analytics === null || this.#leaseLost()) return;
+    try {
+      this.#analytics.recordPolicyIfChanged({ ...fingerprintPolicy(this.#policy, this.#models), recordedAt: this.#iso() });
+    } catch {
+      // 追記は次回の起動で再試行される（同じ指紋なら重複しない）
+    }
+  }
+
+  /**
+   * 確定した試行の実績記録を追記する（呼び出し側のトランザクションの内側で呼ぶ。冪等）。
+   * - 記録が無ければ、試行・計画時プロファイル・予約・証跡から作って追記する（一度も起動されていない取消は記録しない）。
+   * - 記録が既にあれば何も追記しない。ただし検証待ち（品質ゲート未確定）の記録に、証跡つきの報告が来たときは検証結果を一度だけ反映する。
+   */
+  #recordExecution(attemptId: string, evidence: RecordEvidence | null): void {
+    const analytics = this.#analytics;
+    if (analytics === null) return;
+    const existing = analytics.getExecutionRecord(attemptId);
+    if (existing !== null) {
+      // R1-4: 反映できるのは確定した判定（passed / failed）だけ。検証待ち（incomplete / unknown）のままの報告は記録に触れない（一度だけの更新）
+      if (evidence !== null && (existing.qualityGate === 'incomplete' || existing.qualityGate === 'unknown') && isConclusiveGate(evidence.gate)) {
+        analytics.applyVerification(attemptId, mergeVerificationPatch(existing, evidence));
+      }
+      return;
+    }
+    const attempt = this.#storage.attempts.get(attemptId);
+    if (attempt === null) return;
+    const reservation = this.#storage.quota.listReservationsByStatus(ReservationStatusSchema.options).find((r) => r.attemptId === attemptId) ?? null;
+    const record = buildExecutionRecord({ attempt, profile: analytics.getProfile(attemptId), reservation, evidence, now: this.#now() });
+    if (record !== null) analytics.insertExecutionRecord(record);
+  }
+
+  /**
+   * 記録が欠けている確定済みの試行を補う（起動時の照合の前に 1 回）。Controller の照合は意図・試行を自分のトランザクションで終端化するため、
+   * その直後に止まった場合にサービス側の記録が残らない。起動クレームでプロファイルを固定した試行だけが対象（旧データは補わない）。
+   */
+  #healExecutionRecords(): void {
+    const analytics = this.#analytics;
+    if (analytics === null) return;
+    for (const run of this.#storage.runs.list()) {
+      for (const task of this.#storage.tasks.listByRun(run.runId)) {
+        for (const attempt of this.#storage.attempts.listByTask(task.taskId)) {
+          if (attempt.endedAt === null || analytics.getExecutionRecord(attempt.attemptId) !== null || analytics.getProfile(attempt.attemptId) === null) continue;
+          this.#storage.transaction(() => this.#recordExecution(attempt.attemptId, null));
+        }
+      }
+    }
+  }
+
+  /**
+   * 観測消費が未反映の実績記録に、使用枠の観測差分を一度だけ反映する（`aggregate-delta`）。使用量の取り込み（`get_quota_status` の
+   * 再取得・起動直前の再取得）の後に自動で呼ぶ。保留（反映遅延が経過した検証済み観測がまだ無い）の記録はそのまま。反映した件数を返す。
+   * リースを保持していなければ何もしない。実績は補助的な証跡なので、ここでの失敗が使用量の取り込みや起動を止めない。
+   */
+  collectObservedConsumption(): number {
+    const analytics = this.#analytics;
+    if (analytics === null || this.#leaseLost()) return 0;
+    try {
+      let reservations: QuotaReservationRecord[] | null = null;
+      let drift: UnattributedDriftRecord[] | null = null;
+      let attached = 0;
+      // R1-6: 保留の記録は確定の古い順にカーソルで最後まで走査する。先頭の固定件数だけを見ると、観測が止まったプールの古い保留が
+      // 他のプールの観測可能な記録を（7 日の観測断念まで）塞ぐ。1 回の呼び出しの走査量は OBSERVATION_SCAN_MAX_BATCHES 回分に抑える。
+      // R2-2: 上限まで走査して終わったときは続きの位置を次回へ引き継ぎ、末尾まで走査したら先頭へ戻る（大量の保留でも後続が必ず巡ってくる）
+      let cursor = this.#observationCursor;
+      let reachedEnd = false;
+      for (let batchNo = 0; batchNo < OBSERVATION_SCAN_MAX_BATCHES; batchNo += 1) {
+        const pending = analytics.listRecordsAwaitingObservation(OBSERVATION_SCAN_BATCH, cursor);
+        if (pending.length < OBSERVATION_SCAN_BATCH) reachedEnd = true;
+        if (pending.length === 0) break;
+        const last = pending[pending.length - 1] as ExecutionRecord;
+        cursor = { endedAt: last.endedAt, attemptId: last.attemptId };
+        const poolIds = [...new Set(pending.flatMap((r) => r.predicted.map((p) => p.poolId)))];
+        const latestWindows = new Map(
+          this.#storage.quota.listWindows(poolIds).map((w) => [observationWindowKey(w.poolId, w.windowId, scopeKeyOf(w.appliesToModels)), w] as const),
+        );
+        reservations ??= this.#storage.quota.listReservationsByStatus(['claimed', 'active', 'settled', 'unknown_outcome']);
+        drift ??= this.#storage.quota.listDrift();
+        for (const record of pending) {
+          const patch = deriveObservation({
+            record,
+            reflectionLagSeconds: this.#policy.quota.reflectionLagSeconds,
+            now: this.#now(),
+            latestWindows,
+            reservations,
+            drift,
+          });
+          if (patch === null) continue;
+          if (this.#storage.transaction(() => analytics.attachObservation(record.attemptId, patch))) attached += 1;
+        }
+        if (pending.length < OBSERVATION_SCAN_BATCH) break;
+      }
+      this.#observationCursor = reachedEnd ? undefined : cursor;
+      return attached;
+    } catch {
+      return 0;
+    }
+  }
 
   /** 実行先不一致の停止記録があるか（永続化済みのチェックポイントで判定するため再起動後も有効）。 */
   #isHalted(runId: string): boolean {
@@ -3148,23 +3415,26 @@ export class MochiyaOrchestratorService {
     if (this.#verificationCandidate(input.runId, task)?.attemptId !== attempt.attemptId) return reject({ notLatestAttempt: true });
     if (gate !== 'passed') return reject({ qualityGate: gate, checks: counts, awaitingVerification: true, nextAction: 'report_result_with_passing_evidence' });
 
-    let approval: unknown = null;
-    const checkpoint = this.#storage.transaction(() => {
-      approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
-      return this.#controller.recordCheckpoint({
+    // R1-2: Task・Run の前進・チェックポイント・実績記録の検証結果の反映は 1 つの最外側トランザクションにする。記録の更新が例外になると、
+    // Task だけが SUCCEEDED になり記録が検証待ちのまま残る（再報告は ALREADY_FINALIZED）状態を作らず、全体を巻き戻して再報告で完了できる。
+    const replay = this.#storage.transaction(() => {
+      const approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
+      const checkpoint = this.#controller.recordCheckpoint({
         runId: input.runId,
         taskId: input.taskId,
         reason: 'result-reported',
         summary: `attempt ${attempt.ordinal} outcome=${input.outcome} gate=${gate} checks pass=${counts.pass} fail=${counts.fail} notRun=${counts.notRun} reviewed=${input.evidence?.reviewed === true} finalized-replay`,
       });
+      return { approval, checkpoint, reservationStatus: this.#syncReservation(input.attemptId, recordEvidenceOf(input, gate, counts)) };
     });
+    const { approval, checkpoint, reservationStatus } = replay;
     return this.#result('report_result', true, {
       finalized: true,
       replayed: true,
       qualityGate: gate,
       checks: counts,
       failure: null,
-      reservationStatus: this.#syncReservation(input.attemptId),
+      reservationStatus,
       approval,
       checkpoint,
       attempt: this.#storage.attempts.get(input.attemptId),

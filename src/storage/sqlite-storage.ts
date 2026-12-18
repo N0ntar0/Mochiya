@@ -18,11 +18,16 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type { z } from 'zod';
 import type {
+  AnalyticsRepository,
+  AnalyticsStorage,
   ApprovalRepository,
   AttemptRepository,
   CheckpointRepository,
   DecisionRepository,
   DispatchIntentRepository,
+  ExecutionObservationPatch,
+  ExecutionVerificationPatch,
+  NewExecutionRecord,
   QuotaRepository,
   QuotaStorage,
   QuotaWindowKey,
@@ -33,18 +38,36 @@ import type {
 import {
   ApprovalGateIdSchema,
   ApprovalRecordSchema,
+  ApiListPriceUsdSchema,
+  AttemptProfileSchema,
   AttemptRecordSchema,
   AttemptStatusSchema,
   CheckpointRecordSchema,
   DecisionRecordSchema,
   DispatchIntentRecordSchema,
   DispatchIntentStatusSchema,
+  ConsumptionAttributionSchema,
+  ConsumptionSourceSchema,
   ExecutionModeSchema,
+  ExecutionOutcomeSchema,
+  ExecutionRecordSchema,
   ExecutionSlotRecordSchema,
   ExecutionSlotStatusSchema,
   FailureKindSchema,
+  PolicyHistoryEntrySchema,
   PoolLifecycleSchema,
   QuotaReservationRecordSchema,
+  RecordedPredictionSchema,
+  RecordedTimestampSchema,
+  TestCountsSchema,
+  RecordedObservationSchema,
+  RecordedQualityGateSchema,
+  RecordedReviewIndependenceSchema,
+  RecordedReviewRequirementSchema,
+  ReasoningEffortSchema,
+  ReworkSchema,
+  RiskLevelSchema,
+  TaskKindSchema,
   QuotaSnapshotRecordSchema,
   ReflectionLedgerRecordSchema,
   ReservationStatusSchema,
@@ -60,15 +83,19 @@ import {
 } from '../core/contracts/schemas.ts';
 import type {
   ApprovalRecord,
+  AttemptProfile,
   AttemptRecord,
   CheckpointRecord,
   DecisionRecord,
   DispatchIntentRecord,
   DispatchIntentStatus,
+  ExecutionRecord,
   ExecutionSlotRecord,
   ExecutionSlotStatus,
+  PolicyHistoryEntry,
   QuotaReservationRecord,
   QuotaSnapshotRecord,
+  RecordedPrediction,
   ReflectionLedgerRecord,
   ReservationStatus,
   ReservationWindow,
@@ -613,6 +640,144 @@ CREATE TABLE IF NOT EXISTS dispatch_launch_stages (
 ) STRICT;
 `;
 
+/**
+ * v10（AO-012）: 実績収集・統計・ポリシー調整履歴。
+ * - `attempt_profiles`: 起動クレームと同じトランザクションで固定する、試行の計画時プロファイル（種別・難易度・危険度・モード・ルート）。
+ *   再起動後も確定記録に難易度を引き継ぐための事実で、挿入のみ（更新・削除は拒否）。
+ * - `execution_records`: 確定した試行ごとの実績（追記のみ）。確定後に書き換えられるのは「観測消費の反映（一度だけ）」と
+ *   「検証待ち（品質ゲート未確定）の検証結果（一度だけ）」に限り、トリガーが他の列の変更と二度目の更新を拒否する。
+ *   サブスクの観測消費（% ポイント）と API 定価換算（USD）は別の列。保存するのは列挙・数値・許可リスト済み識別子だけ。
+ * - `policy_history`: 有効ポリシーのハッシュ・セクション別ハッシュ・版（1 始まり、連番）の追記専用の履歴。値そのものは保存しない。
+ */
+const SCHEMA_V10 = `
+CREATE TABLE IF NOT EXISTS attempt_profiles (
+  attempt_id           TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+  run_id               TEXT NOT NULL REFERENCES runs(run_id),
+  task_id              TEXT NOT NULL REFERENCES tasks(task_id),
+  kind                 TEXT NOT NULL CHECK (kind IN (${sqlList(TaskKindSchema.options)})),
+  complexity           INTEGER CHECK (complexity IS NULL OR complexity BETWEEN 1 AND 5),
+  implementation_load  INTEGER CHECK (implementation_load IS NULL OR implementation_load BETWEEN 1 AND 5),
+  risk                 TEXT CHECK (risk IS NULL OR risk IN (${sqlList(RiskLevelSchema.options)})),
+  mode                 TEXT CHECK (mode IS NULL OR mode IN (${sqlList(ExecutionModeSchema.options)})),
+  review_required      TEXT CHECK (review_required IS NULL OR review_required IN (${sqlList(RecordedReviewRequirementSchema.options)})),
+  route_id             TEXT NOT NULL,
+  provider_instance_id TEXT,
+  model_id             TEXT,
+  reasoning_effort     TEXT CHECK (reasoning_effort IS NULL OR reasoning_effort IN (${sqlList(ReasoningEffortSchema.options)})),
+  tier                 INTEGER CHECK (tier IS NULL OR tier BETWEEN 0 AND 4),
+  recorded_at          TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS attempt_profiles_no_update
+BEFORE UPDATE ON attempt_profiles
+BEGIN SELECT RAISE(ABORT, 'attempt_profiles are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS attempt_profiles_no_delete
+BEFORE DELETE ON attempt_profiles
+BEGIN SELECT RAISE(ABORT, 'attempt_profiles are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS execution_records (
+  attempt_id           TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+  run_id               TEXT NOT NULL REFERENCES runs(run_id),
+  task_id              TEXT NOT NULL REFERENCES tasks(task_id),
+  ordinal              INTEGER NOT NULL CHECK (ordinal >= 1),
+  kind                 TEXT CHECK (kind IS NULL OR kind IN (${sqlList(TaskKindSchema.options)})),
+  complexity           INTEGER CHECK (complexity IS NULL OR complexity BETWEEN 1 AND 5),
+  implementation_load  INTEGER CHECK (implementation_load IS NULL OR implementation_load BETWEEN 1 AND 5),
+  risk                 TEXT CHECK (risk IS NULL OR risk IN (${sqlList(RiskLevelSchema.options)})),
+  mode                 TEXT CHECK (mode IS NULL OR mode IN (${sqlList(ExecutionModeSchema.options)})),
+  review_required      TEXT CHECK (review_required IS NULL OR review_required IN (${sqlList(RecordedReviewRequirementSchema.options)})),
+  route_id             TEXT,
+  provider_instance_id TEXT,
+  model_id             TEXT,
+  reasoning_effort     TEXT CHECK (reasoning_effort IS NULL OR reasoning_effort IN (${sqlList(ReasoningEffortSchema.options)})),
+  tier                 INTEGER CHECK (tier IS NULL OR tier BETWEEN 0 AND 4),
+  predicted_json       TEXT NOT NULL,
+  outcome              TEXT NOT NULL CHECK (outcome IN (${sqlList(ExecutionOutcomeSchema.options)})),
+  failure_kind         TEXT CHECK (failure_kind IS NULL OR failure_kind IN (${sqlList(FailureKindSchema.options)})),
+  started_at           TEXT,
+  ended_at             TEXT NOT NULL,
+  duration_seconds     REAL CHECK (duration_seconds IS NULL OR duration_seconds >= 0),
+  internal_retry_count INTEGER NOT NULL CHECK (internal_retry_count >= 0),
+  quality_gate         TEXT NOT NULL CHECK (quality_gate IN (${sqlList(RecordedQualityGateSchema.options)})),
+  tests_pass           INTEGER CHECK (tests_pass IS NULL OR tests_pass >= 0),
+  tests_fail           INTEGER CHECK (tests_fail IS NULL OR tests_fail >= 0),
+  tests_not_run        INTEGER CHECK (tests_not_run IS NULL OR tests_not_run >= 0),
+  review_independence  TEXT NOT NULL CHECK (review_independence IN (${sqlList(RecordedReviewIndependenceSchema.options)})),
+  rework               TEXT NOT NULL CHECK (rework IN (${sqlList(ReworkSchema.options)})),
+  observed_json        TEXT NOT NULL DEFAULT '[]',
+  observed_attribution TEXT NOT NULL DEFAULT 'unknown' CHECK (observed_attribution IN (${sqlList(ConsumptionAttributionSchema.options)})),
+  observed_source      TEXT NOT NULL DEFAULT 'none' CHECK (observed_source IN (${sqlList(ConsumptionSourceSchema.options)})),
+  observed_at          TEXT,
+  concurrent_attempts  INTEGER CHECK (concurrent_attempts IS NULL OR concurrent_attempts >= 0),
+  external_drift       INTEGER CHECK (external_drift IS NULL OR external_drift IN (0, 1)),
+  api_list_price_usd   REAL CHECK (api_list_price_usd IS NULL OR api_list_price_usd >= 0),
+  recorded_at          TEXT NOT NULL,
+  CHECK ((tests_pass IS NULL) = (tests_fail IS NULL) AND (tests_pass IS NULL) = (tests_not_run IS NULL))
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS execution_records_kind_complexity ON execution_records(kind, complexity);
+CREATE INDEX IF NOT EXISTS execution_records_route ON execution_records(route_id);
+
+CREATE TRIGGER IF NOT EXISTS execution_records_no_delete
+BEFORE DELETE ON execution_records
+BEGIN SELECT RAISE(ABORT, 'execution_records are append-only'); END;
+
+CREATE TRIGGER IF NOT EXISTS execution_records_core_immutable
+BEFORE UPDATE OF attempt_id, run_id, task_id, ordinal, kind, complexity, implementation_load, risk, mode, review_required,
+  route_id, provider_instance_id, model_id, reasoning_effort, tier, predicted_json, outcome, failure_kind, started_at,
+  ended_at, duration_seconds, internal_retry_count, recorded_at ON execution_records
+BEGIN SELECT RAISE(ABORT, 'execution_records core columns are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS execution_records_observation_once
+BEFORE UPDATE OF observed_json, observed_attribution, observed_source, observed_at, concurrent_attempts, external_drift ON execution_records
+WHEN OLD.observed_at IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'observed consumption can be attached only once'); END;
+
+CREATE TRIGGER IF NOT EXISTS execution_records_verification_once
+BEFORE UPDATE OF quality_gate, tests_pass, tests_fail, tests_not_run, review_independence, rework, api_list_price_usd ON execution_records
+WHEN OLD.quality_gate IN ('passed', 'failed')
+BEGIN SELECT RAISE(ABORT, 'verified results are immutable'); END;
+
+CREATE TABLE IF NOT EXISTS policy_history (
+  version        INTEGER PRIMARY KEY CHECK (version >= 1),
+  policy_version INTEGER NOT NULL CHECK (policy_version >= 1),
+  policy_hash    TEXT NOT NULL CHECK (length(policy_hash) BETWEEN 16 AND 64 AND policy_hash NOT GLOB '*[^0-9a-f]*'),
+  tuning_hash    TEXT CHECK (tuning_hash IS NULL OR (length(tuning_hash) BETWEEN 16 AND 64 AND tuning_hash NOT GLOB '*[^0-9a-f]*')),
+  sections_json  TEXT NOT NULL,
+  recorded_at    TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS policy_history_sequential
+BEFORE INSERT ON policy_history
+WHEN NEW.version != COALESCE((SELECT MAX(version) FROM policy_history), 0) + 1
+BEGIN SELECT RAISE(ABORT, 'policy_history versions must be sequential'); END;
+CREATE TRIGGER IF NOT EXISTS policy_history_no_update
+BEFORE UPDATE ON policy_history
+BEGIN SELECT RAISE(ABORT, 'policy_history is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS policy_history_no_delete
+BEFORE DELETE ON policy_history
+BEGIN SELECT RAISE(ABORT, 'policy_history is append-only'); END;
+`;
+
+/**
+ * V11（AO-012 独立レビュー R1-4）: 実績の「一度だけの更新」をトリガーで強制する。
+ * - 検証結果: 反映後の品質ゲート（`NEW.quality_gate`）は `passed` / `failed` だけ。`incomplete` / `unknown` への更新（検証待ちのままの再更新）は拒否する。
+ * - 観測消費: 反映後に `observed_at` が NULL のままの更新（何度でも更新できる状態）を拒否する。
+ */
+const SCHEMA_V11 = `
+DROP TRIGGER IF EXISTS execution_records_observation_once;
+CREATE TRIGGER execution_records_observation_once
+BEFORE UPDATE OF observed_json, observed_attribution, observed_source, observed_at, concurrent_attempts, external_drift ON execution_records
+WHEN OLD.observed_at IS NOT NULL OR NEW.observed_at IS NULL
+BEGIN SELECT RAISE(ABORT, 'observed consumption can be attached only once'); END;
+
+DROP TRIGGER IF EXISTS execution_records_verification_once;
+CREATE TRIGGER execution_records_verification_once
+BEFORE UPDATE OF quality_gate, tests_pass, tests_fail, tests_not_run, review_independence, rework, api_list_price_usd ON execution_records
+WHEN OLD.quality_gate IN ('passed', 'failed') OR NEW.quality_gate NOT IN ('passed', 'failed')
+BEGIN SELECT RAISE(ABORT, 'verified results are immutable'); END;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
@@ -623,6 +788,8 @@ const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 7, sql: SCHEMA_V7 },
   { version: 8, sql: SCHEMA_V8 },
   { version: 9, sql: SCHEMA_V9 },
+  { version: 10, sql: SCHEMA_V10 },
+  { version: 11, sql: SCHEMA_V11 },
 ];
 
 interface TransactionAsyncContext {
@@ -653,6 +820,9 @@ export const DOMAIN_TABLES = [
   'slot_policy',
   'writer_lease',
   'dispatch_launch_stages',
+  'attempt_profiles',
+  'execution_records',
+  'policy_history',
 ] as const;
 export type DomainTable = (typeof DOMAIN_TABLES)[number];
 
@@ -1074,6 +1244,98 @@ function toDrift(row: Row): UnattributedDriftRecord {
   };
 }
 
+function intOrNull(row: Row, column: string): number | null {
+  const value = row[column];
+  if (value === null || value === undefined) return null;
+  return int(row, column);
+}
+
+function toProfile(row: Row): AttemptProfile {
+  return validate(
+    AttemptProfileSchema,
+    {
+      attemptId: str(row, 'attempt_id'),
+      runId: str(row, 'run_id'),
+      taskId: str(row, 'task_id'),
+      kind: str(row, 'kind'),
+      complexity: intOrNull(row, 'complexity'),
+      implementationLoad: intOrNull(row, 'implementation_load'),
+      risk: strOrNull(row, 'risk'),
+      mode: strOrNull(row, 'mode'),
+      reviewRequired: strOrNull(row, 'review_required'),
+      routeId: str(row, 'route_id'),
+      providerInstanceId: strOrNull(row, 'provider_instance_id'),
+      modelId: strOrNull(row, 'model_id'),
+      reasoningEffort: strOrNull(row, 'reasoning_effort'),
+      tier: intOrNull(row, 'tier'),
+      recordedAt: str(row, 'recorded_at'),
+    },
+    'attempt profile row',
+  );
+}
+
+function toExecutionRecord(row: Row): ExecutionRecord {
+  const pass = intOrNull(row, 'tests_pass');
+  const fail = intOrNull(row, 'tests_fail');
+  const notRun = intOrNull(row, 'tests_not_run');
+  const drift = intOrNull(row, 'external_drift');
+  return validate(
+    ExecutionRecordSchema,
+    {
+      attemptId: str(row, 'attempt_id'),
+      runId: str(row, 'run_id'),
+      taskId: str(row, 'task_id'),
+      ordinal: int(row, 'ordinal'),
+      kind: strOrNull(row, 'kind'),
+      complexity: intOrNull(row, 'complexity'),
+      implementationLoad: intOrNull(row, 'implementation_load'),
+      risk: strOrNull(row, 'risk'),
+      mode: strOrNull(row, 'mode'),
+      reviewRequired: strOrNull(row, 'review_required'),
+      routeId: strOrNull(row, 'route_id'),
+      providerInstanceId: strOrNull(row, 'provider_instance_id'),
+      modelId: strOrNull(row, 'model_id'),
+      reasoningEffort: strOrNull(row, 'reasoning_effort'),
+      tier: intOrNull(row, 'tier'),
+      predicted: parseJson(row, 'predicted_json'),
+      outcome: str(row, 'outcome'),
+      failureKind: strOrNull(row, 'failure_kind'),
+      startedAt: strOrNull(row, 'started_at'),
+      endedAt: str(row, 'ended_at'),
+      durationSeconds: numOrNull(row, 'duration_seconds'),
+      internalRetryCount: int(row, 'internal_retry_count'),
+      qualityGate: str(row, 'quality_gate'),
+      tests: pass === null || fail === null || notRun === null ? null : { pass, fail, notRun },
+      reviewIndependence: str(row, 'review_independence'),
+      rework: str(row, 'rework'),
+      observed: parseJson(row, 'observed_json'),
+      observedAttribution: str(row, 'observed_attribution'),
+      observedSource: str(row, 'observed_source'),
+      observedAt: strOrNull(row, 'observed_at'),
+      concurrentAttempts: intOrNull(row, 'concurrent_attempts'),
+      externalDrift: drift === null ? null : drift === 1,
+      apiListPriceUsd: numOrNull(row, 'api_list_price_usd'),
+      recordedAt: str(row, 'recorded_at'),
+    },
+    'execution record row',
+  );
+}
+
+function toPolicyHistory(row: Row): PolicyHistoryEntry {
+  return validate(
+    PolicyHistoryEntrySchema,
+    {
+      version: int(row, 'version'),
+      policyVersion: int(row, 'policy_version'),
+      policyHash: str(row, 'policy_hash'),
+      tuningHash: strOrNull(row, 'tuning_hash'),
+      sections: parseJson(row, 'sections_json'),
+      recordedAt: str(row, 'recorded_at'),
+    },
+    'policy history row',
+  );
+}
+
 function placeholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(', ');
 }
@@ -1091,9 +1353,32 @@ export interface SqliteStorageOptions {
    * ストレージは**一切書かない**（スキーマ移行も行わず、書込みは `WriterLeaseNotHeldError`）。未指定は従来どおり（リースなし・フェンスなし）。
    */
   writerLease?: WriterLeaseOptions;
+  /**
+   * 読み取り専用で開く（R1-1。ファイル DB のみ。`:memory:` は永続状態がないので対象外）。`DatabaseSync` を `readOnly: true` で開き、
+   * WAL への切替え・スキーマ移行・リース取得を一切行わない（DB ファイルのバイト列もジャーナルモードも変えない）。書込みは `StorageReadOnlyError`。
+   * スキーマが未作成・古い（適用済みの移行が足りない）ときはコンストラクタで `StorageSchemaUnavailableError`（DB は変更しない）。
+   * `writerLease` と同時には指定できない。
+   */
+  readOnly?: boolean;
 }
 
-export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
+/** 読み取り専用で開いたストレージへの書込み。メッセージに入力値を含めない。 */
+export class StorageReadOnlyError extends Error {
+  constructor() {
+    super('storage is read-only');
+    this.name = 'StorageReadOnlyError';
+  }
+}
+
+/** 読み取り専用で開いた DB のスキーマが未作成・古い（移行が必要）。読み取り専用は移行しないため、DB を変更せずに拒否する。 */
+export class StorageSchemaUnavailableError extends Error {
+  constructor() {
+    super('database schema is missing or older than this version (open it once with a writable Mochiya process to migrate)');
+    this.name = 'StorageSchemaUnavailableError';
+  }
+}
+
+export class SqliteStorage implements QuotaStorage, LaunchStageStorage, AnalyticsStorage {
   readonly runs: RunRepository;
   readonly tasks: TaskRepository;
   readonly attempts: AttemptRepository;
@@ -1102,6 +1387,7 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
   readonly checkpoints: CheckpointRepository;
   readonly approvals: ApprovalRepository;
   readonly quota: QuotaRepository;
+  readonly analytics: AnalyticsRepository;
 
   readonly #db: DatabaseSync;
   #depth = 0;
@@ -1115,8 +1401,34 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
   readonly #leasedDbPath: string | null;
   /** 取得時に記録した DB 本体の同一性。以降の確認で、別のファイルへの入れ替え・`nlink > 1` を検出する。 */
   #dbIdentity: DbFileIdentity | null = null;
+  /** 読み取り専用（R1-1）。書込み・移行・WAL 切替え・リース取得をしない。 */
+  readonly #readOnly: boolean;
 
   constructor(options: SqliteStorageOptions) {
+    this.#readOnly = options.readOnly === true && options.dbPath !== ':memory:';
+    if (this.#readOnly && options.writerLease !== undefined) throw new TypeError('readOnly cannot be combined with writerLease');
+    if (this.#readOnly) {
+      // 読み取り専用: PRAGMA journal_mode / 移行 / リースのいずれも行わない（`PRAGMA busy_timeout` と `foreign_keys` は接続ローカルで DB を書かない）
+      this.#leasedDbPath = null;
+      this.#db = new DatabaseSync(options.dbPath, { readOnly: true, enableForeignKeyConstraints: true, timeout: 5000 });
+      this.#db.exec('PRAGMA busy_timeout = 5000');
+      try {
+        this.#assertSchemaCurrent();
+      } catch (error) {
+        this.#db.close();
+        throw error;
+      }
+      this.runs = this.#runRepository();
+      this.tasks = this.#taskRepository();
+      this.attempts = this.#attemptRepository();
+      this.dispatchIntents = this.#dispatchIntentRepository();
+      this.decisions = this.#decisionRepository();
+      this.checkpoints = this.#checkpointRepository();
+      this.approvals = this.#approvalRepository();
+      this.quota = this.#quotaRepository();
+      this.analytics = this.#analyticsRepository();
+      return;
+    }
     // R9-2: リース対象は、シンボリックリンクを解決した実パスで検査し、SQLite も同じ実パスで開く（実際に使われるサイドカーを検査する）
     const resolved =
       options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath) ? resolveDbRealPath(options.dbPath) : null;
@@ -1152,6 +1464,7 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
     this.checkpoints = this.#checkpointRepository();
     this.approvals = this.#approvalRepository();
     this.quota = this.#quotaRepository();
+    this.analytics = this.#analyticsRepository();
   }
 
   /**
@@ -1184,8 +1497,8 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
       }
     }
 
-    // リースを持たないストレージは書かないので、書込みロックを取らない（読み取りだけの `transaction` がライターを待たせない）
-    this.#db.exec(this.#lease.status === 'not-held' ? 'BEGIN' : 'BEGIN IMMEDIATE');
+    // リースを持たない・読み取り専用のストレージは書かないので、書込みロックを取らない（読み取りだけの `transaction` がライターを待たせない）
+    this.#db.exec(this.#lease.status === 'not-held' || this.#readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
     this.#depth = 1;
     try {
       const result = SqliteStorage.#ensureSync(txAsyncContext.run(ctx, fn), ctx);
@@ -1444,6 +1757,18 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
     return value;
   }
 
+  /** 読み取り専用で開いた DB が、このバージョンの全移行を適用済みか（`schema_migrations` を読むだけ）。そうでなければ `StorageSchemaUnavailableError`。 */
+  #assertSchemaCurrent(): void {
+    try {
+      const rows = this.#db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>;
+      const applied = new Set(rows.map((r) => Number(r.version)));
+      if (MIGRATIONS.every((m) => applied.has(m.version))) return;
+    } catch {
+      // 表が無い・読めない（空の DB・別形式）→ 下で拒否する
+    }
+    throw new StorageSchemaUnavailableError();
+  }
+
   #migrate(): void {
     this.#db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL) STRICT');
     for (const migration of MIGRATIONS) {
@@ -1470,6 +1795,7 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
 
   #run(sql: string, ...params: SQLInputValue[]): number {
     this.#assertNotAbortedAsync();
+    if (this.#readOnly) throw new StorageReadOnlyError();
     if (this.#lease.status === 'not-held') throw new WriterLeaseNotHeldError();
     if (this.#lease.status !== 'not-required' && !this.#fenceChecked) {
       // 単独の文（外側のトランザクションなし）も、フェンスの確認と同じトランザクションで実行する
@@ -2487,6 +2813,313 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
           ? this.#all('SELECT * FROM unattributed_drift ORDER BY recorded_at, drift_id')
           : this.#all('SELECT * FROM unattributed_drift WHERE pool_id = ? ORDER BY recorded_at, drift_id', poolId)
         ).map(toDrift),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // analytics（AO-012）
+  // -------------------------------------------------------------------------
+
+  /** テーブルが存在するか（v10 より前の DB を読み取り専用で開いた場合は無い）。読み取りの経路だけで使う。 */
+  #hasTable(name: string): boolean {
+    return this.#get("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?", name) !== undefined;
+  }
+
+  /** 識別子の列を、永続化してよい値に限って検査する（伏せ字化で変わる値は拒否）。 */
+  #checkedPredictions(values: unknown): RecordedPrediction[] {
+    const parsed = validate(RecordedPredictionSchema.array(), values, 'predicted consumption');
+    for (const p of parsed) {
+      safeId(p.poolId, 'poolId');
+      safeId(p.windowId, 'windowId');
+      safeId(p.scopeKey, 'scopeKey');
+    }
+    return parsed;
+  }
+
+  #analyticsRepository(): AnalyticsRepository {
+    return {
+      insertProfile: (profile) => {
+        // ホワイトリスト保存: 列に対応するプロパティだけを取り出す（渡されたオブジェクトの付随プロパティは到達しない）
+        const p = validate(
+          AttemptProfileSchema,
+          {
+            attemptId: profile.attemptId,
+            runId: profile.runId,
+            taskId: profile.taskId,
+            kind: profile.kind,
+            complexity: profile.complexity,
+            implementationLoad: profile.implementationLoad,
+            risk: profile.risk,
+            mode: profile.mode,
+            reviewRequired: profile.reviewRequired,
+            routeId: profile.routeId,
+            providerInstanceId: profile.providerInstanceId,
+            modelId: profile.modelId,
+            reasoningEffort: profile.reasoningEffort,
+            tier: profile.tier,
+            recordedAt: profile.recordedAt,
+          },
+          'attempt profile',
+        );
+        this.#run(
+          `INSERT INTO attempt_profiles (attempt_id, run_id, task_id, kind, complexity, implementation_load, risk, mode, review_required,
+                                         route_id, provider_instance_id, model_id, reasoning_effort, tier, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          safeId(p.attemptId, 'attemptId'),
+          safeId(p.runId, 'runId'),
+          safeId(p.taskId, 'taskId'),
+          p.kind,
+          p.complexity,
+          p.implementationLoad,
+          p.risk,
+          p.mode,
+          p.reviewRequired,
+          safeId(p.routeId, 'routeId'),
+          safeIdOrNull(p.providerInstanceId, 'providerInstanceId'),
+          safeIdOrNull(p.modelId, 'modelId'),
+          p.reasoningEffort,
+          p.tier,
+          p.recordedAt,
+        );
+      },
+      getProfile: (attemptId) => {
+        if (!this.#hasTable('attempt_profiles')) return null;
+        const row = this.#get('SELECT * FROM attempt_profiles WHERE attempt_id = ?', attemptId);
+        return row === undefined ? null : toProfile(row);
+      },
+      insertExecutionRecord: (record: NewExecutionRecord) => {
+        const r = validate(
+          ExecutionRecordSchema,
+          {
+            attemptId: record.attemptId,
+            runId: record.runId,
+            taskId: record.taskId,
+            ordinal: record.ordinal,
+            kind: record.kind,
+            complexity: record.complexity,
+            implementationLoad: record.implementationLoad,
+            risk: record.risk,
+            mode: record.mode,
+            reviewRequired: record.reviewRequired,
+            routeId: record.routeId,
+            providerInstanceId: record.providerInstanceId,
+            modelId: record.modelId,
+            reasoningEffort: record.reasoningEffort,
+            tier: record.tier,
+            predicted: (record.predicted ?? []).map((p) => ({
+              poolId: p.poolId,
+              windowId: p.windowId,
+              scopeKey: p.scopeKey,
+              planEpoch: p.planEpoch,
+              expectedPercent: p.expectedPercent,
+              upperPercent: p.upperPercent,
+              baselineRemainingPercent: p.baselineRemainingPercent,
+              baselineObservedAt: p.baselineObservedAt,
+              periodResetsAt: p.periodResetsAt,
+            })),
+            outcome: record.outcome,
+            failureKind: record.failureKind,
+            startedAt: record.startedAt,
+            endedAt: record.endedAt,
+            durationSeconds: record.durationSeconds,
+            internalRetryCount: record.internalRetryCount,
+            qualityGate: record.qualityGate,
+            tests: record.tests === null ? null : { pass: record.tests.pass, fail: record.tests.fail, notRun: record.tests.notRun },
+            reviewIndependence: record.reviewIndependence,
+            rework: record.rework,
+            observed: [],
+            observedAttribution: 'unknown',
+            observedSource: 'none',
+            observedAt: null,
+            concurrentAttempts: null,
+            externalDrift: null,
+            apiListPriceUsd: record.apiListPriceUsd,
+            recordedAt: record.recordedAt,
+          },
+          'execution record',
+        );
+        const predicted = this.#checkedPredictions(r.predicted);
+        const changes = this.#run(
+          `INSERT OR IGNORE INTO execution_records (
+             attempt_id, run_id, task_id, ordinal, kind, complexity, implementation_load, risk, mode, review_required,
+             route_id, provider_instance_id, model_id, reasoning_effort, tier, predicted_json, outcome, failure_kind,
+             started_at, ended_at, duration_seconds, internal_retry_count, quality_gate, tests_pass, tests_fail, tests_not_run,
+             review_independence, rework, api_list_price_usd, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          safeId(r.attemptId, 'attemptId'),
+          safeId(r.runId, 'runId'),
+          safeId(r.taskId, 'taskId'),
+          r.ordinal,
+          r.kind,
+          r.complexity,
+          r.implementationLoad,
+          r.risk,
+          r.mode,
+          r.reviewRequired,
+          safeIdOrNull(r.routeId, 'routeId'),
+          safeIdOrNull(r.providerInstanceId, 'providerInstanceId'),
+          safeIdOrNull(r.modelId, 'modelId'),
+          r.reasoningEffort,
+          r.tier,
+          JSON.stringify(predicted),
+          r.outcome,
+          r.failureKind,
+          r.startedAt,
+          r.endedAt,
+          r.durationSeconds,
+          r.internalRetryCount,
+          r.qualityGate,
+          r.tests?.pass ?? null,
+          r.tests?.fail ?? null,
+          r.tests?.notRun ?? null,
+          r.reviewIndependence,
+          r.rework,
+          r.apiListPriceUsd,
+          r.recordedAt,
+        );
+        return changes > 0;
+      },
+      getExecutionRecord: (attemptId) => {
+        if (!this.#hasTable('execution_records')) return null;
+        const row = this.#get('SELECT * FROM execution_records WHERE attempt_id = ?', attemptId);
+        return row === undefined ? null : toExecutionRecord(row);
+      },
+      listExecutionRecords: (filter) => {
+        if (!this.#hasTable('execution_records')) return [];
+        const where: string[] = [];
+        const params: SQLInputValue[] = [];
+        if (filter?.kind !== undefined) {
+          where.push('kind = ?');
+          params.push(filter.kind);
+        }
+        if (filter?.routeId !== undefined) {
+          where.push('route_id = ?');
+          params.push(filter.routeId);
+        }
+        if (filter?.runId !== undefined) {
+          where.push('run_id = ?');
+          params.push(filter.runId);
+        }
+        const clause = where.length === 0 ? '' : ` WHERE ${where.join(' AND ')}`;
+        return this.#all(`SELECT * FROM execution_records${clause} ORDER BY ended_at, attempt_id`, ...params).map(toExecutionRecord);
+      },
+      listRecordsAwaitingObservation: (limit = 500, after) => {
+        if (!this.#hasTable('execution_records')) return [];
+        const bound = Math.max(1, Math.trunc(limit));
+        if (after === undefined) {
+          return this.#all('SELECT * FROM execution_records WHERE observed_at IS NULL ORDER BY ended_at, attempt_id LIMIT ?', bound).map(toExecutionRecord);
+        }
+        return this.#all(
+          `SELECT * FROM execution_records
+            WHERE observed_at IS NULL AND (ended_at > ? OR (ended_at = ? AND attempt_id > ?))
+            ORDER BY ended_at, attempt_id LIMIT ?`,
+          after.endedAt,
+          after.endedAt,
+          after.attemptId,
+          bound,
+        ).map(toExecutionRecord);
+      },
+      attachObservation: (attemptId, patch: ExecutionObservationPatch) => {
+        const observed = validate(
+          RecordedObservationSchema.array(),
+          patch.observed.map((o) => ({ poolId: o.poolId, windowId: o.windowId, scopeKey: o.scopeKey, observedPercent: o.observedPercent })),
+          'observed consumption',
+        );
+        for (const o of observed) {
+          safeId(o.poolId, 'poolId');
+          safeId(o.windowId, 'windowId');
+          safeId(o.scopeKey, 'scopeKey');
+        }
+        const attribution = validate(ConsumptionAttributionSchema, patch.attribution, 'attribution');
+        const source = validate(ConsumptionSourceSchema, patch.source, 'source');
+        const observedAt = validate(RecordedTimestampSchema, patch.observedAt, 'observedAt');
+        // 反映後の形がスキーマに適合することを、保存前に確かめる（`unknown` は値を持たない、等）
+        const existing = this.#get('SELECT * FROM execution_records WHERE attempt_id = ?', safeId(attemptId, 'attemptId'));
+        if (existing === undefined) return false;
+        validate(
+          ExecutionRecordSchema,
+          {
+            ...toExecutionRecord(existing),
+            observed,
+            observedAttribution: attribution,
+            observedSource: source,
+            observedAt,
+            concurrentAttempts: patch.concurrentAttempts,
+            externalDrift: patch.externalDrift,
+          },
+          'observed execution record',
+        );
+        return (
+          this.#run(
+            `UPDATE execution_records
+                SET observed_json = ?, observed_attribution = ?, observed_source = ?, observed_at = ?, concurrent_attempts = ?, external_drift = ?
+              WHERE attempt_id = ? AND observed_at IS NULL`,
+            JSON.stringify(observed),
+            attribution,
+            source,
+            observedAt,
+            Math.max(0, Math.trunc(patch.concurrentAttempts)),
+            patch.externalDrift ? 1 : 0,
+            attemptId,
+          ) > 0
+        );
+      },
+      applyVerification: (attemptId, patch: ExecutionVerificationPatch) => {
+        // R1-4: 反映後の品質ゲートは確定した判定（passed / failed）だけ。検証待ちのまま（incomplete / unknown）の更新は一度だけの更新を空洞化させる
+        const gate = validate(RecordedQualityGateSchema.extract(['passed', 'failed']), patch.qualityGate, 'qualityGate');
+        const independence = validate(RecordedReviewIndependenceSchema, patch.reviewIndependence, 'reviewIndependence');
+        const rework = validate(ReworkSchema, patch.rework, 'rework');
+        const price = validate(ApiListPriceUsdSchema, patch.apiListPriceUsd, 'apiListPriceUsd');
+        const tests = validate(TestCountsSchema.nullable(), patch.tests, 'tests');
+        return (
+          this.#run(
+            `UPDATE execution_records
+                SET quality_gate = ?, tests_pass = ?, tests_fail = ?, tests_not_run = ?, review_independence = ?, rework = ?, api_list_price_usd = ?
+              WHERE attempt_id = ? AND quality_gate IN ('incomplete', 'unknown')`,
+            gate,
+            tests?.pass ?? null,
+            tests?.fail ?? null,
+            tests?.notRun ?? null,
+            independence,
+            rework,
+            price,
+            safeId(attemptId, 'attemptId'),
+          ) > 0
+        );
+      },
+      listPolicyHistory: (limit = 50) => {
+        if (!this.#hasTable('policy_history')) return [];
+        return this.#all('SELECT * FROM policy_history ORDER BY version DESC LIMIT ?', Math.max(1, Math.trunc(limit))).map(toPolicyHistory);
+      },
+      recordPolicyIfChanged: (entry) => {
+        const e = validate(
+          PolicyHistoryEntrySchema.omit({ version: true }),
+          {
+            policyVersion: entry.policyVersion,
+            policyHash: entry.policyHash,
+            tuningHash: entry.tuningHash,
+            sections: { ...entry.sections },
+            recordedAt: entry.recordedAt,
+          },
+          'policy history entry',
+        );
+        for (const name of Object.keys(e.sections)) safeId(name, 'policy section');
+        return this.transaction(() => {
+          const latest = this.#get('SELECT * FROM policy_history ORDER BY version DESC LIMIT 1');
+          if (latest !== undefined && str(latest, 'policy_hash') === e.policyHash && strOrNull(latest, 'tuning_hash') === e.tuningHash) return null;
+          const version = latest === undefined ? 1 : int(latest, 'version') + 1;
+          this.#run(
+            'INSERT INTO policy_history (version, policy_version, policy_hash, tuning_hash, sections_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?)',
+            version,
+            e.policyVersion,
+            e.policyHash,
+            e.tuningHash,
+            JSON.stringify(e.sections),
+            e.recordedAt,
+          );
+          return { ...e, version };
+        });
+      },
     };
   }
 }

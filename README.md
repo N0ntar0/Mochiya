@@ -128,7 +128,7 @@ node src/cli/index.ts mcp --live --models .mochiya/models.yaml
 | 領域 | ドキュメント |
 |---|---|
 | 仕様正本（GitHub Issues） | [ISSUE_BACKLOG.md（AO-001〜AO-016 索引・ロードマップ）](ISSUE_BACKLOG.md) |
-| 利用マニュアル | [Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md) / [インストール・診断・アンインストールガイド](docs/manual/install-guide.md) / [実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md) / [他基盤アダプター追加ガイド](docs/manual/adapter-guide.md) |
+| 利用マニュアル | [Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md) / [インストール・診断・アンインストールガイド](docs/manual/install-guide.md) / [実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md) / [実績・統計ガイド（`mochiya stats`）](docs/manual/statistics-guide.md) / [他基盤アダプター追加ガイド](docs/manual/adapter-guide.md) |
 | 技術仕様 | [AO-001 全体設計原則（確定）](docs/specs/AO-001-design-principles.md) / [AO-004 タスク分析・実行モード](docs/specs/AO-004-task-analysis-and-modes.md) / [AO-005 ルーティング・使用枠管理](docs/specs/AO-005-routing-and-quota.md) |
 | アーキテクチャ決定 | [ADR-001 T3 Code 統合方式](docs/adr/001-t3-integration.md) |
 | 開発ガイド | [AGENTS.md](AGENTS.md) |

@@ -1641,3 +1641,191 @@ export const UnattributedDriftRecordSchema = z
   })
   .strict();
 export type UnattributedDriftRecord = z.infer<typeof UnattributedDriftRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// AO-012 — 実績収集・統計
+// ---------------------------------------------------------------------------
+
+/**
+ * 観測消費の帰属。
+ * - `exact`: 試行単位で測定された値（呼び出し元が試行ごとの測定として明示的に渡したときだけ）。組み込みの収集では作られない。
+ * - `aggregate-delta`: 使用枠の観測差分（集計）を試行へ割り当てた推定。並列・外部消費と分離できないので、厳密な消費ではない。
+ * - `unknown`: 観測できていない（まだ反映されていない・基準が無い・窓が切り替わった等）。
+ */
+export const ConsumptionAttributionSchema = z.enum(['exact', 'aggregate-delta', 'unknown']);
+export type ConsumptionAttribution = z.infer<typeof ConsumptionAttributionSchema>;
+
+/** 観測消費の出所。`quota-window-delta` は使用枠の観測差分、`reported` は呼び出し元の申告、`none` は未観測。 */
+export const ConsumptionSourceSchema = z.enum(['quota-window-delta', 'reported', 'none']);
+export type ConsumptionSource = z.infer<typeof ConsumptionSourceSchema>;
+
+/** 試行の確定結果（試行の状態に対応）。 */
+export const ExecutionOutcomeSchema = z.enum(['completed', 'failed', 'cancelled']);
+export type ExecutionOutcome = z.infer<typeof ExecutionOutcomeSchema>;
+
+/** 品質ゲートの判定（`unknown` = 証跡を持たない経路で確定した）。 */
+export const RecordedQualityGateSchema = z.enum(['passed', 'failed', 'incomplete', 'unknown']);
+export type RecordedQualityGate = z.infer<typeof RecordedQualityGateSchema>;
+
+export const RecordedReviewIndependenceSchema = z.enum(['independent', 'non-independent', 'unreviewed', 'unknown']);
+export type RecordedReviewIndependence = z.infer<typeof RecordedReviewIndependenceSchema>;
+
+/** 手直し（人手の修正）の有無。申告が無ければ `unknown`。 */
+export const ReworkSchema = z.enum(['yes', 'no', 'unknown']);
+export type Rework = z.infer<typeof ReworkSchema>;
+
+/** 計画時の必須レビュー水準（AO-004 `requiredReview`）。 */
+export const RecordedReviewRequirementSchema = z.enum(['none', 'self', 'independent']);
+
+/**
+ * 起動クレーム時に固定する、試行の計画時プロファイル（難易度の層別に使う）。再起動後は計画のメモリ上の写しが無いので、
+ * 確定記録に必要な事実はここへ永続化する。保存するのは列挙・整数・許可リスト済みの識別子だけ（自由文なし）。
+ */
+export const AttemptProfileSchema = z
+  .object({
+    attemptId: NonEmptyString,
+    runId: NonEmptyString,
+    taskId: NonEmptyString,
+    kind: TaskKindSchema,
+    complexity: Level5Schema.nullable(),
+    implementationLoad: Level5Schema.nullable(),
+    risk: RiskLevelSchema.nullable(),
+    mode: ExecutionModeSchema.nullable(),
+    reviewRequired: RecordedReviewRequirementSchema.nullable(),
+    /** `canonicalRouteId(route)`（`rt_<32 hex>`）。 */
+    routeId: NonEmptyString,
+    providerInstanceId: z.string().nullable(),
+    modelId: z.string().nullable(),
+    reasoningEffort: ReasoningEffortSchema.nullable(),
+    tier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).nullable(),
+    recordedAt: IsoTimestamp,
+  })
+  .strict();
+export type AttemptProfile = z.infer<typeof AttemptProfileSchema>;
+
+/** 予約（予測）の窓別の値。単位はすべて使用枠の % ポイント。 */
+export const RecordedPredictionSchema = z
+  .object({
+    poolId: NonEmptyString,
+    windowId: NonEmptyString,
+    scopeKey: NonEmptyString,
+    /** 予約時のプランの世代。観測の差分は、同じ世代の観測にだけ使う。不明なら null。 */
+    planEpoch: z.number().int().min(0).nullable(),
+    expectedPercent: Percent,
+    upperPercent: Percent,
+    /** 起動直前の観測残量とその観測時刻・窓期間（観測消費の差分の基準）。基準が無ければ null。 */
+    baselineRemainingPercent: Percent.nullable(),
+    baselineObservedAt: IsoTimestamp.nullable(),
+    periodResetsAt: IsoTimestamp.nullable(),
+  })
+  .strict();
+export type RecordedPrediction = z.infer<typeof RecordedPredictionSchema>;
+
+/** 窓別の観測消費（% ポイント）。`observedPercent` が null なら、その窓は観測できていない。 */
+export const RecordedObservationSchema = z
+  .object({
+    poolId: NonEmptyString,
+    windowId: NonEmptyString,
+    scopeKey: NonEmptyString,
+    observedPercent: Percent.nullable(),
+  })
+  .strict();
+export type RecordedObservation = z.infer<typeof RecordedObservationSchema>;
+
+export const TestCountsSchema = z
+  .object({ pass: z.number().int().min(0), fail: z.number().int().min(0), notRun: z.number().int().min(0) })
+  .strict();
+export type TestCounts = z.infer<typeof TestCountsSchema>;
+
+/** API 定価換算（USD）。サブスクの % ポイントとは別の単位で、明示的に渡されなければ null。 */
+export const ApiListPriceUsdSchema = FiniteNonNegative.nullable();
+export const RecordedTimestampSchema = IsoTimestamp;
+
+/**
+ * 確定した試行ごとの実績記録（1 試行 1 行、追記のみ）。サブスクの観測消費（`observed*`、% ポイント）と API 定価換算
+ * （`apiListPriceUsd`、USD）は別のフィールドで、混ぜない。API 定価換算は明示的に渡されたときだけ値を持つ（既定は null）。
+ */
+export const ExecutionRecordSchema = z
+  .object({
+    attemptId: NonEmptyString,
+    runId: NonEmptyString,
+    taskId: NonEmptyString,
+    /** タスク内の試行番号（1 始まり）。`ordinal - 1` が、このタスクでの先行試行（再試行）の数。 */
+    ordinal: z.number().int().min(1),
+    /** 計画時プロファイル。起動クレームで固定できなかった（旧データ・Controller 直経路）場合は null。 */
+    kind: TaskKindSchema.nullable(),
+    complexity: Level5Schema.nullable(),
+    implementationLoad: Level5Schema.nullable(),
+    risk: RiskLevelSchema.nullable(),
+    mode: ExecutionModeSchema.nullable(),
+    reviewRequired: RecordedReviewRequirementSchema.nullable(),
+    routeId: z.string().nullable(),
+    providerInstanceId: z.string().nullable(),
+    modelId: z.string().nullable(),
+    reasoningEffort: ReasoningEffortSchema.nullable(),
+    tier: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).nullable(),
+    /** 予測消費（予約の窓別の期待値・上側）。 */
+    predicted: z.array(RecordedPredictionSchema),
+    outcome: ExecutionOutcomeSchema,
+    failureKind: FailureKindSchema.nullable(),
+    startedAt: IsoTimestamp.nullable(),
+    endedAt: IsoTimestamp,
+    durationSeconds: FiniteNonNegative.nullable(),
+    /** 試行内部の再試行回数。 */
+    internalRetryCount: z.number().int().min(0),
+    qualityGate: RecordedQualityGateSchema,
+    /** 検査の件数。検査の証跡が無ければ null（0 件と区別する）。 */
+    tests: TestCountsSchema.nullable(),
+    reviewIndependence: RecordedReviewIndependenceSchema,
+    rework: ReworkSchema,
+    /** 観測消費（% ポイント）の窓別の値。観測が反映されるまでは空（`observedAttribution: 'unknown'`）。 */
+    observed: z.array(RecordedObservationSchema),
+    observedAttribution: ConsumptionAttributionSchema,
+    observedSource: ConsumptionSourceSchema,
+    /** 観測を反映した時刻（未反映なら null）。 */
+    observedAt: IsoTimestamp.nullable(),
+    /** 観測の区間に重なった同一窓の他の試行数と、区間内の未帰属ドリフト（外部消費の可能性）の有無。観測が無ければ null。 */
+    concurrentAttempts: z.number().int().min(0).nullable(),
+    externalDrift: z.boolean().nullable(),
+    /** API 定価換算（USD）。サブスクの % ポイントとは別。明示的に渡されなければ null。 */
+    apiListPriceUsd: ApiListPriceUsdSchema,
+    recordedAt: IsoTimestamp,
+  })
+  .strict()
+  .superRefine((r, ctx) => {
+    // `exact` / `aggregate-delta` は値を持つ観測を伴い、`unknown` は観測値を持たない
+    const anyObserved = r.observed.some((o) => o.observedPercent !== null);
+    if (r.observedAttribution === 'unknown' && (anyObserved || r.observedSource !== 'none')) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['observedAttribution'], message: "attribution 'unknown' must have no observed values and source 'none'" });
+    }
+    if (r.observedAttribution !== 'unknown' && !anyObserved) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['observedAttribution'], message: 'a known attribution requires an observed value' });
+    }
+    if (r.observedAttribution === 'aggregate-delta' && r.observedSource !== 'quota-window-delta') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['observedSource'], message: "'aggregate-delta' must come from quota-window-delta" });
+    }
+    if (r.observedAttribution === 'exact' && r.observedSource === 'quota-window-delta') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['observedSource'], message: "a window delta is never 'exact'" });
+    }
+  });
+export type ExecutionRecord = z.infer<typeof ExecutionRecordSchema>;
+
+/** ポリシー調整履歴（追記のみ）。有効ポリシーのハッシュとセクション別ハッシュだけを持ち、値そのものは持たない。 */
+export const PolicyHistoryEntrySchema = z
+  .object({
+    /** 履歴の版（1 始まりで単調増加）。 */
+    version: z.number().int().min(1),
+    /** `policies.yaml` の `policyVersion`。 */
+    policyVersion: z.number().int().min(1),
+    policyHash: z.string().regex(/^[0-9a-f]{16,64}$/),
+    /** モデル設定の調整入力（見積り事前値・適性事前値）のハッシュ。モデル設定が無ければ null。 */
+    tuningHash: z
+      .string()
+      .regex(/^[0-9a-f]{16,64}$/)
+      .nullable(),
+    /** トップレベルのセクション名 → 短いハッシュ。直前の版との比較で変更セクションを示す。 */
+    sections: z.record(z.string().regex(/^[0-9a-f]{16}$/)),
+    recordedAt: IsoTimestamp,
+  })
+  .strict();
+export type PolicyHistoryEntry = z.infer<typeof PolicyHistoryEntrySchema>;

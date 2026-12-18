@@ -1,7 +1,7 @@
 # Mochiya | GitHub Issue 索引・ロードマップ
 
 > **仕様正本は [GitHub Issues](https://github.com/N0ntar0/Mochiya/issues) です。**
-> 本ファイルは、論理 ID（`AO-001`〜`AO-020`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
+> 本ファイルは、論理 ID（`AO-001`〜`AO-024`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
 
 ## ドキュメントの役割分担
 
@@ -15,7 +15,7 @@
 
 ---
 
-## Issue 一覧（AO-001〜AO-020）
+## Issue 一覧（AO-001〜AO-024）
 
 | 論理 ID | GitHub Issue | Milestone | 状態 | 依存 | 主な関連文書 |
 |---|---|---|---|---|---|
@@ -30,7 +30,7 @@
 | **AO-009** | [#9 MCP・CLI・T3 Adapter](https://github.com/N0ntar0/Mochiya/issues/9) | Phase 2C - MCP and T3 Integration（Closed） | Closed | #2, #7, #8 | [ADR-001](docs/adr/001-t3-integration.md), [thread-control.md](docs/research/thread-control.md), [enforcement.md](docs/research/enforcement.md) |
 | **AO-010** | [#10 自律実行・品質ゲート・フェイルオーバー](https://github.com/N0ntar0/Mochiya/issues/10) | Phase 3 - Autonomous Execution（Closed） | Closed | #9 | [delegation.md](docs/research/delegation.md), [recovery.md](docs/research/recovery.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
 | **AO-011** | [#11 T3 Workflows統合・E2E（オプション）](https://github.com/N0ntar0/Mochiya/issues/11) | Phase 3 - Autonomous Execution | Open | #10 | [workflows.md](docs/research/workflows.md), [ADR-001](docs/adr/001-t3-integration.md) |
-| **AO-012** | [#12 実績収集・統計・評価](https://github.com/N0ntar0/Mochiya/issues/12) | Phase 4 - Analytics and Optimization | Open | #10（#11 は任意連携） | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
+| **AO-012** | [#12 実績収集・統計・評価](https://github.com/N0ntar0/Mochiya/issues/12) | Phase 4 - Analytics and Optimization（Closed） | Closed | #10（#11 は任意連携） | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-013** | [#13 自動最適化（オプション）](https://github.com/N0ntar0/Mochiya/issues/13) | Phase 4 - Analytics and Optimization | Open（保留可） | #12 | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-014** | [#14 インストール・汎用化](https://github.com/N0ntar0/Mochiya/issues/14) | Phase 5 - Distribution | Open | #10, #12（#11 は任意連携） | [AO-001](docs/specs/AO-001-design-principles.md), [providers.md](docs/research/providers.md) |
 | **AO-015** | [#15 Public化準備・プライバシー保護・OSS配布整備](https://github.com/N0ntar0/Mochiya/issues/15) | Phase 5 - Distribution | Open（進行中） | #7, #14（Phase 2A 完了後に先行実施） | [公開前最終チェックリスト](docs/release/public-readiness-checklist.md), [LICENSE](LICENSE), [AO-001](docs/specs/AO-001-design-principles.md) |
@@ -38,7 +38,11 @@
 | **AO-017** | [#26 Codex 実機 CLI との互換修正（login status の出力先・app-server の応答待ち）](https://github.com/N0ntar0/Mochiya/issues/26) | Phase 3 - Autonomous Execution（Closed） | Closed | #22 | [live-runtime-guide.md](docs/manual/live-runtime-guide.md), [AO-005](docs/specs/AO-005-routing-and-quota.md), [quota-access.md](docs/research/quota-access.md) |
 | **AO-018** | [#27 照合で完了を確定しても Run / Task が RUNNING のまま残る](https://github.com/N0ntar0/Mochiya/issues/27) | Phase 3 - Autonomous Execution（Closed） | Closed | #22 | [recovery.md](docs/research/recovery.md), [live-runtime-guide.md](docs/manual/live-runtime-guide.md) |
 | **AO-019** | [#28 run 入力（plan と packet）をタスク 1 件分から組み立てる補助](https://github.com/N0ntar0/Mochiya/issues/28) | Phase 3 - Autonomous Execution（Closed） | Closed | #22 | [live-runtime-guide.md](docs/manual/live-runtime-guide.md) |
-| **AO-020** | [#32 照合で失敗が確定した後の replan_task が例外になる](https://github.com/N0ntar0/Mochiya/issues/32) | Phase 3 - Autonomous Execution | Open | #27 | [recovery.md](docs/research/recovery.md), [live-runtime-guide.md](docs/manual/live-runtime-guide.md) |
+| **AO-020** | [#32 照合で失敗が確定した後の replan_task が例外になる](https://github.com/N0ntar0/Mochiya/issues/32) | Phase 3 - Autonomous Execution（Closed） | Closed | #27 | [recovery.md](docs/research/recovery.md), [live-runtime-guide.md](docs/manual/live-runtime-guide.md) |
+| **AO-021** | [#35 タスクファイル実行で使用量を既定で取り直す（refreshQuota の既定を true に）](https://github.com/N0ntar0/Mochiya/issues/35) | Phase 3 - Autonomous Execution（Closed） | Closed | #28 | — |
+| **AO-022** | [#37 ルーティングの同点解消（設定検証・tier / 推論強度の相対コスト・タイブレーク順）](https://github.com/N0ntar0/Mochiya/issues/37) | Phase 3 - Autonomous Execution（Closed） | Closed | #8, #12（関連） | — |
+| **AO-023** | [#38 CLI に report / status コマンドを追加（完了の確定を CLI から行う）](https://github.com/N0ntar0/Mochiya/issues/38) | Phase 3 - Autonomous Execution（Closed） | Closed | #27（関連） | — |
+| **AO-024** | [#41 Antigravity を委譲可能にする（login --status による認証方式確認・モデルと quotaGroup の対応付け）](https://github.com/N0ntar0/Mochiya/issues/41) | Phase 3 - Autonomous Execution（Closed） | Closed | #22, #26（関連） | — |
 
 ---
 
@@ -58,7 +62,7 @@ Phase 1 (Closed): #4 [AO-004] / #5 [AO-005] → #6 [AO-006] (Skill MVP 実用開
 Phase 2A (Closed): #7 [AO-007] (Controller Core・永続化・状態管理 + CI / AGENTS.md)
 Phase 2B (Closed): #8 [AO-008] (Quota Manager・Model Router・原子予約)
 Phase 2C (Closed): #9 [AO-009] (MCP・CLI・T3 Adapter)
-Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正) / #11 [AO-011] (任意 Workflows)
-Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用) → #13 [AO-013] (任意自動最適化)
+Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正・Closed) / #35 [AO-021] (Closed) / #37 [AO-022] (Closed) / #38 [AO-023] (Closed) / #41 [AO-024] (Closed) / #11 [AO-011] (任意 Workflows)
+Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用・Closed) → #13 [AO-013] (任意自動最適化)
 Phase 5:          #14 [AO-014] (インストール・汎用化) → #15 [AO-015]（Public化準備・別途承認）
 ```

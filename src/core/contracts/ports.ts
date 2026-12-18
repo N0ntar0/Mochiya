@@ -6,14 +6,20 @@
  */
 import type {
   ApprovalRecord,
+  AttemptProfile,
   AttemptRecord,
   CheckpointRecord,
   DecisionRecord,
   DispatchIntentRecord,
   DispatchIntentStatus,
+  ExecutionRecord,
   ExecutionSlotRecord,
   ExecutionSlotStatus,
+  PolicyHistoryEntry,
   PoolSnapshot,
+  RecordedObservation,
+  ConsumptionAttribution,
+  ConsumptionSource,
   QuotaReservationRecord,
   QuotaSnapshotRecord,
   ReflectionLedgerRecord,
@@ -360,4 +366,67 @@ export interface QuotaRepository {
 /** 使用枠リポジトリを持つストレージ（SQLite 実装が提供する）。 */
 export interface QuotaStorage extends Storage {
   readonly quota: QuotaRepository;
+}
+
+// ---------------------------------------------------------------------------
+// 実績・ポリシー調整履歴（AO-012）
+// ---------------------------------------------------------------------------
+
+/** 確定時に追記する実績記録（`recordedAt` と観測の反映状態はストレージ側で付ける）。 */
+export type NewExecutionRecord = Omit<
+  ExecutionRecord,
+  'observed' | 'observedAttribution' | 'observedSource' | 'observedAt' | 'concurrentAttempts' | 'externalDrift'
+>;
+
+/** 検証待ち（品質ゲートが `incomplete` / `unknown`）の記録を、検証結果で一度だけ更新する内容。 */
+export type ExecutionVerificationPatch = Pick<
+  ExecutionRecord,
+  'qualityGate' | 'tests' | 'reviewIndependence' | 'rework' | 'apiListPriceUsd'
+>;
+
+/** 観測消費の反映（記録ごとに一度だけ）。 */
+export interface ExecutionObservationPatch {
+  observed: RecordedObservation[];
+  attribution: ConsumptionAttribution;
+  source: ConsumptionSource;
+  observedAt: string;
+  concurrentAttempts: number;
+  externalDrift: boolean;
+}
+
+/**
+ * 実績・ポリシー調整履歴の永続化ポート。書込みはライターのフェンスを通る（リースを持たないストレージは書かない）。
+ * 実績は追記のみで、確定後に書き換えられるのは「観測消費の反映（一度だけ）」と「検証待ちの記録の検証結果（一度だけ）」に限る。
+ */
+export interface AnalyticsRepository {
+  /** 起動クレームと同じトランザクションで、計画時プロファイルを固定する。 */
+  insertProfile(profile: AttemptProfile): void;
+  getProfile(attemptId: string): AttemptProfile | null;
+  /** 追記。同じ試行の記録が既にあれば何もしない（冪等）。追記したら true。 */
+  insertExecutionRecord(record: NewExecutionRecord): boolean;
+  getExecutionRecord(attemptId: string): ExecutionRecord | null;
+  /** 読み取り専用。フィルターは完全一致。古い DB（テーブルなし）では空。 */
+  listExecutionRecords(filter?: { kind?: string; routeId?: string; runId?: string }): ExecutionRecord[];
+  /**
+   * 観測消費が未反映の記録（確定の古い順 = `(endedAt, attemptId)` の昇順）。`after` を渡すと、その位置より後（カーソル。排他）から返す
+   * （R1-6: 古い保留が先頭を占めても、後続を順に走査できる）。
+   */
+  listRecordsAwaitingObservation(limit?: number, after?: { endedAt: string; attemptId: string }): ExecutionRecord[];
+  /** 未反映の記録に観測消費を反映する。反映したら true（既に反映済みなら何もしない）。 */
+  attachObservation(attemptId: string, patch: ExecutionObservationPatch): boolean;
+  /** 検証待ちの記録に検証結果を反映する。更新したら true（既に検証済みなら何もしない）。 */
+  applyVerification(attemptId: string, patch: ExecutionVerificationPatch): boolean;
+
+  /** 直近のポリシー履歴（版の降順）。 */
+  listPolicyHistory(limit?: number): PolicyHistoryEntry[];
+  /**
+   * 有効ポリシーが直近の記録と異なるときだけ、新しい版を追記する。追記したらその項目、同じなら null。
+   * 比較は `policyHash` と `tuningHash` の両方。
+   */
+  recordPolicyIfChanged(entry: Omit<PolicyHistoryEntry, 'version'>): PolicyHistoryEntry | null;
+}
+
+/** 実績リポジトリを持つストレージ（SQLite 実装が提供する）。 */
+export interface AnalyticsStorage extends Storage {
+  readonly analytics: AnalyticsRepository;
 }

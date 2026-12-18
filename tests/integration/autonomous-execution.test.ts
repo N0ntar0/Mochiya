@@ -252,7 +252,6 @@ class SimpleRunner implements AgentRunner {
 describe('AO-010 フルスタック統合 E2E', () => {
   it('実 Git（空白入りパス）で Mode D 並列 worktree 実行・事後監査・品質ゲート・専用統合ブランチ順次統合・片付けが一気通貫で完了する', async () => {
     const fx = await initGitRepo();
-    await git(fx.repoDir, 'branch', 'integration/ao010-e2e', fx.baseCommit);
     const mainBefore = await git(fx.repoDir, 'rev-parse', 'main');
 
     const storage = new SqliteStorage({ dbPath: ':memory:' });
@@ -390,6 +389,7 @@ describe('AO-010 フルスタック統合 E2E', () => {
       const integrated = await integrateSequentially({
         ...gitCtx,
         repoDir: fx.repoDir,
+        baseCommit: fx.baseCommit,
         targetBranch: 'integration/ao010-e2e',
         units,
       });
@@ -400,10 +400,10 @@ describe('AO-010 フルスタック統合 E2E', () => {
       assert.equal(await git(fx.repoDir, 'rev-parse', 'main'), mainBefore, 'main は未変更のまま');
       assert.equal(readFileSync(join(fx.repoDir, 'src/a/mod.ts'), 'utf8').replace(/\r\n/g, '\n'), 'export const a = 1;\n', '利用者の作業ツリーは一切未変更');
 
-      // クリーンな worktree は安全に片付く
+      // クリーンかつ停止確認済みの worktree は安全に片付く
       for (const u of unitDefs) {
         const wt = createdWorktrees.get(u.unitId)!;
-        const cleaned = await cleanupWorktree({ ...gitCtx, repoDir: fx.repoDir, worktreeDir: wt.worktreeDir });
+        const cleaned = await cleanupWorktree({ ...gitCtx, repoDir: fx.repoDir, worktreeDir: wt.worktreeDir, writerStopped: true });
         assert.equal(cleaned.removed, true);
         assert.equal(existsSync(wt.worktreeDir), false);
       }
@@ -418,8 +418,6 @@ describe('AO-010 フルスタック統合 E2E', () => {
 
   it('実 Git RG-HIGH-7 反例（readOnly rename / excluded copy / レビュー後 HEAD 進行 / main 直接統合 / dirty 保全）をすべて拒否する', async () => {
     const fx = await initGitRepo();
-    await git(fx.repoDir, 'branch', 'integration/rg-high-7', fx.baseCommit);
-    const integrationHead = await git(fx.repoDir, 'rev-parse', 'integration/rg-high-7');
     const wtRoot = join(fx.rootDir, 'wt counterexamples');
     mkdirSync(wtRoot, { recursive: true });
 
@@ -435,7 +433,8 @@ describe('AO-010 フルスタック統合 E2E', () => {
     const resRename = await integrateSequentially({
       ...gitCtx,
       repoDir: fx.repoDir,
-      targetBranch: 'integration/rg-high-7',
+      baseCommit: fx.baseCommit,
+      targetBranch: 'integration/rg-high-7-rename',
       units: [
         {
           unitId: 'u-rename',
@@ -450,7 +449,7 @@ describe('AO-010 フルスタック統合 E2E', () => {
     assert.equal(resRename.ok, false);
     assert.equal(resRename.rejections[0]?.code, 'SCOPE_VIOLATION');
     assert.match(resRename.rejections[0]?.detail ?? '', /MODIFIED_READ_ONLY_PATH/);
-    assert.equal(await git(fx.repoDir, 'rev-parse', 'integration/rg-high-7'), integrationHead);
+    assert.equal(await git(fx.repoDir, 'branch', '--list', 'integration/rg-high-7-rename'), '', '拒否時は統合ブランチを作成しない');
 
     // (b) excludedPaths → allowedPaths への copy
     const wtCopy = join(wtRoot, 'copy');
@@ -465,7 +464,8 @@ describe('AO-010 フルスタック統合 E2E', () => {
     const resCopy = await integrateSequentially({
       ...gitCtx,
       repoDir: fx.repoDir,
-      targetBranch: 'integration/rg-high-7',
+      baseCommit: fx.baseCommit,
+      targetBranch: 'integration/rg-high-7-copy',
       units: [
         {
           unitId: 'u-copy',
@@ -480,7 +480,7 @@ describe('AO-010 フルスタック統合 E2E', () => {
     assert.equal(resCopy.ok, false);
     assert.equal(resCopy.rejections[0]?.code, 'SCOPE_VIOLATION');
     assert.match(resCopy.rejections[0]?.detail ?? '', /TOUCHED_EXCLUDED_PATH/);
-    assert.equal(await git(fx.repoDir, 'rev-parse', 'integration/rg-high-7'), integrationHead);
+    assert.equal(await git(fx.repoDir, 'branch', '--list', 'integration/rg-high-7-copy'), '');
 
     // (c) レビュー後 HEAD 進行
     const wtMoved = join(wtRoot, 'moved');
@@ -498,7 +498,8 @@ describe('AO-010 フルスタック統合 E2E', () => {
     const resMoved = await integrateSequentially({
       ...gitCtx,
       repoDir: fx.repoDir,
-      targetBranch: 'integration/rg-high-7',
+      baseCommit: fx.baseCommit,
+      targetBranch: 'integration/rg-high-7-moved',
       units: [
         {
           unitId: 'u-moved',
@@ -515,7 +516,7 @@ describe('AO-010 フルスタック統合 E2E', () => {
 
     // (d) dirty worktree 保全
     writeRel(wtMoved, 'src/a/uncommitted.txt', 'keep me');
-    const kept = await cleanupWorktree({ ...gitCtx, repoDir: fx.repoDir, worktreeDir: wtMoved });
+    const kept = await cleanupWorktree({ ...gitCtx, repoDir: fx.repoDir, worktreeDir: wtMoved, writerStopped: true });
     assert.equal(kept.removed, false);
     assert.equal(kept.preservedDirty, true);
     assert.equal(readFileSync(join(wtMoved, 'src/a/uncommitted.txt'), 'utf8'), 'keep me');
@@ -524,6 +525,7 @@ describe('AO-010 フルスタック統合 E2E', () => {
     const resMain = await integrateSequentially({
       ...gitCtx,
       repoDir: fx.repoDir,
+      baseCommit: fx.baseCommit,
       targetBranch: 'main',
       units: [
         {

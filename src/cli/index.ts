@@ -6,6 +6,8 @@
  *   mochiya run [--json] [--live [--catalog <file>]] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
  *   mochiya mcp [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
  *   mochiya task show <file> [--json] [--repo <dir>] [--policy <path>] [--models <path>]
+ *   mochiya report --input <file> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+ *   mochiya status --run <runId> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
  *
  * - `plan --dry-run` / `run` は `--input <file>`（plan / run の既存形式）のかわりに `--task <file>`（タスク 1 件分の最小入力、AO-019）を
  *   取れる。`--task` は目的・taskId・基準コミット・パス境界を 1 か所から生成し、計画とパケットを必ず一致させる（`task-input.ts`）。
@@ -14,6 +16,9 @@
  * - `run` は `MochiyaOrchestratorService`（`plan_task` → `dispatch_task`）経由の管理実行だけを行い、
  *   承認待ち・安全停止・実行先不一致停止を構造化して出力する（終了コード 3）。
  * - `mcp` はローカル stdio MCP サーバーを起動する（ネットワーク待受なし）。
+ * - `report` / `status`（AO-023）は、子の完了を CLI から確定するための入口。`report --input` は `report_result` の引数（YAML / JSON）を
+ *   そのままサービスへ渡し、`status --run` は `get_run_status` の要約（Run・Task・attempt・検証待ち `awaitingVerification`）を出す。
+ *   引数の検証・伏せ字・書込みリース（`--live` のファイル DB）はサービスと `openLiveRuntime` の既存の仕組みをそのまま使う。
  * - 実行時の依存（ライブカタログ・AgentRunner・QuotaSource）は `createRuntime` で注入する。既定の構成はライブカタログを
  *   持たないため全ルートが catalog-missing となり、何も起動しない（安全側）。
  * - `--live`（明示 opt-in、AO-016）を付けたときだけ `createLiveRuntime`（`live-runtime.ts`）で、T3 `orchestrator_capabilities`
@@ -28,14 +33,15 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import { parseDocument, parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { SafeProcessRunner } from '../adapters/platform/process-runner.ts';
 import type { BinaryResolver, ProcessRunner } from '../core/contracts/ports.ts';
-import type { ModelsConfig, PolicyConfig } from '../core/contracts/schemas.ts';
+import type { AttemptRecord, DispatchIntentRecord, ModelsConfig, PolicyConfig, RunRecord, TaskRecord } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
 import { redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
 import type { PoolObservation, RouterRoute } from '../core/router/router.ts';
-import { ENFORCEMENT_NOTICE, MochiyaOrchestratorService } from '../mcp/service.ts';
+import { isTerminalDispatchIntentStatus } from '../core/state-machine/state-machine.ts';
+import { ENFORCEMENT_NOTICE, MochiyaOrchestratorService, ToolInputError } from '../mcp/service.ts';
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../mcp/service.ts';
 import { MochiyaStdioMcpServer } from '../mcp/stdio-server.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
@@ -54,12 +60,16 @@ export const USAGE = `usage:
   mochiya run [--json] [--live [--catalog <file>]] (--input <file> | --task <file>) [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya task show <file> [--json] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya mcp [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya report --input <file> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya status --run <runId> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya --help
 
   --live     明示 opt-in。T3 のライブカタログ・0 トークンの課金/使用量確認・T3 起動を接続する（既定は何も起動しない）
   --catalog  --live 用。orchestrator_capabilities の出力ファイル（MCP 経由なら submit_catalog_snapshot で渡す）
   --input    plan / run の入力（plan_task の引数、または { plan, packet, idempotencyKey? }）
   --task     タスク 1 件分の最小入力。plan と packet を 1 か所から生成する（--input とは同時に使えない）
+  report の --input は report_result の引数（runId / taskId / attemptId / outcome / externalTerminationConfirmed / evidence? / failure?）
+  --run      status 用。get_run_status で要約する Run の ID
 `;
 
 /** `--live` で、同じ DB の起動可能ライターのリースを別のプロセスが保持しているときに stderr へ出す案内（R6）。 */
@@ -134,12 +144,14 @@ class UsageError extends Error {
 }
 
 interface ParsedArgs {
-  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'task' | 'help';
+  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'task' | 'report' | 'status' | 'help';
   json: boolean;
   dryRun: boolean;
   input: string | null;
   /** `--task <file>`、または `task show <file>` のファイル。 */
   task: string | null;
+  /** `status --run <runId>`。 */
+  run: string | null;
   repo: string | null;
   policy: string | null;
   models: string | null;
@@ -154,6 +166,8 @@ const VALUE_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
   run: ['--input', '--task', '--db', '--repo', '--policy', '--models', '--catalog'],
   mcp: ['--db', '--repo', '--policy', '--models', '--catalog'],
   task: ['--repo', '--policy', '--models'],
+  report: ['--input', '--db', '--repo', '--policy', '--models', '--catalog'],
+  status: ['--run', '--db', '--repo', '--policy', '--models', '--catalog'],
   help: [],
 };
 const BOOL_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
@@ -162,18 +176,22 @@ const BOOL_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
   run: ['--json', '--live'],
   mcp: ['--live'],
   task: ['--json'],
+  report: ['--json', '--live'],
+  status: ['--json', '--live'],
   help: [],
 };
 
 function blankArgs(command: ParsedArgs['command']): ParsedArgs {
-  return { command, json: false, dryRun: false, input: null, task: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null };
+  return { command, json: false, dryRun: false, input: null, task: null, run: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null };
 }
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (argv.length === 0) throw new UsageError('missing command');
   if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') return blankArgs('help');
   const command = argv[0];
-  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp' && command !== 'task') throw new UsageError('unknown command');
+  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp' && command !== 'task' && command !== 'report' && command !== 'status') {
+    throw new UsageError('unknown command');
+  }
   const out = blankArgs(command);
   let start = 1;
   if (command === 'task') {
@@ -202,7 +220,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         i += 1;
       }
       if (value === undefined || value === '' || (eq < 0 && value.startsWith('--'))) throw new UsageError(`missing value for ${flag}`);
-      const key = flag.slice(2) as 'input' | 'task' | 'repo' | 'policy' | 'models' | 'db' | 'catalog';
+      const key = flag.slice(2) as 'input' | 'task' | 'run' | 'repo' | 'policy' | 'models' | 'db' | 'catalog';
       out[key] = value;
       continue;
     }
@@ -212,6 +230,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (command === 'plan' && !out.dryRun) throw new UsageError('plan requires --dry-run (use `mochiya run` for managed execution)');
   if (out.task !== null && out.input !== null) throw new UsageError('--task and --input are mutually exclusive');
   if ((command === 'plan' || command === 'run') && out.input === null && out.task === null) throw new UsageError('missing --input <file> or --task <file>');
+  if (command === 'report' && out.input === null) throw new UsageError('missing --input <file> (report_result arguments)');
+  if (command === 'status' && out.run === null) throw new UsageError('missing --run <runId>');
   return out;
 }
 
@@ -480,6 +500,139 @@ async function cmdTaskShow(args: ParsedArgs, deps: CliDeps, out: CliWriter): Pro
   return EXIT.ok;
 }
 
+/**
+ * `report --input` の入力（`report_result` の引数）を読む。DB を開く前に読み、読めない・YAML でない・オブジェクトでない入力は
+ * 固定文言の使い方の誤り（終了コード 2）にする。`parse()` は未知のタグ等の警告を入力行ごと stderr に出すため（伏せ字を通らない）、
+ * `loadTaskFile` と同じく `parseDocument` で警告・エラーを自分で検査し、パーサーの詳細（入力の一部を含み得る）は出さない。
+ */
+function readReportInput(path: string): Record<string, unknown> {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    throw new UsageError('report input could not be read');
+  }
+  let raw: unknown;
+  try {
+    const doc = parseDocument(text);
+    if (doc.errors.length > 0 || doc.warnings.length > 0) throw new Error('yaml issues');
+    raw = doc.toJS();
+  } catch {
+    throw new UsageError('report input is not valid YAML / JSON');
+  }
+  if (!isRecord(raw)) throw new UsageError('--input must contain a report_result object');
+  return raw;
+}
+
+/**
+ * `report` / `status` からツールを呼ぶ。引数の検証失敗（`ToolInputError`。`path:code` だけで入力値を含まない）は使い方の誤り
+ * （終了コード 2）にする。
+ */
+async function callToolForCli(runtime: CliRuntime, tool: 'report_result' | 'get_run_status', args: Record<string, unknown>): Promise<MochiyaToolResult> {
+  try {
+    return await runtime.service.callTool(tool, args);
+  } catch (error) {
+    if (error instanceof ToolInputError) throw new UsageError(`invalid ${tool} arguments (${error.issues.join(', ')})`);
+    throw error;
+  }
+}
+
+function listOf<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+/** `get_run_status` の結果から、Run・Task・attempt・検証待ちの要約を作る（識別子と状態だけ。目的文やチェックポイント本文は載せない）。 */
+function summarizeRunStatus(result: MochiyaToolResult): {
+  run: { runId: string; status: string; replanCount: number } | null;
+  halted: boolean;
+  tasks: Array<{ taskId: string; status: string }>;
+  attempts: Array<{ attemptId: string; taskId: string; ordinal: number; status: string; routeId: string | null }>;
+  unresolvedIntents: Array<{ taskId: string; attemptId: string; status: string }>;
+  awaitingVerification: Array<{ taskId: string; attemptId: string }>;
+} {
+  const run = isRecord(result.run) ? (result.run as unknown as RunRecord) : null;
+  return {
+    run: run === null ? null : { runId: run.runId, status: run.status, replanCount: run.replanCount },
+    halted: result.halted === true,
+    tasks: listOf<TaskRecord>(result.tasks).map((t) => ({ taskId: t.taskId, status: t.status })),
+    attempts: listOf<AttemptRecord>(result.attempts).map((a) => ({ attemptId: a.attemptId, taskId: a.taskId, ordinal: a.ordinal, status: a.status, routeId: a.routeId })),
+    unresolvedIntents: listOf<DispatchIntentRecord>(result.dispatchIntents)
+      .filter((i) => !isTerminalDispatchIntentStatus(i.status))
+      .map((i) => ({ taskId: i.taskId, attemptId: i.attemptId, status: i.status })),
+    awaitingVerification: listOf<{ taskId: string; attemptId: string }>(result.awaitingVerification),
+  };
+}
+
+type ReportStatusLabel = 'finalized' | 'not-finalized' | 'rejected' | 'error';
+
+/**
+ * `report --input <file>`: `report_result` を呼ぶ（AO-023）。検証待ちの Task は、確定済みの attempt に対して
+ * `outcome: completed`・`externalTerminationConfirmed: true`・合格の `evidence` を渡すと `SUCCEEDED` になる。
+ *
+ * 終了コード: 確定した（`finalized: true`）なら 0。終了未確認で何も確定しない（`await_termination`）・拒否（`ATTEMPT_NOT_FOUND` /
+ * `ALREADY_FINALIZED` / `writer-lease-held` 等）は 3。サービス内部のエラーは 1。
+ */
+async function cmdReport(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
+  const input = readReportInput(resolve(deps.cwd ?? process.cwd(), args.input as string));
+  return withRuntime(deps, args, async (runtime) => {
+    const result = await callToolForCli(runtime, 'report_result', input);
+    const status: ReportStatusLabel = !result.ok ? (result.error !== undefined ? 'error' : 'rejected') : result.finalized === true ? 'finalized' : 'not-finalized';
+    // 確定後の Task の状態と残りの検証待ちを、読み取りだけの get_run_status で添える（runId は検証済みの値）
+    const after = result.ok ? summarizeRunStatus(await runtime.service.callTool('get_run_status', { runId: input.runId })) : null;
+    const task = after?.tasks.find((t) => t.taskId === input.taskId) ?? null;
+    const attempt = isRecord(result.attempt) ? result.attempt : null;
+    const run = isRecord(result.run) ? result.run : null;
+    const checks = isRecord(result.checks) ? result.checks : null;
+    emit(out, args.json, { status, task, awaitingVerification: after?.awaitingVerification ?? null, result }, [
+      `report: ${status === 'rejected' || status === 'error' ? `${status} (${String(result.reason ?? 'error')})` : status}`,
+      ...(result.qualityGate === undefined
+        ? []
+        : [`qualityGate: ${String(result.qualityGate)}${checks === null ? '' : ` (checks pass=${String(checks.pass)} fail=${String(checks.fail)} notRun=${String(checks.notRun)})`}`]),
+      ...(attempt === null ? [] : [`attempt: ${String(attempt.attemptId)} ${String(attempt.status)}`]),
+      ...(task === null ? [] : [`task: ${task.taskId} ${task.status}`]),
+      ...(run === null ? [] : [`run: ${String(run.runId)} ${String(run.status)}`]),
+      ...(result.awaitingVerification === true ? ['awaitingVerification: yes (report again with outcome: completed and all checks passing)'] : []),
+      ...(result.nextAction === undefined ? [] : [`nextAction: ${String(result.nextAction)}`]),
+      `notice: ${ENFORCEMENT_NOTICE}`,
+    ]);
+    if (status === 'finalized') return EXIT.ok;
+    return status === 'error' ? EXIT.error : EXIT.halted;
+  });
+}
+
+/**
+ * `status --run <runId>`: `get_run_status` を呼び、Run・Task・attempt・未解決の意図・検証待ち（`awaitingVerification`）を要約する
+ * （AO-023）。読み取りだけなので、書込みリースを持たないプロセスでも動く。未知の Run は固定文言（runId を出さない）で終了コード 3。
+ */
+async function cmdStatus(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
+  return withRuntime(deps, args, async (runtime) => {
+    const result = await callToolForCli(runtime, 'get_run_status', { runId: args.run as string });
+    if (!result.ok) {
+      const notFound = result.reason === 'RUN_NOT_FOUND';
+      const reason = String(result.reason ?? 'error');
+      emit(out, args.json, { status: notFound ? 'not-found' : 'error', reason, result }, [`status: ${notFound ? 'run not found' : 'error'} (${reason})`]);
+      return result.error !== undefined ? EXIT.error : EXIT.halted;
+    }
+    const summary = summarizeRunStatus(result);
+    emit(out, args.json, { status: 'found', ...summary, result }, [
+      `run: ${summary.run?.runId ?? '-'} ${summary.run?.status ?? '-'}${summary.halted ? ' (halted)' : ''}`,
+      `tasks: ${summary.tasks.length}`,
+      ...summary.tasks.map((t) => `  - ${t.taskId} ${t.status}`),
+      `attempts: ${summary.attempts.length}`,
+      ...summary.attempts.map((a) => `  - ${a.attemptId} (task ${a.taskId} #${a.ordinal}) ${a.status}${a.routeId === null ? '' : ` route ${a.routeId}`}`),
+      ...(summary.unresolvedIntents.length === 0
+        ? []
+        : [`unresolvedIntents: ${summary.unresolvedIntents.length}`, ...summary.unresolvedIntents.map((i) => `  - task ${i.taskId} attempt ${i.attemptId} ${i.status}`)]),
+      `awaitingVerification: ${summary.awaitingVerification.length}`,
+      ...summary.awaitingVerification.map((w) => `  - task ${w.taskId} attempt ${w.attemptId}`),
+      ...(summary.awaitingVerification.length === 0
+        ? []
+        : ['next: mochiya report --input <file> (outcome: completed, externalTerminationConfirmed: true, evidence.checks all pass)']),
+    ]);
+    return EXIT.ok;
+  });
+}
+
 async function cmdMcp(args: ParsedArgs, deps: CliDeps, err: CliWriter): Promise<number> {
   return withRuntime(deps, args, async (runtime) => {
     const server = new MochiyaStdioMcpServer({
@@ -520,6 +673,10 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
         return await cmdMcp(args, deps, err);
       case 'task':
         return await cmdTaskShow(args, deps, out);
+      case 'report':
+        return await cmdReport(args, deps, out);
+      case 'status':
+        return await cmdStatus(args, deps, out);
     }
   } catch (error) {
     if (error instanceof TaskInputError) {

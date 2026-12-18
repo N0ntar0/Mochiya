@@ -47,6 +47,7 @@ import type {
   FailureKind,
   ModelsConfig,
   PolicyConfig,
+  PoolSnapshot,
   QuotaReservationRecord,
   RiskLevel,
   RouteKey,
@@ -61,7 +62,7 @@ import { ControllerCore } from '../core/controller.ts';
 import type { FailureNextAction } from '../core/controller.ts';
 import { planExecutionMode } from '../core/mode-planner/planner.ts';
 import type { ModePlanResult } from '../core/mode-planner/planner.ts';
-import { QuotaRefreshCoordinator, displayRouteId, pressureBand, windowKeyOf, windowKeyString } from '../core/quota/cache.ts';
+import { QuotaRefreshCoordinator, displayRouteId, pressureBand, quotaSourceKey, windowCapacityReason, windowKeyOf, windowKeyString } from '../core/quota/cache.ts';
 import type { RouteQuotaAssessment } from '../core/quota/cache.ts';
 import { QuotaReservationManager, poolRegistrationsFromConfig } from '../core/quota/reservation.ts';
 import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from '../core/recovery/failure-classifier.ts';
@@ -126,6 +127,32 @@ export interface RouteCatalogSnapshot {
 
 export interface RouteCatalogProvider {
   getCatalog(): Promise<RouteCatalogSnapshot> | RouteCatalogSnapshot;
+}
+
+/** `ObservingQuotaSource.observe()` の結果。 */
+export interface QuotaObservation {
+  /**
+   * 観測の世代。ソースが実際に新しい観測を得る（外部プロセスを実行する）たびに単調増加する。キャッシュを返すだけでは
+   * 増えない。サービスは同じ世代を二重に取り込まない。
+   */
+  generation: number;
+  snapshots: PoolSnapshot[];
+}
+
+/**
+ * 観測のキャッシュ・最小再取得間隔・失敗バックオフを**自前で一元管理する** `QuotaSource`（ライブ構成）。
+ * このソースについてはサービス側の `QuotaRefreshCoordinator` の時計を使わない（二つの時計が食い違い、古いキャッシュを
+ * 「今取得した」と記録するのを防ぐ: AO-016 R2-1）。サービスは `observe()` の結果を世代で取り込み、
+ * 起動直前の鮮度は**実際の `observedAt`** から判定する。
+ */
+export interface ObservingQuotaSource extends QuotaSource {
+  readonly selfThrottled: true;
+  /** 最新の観測を返す（最小間隔内ならキャッシュ）。取得できなければ例外。 */
+  observe(): Promise<QuotaObservation>;
+}
+
+function isObservingSource(source: QuotaSource): source is ObservingQuotaSource {
+  return (source as { selfThrottled?: unknown }).selfThrottled === true && typeof (source as { observe?: unknown }).observe === 'function';
 }
 
 export interface MochiyaOrchestratorServiceOptions {
@@ -549,6 +576,8 @@ export class MochiyaOrchestratorService {
   readonly #quota: QuotaReservationManager;
   readonly #refresher: QuotaRefreshCoordinator;
   readonly #plans = new Map<string, PlanSnapshot>();
+  /** `ObservingQuotaSource` ごとに、取り込み済みの最新の観測世代（ソースキー → 世代）。 */
+  readonly #ingestedGeneration = new Map<string, number>();
   /** 外部起動の await 中の意図（同一プロセス内の取消・照合で起動中の意図を誤って確定させない）。 */
   readonly #inflight = new Set<string>();
 
@@ -679,13 +708,41 @@ export class MochiyaOrchestratorService {
   // -------------------------------------------------------------------------
 
   async #refreshQuota(): Promise<Array<{ sourceId: string; status: string; retryAt?: string; error?: { name: string; message: string } }>> {
-    const outcomes = await Promise.all(this.#sources.map((s) => this.#refresher.ensureFresh(s).catch((error: unknown) => ({ status: 'failed' as const, sourceId: s.sourceId, error: summarizeError(error) }))));
+    const outcomes = await Promise.all(
+      this.#sources.map((s) =>
+        (isObservingSource(s)
+          ? this.#observeAndIngest(s).then((o) => ({ status: o.fresh ? ('fetched' as const) : ('cached' as const), sourceId: s.sourceId }))
+          : this.#refresher.ensureFresh(s)
+        ).catch((error: unknown) => ({ status: 'failed' as const, sourceId: s.sourceId, error: summarizeError(error) })),
+      ),
+    );
     return outcomes.map((o) => ({
       sourceId: o.sourceId,
       status: o.status,
       ...('retryAt' in o ? { retryAt: o.retryAt } : {}),
       ...('error' in o ? { error: o.error } : {}),
     }));
+  }
+
+  /**
+   * `ObservingQuotaSource` の最新の観測を取り込む。新しい世代だけを取り込み（同じ観測を二重に取り込まない）、
+   * キャッシュを返しただけの観測は取得成功として扱わない（`fresh: false`）。窓が無い・不正なスナップショットは失敗。
+   * 取り込み後の `snapshots` は呼び出し側が実際の `observedAt` で鮮度を判定するために返す。
+   */
+  async #observeAndIngest(source: ObservingQuotaSource): Promise<{ fresh: boolean; snapshots: PoolSnapshot[] }> {
+    const observation = await source.observe();
+    const key = quotaSourceKey(source);
+    let fresh = false;
+    // 世代の確認と取り込みの間に await を挟まない（同じ世代を並行する呼び出しが二重に取り込まない）
+    if (observation.generation > (this.#ingestedGeneration.get(key) ?? 0)) {
+      for (const snap of observation.snapshots) this.#quota.ingestSnapshot(snap);
+      this.#ingestedGeneration.set(key, observation.generation);
+      fresh = true;
+    }
+    if (observation.snapshots.length === 0 || observation.snapshots.some((snap) => snap.schemaStatus === 'invalid')) {
+      throw Object.assign(new Error('quota source returned no valid snapshot'), { name: 'QuotaSnapshotInvalid' });
+    }
+    return { fresh, snapshots: observation.snapshots };
   }
 
   async getQuotaStatus(args: unknown = {}): Promise<MochiyaToolResult> {
@@ -1105,6 +1162,8 @@ export class MochiyaOrchestratorService {
     }
 
     // 5. 原子予約（共有プール + モデル固有枠の全窓。1 窓でも不足なら何も書かない）
+    // 予約が使う観測の世代を記録する（4b の再確認から予約までに await はない）。起動直前にこれより新しい観測があれば再評価する（R2-1）
+    const reservedWith = this.#generationsFor(step.route);
     const attemptId = this.#newId('attempt');
     const reserved = this.#quota.reserve({
       runId: input.runId,
@@ -1196,6 +1255,20 @@ export class MochiyaOrchestratorService {
     const intent = this.#requireIntent(idempotencyKeyHash);
     let launch: AgentLaunchResult;
     this.#inflight.add(intentId);
+    // 7a. 起動直前の再検証（R2-1）。予約に使った観測より新しい観測があれば取り込み、予約を再評価する。
+    // 再評価できない・満たさない場合は外部起動の前に確定拒否し、予約・スロットを解放する（fail-closed）。
+    if (this.#launchSources !== null) {
+      let failure: string[] | null;
+      try {
+        failure = await this.#revalidateBeforeLaunch(step.route, step.usagePool, reservationId, reservedWith);
+      } catch {
+        failure = ['quota-revalidation-error'];
+      }
+      if (failure !== null) {
+        this.#inflight.delete(intentId);
+        return this.#preLaunchRejected(intent, reservationId, { name: 'QuotaRevalidationFailed', message: failure.join(',') });
+      }
+    }
     try {
       launch = await runner.launch({
         idempotencyKeyHash,
@@ -1303,21 +1376,30 @@ export class MochiyaOrchestratorService {
   }
 
   /**
-   * 起動直前の再取得（R1-1）。ルートの使用量ソースを最小間隔・バックオフを守って再取得し、取り込む（`sink`）。
-   * 取得成功、または最小間隔内で直近の取得が成功済み（最大でも最小間隔ぶんの古さ）のときだけ通す。
-   * 失敗・不正な窓・バックオフ中・ソースなしは理由コード（固定文字列）を返す。
+   * 起動直前の再取得（R1-1 / R2-1）。ルートの使用量ソースを再取得して取り込む（`sink`）。
+   * - `ObservingQuotaSource`（ライブ構成）: ソース自身の最小間隔・バックオフで観測を得て、新しい世代を取り込む。
+   *   通すのは、観測の**実際の `observedAt`** が最小再取得間隔以内のときだけ（キャッシュ再利用でも実観測時刻から計る）。
+   * - それ以外: コーディネーターの最小間隔・バックオフを守って再取得する。取得成功、または最小間隔内で直近の取得が
+   *   成功済み（最大でも最小間隔ぶんの古さ）のときだけ通す。
+   * 失敗・不正な窓・古い観測・バックオフ中・ソースなしは理由コード（固定文字列）を返す。
    */
   async #refreshForLaunch(route: RouteKey): Promise<string[] | null> {
     const sources = this.#launchSources?.(route) ?? [];
     if (sources.length === 0) return ['quota-source-missing'];
     const reasons: string[] = [];
     const outcomes = await Promise.all(
-      sources.map((source) =>
-        this.#refresher.refresh(source).then(
+      sources.map((source) => {
+        if (isObservingSource(source)) {
+          return this.#observeAndIngest(source).then(
+            ({ snapshots }) => ({ source, status: this.#observationTooOld(snapshots) ? ('stale' as const) : ('fetched' as const) }),
+            () => ({ source, status: 'failed' as const }),
+          );
+        }
+        return this.#refresher.refresh(source).then(
           (outcome) => ({ source, status: outcome.status }),
           () => ({ source, status: 'failed' as const }),
-        ),
-      ),
+        );
+      }),
     );
     for (const { source, status } of outcomes) {
       if (status === 'fetched') continue;
@@ -1325,7 +1407,71 @@ export class MochiyaOrchestratorService {
         const state = this.#refresher.state(source);
         if (state.consecutiveFailures === 0 && state.lastSuccessAt !== null) continue;
       }
-      reasons.push(`quota-refresh-${status}`);
+      reasons.push(status === 'stale' ? 'quota-observation-stale' : `quota-refresh-${status}`);
+    }
+    return reasons.length === 0 ? null : [...new Set(reasons)];
+  }
+
+  /** ルートの観測ソースについて、いま取り込み済みの世代（予約が使った観測の世代の記録用）。 */
+  #generationsFor(route: RouteKey): Map<string, number> {
+    const generations = new Map<string, number>();
+    for (const source of this.#launchSources?.(route) ?? []) {
+      if (isObservingSource(source)) generations.set(quotaSourceKey(source), this.#ingestedGeneration.get(quotaSourceKey(source)) ?? 0);
+    }
+    return generations;
+  }
+
+  /** 観測の実際の観測時刻（最新の窓）が最小再取得間隔より古い・未来のものなら true（キャッシュの再利用を実観測時刻で制限する）。 */
+  #observationTooOld(snapshots: readonly PoolSnapshot[]): boolean {
+    const nowMs = this.#now().getTime();
+    const limitMs = this.#policy.quota.minRefetchIntervalSeconds * 1000;
+    const newest = snapshots.reduce((max, snap) => Math.max(max, Date.parse(snap.observedAt)), Number.NEGATIVE_INFINITY);
+    const age = nowMs - newest;
+    return !(age >= 0 && age <= limitMs);
+  }
+
+  /**
+   * 起動直前（クレーム後・外部起動の前）の再検証（R2-1）。観測ソースを再度確認し、予約に使った観測より新しい世代
+   * （他の呼び出しや課金確認の再観測で得たもの）があれば取り込み、その観測に対して予約を再評価する
+   * （全必須窓・安全バッファ・他の予約の控除・プール状態・planEpoch。自身の予約の控除は除く）。
+   * 再評価できない・満たさない場合は理由コードを返す（呼び出し側が起動前確定拒否として予約・スロットを解放する）。
+   */
+  async #revalidateBeforeLaunch(route: RouteKey, usagePool: UsagePoolBinding, reservationId: string, reservedWith: ReadonlyMap<string, number>): Promise<string[] | null> {
+    const sources = (this.#launchSources?.(route) ?? []).filter(isObservingSource);
+    for (const source of sources) {
+      let observed: { fresh: boolean; snapshots: PoolSnapshot[] };
+      try {
+        observed = await this.#observeAndIngest(source);
+      } catch {
+        return ['quota-refresh-failed'];
+      }
+      if (this.#observationTooOld(observed.snapshots)) return ['quota-observation-stale'];
+    }
+    // 予約に使った世代より新しい観測が（この呼び出しでも、並行する他の呼び出しでも）取り込まれていれば再評価する
+    const newer = sources.some((source) => {
+      const key = quotaSourceKey(source);
+      return (this.#ingestedGeneration.get(key) ?? 0) > (reservedWith.get(key) ?? 0);
+    });
+    if (!newer) return null;
+
+    const reservation = this.#quota.getReservation(reservationId);
+    if (reservation === null || reservation.status !== 'claimed') return ['reservation-not-claimed'];
+    const assessment = this.#quota.assessRoute(route, usagePool);
+    if (assessment.status !== 'ok') return [assessment.reason];
+    const reasons: string[] = [];
+    for (const pool of assessment.pools) {
+      if (reservation.planEpochs[pool.poolId] !== pool.planEpoch) reasons.push(`epoch-mismatch:${pool.poolId}`);
+    }
+    const own = new Map(reservation.windows.map((w) => [windowKeyString(windowKeyOf(w)), w.upperPercent]));
+    for (const w of assessment.windows) {
+      const upper = own.get(windowKeyString(w.key));
+      if (upper === undefined) {
+        reasons.push(`estimate-window-uncovered:${w.windowId}`);
+        continue;
+      }
+      // `assessRoute` は自身の（claimed）予約の上側推定を控除済みなので、自身の分を戻してから他の予約だけを控除した残量で判定する
+      const reason = windowCapacityReason({ windowId: w.windowId, confidence: w.confidence, effectiveRemaining: w.effectiveRemaining + upper }, upper, this.#policy.quota);
+      if (reason !== null) reasons.push(reason);
     }
     return reasons.length === 0 ? null : [...new Set(reasons)];
   }

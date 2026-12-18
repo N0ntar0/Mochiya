@@ -26,7 +26,7 @@ import {
 } from '../../src/adapters/t3/capabilities-snapshot.ts';
 import { validateRouteAgainstCatalog } from '../../src/adapters/t3/catalog.ts';
 import { T3AdapterRejectedError } from '../../src/adapters/t3/thread-adapter.ts';
-import { allowedWindowIds, createLiveContext, hashPlanIdentity, LIVE_PROBE_MIN_INTERVAL_SECONDS, parseCodexAuthMethod, sanitizeSnapshots } from '../../src/cli/live-runtime.ts';
+import { allowedWindowIds, createLiveContext, hashPlanIdentity, parseCodexAuthMethod, sanitizeSnapshots } from '../../src/cli/live-runtime.ts';
 import type { LiveContext } from '../../src/cli/live-runtime.ts';
 import { offlineCatalog, parseArgs } from '../../src/cli/index.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
@@ -34,6 +34,7 @@ import { isPreLaunchRejection } from '../../src/core/contracts/ports.ts';
 import type { AgentLaunchRequest, BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
 import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot } from '../../src/core/contracts/schemas.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
+import type { ObservingQuotaSource } from '../../src/mcp/service.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const policy: PolicyConfig = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
@@ -494,7 +495,7 @@ describe('createLiveContext: プローブの最小間隔と共有', () => {
     const snapshots = await claudeSource.fetchSnapshots();
     assert.equal(snapshots[0]?.poolId, 'pool-a');
     assert.equal(snapshots[0]?.schemaStatus, 'ok');
-    c.advance(LIVE_PROBE_MIN_INTERVAL_SECONDS - 1);
+    c.advance(policy.quota.minRefetchIntervalSeconds - 1);
     await ctx.catalogProvider.getCatalog();
     assert.equal(usageRuns(), 1);
 
@@ -925,6 +926,86 @@ describe('R1-1: 起動直前は使用量の観測を検証する（課金だけ�
     assert.deepEqual(ids('provider-a'), ['pool-a']);
     assert.deepEqual(ids('provider-b'), ['pool-b']);
     assert.deepEqual(ids('provider-unbound'), []);
+  });
+});
+
+describe('R2-1: 観測の世代・最小間隔・失敗バックオフは LiveProviderMonitor が一元管理する', () => {
+  const MIN = policy.quota.minRefetchIntervalSeconds;
+  const claudeSource = (ctx: LiveContext): ObservingQuotaSource => {
+    const found = ctx.quotaSources.find((s) => s.instanceKey === 'pool-a');
+    assert.ok(found && (found as { selfThrottled?: unknown }).selfThrottled === true, 'ライブの QuotaSource は ObservingQuotaSource');
+    return found as unknown as ObservingQuotaSource;
+  };
+  const usageRuns = (calls: Call[]): number => calls.filter((x) => x.command.endsWith('/claude') && x.args.includes('/usage')).length;
+
+  it('キャッシュを返しても世代は増えない。最小間隔（ポリシー値）を過ぎて初めて再実行し、世代が増える', async () => {
+    const { ctx, calls, c } = makeContext(providerHandler());
+    const src = claudeSource(ctx);
+    const first = await src.observe();
+    c.advance(MIN - 1);
+    const cached = await src.observe();
+    assert.equal(cached.generation, first.generation, 'キャッシュ再利用では世代が進まない');
+    assert.equal(cached.snapshots[0]?.observedAt, first.snapshots[0]?.observedAt, '実際の観測時刻のまま（取得時刻を更新しない）');
+    assert.equal(usageRuns(calls), 1);
+    c.advance(1);
+    const next = await src.observe();
+    assert.equal(next.generation, first.generation + 1);
+    assert.equal(next.snapshots[0]?.observedAt, c.now().toISOString());
+    assert.equal(usageRuns(calls), 2);
+    // fetchSnapshots は observe と同じ正本を返す（別の時計を持たない）
+    assert.equal((await src.fetchSnapshots())[0]?.observedAt, next.snapshots[0]?.observedAt);
+    assert.equal(usageRuns(calls), 2);
+  });
+
+  it('失敗の直後はバックオフ内で再実行せず失敗を返し続ける（以前の良い観測へ戻らない）。バックオフ後に回復する', async () => {
+    const b: ProviderBehavior = {};
+    const { ctx, calls, c } = makeContext(providerHandler(b));
+    const src = claudeSource(ctx);
+    /** 取得失敗（例外・スナップショットなし・不正なスナップショット）か。 */
+    const failed = async (): Promise<boolean> => {
+      try {
+        const o = await src.observe();
+        return o.snapshots.length === 0 || o.snapshots.some((snap) => snap.schemaStatus === 'invalid');
+      } catch {
+        return true;
+      }
+    };
+    assert.equal(await failed(), false);
+    c.advance(MIN);
+    b.claudeUsageBroken = true;
+    assert.equal(await failed(), true);
+    const failedRuns = usageRuns(calls);
+    b.claudeUsageBroken = false;
+    const backoff = policy.quota.refetchFailureBackoffSeconds[0] ?? MIN;
+    assert.ok(backoff >= MIN, '前提: 1 回目のバックオフは最小間隔以上');
+    c.advance(backoff - 1);
+    assert.equal(await failed(), true, 'バックオフ中は失敗した観測を返し続ける（以前の良い観測へ戻らない）');
+    assert.equal(usageRuns(calls), failedRuns, 'バックオフ中は再実行しない');
+    c.advance(1);
+    assert.equal(await failed(), false, 'バックオフ後に回復する');
+    assert.equal(usageRuns(calls), failedRuns + 1);
+  });
+
+  it('起動直前: 消費側へ渡していない新しい観測があれば quota-observation-changed で起動前確定拒否する（直接利用では拒否しない）', async () => {
+    const { ctx, calls, c } = makeContext(providerHandler());
+    submit(ctx, c);
+    await ctx.catalogProvider.getCatalog(); // 世代 1（まだ誰にも渡していない）
+    const direct = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    assert.ok(!(direct instanceof T3AdapterRejectedError && direct.reason === 'quota-observation-changed'), '消費側が無いなら拒否しない');
+
+    await claudeSource(ctx).observe(); // 消費側（サービス）が世代 1 を受け取る
+    c.advance(MIN + 1);
+    submit(ctx, c);
+    await ctx.catalogProvider.getCatalog(); // 世代 2（消費側へは未配送）
+    const before = calls.filter((x) => x.command.endsWith('/t3')).length;
+    const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['quota-observation-changed', true]);
+    assert.equal(calls.filter((x) => x.command.endsWith('/t3')).length, before, '外部起動（t3）はしない');
+
+    await claudeSource(ctx).observe(); // 消費側が世代 2 を受け取れば、同じ起動は観測ゲートを通る
+    const after = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    assert.ok(!(after instanceof T3AdapterRejectedError && after.reason === 'quota-observation-changed'));
   });
 });
 

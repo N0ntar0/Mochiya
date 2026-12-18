@@ -7,7 +7,9 @@
  *    スナップショットが無い・鮮度切れ・不正なら全ルート catalog-missing（安全停止。エラーではない）。
  * 2. **課金根拠**: 各プロバイダーの 0 トークンの状態確認コマンド（`classify*Billing` 経由）の結果。
  *    `QuotaSource` の取得と同じ 1 回の実行から使用量スナップショットと課金根拠の両方を得る（二重起動しない）。
- *    同一プローブの再実行は最小 60 秒間隔。失敗・不明は `unknown`（自動委譲しない）。
+ *    同一プローブの再実行は `policy.quota.minRefetchIntervalSeconds` の最小間隔（失敗時はバックオフ）。失敗・不明は `unknown`
+ *    （自動委譲しない）。プローブの実行間隔と観測の世代は `LiveProviderMonitor` が**唯一の正本**として管理し、
+ *    サービス側のコーディネーターの時計は使わない（AO-016 R2-1）。
  * 3. **QuotaSource**: `models.yaml` の bindings で束ねたプール ID（設定のみ。コアへ埋め込まない）で構成する。
  * 4. **AgentRunner**: `T3AgentRunner`（`t3 thread start` + 起動後の実行先照合）。プロジェクトはリポジトリルート。
  *
@@ -32,7 +34,7 @@ import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot, RouteKe
 import { displayRouteId } from '../core/quota/cache.ts';
 import type { RouterRoute } from '../core/router/router.ts';
 import { MochiyaOrchestratorService } from '../mcp/service.ts';
-import type { RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
+import type { ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
 import { SqliteStorage } from '../storage/index.ts';
 import type { DoctorCatalog, DoctorLiveInput } from './doctor.ts';
@@ -41,9 +43,6 @@ import type { CliRuntime } from './index.ts';
 // ---------------------------------------------------------------------------
 // 定数・型
 // ---------------------------------------------------------------------------
-
-/** 課金根拠・使用量プローブの最小再実行間隔（秒）。 */
-export const LIVE_PROBE_MIN_INTERVAL_SECONDS = 60;
 
 /** カタログファイルの最大サイズ（バイト）。 */
 const MAX_CATALOG_FILE_BYTES = 4 * 1024 * 1024;
@@ -152,6 +151,12 @@ interface ProbeState {
   lastAttemptAt: number | null;
   outcome: ProbeOutcome | null;
   inflight: Promise<void> | null;
+  /** 実行が完了するたびに増える観測の世代（キャッシュを返すだけでは増えない）。 */
+  generation: number;
+  /** 観測の消費側（サービス）へ渡した最新の世代。消費側がまだ無ければ null。 */
+  deliveredGeneration: number | null;
+  consecutiveFailures: number;
+  lastFailureAt: number | null;
 }
 
 function unknownBilling(now: Date, label: string): BillingEvidence {
@@ -163,21 +168,32 @@ function failedOutcome(probe: LiveProbe, now: Date, label: string): ProbeOutcome
   return { snapshots: [], billing: new Map(probe.poolIds.map((poolId) => [poolId, unknownBilling(now, label)] as const)) };
 }
 
+/** プローブ結果が取得成功か（スナップショットがあり、不正なものを含まない）。 */
+function outcomeSucceeded(outcome: ProbeOutcome): boolean {
+  return outcome.snapshots.length > 0 && outcome.snapshots.every((snap) => snap.schemaStatus !== 'invalid');
+}
+
 /**
- * プローブの実行を最小間隔（既定 60 秒）で間引いて結果を保持する。`QuotaSource` の取得と課金根拠の収集は
- * 同じ 1 回の実行を共有する（`claude -p /usage` 等を二重に起動しない）。
+ * プローブの実行を最小間隔で間引き、観測（結果と世代）を保持する。プローブの実行間隔・失敗バックオフ・観測の世代の
+ * **唯一の正本**（サービス側の時計と二重管理しない: R2-1）。`QuotaSource` の取得と課金根拠の収集は同じ 1 回の実行を
+ * 共有する（`claude -p /usage` 等を二重に起動しない）。キャッシュの再利用は、直近の実行開始からの経過（実際の観測時刻より
+ * 前にはならない）が最小間隔未満のときだけ。
  */
 class LiveProviderMonitor {
   readonly #probes: readonly LiveProbe[];
   readonly #now: () => Date;
   readonly #minIntervalMs: number;
+  readonly #backoffSeconds: readonly number[];
   readonly #state = new Map<LiveProbe, ProbeState>();
 
-  constructor(probes: readonly LiveProbe[], now: () => Date, minIntervalSeconds: number) {
+  constructor(probes: readonly LiveProbe[], now: () => Date, quota: Pick<PolicyConfig['quota'], 'minRefetchIntervalSeconds' | 'refetchFailureBackoffSeconds'>) {
     this.#probes = probes;
     this.#now = now;
-    this.#minIntervalMs = minIntervalSeconds * 1000;
-    for (const probe of probes) this.#state.set(probe, { lastAttemptAt: null, outcome: null, inflight: null });
+    this.#minIntervalMs = quota.minRefetchIntervalSeconds * 1000;
+    this.#backoffSeconds = quota.refetchFailureBackoffSeconds;
+    for (const probe of probes) {
+      this.#state.set(probe, { lastAttemptAt: null, outcome: null, inflight: null, generation: 0, deliveredGeneration: null, consecutiveFailures: 0, lastFailureAt: null });
+    }
   }
 
   get probes(): readonly LiveProbe[] {
@@ -190,24 +206,61 @@ class LiveProviderMonitor {
     await Promise.all(targets.map((probe) => this.ensureProbe(probe)));
   }
 
+  #backoffMs(consecutiveFailures: number): number {
+    const list = this.#backoffSeconds;
+    return (list[Math.min(consecutiveFailures - 1, list.length - 1)] ?? list[list.length - 1] ?? 300) * 1000;
+  }
+
   ensureProbe(probe: LiveProbe): Promise<void> {
     const state = this.#state.get(probe);
     if (state === undefined) return Promise.resolve();
     if (state.inflight !== null) return state.inflight;
     const nowMs = this.#now().getTime();
     if (state.lastAttemptAt !== null && nowMs - state.lastAttemptAt < this.#minIntervalMs) return Promise.resolve();
+    if (state.consecutiveFailures > 0 && state.lastFailureAt !== null && nowMs < state.lastFailureAt + this.#backoffMs(state.consecutiveFailures)) return Promise.resolve();
     state.lastAttemptAt = nowMs;
     state.inflight = (async () => {
+      let outcome: ProbeOutcome;
       try {
-        state.outcome = await probe.run();
+        outcome = await probe.run();
       } catch {
         // 例外の内容（メッセージ・stderr 由来の文字列）は保持しない
-        state.outcome = failedOutcome(probe, this.#now(), 'probe-failed');
+        outcome = failedOutcome(probe, this.#now(), 'probe-failed');
       } finally {
         state.inflight = null;
       }
+      state.outcome = outcome;
+      state.generation += 1;
+      if (outcomeSucceeded(outcome)) {
+        state.consecutiveFailures = 0;
+        state.lastFailureAt = null;
+      } else {
+        state.consecutiveFailures += 1;
+        state.lastFailureAt = this.#now().getTime();
+      }
     })();
     return state.inflight;
+  }
+
+  /** プローブを（最小間隔・バックオフを守って）実行し、最新の観測と世代を消費側へ渡す。以後、これより新しい世代は「未配送」になる。 */
+  async observe(probe: LiveProbe): Promise<{ generation: number; outcome: ProbeOutcome | null }> {
+    await this.ensureProbe(probe);
+    const state = this.#state.get(probe);
+    if (state === undefined) return { generation: 0, outcome: null };
+    state.deliveredGeneration = state.generation;
+    return { generation: state.generation, outcome: state.outcome };
+  }
+
+  /**
+   * プールのプローブに、消費側（サービス）へまだ渡していない新しい観測があるか。消費側がまだ一度も観測を受け取っていない
+   * （サービス結線でない直接利用）なら false。起動直前に「予約に使った観測より新しい観測」を見逃さないために使う。
+   */
+  hasUndeliveredObservation(poolId: string): boolean {
+    return this.#probes.some((probe) => {
+      if (!probe.poolIds.includes(poolId)) return false;
+      const state = this.#state.get(probe);
+      return state !== undefined && state.deliveredGeneration !== null && state.generation > state.deliveredGeneration;
+    });
   }
 
   outcome(probe: LiveProbe): ProbeOutcome | null {
@@ -258,8 +311,12 @@ class LiveProviderMonitor {
   }
 }
 
-/** プローブを `QuotaSource` として見せる。使用量スナップショットはモニターの結果を返し、取得できていなければ失敗にする。 */
-class MonitoredQuotaSource implements QuotaSource {
+/**
+ * プローブを `ObservingQuotaSource` として見せる。観測のキャッシュ・最小間隔・バックオフ・世代はモニターが一元管理し、
+ * ここでは結果を返すだけ（取得できていなければ失敗にする。以前の良い値へは戻らない）。
+ */
+class MonitoredQuotaSource implements ObservingQuotaSource {
+  readonly selfThrottled = true as const;
   readonly sourceId: string;
   readonly instanceKey: string;
   readonly poolIds: readonly string[];
@@ -274,11 +331,14 @@ class MonitoredQuotaSource implements QuotaSource {
     this.#monitor = monitor;
   }
 
-  async fetchSnapshots(): Promise<PoolSnapshot[]> {
-    await this.#monitor.ensureProbe(this.#probe);
-    const outcome = this.#monitor.outcome(this.#probe);
+  async observe(): Promise<QuotaObservation> {
+    const { generation, outcome } = await this.#monitor.observe(this.#probe);
     if (outcome === null || outcome.snapshots.length === 0) throw new Error('live probe produced no snapshot');
-    return outcome.snapshots;
+    return { generation, snapshots: outcome.snapshots };
+  }
+
+  async fetchSnapshots(): Promise<PoolSnapshot[]> {
+    return (await this.observe()).snapshots;
   }
 }
 
@@ -551,7 +611,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     { runner, resolve: (binary) => resolver.resolve(binary, options.env), env: options.env, now, models, authTypes: options.authTypes ?? {} },
     kinds,
   );
-  const monitor = new LiveProviderMonitor(probes, now, LIVE_PROBE_MIN_INTERVAL_SECONDS);
+  const monitor = new LiveProviderMonitor(probes, now, policy.quota);
   const quotaSources = probes.map((p) => new MonitoredQuotaSource(p, monitor));
   let catalogLoad: CatalogLoadResult | null = null;
 
@@ -655,6 +715,9 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     if (quota === null || quota.schemaStatus !== 'ok' || quota.windows.length === 0) throw new T3AdapterRejectedError('quota-unverified', true);
     const age = now().getTime() - Date.parse(quota.observedAt);
     if (!(age >= 0 && age <= maxAgeSeconds * 1000)) throw new T3AdapterRejectedError('quota-unverified', true);
+    // R2-1: 予約・クレームに使った観測より新しい観測（この起動の課金再確認や並行する呼び出しで得たもの）が、消費側へ
+    // 渡されないまま存在するなら、その観測で再評価できないので起動前に拒否する（呼び出し側が予約・スロットを解放する）
+    if (poolId !== null && monitor.hasUndeliveredObservation(poolId)) throw new T3AdapterRejectedError('quota-observation-changed', true);
   };
   const agentRunner = new T3AgentRunner({
     adapter,

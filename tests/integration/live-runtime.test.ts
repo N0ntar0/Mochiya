@@ -973,6 +973,95 @@ describe('R2-3: codex 認証方式は出力全体が許可リストに一致し�
   }
 });
 
+describe('R2-1: 観測のキャッシュと最小間隔は 1 つの正本（実際の観測時刻）で管理し、古いキャッシュで予約・起動しない', () => {
+  const ROUTE = 'provider-a::model-a::high';
+  const usageCalls = (world: World): number => world.providerCalls().filter((c) => c.args.includes('/usage')).length;
+
+  it('再現（0 / 50 / 65 秒）: get_capabilities が観測（80% 残）→ plan_task(refreshQuota) はキャッシュを取り込むだけ → 外部で 0% 残まで消費 → dispatch は古い観測で予約せず、起動しない', async () => {
+    const dir = tempDir('r21 repro');
+    const dbPath = join(dir, 'state.sqlite');
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      await s.submit();
+      // t=0: get_capabilities がモニターに観測（80% 残）させる
+      await s.client.call('get_capabilities', {});
+      assert.equal(usageCalls(world), 1);
+
+      // t=50: plan_task(refreshQuota) はモニターのキャッシュ（実際の観測は t=0）を取り込む。再取得もしない
+      world.advance(50);
+      const selected = await s.plan('task-r21', { refreshQuota: true, requestedRouteId: ROUTE });
+      assert.equal(selected.outcome, 'selected', JSON.stringify(exclusionReasons(selected)));
+      assert.equal(usageCalls(world), 1, '最小間隔内はキャッシュを再利用する（外部プロセスを再実行しない）');
+
+      // t=65: 別ワークロードが使用量を使い切る。dispatch は実際の観測時刻（t=0）から 60 秒を超えたキャッシュで予約しない
+      world.advance(15);
+      world.behavior.claudeUsed = { session: 100, weekly: 100 };
+      const rejected = await s.dispatch(selected, 'task-r21', 'r21-key');
+      assert.equal(rejected.ok, false, JSON.stringify(rejected));
+      assert.notEqual(rejected.launched, true);
+      assert.ok(['RESERVATION_REJECTED', 'CLAIM_REJECTED', 'PRE_LAUNCH_REJECTED', 'QUOTA_REFRESH_FAILED'].includes(String(rejected.reason)), String(rejected.reason));
+      assert.equal(usageCalls(world), 2, 'dispatch は（実観測から 60 秒超のため）再観測して最新の値で判定した');
+      assert.equal(world.t3Calls('start').length, 0, 't3 start は一度も呼ばれない');
+      assertNothingHeld(dbPath, '0/50/65');
+    });
+  });
+
+  it('境界: 実際の観測から 59 秒以内のキャッシュは再利用して起動できる（外部プロセスは再実行しない）', async () => {
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+    await withMcp(world, { live: true }, async (s) => {
+      await s.submit();
+      await s.client.call('get_capabilities', {});
+      world.advance(30);
+      const selected = await s.plan('task-r21-b', { refreshQuota: true, requestedRouteId: ROUTE });
+      assert.equal(selected.outcome, 'selected', JSON.stringify(exclusionReasons(selected)));
+      world.advance(29);
+      const dispatched = await s.dispatch(selected, 'task-r21-b', 'r21-b-key');
+      assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+      assert.equal(usageCalls(world), 1, '実観測から 59 秒なのでキャッシュを再利用する');
+      assert.equal(world.t3Calls('start').length, 1);
+    });
+  });
+
+  it('plan_task が取り込んだキャッシュは「成功した取得」として記録されない: 実観測から 60 秒を過ぎたら refreshQuota は再観測する', async () => {
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+    await withMcp(world, { live: true }, async (s) => {
+      await s.submit();
+      await s.client.call('get_capabilities', {});
+      world.advance(50);
+      await s.plan('task-r21-c1', { refreshQuota: true, requestedRouteId: ROUTE });
+      assert.equal(usageCalls(world), 1);
+      world.advance(15); // 実観測（t=0）から 65 秒。直近の plan（t=50）からは 15 秒
+      await s.plan('task-r21-c2', { refreshQuota: true, requestedRouteId: ROUTE });
+      assert.equal(usageCalls(world), 2, 'コーディネーターの時計（t=50）ではなく実観測時刻から判断して再観測する');
+    });
+  });
+
+  it('失敗のバックオフ: 取得に失敗した直後の dispatch は再試行せず拒否し続け、バックオフ後に回復する', async () => {
+    const dir = tempDir('r21 backoff');
+    const dbPath = join(dir, 'state.sqlite');
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      await s.submit();
+      const selected = await s.plan('task-r21-d', { refreshQuota: true, requestedRouteId: ROUTE });
+      assert.equal(selected.outcome, 'selected', JSON.stringify(exclusionReasons(selected)));
+      world.advance(61);
+      world.behavior.claudeUsage = 'fail';
+      const failed = await s.dispatch(selected, 'task-r21-d', 'r21-d-1');
+      assert.equal(failed.reason, 'QUOTA_REFRESH_FAILED');
+      const calls = usageCalls(world);
+      world.advance(5);
+      world.behavior.claudeUsage = 'ok';
+      const again = await s.dispatch(selected, 'task-r21-d', 'r21-d-2');
+      assert.equal(again.reason, 'QUOTA_REFRESH_FAILED', 'バックオフ中は以前の良い観測へ戻らず拒否する');
+      assert.equal(usageCalls(world), calls, 'バックオフ中は外部プロセスを再実行しない');
+      world.advance(policy.quota.refetchFailureBackoffSeconds[0] ?? 60);
+      const recovered = await s.dispatch(selected, 'task-r21-d', 'r21-d-3');
+      assert.equal(recovered.launched, true, JSON.stringify(recovered));
+      assert.equal(world.t3Calls('start').length, 1);
+    });
+  });
+});
+
 // ---------------------------------------------------------------------------
 // doctor --live
 // ---------------------------------------------------------------------------

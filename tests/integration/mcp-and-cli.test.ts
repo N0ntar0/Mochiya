@@ -39,6 +39,7 @@ import { level5 } from '../../src/core/mode-planner/planner.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 import { ENFORCEMENT_NOTICE, MOCHIYA_TOOL_NAMES, MochiyaOrchestratorService, MochiyaStdioMcpServer } from '../../src/mcp/index.ts';
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../../src/mcp/index.ts';
+import type { ObservingQuotaSource, QuotaObservation } from '../../src/mcp/service.ts';
 import { SqliteStorage } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1966,5 +1967,169 @@ describe('Round 1 独立レビュー回帰（R1-1〜R1-11 結合テスト）', (
     assert.deepEqual(recov2.haltedRuns, [str(planned2.runId)], 'missing expectation checkpoint must fail-closed on unverifiable partial model');
     h.storage.close();
     h2.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-016 R2-1: 起動直前の再検証（観測ソースが自前で観測・世代を管理するライブ構成）
+// ---------------------------------------------------------------------------
+
+describe('R2-1: dispatch_task は起動直前に、予約に使った観測より新しい観測を取り込み、予約を再評価する', () => {
+  interface Entry {
+    generation: number;
+    session: number;
+    weekly: number;
+    observedAt?: string;
+    fail?: boolean;
+  }
+
+  /** 呼び出し順に台本どおりの観測を返す `ObservingQuotaSource`（0: plan の refreshQuota / 1: dispatch の再取得 / 2: 起動直前の再検証）。 */
+  class ScriptedObservingSource implements ObservingQuotaSource {
+    readonly selfThrottled = true as const;
+    readonly sourceId = 'synthetic-observing';
+    readonly instanceKey = POOL;
+    observes = 0;
+    readonly #script: readonly Entry[];
+    constructor(script: readonly Entry[]) {
+      this.#script = script;
+    }
+
+    observe(): Promise<QuotaObservation> {
+      const entry = this.#script[Math.min(this.observes, this.#script.length - 1)];
+      this.observes += 1;
+      if (entry === undefined || entry.fail === true) return Promise.reject(new Error('synthetic probe failure'));
+      const observedAt = entry.observedAt ?? T0;
+      const windowOf = (windowId: string, remaining: number, kind: QuotaWindow['kind']): QuotaWindow => ({ ...win(windowId, remaining, kind), observedAt });
+      return Promise.resolve({
+        generation: entry.generation,
+        snapshots: [
+          {
+            snapshotId: `snap-obs-${this.observes}`,
+            poolId: POOL,
+            planEpoch: 0,
+            observedPlanIdentity: null,
+            observedAt,
+            source: 'synthetic-source',
+            completeness: 'full',
+            schemaStatus: 'ok',
+            windows: [windowOf('session', entry.session, 'session'), windowOf('weekly_all', entry.weekly, 'weekly')],
+            errors: [],
+          },
+        ],
+      });
+    }
+
+    fetchSnapshots(): Promise<PoolSnapshot[]> {
+      return this.observe().then((o) => o.snapshots);
+    }
+  }
+
+  const NOW = new Date(Date.parse(T0) + 2000);
+  const G1: Entry = { generation: 1, session: 80, weekly: 90 };
+  /** 残量が中程度（40%）の初回観測。次の観測で 8% まで下がる（急落閾値 40 ポイント未満）と安全バッファ不足になる。 */
+  const G1_MID: Entry = { generation: 1, session: 40, weekly: 40 };
+  const later = (): string => new Date(NOW.getTime() - 1000).toISOString();
+
+  function observingHarness(script: readonly Entry[]) {
+    const dbPath = join(tempDir('r21 observing'), 'state db.sqlite');
+    const storage = new SqliteStorage({ dbPath });
+    const runner = new MockRunner();
+    const source = new ScriptedObservingSource(script);
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      runner,
+      quotaSources: [source],
+      launchQuotaSources: () => [source],
+      catalog: catalogOf([routerRoute(ROUTE_A)]),
+      now: () => NOW,
+    });
+    return { storage, runner, source, service };
+  }
+
+  async function planAndDispatch(h: ReturnType<typeof observingHarness>, taskId: string): Promise<MochiyaToolResult> {
+    const planned = await h.service.callTool('plan_task', planArgs(taskId, { refreshQuota: true }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    assert.equal(h.source.observes, 1, 'plan_task(refreshQuota) の観測');
+    return h.service.callTool('dispatch_task', { runId: str(planned.runId), taskId, planId: str(planned.planId), idempotencyKey: `${taskId}-key`, packet: packet(taskId) });
+  }
+
+  const nothingHeld = (h: ReturnType<typeof observingHarness>): void => {
+    assert.deepEqual(h.storage.quota.listReservationsByStatus(['held', 'claimed', 'active', 'unknown_outcome']), []);
+    assert.deepEqual(h.storage.quota.listSlots('held'), []);
+  };
+
+  it('対照: 新しい観測が無ければ（キャッシュ再利用）そのまま起動する', async () => {
+    const h = observingHarness([G1]);
+    const r = await planAndDispatch(h, 'task-r21-ctl');
+    assert.equal(r.launched, true, JSON.stringify(r));
+    assert.equal(h.runner.launches.length, 1);
+    assert.equal(h.source.observes, 3, 'plan / dispatch の再取得 / 起動直前の再検証');
+    h.storage.close();
+  });
+
+  it('新しい観測があっても残量が十分なら（再評価を満たすので）起動する', async () => {
+    const h = observingHarness([G1, G1, { generation: 2, session: 70, weekly: 85, observedAt: later() }]);
+    const r = await planAndDispatch(h, 'task-r21-ok');
+    assert.equal(r.launched, true, JSON.stringify(r));
+    assert.equal(h.runner.launches.length, 1);
+    h.storage.close();
+  });
+
+  it('再現: 予約後・起動前に得た新しい観測（残量 8%）は取り込み、予約を再評価して起動前に拒否し、予約・スロットを残さない', async () => {
+    const h = observingHarness([G1_MID, G1_MID, { generation: 2, session: 8, weekly: 40, observedAt: later() }]);
+    const r = await planAndDispatch(h, 'task-r21-low');
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED');
+    assert.equal(r.launched, false);
+    assert.equal(rec(r.error).name, 'QuotaRevalidationFailed');
+    assert.match(str(rec(r.error).message), /(insufficient|band-stop):session/);
+    assert.equal(h.runner.launches.length, 0, '外部プロセスは起動されない');
+    nothingHeld(h);
+    h.storage.close();
+  });
+
+  it('全ての必須窓を再評価する: 一方の窓（weekly_all）だけが不足する新しい観測でも拒否する', async () => {
+    const h = observingHarness([G1_MID, G1_MID, { generation: 2, session: 40, weekly: 8, observedAt: later() }]);
+    const r = await planAndDispatch(h, 'task-r21-weekly');
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.match(str(rec(r.error).message), /(insufficient|band-stop):weekly_all/);
+    assert.equal(h.runner.launches.length, 0);
+    nothingHeld(h);
+    h.storage.close();
+  });
+
+  it('急落（80% → 5%）はプラン変更の疑いとしてプールが保留になり、再評価できないので起動前に拒否する', async () => {
+    const h = observingHarness([G1, G1, { generation: 2, session: 5, weekly: 90, observedAt: later() }]);
+    const r = await planAndDispatch(h, 'task-r21-drop');
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.match(str(rec(r.error).message), /pool-plan-change-pending/);
+    assert.equal(h.runner.launches.length, 0);
+    nothingHeld(h);
+    h.storage.close();
+  });
+
+  it('再評価できない（起動直前の再観測が失敗）なら起動前に拒否し、予約・スロットを解放する（fail-closed）', async () => {
+    const h = observingHarness([G1, G1, { generation: 2, session: 80, weekly: 90, fail: true }]);
+    const r = await planAndDispatch(h, 'task-r21-fail');
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.match(str(rec(r.error).message), /quota-refresh-failed/);
+    assert.equal(h.runner.launches.length, 0);
+    nothingHeld(h);
+    h.storage.close();
+  });
+
+  it('実際の観測時刻が最小再取得間隔（60 秒）より古いキャッシュは、再取得できていても予約に使わず拒否する', async () => {
+    const stale = new Date(NOW.getTime() - (policy.quota.minRefetchIntervalSeconds + 5) * 1000).toISOString();
+    const h = observingHarness([{ ...G1, observedAt: stale }]);
+    const planned = await h.service.callTool('plan_task', planArgs('task-r21-stale', { refreshQuota: true }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    const r = await h.service.callTool('dispatch_task', { runId: str(planned.runId), taskId: 'task-r21-stale', planId: str(planned.planId), idempotencyKey: 'stale-key', packet: packet('task-r21-stale') });
+    assert.equal(r.reason, 'QUOTA_REFRESH_FAILED', JSON.stringify(r));
+    assert.deepEqual(r.reasons, ['quota-observation-stale']);
+    assert.equal(h.runner.launches.length, 0);
+    nothingHeld(h);
+    h.storage.close();
   });
 });

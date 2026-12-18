@@ -295,11 +295,36 @@ class World {
     this.now += seconds * 1000;
   }
 
-  readonly resolver: BinaryResolver = { resolve: (name) => (['claude', 'codex', 'agy', 't3'].includes(name) ? `/opt/bin/${name}` : null) };
+  /** `t3` の解決のたびに（バイナリ解決＝起動の最終確認の手前）呼ばれる。時計の進み・外部の使用量の変化を再現する。 */
+  onResolveT3: (() => void) | null = null;
+  /** 凍結後〜外部プロセス起動の間（`armLaunchSection` 以降、`t3 start` まで）に呼ばれたプロバイダー CLI（= プローブ）。 */
+  readonly probesInLaunchSection: Call[] = [];
+  #inLaunchSection = false;
+
+  /** 次に起動が `t3` を解決した時点から `t3 start` までを「起動区間」として監視し、その時点で `effect` を実行する。 */
+  armLaunchSection(effect: () => void = () => {}): void {
+    this.onResolveT3 = () => {
+      this.onResolveT3 = null;
+      this.#inLaunchSection = true;
+      effect();
+    };
+  }
+
+  readonly resolver: BinaryResolver = {
+    resolve: (name) => {
+      if (name === 't3') this.onResolveT3?.();
+      return ['claude', 'codex', 'agy', 't3'].includes(name) ? `/opt/bin/${name}` : null;
+    },
+  };
 
   readonly runner: ProcessRunner = {
     run: (command, args, options) => {
-      this.calls.push({ command, args: [...args], options });
+      const call = { command, args: [...args], options };
+      this.calls.push(call);
+      if (this.#inLaunchSection) {
+        if (!command.endsWith('/t3')) this.probesInLaunchSection.push(call);
+        else if (args[1] === 'start') this.#inLaunchSection = false;
+      }
       return Promise.resolve(this.#handle(command, args));
     },
   };
@@ -1076,6 +1101,60 @@ describe('R2-1: 観測のキャッシュと最小間隔は 1 つの正本（実�
       const recovered = await s.dispatch(selected, 'task-r21-d', 'r21-d-3');
       assert.equal(recovered.launched, true, JSON.stringify(recovered));
       assert.equal(world.t3Calls('start').length, 1);
+    });
+  });
+});
+
+describe('R3-1: 起動は凍結した最終検証の値だけを読み、外部プロセス起動の直前に再確認する（プローブしない）', () => {
+  const ROUTE = 'provider-a::model-a::high';
+  const usageCalls = (world: World): number => world.providerCalls().filter((c) => c.args.includes('/usage')).length;
+
+  it('再現（0 / 59 / 61 秒）: 最終検証の後にバイナリ解決で時計が 2 秒進み使用量が 0% になっても、起動区間でプローブせず、起動直前の確認で拒否して予約・スロットを残さない', async () => {
+    const dir = tempDir('r31 repro');
+    const dbPath = join(dir, 'state.sqlite');
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      await s.submit();
+      // t=0: 両方の窓が 80% 残で観測され、計画される
+      await s.client.call('get_capabilities', {});
+      const selected = await s.plan('task-r31', { refreshQuota: true, requestedRouteId: ROUTE });
+      assert.equal(selected.outcome, 'selected', JSON.stringify(exclusionReasons(selected)));
+      assert.equal(usageCalls(world), 1);
+
+      // t=59: dispatch は予約・クレーム・再評価・最終検証を通る。その後のバイナリ解決（peekResolvedBinary）で時計が 2 秒進み、
+      // 外部で両方の窓が 0% になる。修正前はカタログ取得が t=61 に再プローブして 0% を見たまま launched=true になった。
+      world.advance(59);
+      world.armLaunchSection(() => {
+        world.advance(2);
+        world.behavior.claudeUsed = { session: 100, weekly: 100 };
+      });
+      const rejected = await s.dispatch(selected, 'task-r31', 'r31-key');
+      assert.equal(rejected.ok, false, JSON.stringify(rejected));
+      assert.notEqual(rejected.launched, true);
+      assert.equal(rejected.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(rejected));
+      assert.match(str(rec(rejected.error).message), /quota-observation-stale/);
+      assert.equal(world.t3Calls('start').length, 0, 't3 start は一度も呼ばれない');
+      assert.equal(usageCalls(world), 1, '/usage は最初の 1 回だけ（起動区間で再プローブしない）');
+      assert.deepEqual(world.probesInLaunchSection, [], '凍結後〜起動直前に ProcessRunner でプローブしない');
+      assertNothingHeld(dbPath, 'r31 repro');
+    });
+  });
+
+  it('対照: 起動区間で何も変わらなければ（凍結した値のままなので）プローブせず起動できる', async () => {
+    const dir = tempDir('r31 control');
+    const dbPath = join(dir, 'state.sqlite');
+    const world = new World({ claudeUsed: { session: 20, weekly: 20 } });
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      await s.submit();
+      await s.client.call('get_capabilities', {});
+      const selected = await s.plan('task-r31-c', { refreshQuota: true, requestedRouteId: ROUTE });
+      world.advance(59);
+      world.armLaunchSection();
+      const launched = await s.dispatch(selected, 'task-r31-c', 'r31-c-key');
+      assert.equal(launched.launched, true, JSON.stringify(launched));
+      assert.equal(world.t3Calls('start').length, 1);
+      assert.equal(usageCalls(world), 1);
+      assert.deepEqual(world.probesInLaunchSection, []);
     });
   });
 });

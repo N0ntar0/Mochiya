@@ -1012,6 +1012,177 @@ describe('R2-1: 観測の世代・最小間隔・失敗バックオフは LivePr
   });
 });
 
+// ---------------------------------------------------------------------------
+// R3-1: 凍結した起動コンテキストと、外部プロセス起動直前の同期確認
+// ---------------------------------------------------------------------------
+
+/** `t3 thread start` / `show` / `configure` の最小限のモック（起動が成功する経路用）。それ以外は内側のハンドラーへ渡す。 */
+function withT3(inner: Handler): Handler {
+  const threads = new Map<string, { title: string | null; provider: string; model: string; effort: string }>();
+  let seq = 0;
+  return (call) => {
+    if (!call.command.endsWith('/t3')) return inner(call);
+    const a = call.args;
+    const flag = (name: string): string | undefined => {
+      const i = a.indexOf(name);
+      return i >= 0 ? a[i + 1] : undefined;
+    };
+    if (a[1] === 'start') {
+      seq += 1;
+      const threadId = `mcp:unit-${seq}`;
+      const effort = a.flatMap((x, i) => (a[i - 1] === '--option' ? [x] : [])).find((o) => o.startsWith('effort='))?.slice('effort='.length) ?? 'low';
+      threads.set(threadId, { title: flag('--title') ?? null, provider: flag('--provider') ?? '', model: flag('--model') ?? '', effort });
+      return { stdout: JSON.stringify({ threadId, runId: `run-${seq}`, status: 'started', reply: null, error: null }) };
+    }
+    const t = threads.get(a.at(-1) ?? '');
+    if (t === undefined) return { exitCode: 1, stderr: 'not found' };
+    if (a[1] === 'show') {
+      return { stdout: JSON.stringify({ thread: { threadId: a.at(-1), title: t.title, status: 'running', activeRunId: 'run', providerInstanceId: t.provider, model: t.model, runtimeMode: 'workspace-write', pendingRequestCount: 0 } }) };
+    }
+    if (a[1] === 'configure') return { stdout: JSON.stringify({ instanceId: t.provider, model: t.model, options: [{ id: 'effort', value: t.effort }] }) };
+    return { exitCode: 1, stderr: 'unsupported' };
+  };
+}
+
+describe('R3-1: 最終検証の後は凍結した値だけを読み、起動の直前に同期で再確認する（プローブ・再取得をしない）', () => {
+  const MIN = policy.quota.minRefetchIntervalSeconds;
+  const isT3Start = (x: Call): boolean => x.command.endsWith('/t3') && x.args[1] === 'start';
+  const claudeSource = (ctx: LiveContext): ObservingQuotaSource => {
+    const found = ctx.quotaSources.find((src) => src.instanceKey === 'pool-a');
+    assert.ok(found && (found as { selfThrottled?: unknown }).selfThrottled === true);
+    return found as unknown as ObservingQuotaSource;
+  };
+
+  /** 起動区間（`t3` の最初の解決 = 最終検証の後）の開始を通知する解決器と、その間に呼ばれたプロバイダー CLI の記録。 */
+  function sectionHarness(onEnter: () => void = () => {}): { resolver: BinaryResolver; handler: Handler; probesInSection: Call[] } {
+    let inSection = false;
+    const probesInSection: Call[] = [];
+    const base = withT3(providerHandler());
+    return {
+      probesInSection,
+      resolver: {
+        resolve: (name) => {
+          if (name === 't3' && !inSection) {
+            inSection = true;
+            onEnter();
+          }
+          return resolver.resolve(name);
+        },
+      },
+      handler: (call) => {
+        if (inSection && !call.command.endsWith('/t3')) probesInSection.push(call);
+        return base(call);
+      },
+    };
+  }
+
+  it('凍結後〜起動の間は ProcessRunner でプローブしない: 起動区間に使用量・課金のコマンドが 1 つも呼ばれず、起動できる（対照）', async () => {
+    const h = sectionHarness();
+    const { ctx, calls, c } = makeContext(h.handler, { resolver: h.resolver });
+    submit(ctx, c);
+    const launched = await ctx.agentRunner.launch(launchRequest('provider-a', 'model-a', 'low'));
+    assert.equal(launched.routeCheck, 'matched');
+    assert.equal(calls.filter(isT3Start).length, 1);
+    assert.deepEqual(h.probesInSection, []);
+  });
+
+  it('再現: 最終検証の後のバイナリ解決で時計が進み観測が最小間隔を超えたら、起動区間で再プローブせず t3 を起動する前に拒否する', async () => {
+    const c = clock();
+    const h = sectionHarness(() => c.advance(MIN + 1));
+    const { ctx, calls } = makeContext(h.handler, { resolver: h.resolver, c });
+    submit(ctx, c);
+    const usageBefore = (): number => calls.filter((x) => x.args.includes('/usage')).length;
+    const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['quota-observation-stale', true]);
+    assert.equal(calls.filter(isT3Start).length, 0, 't3 は起動しない');
+    assert.equal(usageBefore(), 1, '最終検証の 1 回だけ（起動区間で /usage を再実行しない）');
+    assert.deepEqual(h.probesInSection, []);
+  });
+
+  it('最終検証の後にスナップショットが差し替わったら（世代が変わった）、起動の直前に事前拒否する', async () => {
+    const c = clock();
+    let ctxRef: LiveContext | null = null;
+    const h = sectionHarness(() => {
+      c.advance(1);
+      submit(ctxRef as LiveContext, c); // 同期。内容が同じでも別の取得（世代）として差し替わる
+    });
+    const made = makeContext(h.handler, { resolver: h.resolver, c });
+    ctxRef = made.ctx;
+    submit(made.ctx, c);
+    const error = await launchError(made.ctx, launchRequest('provider-a', 'model-a', 'low'));
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['catalog-changed', true]);
+    assert.equal(made.calls.filter(isT3Start).length, 0);
+    assert.deepEqual(h.probesInSection, []);
+  });
+
+  it('スナップショットの鮮度が起動の瞬間の now() で切れていたら事前拒否する（最終検証〜起動の間に 300 秒を超えた）', async () => {
+    const c = clock();
+    const h = sectionHarness(() => c.advance(MAX_AGE + 1));
+    const { ctx, calls } = makeContext(h.handler, { resolver: h.resolver, c });
+    submit(ctx, c);
+    const error = await launchError(ctx, launchRequest('provider-a', 'model-a', 'low'));
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.ok(['catalog-missing', 'quota-observation-stale', 'billing-evidence-stale'].includes(error.reason), error.reason);
+    assert.equal(isPreLaunchRejection(error), true);
+    assert.equal(calls.filter(isT3Start).length, 0);
+  });
+
+  it('並行する起動: 起動 A が得た新しい観測は、その観測で予約を評価していない起動 B を隠さない（起動ごとの世代）', async () => {
+    const { ctx, calls, c } = makeContext(withT3(providerHandler()));
+    submit(ctx, c);
+    const src = claudeSource(ctx);
+    // 両方の起動（A / B）の予約が世代 1 の観測で評価された
+    const first = await src.observe();
+    src.bindLaunchObservation?.('attempt-a', first.generation);
+    src.bindLaunchObservation?.('attempt-b', first.generation);
+    // A（のサービス側の再評価）が新しい観測を得る。モニター全体の「消費側へ渡した世代」は 2 まで進む
+    c.advance(MIN + 1);
+    submit(ctx, c);
+    const second = await src.observe();
+    assert.equal(second.generation, first.generation + 1);
+    src.bindLaunchObservation?.('attempt-a', second.generation); // A は世代 2 で予約を再評価した
+    const a = launchRequest('provider-a', 'model-a', 'low');
+    const launchedA = await ctx.agentRunner.launch({ ...a, attemptId: 'attempt-a' });
+    assert.equal(launchedA.routeCheck, 'matched', 'A は自分の評価した世代のまま起動できる');
+    // B は世代 1 のまま。A の観測（世代 2）はモニター全体では配送済みだが、B の予約は評価していない
+    const before = calls.filter(isT3Start).length;
+    const error = await launchError(ctx, { ...a, attemptId: 'attempt-b', idempotencyKeyHash: 'idk_00000000000000000000000000000002' });
+    assert.ok(error instanceof T3AdapterRejectedError);
+    assert.deepEqual([error.reason, isPreLaunchRejection(error)], ['quota-observation-changed', true]);
+    assert.equal(calls.filter(isT3Start).length, before, 'B は t3 を起動しない');
+  });
+
+  it('起動ごとの記録は最終検証の基準になり（食い違えば拒否・プローブしない）、unbind で破棄される', async () => {
+    const { ctx, calls, c } = makeContext(withT3(providerHandler()));
+    submit(ctx, c);
+    const src = claudeSource(ctx);
+    await src.observe();
+    const usageRuns = (): number => calls.filter((x) => x.args.includes('/usage')).length;
+    assert.equal(usageRuns(), 1);
+    const request = { ...launchRequest('provider-a', 'model-a', 'low'), attemptId: 'attempt-x' };
+    src.bindLaunchObservation?.('attempt-x', 99); // 実在しない世代（サービスが評価した世代と現在の観測が食い違う状況）
+    const rejected = await launchError(ctx, request);
+    assert.ok(rejected instanceof T3AdapterRejectedError);
+    assert.deepEqual([rejected.reason, isPreLaunchRejection(rejected)], ['quota-observation-changed', true]);
+    assert.equal(calls.filter(isT3Start).length, 0);
+
+    src.unbindLaunchObservation?.('attempt-x');
+    const launched = await ctx.agentRunner.launch(request);
+    assert.equal(launched.routeCheck, 'matched', 'unbind 後は記録が残らない');
+    assert.equal(usageRuns(), 1, '最終検証・起動区間でプローブしていない（最小間隔内のキャッシュを使う）');
+  });
+
+  it('記録が無い直接利用（サービスを介さない）は、最終検証の中で一度だけプローブして世代の基準にする', async () => {
+    const { ctx, calls, c } = makeContext(withT3(providerHandler()));
+    submit(ctx, c);
+    const launched = await ctx.agentRunner.launch(launchRequest('provider-a', 'model-a', 'low'));
+    assert.equal(launched.routeCheck, 'matched');
+    assert.equal(calls.filter((x) => x.args.includes('/usage')).length, 1);
+  });
+});
+
 describe('R1-5: --catalog ファイルの取得時刻は更新時刻で下限される', () => {
   function file(label: string, body: unknown, mtime: Date): string {
     const path = join(tempRoot, `${label}.json`);

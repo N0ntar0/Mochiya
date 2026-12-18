@@ -28,10 +28,12 @@ import type { CapabilitiesSnapshot, CapabilitiesSnapshotReason, SnapshotProvider
 import { validateRouteAgainstCatalog } from '../adapters/t3/catalog.ts';
 import type { LiveCatalog } from '../adapters/t3/catalog.ts';
 import { DEFAULT_EFFORT_OPTION_IDS, T3AdapterRejectedError, T3AgentRunner, T3ThreadAdapter } from '../adapters/t3/thread-adapter.ts';
+import type { FrozenLaunch } from '../adapters/t3/thread-adapter.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
-import type { AgentRunner, BinaryResolver, ProcessRunner, QuotaSource } from '../core/contracts/ports.ts';
+import type { AgentLaunchRequest, AgentRunner, BinaryResolver, ProcessRunner, QuotaSource } from '../core/contracts/ports.ts';
 import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot, RouteKey } from '../core/contracts/schemas.ts';
 import { displayRouteId } from '../core/quota/cache.ts';
+import { billingRejectReason } from '../core/quota/reservation.ts';
 import type { RouterRoute } from '../core/router/router.ts';
 import { MochiyaOrchestratorService } from '../mcp/service.ts';
 import type { ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
@@ -185,6 +187,8 @@ class LiveProviderMonitor {
   readonly #minIntervalMs: number;
   readonly #backoffSeconds: readonly number[];
   readonly #state = new Map<LiveProbe, ProbeState>();
+  /** 起動（attemptId）ごとに「サービスが予約を評価した観測の世代」。他の起動の観測に隠されない（R3-1）。 */
+  readonly #launchBindings = new Map<string, Map<LiveProbe, number>>();
 
   constructor(probes: readonly LiveProbe[], now: () => Date, quota: Pick<PolicyConfig['quota'], 'minRefetchIntervalSeconds' | 'refetchFailureBackoffSeconds'>) {
     this.#probes = probes;
@@ -267,6 +271,25 @@ class LiveProviderMonitor {
     return this.#state.get(probe)?.outcome ?? null;
   }
 
+  /** プローブの現在の観測世代（読むだけ。プローブは起動しない）。 */
+  generationOf(probe: LiveProbe): number {
+    return this.#state.get(probe)?.generation ?? 0;
+  }
+
+  bindLaunch(attemptId: string, probe: LiveProbe, generation: number): void {
+    const bound = this.#launchBindings.get(attemptId) ?? new Map<LiveProbe, number>();
+    bound.set(probe, generation);
+    this.#launchBindings.set(attemptId, bound);
+  }
+
+  unbindLaunch(attemptId: string): void {
+    this.#launchBindings.delete(attemptId);
+  }
+
+  launchBinding(attemptId: string): ReadonlyMap<LiveProbe, number> | undefined {
+    return this.#launchBindings.get(attemptId);
+  }
+
   /** プール単位の課金根拠。未取得なら null。 */
   billingForPool(poolId: string): BillingEvidence | null {
     for (const probe of this.#probes) {
@@ -339,6 +362,14 @@ class MonitoredQuotaSource implements ObservingQuotaSource {
 
   async fetchSnapshots(): Promise<PoolSnapshot[]> {
     return (await this.observe()).snapshots;
+  }
+
+  bindLaunchObservation(attemptId: string, generation: number): void {
+    this.#monitor.bindLaunch(attemptId, this.#probe, generation);
+  }
+
+  unbindLaunchObservation(attemptId: string): void {
+    this.#monitor.unbindLaunch(attemptId);
   }
 }
 
@@ -686,23 +717,42 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     resolver,
     policy: policyView,
     now,
-    catalogSource: async () => {
-      if (store.current(now(), maxAgeSeconds) === null) throw new Error('catalog-missing');
-      await monitor.ensure();
-      // R1-2: await の後で読み直す（鮮度切れ・無効化されたプロバイダーへの差し替えを見逃さない）
+    // R3-1: 起動経路（`T3AgentRunner`）は凍結済みカタログを渡すのでここは通らない。直接利用でも、保持中のスナップショットを
+    // 読むだけでプローブ・再取得はしない（観測・プローブは `freezeLaunch` の最終検証だけが行う）。
+    catalogSource: () => {
       const snapshot = store.current(now(), maxAgeSeconds);
       if (snapshot === null) throw new Error('catalog-missing');
       return liveCatalogOf(snapshot);
     },
   });
 
+  /** 使用量の観測が起動に使える鮮度か。同じ基準（最小再取得間隔・最大の古さの小さい方）を最終検証と起動直前の確認で使う。 */
+  const quotaFreshForLaunch = (quota: PoolSnapshot, at: Date): boolean => {
+    if (quota.schemaStatus !== 'ok' || quota.windows.length === 0) return false;
+    const age = at.getTime() - Date.parse(quota.observedAt);
+    return age >= 0 && age <= Math.min(policy.quota.minRefetchIntervalSeconds, maxAgeSeconds) * 1000;
+  };
+
   /**
-   * 起動直前ゲート（R1-2 / R1-1）。`T3AgentRunner` が外部プロセスを起動する前に、プローブ再実行（await）の後で
-   * スナップショットの鮮度・ルートの存在・ドライバー種別・使用量観測の有効性を読み直す。満たさなければ
+   * 起動の最終検証と凍結（R1-2 / R1-1 / R2-1 / R3-1）。`T3AgentRunner` が外部プロセスを起動する前の**最後の**観測・検証で、
+   * スナップショットの鮮度・ルートの存在・ドライバー種別・使用量観測の有効性と鮮度・課金根拠を読み直す。満たさなければ
    * 起動前確定拒否（予約・スロットは呼び出し側が解放する）。以前の良い値へはフォールバックしない。
+   *
+   * 通過したら、その時点のスナップショット・カタログ・課金根拠・使用量観測・観測の世代を**凍結**して返す。以降
+   * （`admitRoute` / カタログ照合 / バイナリ解決 / 外部プロセス起動）はこの凍結値だけを読み、プローブも
+   * `monitor.ensure()` も呼ばない。外部プロセスを起動する直前に `assertUnchanged` を（await なしで）呼び、
+   * 世代・スナップショット・鮮度が検証時から変わっていれば事前拒否する。
+   *
+   * 観測の世代の基準は、サービスが予約を評価した世代（起動ごとの記録）。記録が無い（サービスを介さない直接利用）ときは、
+   * この関数の中で一度だけプローブし、その直後の世代を基準にする。
    */
-  const assertLaunchable = (route: RouteKey): void => {
-    const snapshot = store.current(now(), maxAgeSeconds);
+  const freezeLaunch = async (request: AgentLaunchRequest): Promise<FrozenLaunch> => {
+    const route = request.route;
+    const bound = monitor.launchBinding(request.attemptId);
+    if (bound === undefined) await monitor.ensure(route.providerInstanceId);
+    // ここから外部プロセス起動まで await を挟まない（プローブ・再取得・待機をしない）
+    const at = now();
+    const snapshot = store.current(at, maxAgeSeconds);
     if (snapshot === null) throw new T3AdapterRejectedError('catalog-missing', true);
     const provider = snapshot.providers.find((p) => p.providerInstanceId === route.providerInstanceId);
     if (provider === undefined || !provider.enabled) throw new T3AdapterRejectedError('provider-unavailable', true);
@@ -712,22 +762,48 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     if (model === undefined || effort === undefined) throw new T3AdapterRejectedError('route-not-in-snapshot', true);
     const poolId = resolvePoolId(models, route.providerInstanceId);
     const quota = poolId === null ? null : monitor.latestSnapshot(poolId);
-    if (quota === null || quota.schemaStatus !== 'ok' || quota.windows.length === 0) throw new T3AdapterRejectedError('quota-unverified', true);
-    const age = now().getTime() - Date.parse(quota.observedAt);
-    if (!(age >= 0 && age <= maxAgeSeconds * 1000)) throw new T3AdapterRejectedError('quota-unverified', true);
-    // R2-1: 予約・クレームに使った観測より新しい観測（この起動の課金再確認や並行する呼び出しで得たもの）が、消費側へ
-    // 渡されないまま存在するなら、その観測で再評価できないので起動前に拒否する（呼び出し側が予約・スロットを解放する）
-    if (poolId !== null && monitor.hasUndeliveredObservation(poolId)) throw new T3AdapterRejectedError('quota-observation-changed', true);
+    if (poolId === null || quota === null || !quotaFreshForLaunch(quota, at)) throw new T3AdapterRejectedError('quota-unverified', true);
+    // R2-1: 消費側（サービス）へ渡していない新しい観測があるなら、その観測で再評価できないので拒否する（記録が無い直接利用のみ）
+    if (bound === undefined && monitor.hasUndeliveredObservation(poolId)) throw new T3AdapterRejectedError('quota-observation-changed', true);
+
+    // R3-1: 起動に関わる全プローブ（このプールを担うもの・このプロバイダーの課金根拠を出すもの）の世代の基準を固定する。
+    const relevant = monitor.probes.filter((p) => p.poolIds.includes(poolId) || p.providerInstanceId === route.providerInstanceId);
+    const baseline = new Map<LiveProbe, number>();
+    for (const probe of relevant) {
+      const current = monitor.generationOf(probe);
+      const evaluated = bound?.get(probe);
+      // サービスが評価した世代より新しい観測が既にある: その観測では予約を評価していない
+      if (evaluated !== undefined && evaluated !== current) throw new T3AdapterRejectedError('quota-observation-changed', true);
+      baseline.set(probe, evaluated ?? current);
+    }
+    const billing = routeBilling(route.providerInstanceId);
+    const catalog = liveCatalogOf(snapshot);
+
+    return {
+      billing,
+      catalog,
+      assertUnchanged: (): void => {
+        const nowAt = now();
+        // スナップショットが差し替わった・鮮度が切れた
+        const current = store.current(nowAt, maxAgeSeconds);
+        if (current === null) throw new T3AdapterRejectedError('catalog-missing', true);
+        if (current !== snapshot) throw new T3AdapterRejectedError('catalog-changed', true);
+        // 検証後に（並行する呼び出し等が）新しい観測を得た
+        for (const [probe, generation] of baseline) {
+          if (monitor.generationOf(probe) !== generation) throw new T3AdapterRejectedError('quota-observation-changed', true);
+        }
+        // この瞬間の now() で、検証に使った使用量観測・課金根拠がまだ鮮度内か（バイナリ解決等で時計が進んだ分も含む）
+        if (!quotaFreshForLaunch(quota, nowAt)) throw new T3AdapterRejectedError('quota-observation-stale', true);
+        const billingReason = billingRejectReason(billing, policyView, nowAt);
+        if (billingReason !== null) throw new T3AdapterRejectedError(billingReason, true);
+      },
+    };
   };
   const agentRunner = new T3AgentRunner({
     adapter,
     project: options.repoRoot,
     now,
-    billingProvider: async (route) => {
-      await monitor.ensure(route.providerInstanceId);
-      assertLaunchable(route);
-      return routeBilling(route.providerInstanceId);
-    },
+    freezeLaunch,
   });
 
   const accept = (): { now: Date; maxAgeSeconds: number } => ({ now: now(), maxAgeSeconds });

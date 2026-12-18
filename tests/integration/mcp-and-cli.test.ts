@@ -2135,6 +2135,149 @@ describe('R2-1: dispatch_task は起動直前に、予約に使った観測よ�
 });
 
 // ---------------------------------------------------------------------------
+// AO-016 R3-1: 起動（attemptId）ごとに、予約を評価した観測の世代を観測ソースへ記録する
+// ---------------------------------------------------------------------------
+
+describe('R3-1: dispatch_task は予約を評価した観測の世代を起動ごとにソースへ記録し、起動の終了で必ず破棄する', () => {
+  /** 呼ぶたびに世代が 1 ずつ進む `ObservingQuotaSource`（残量は十分）。起動ごとの記録の出し入れを残す。 */
+  class RecordingObservingSource implements ObservingQuotaSource {
+    readonly selfThrottled = true as const;
+    readonly sourceId = 'synthetic-recording';
+    readonly instanceKey = POOL;
+    generation = 0;
+    readonly bound = new Map<string, number>();
+    readonly events: string[] = [];
+
+    observe(): Promise<QuotaObservation> {
+      this.generation += 1;
+      const observedAt = T0;
+      const windowOf = (windowId: string, kind: QuotaWindow['kind']): QuotaWindow => ({ ...win(windowId, 90, kind), observedAt });
+      return Promise.resolve({
+        generation: this.generation,
+        snapshots: [
+          {
+            snapshotId: `snap-rec-${this.generation}`,
+            poolId: POOL,
+            planEpoch: 0,
+            observedPlanIdentity: null,
+            observedAt,
+            source: 'synthetic-source',
+            completeness: 'full',
+            schemaStatus: 'ok',
+            windows: [windowOf('session', 'session'), windowOf('weekly_all', 'weekly')],
+            errors: [],
+          },
+        ],
+      });
+    }
+
+    fetchSnapshots(): Promise<PoolSnapshot[]> {
+      return this.observe().then((o) => o.snapshots);
+    }
+
+    bindLaunchObservation(attemptId: string, generation: number): void {
+      this.bound.set(attemptId, generation);
+      this.events.push(`bind:${generation}`);
+    }
+
+    unbindLaunchObservation(attemptId: string): void {
+      this.bound.delete(attemptId);
+      this.events.push('unbind');
+    }
+  }
+
+  /** 起動の時点（`launch` の中）で、その attemptId の記録を読み取る。 */
+  class ProbingRunner extends MockRunner {
+    readonly boundAtLaunch = new Map<string, number | undefined>();
+    readonly #source: RecordingObservingSource;
+    constructor(source: RecordingObservingSource, behavior: LaunchBehavior = 'ok') {
+      super(behavior);
+      this.#source = source;
+    }
+
+    override launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+      this.boundAtLaunch.set(request.attemptId, this.#source.bound.get(request.attemptId));
+      return super.launch(request);
+    }
+  }
+
+  function build(behavior: LaunchBehavior = 'ok') {
+    const storage = new SqliteStorage({ dbPath: join(tempDir('r31 bind'), 'state db.sqlite') });
+    const source = new RecordingObservingSource();
+    const runner = new ProbingRunner(source, behavior);
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      runner,
+      quotaSources: [source],
+      launchQuotaSources: () => [source],
+      catalog: catalogOf([routerRoute(ROUTE_A)]),
+      now: () => new Date(Date.parse(T0) + 2000),
+    });
+    return { storage, source, runner, service };
+  }
+
+  async function dispatchOf(h: ReturnType<typeof build>, taskId: string, runId?: string): Promise<MochiyaToolResult> {
+    const planned = await h.service.callTool('plan_task', planArgs(taskId, { refreshQuota: true, ...(runId === undefined ? {} : { runId }) }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    return h.service.callTool('dispatch_task', { runId: str(planned.runId), taskId, planId: str(planned.planId), idempotencyKey: `${taskId}-key`, packet: packet(taskId) });
+  }
+
+  it('起動の時点では、予約の再評価に使った最新の世代が記録されており、起動が終わったら破棄される', async () => {
+    const h = build();
+    const r = await dispatchOf(h, 'task-r31-bind');
+    assert.equal(r.launched, true, JSON.stringify(r));
+    const attemptId = str(rec(r.attempt).attemptId);
+    // plan(1) → dispatch の再取得(2) → 起動直前の再検証(3)。評価した世代は 3
+    assert.equal(h.runner.boundAtLaunch.get(attemptId), 3);
+    assert.deepEqual(h.source.events, ['bind:3', 'unbind']);
+    assert.equal(h.source.bound.size, 0);
+    h.storage.close();
+  });
+
+  it('起動が例外で終わっても（応答喪失）記録は破棄される。起動前に拒否された場合は記録しない', async () => {
+    const h = build('throw');
+    const lost = await dispatchOf(h, 'task-r31-throw');
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    assert.equal(h.source.bound.size, 0);
+    assert.deepEqual(h.source.events, ['bind:3', 'unbind']);
+    h.storage.close();
+
+    const rejected = build();
+    const planned = await rejected.service.callTool('plan_task', planArgs('task-r31-none', { refreshQuota: true }));
+    // 計画を失効させ、起動前（PLAN_INVALIDATED）に拒否させる
+    await rejected.service.cancelRun({ runId: str(planned.runId) });
+    const r = await rejected.service.callTool('dispatch_task', { runId: str(planned.runId), taskId: 'task-r31-none', planId: str(planned.planId), idempotencyKey: 'none-key', packet: packet('task-r31-none') });
+    assert.equal(r.ok, false);
+    assert.deepEqual(rejected.source.events, [], '起動前に拒否された起動は記録しない');
+    rejected.storage.close();
+  });
+
+  it('並行する 2 つの起動は、それぞれの attemptId で別々に記録され、互いの記録を消さない', async () => {
+    const h = build();
+    const p1 = await h.service.callTool('plan_task', planArgs('task-r31-a', { refreshQuota: true }));
+    const p2 = await h.service.callTool('plan_task', planArgs('task-r31-b', { refreshQuota: true, runId: str(p1.runId) }));
+    assert.equal(p1.outcome, 'selected');
+    assert.equal(p2.outcome, 'selected', JSON.stringify(p2));
+    const [ra, rb] = await Promise.all([
+      h.service.callTool('dispatch_task', { runId: str(p1.runId), taskId: 'task-r31-a', planId: str(p1.planId), idempotencyKey: 'a-key', packet: packet('task-r31-a') }),
+      h.service.callTool('dispatch_task', { runId: str(p2.runId), taskId: 'task-r31-b', planId: str(p2.planId), idempotencyKey: 'b-key', packet: packet('task-r31-b') }),
+    ]);
+    assert.equal(ra?.launched, true, JSON.stringify(ra));
+    assert.equal(rb?.launched, true, JSON.stringify(rb));
+    const attemptA = str(rec(ra?.attempt).attemptId);
+    const attemptB = str(rec(rb?.attempt).attemptId);
+    assert.notEqual(attemptA, attemptB);
+    const a = h.runner.boundAtLaunch.get(attemptA);
+    const b = h.runner.boundAtLaunch.get(attemptB);
+    assert.ok(a !== undefined && b !== undefined, `各起動が自分の記録を持つ: ${String(a)} / ${String(b)}`);
+    assert.equal(h.source.bound.size, 0);
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // AO-016 R3-2: 外部観測値（実ルート・部分観測・権限モード）の共通サニタイズ（サービス境界）
 // ---------------------------------------------------------------------------
 

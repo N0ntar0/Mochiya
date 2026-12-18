@@ -156,6 +156,14 @@ export interface ObservingQuotaSource extends QuotaSource {
   readonly selfThrottled: true;
   /** 最新の観測を返す（最小間隔内ならキャッシュ）。取得できなければ例外。 */
   observe(): Promise<QuotaObservation>;
+  /**
+   * 起動（`attemptId`）の予約を評価した観測の世代を、このソースに記録する（AO-016 R3-1）。サービスが起動直前の再評価を
+   * 終えた直後に同期で呼ぶ。ライブ構成は、起動の最終確認（外部プロセス起動の直前）でこの世代と現在の世代を比べ、
+   * 食い違えば（別の呼び出しが新しい観測を得ていれば）事前拒否する。起動ごとの値なので、並行する別の起動の観測で隠されない。
+   */
+  bindLaunchObservation?(attemptId: string, generation: number): void;
+  /** `bindLaunchObservation` の記録を破棄する（起動が成功・拒否・失敗のいずれで終わっても呼ぶ）。 */
+  unbindLaunchObservation?(attemptId: string): void;
 }
 
 function isObservingSource(source: QuotaSource): source is ObservingQuotaSource {
@@ -1270,10 +1278,14 @@ export class MochiyaOrchestratorService {
     this.#inflight.add(intentId);
     // 7a. 起動直前の再検証（R2-1）。予約に使った観測より新しい観測があれば取り込み、予約を再評価する。
     // 再評価できない・満たさない場合は外部起動の前に確定拒否し、予約・スロットを解放する（fail-closed）。
+    // 再評価に使った観測の世代は起動（attemptId）ごとにソースへ記録し、起動の最終確認（外部プロセス起動の直前）が
+    // 並行する別の呼び出しの観測に隠されず「この予約を評価した観測」と比べられるようにする（R3-1）。
+    let boundSources: ObservingQuotaSource[] = [];
     if (this.#launchSources !== null) {
       let failure: string[] | null;
+      let evaluated = new Map<string, number>();
       try {
-        failure = await this.#revalidateBeforeLaunch(step.route, step.usagePool, reservationId, reservedWith);
+        ({ failure, evaluated } = await this.#revalidateBeforeLaunch(step.route, step.usagePool, reservationId, reservedWith));
       } catch {
         failure = ['quota-revalidation-error'];
       }
@@ -1281,6 +1293,8 @@ export class MochiyaOrchestratorService {
         this.#inflight.delete(intentId);
         return this.#preLaunchRejected(intent, reservationId, { name: 'QuotaRevalidationFailed', message: failure.join(',') });
       }
+      boundSources = (this.#launchSources(step.route) ?? []).filter(isObservingSource);
+      for (const source of boundSources) source.bindLaunchObservation?.(attemptId, evaluated.get(quotaSourceKey(source)) ?? 0);
     }
     try {
       launch = await runner.launch({
@@ -1302,6 +1316,8 @@ export class MochiyaOrchestratorService {
         return this.#preLaunchRejected(intent, reservationId, summarizeError(error));
       }
       return this.#launchOutcomeUnknown(intent, reservationId, summarizeError(error));
+    } finally {
+      for (const source of boundSources) source.unbindLaunchObservation?.(attemptId);
     }
     this.#inflight.delete(intentId);
 
@@ -1450,24 +1466,35 @@ export class MochiyaOrchestratorService {
    * （全必須窓・安全バッファ・他の予約の控除・プール状態・planEpoch。自身の予約の控除は除く）。
    * 再評価できない・満たさない場合は理由コードを返す（呼び出し側が起動前確定拒否として予約・スロットを解放する）。
    */
-  async #revalidateBeforeLaunch(route: RouteKey, usagePool: UsagePoolBinding, reservationId: string, reservedWith: ReadonlyMap<string, number>): Promise<string[] | null> {
+  async #revalidateBeforeLaunch(
+    route: RouteKey,
+    usagePool: UsagePoolBinding,
+    reservationId: string,
+    reservedWith: ReadonlyMap<string, number>,
+  ): Promise<{ failure: string[] | null; evaluated: Map<string, number> }> {
     const sources = (this.#launchSources?.(route) ?? []).filter(isObservingSource);
     for (const source of sources) {
       let observed: { fresh: boolean; snapshots: PoolSnapshot[] };
       try {
         observed = await this.#observeAndIngest(source);
       } catch {
-        return ['quota-refresh-failed'];
+        return { failure: ['quota-refresh-failed'], evaluated: this.#generationsFor(route) };
       }
-      if (this.#observationTooOld(observed.snapshots)) return ['quota-observation-stale'];
+      if (this.#observationTooOld(observed.snapshots)) return { failure: ['quota-observation-stale'], evaluated: this.#generationsFor(route) };
     }
+    // ここから await なし。予約を評価する観測の世代を確定する（起動の最終確認が比べる基準: R3-1）
+    const evaluated = this.#generationsFor(route);
     // 予約に使った世代より新しい観測が（この呼び出しでも、並行する他の呼び出しでも）取り込まれていれば再評価する
     const newer = sources.some((source) => {
       const key = quotaSourceKey(source);
-      return (this.#ingestedGeneration.get(key) ?? 0) > (reservedWith.get(key) ?? 0);
+      return (evaluated.get(key) ?? 0) > (reservedWith.get(key) ?? 0);
     });
-    if (!newer) return null;
+    if (!newer) return { failure: null, evaluated };
+    return { failure: this.#reassessReservation(route, usagePool, reservationId), evaluated };
+  }
 
+  /** 新しい観測に対して予約を再評価する（同期）。満たさない理由コード、満たせば null。 */
+  #reassessReservation(route: RouteKey, usagePool: UsagePoolBinding, reservationId: string): string[] | null {
     const reservation = this.#quota.getReservation(reservationId);
     if (reservation === null || reservation.status !== 'claimed') return ['reservation-not-claimed'];
     const assessment = this.#quota.assessRoute(route, usagePool);

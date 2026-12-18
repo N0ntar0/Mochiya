@@ -57,6 +57,7 @@ import type {
   SkillModifier,
   TaskKind,
   TaskPacket,
+  TaskRecord,
   UsagePoolBinding,
 } from '../core/contracts/schemas.ts';
 import { ControllerCore } from '../core/controller.ts';
@@ -735,6 +736,35 @@ function attemptOutcomeFor(status: DispatchIntentStatus): { status: AttemptStatu
 const RUN_FORWARD: readonly RunStatus[] = ['RECEIVED', 'ANALYZED', 'PLANNED', 'RESERVED', 'RUNNING', 'VERIFYING', 'SUCCEEDED'];
 
 const KIND_MARKER = /\bkind=([a-z]+)\b/;
+
+/** 品質ゲートの判定（`report_result` の証跡から導く。照合経路は証跡を持たないので常に `incomplete`）。 */
+type ReportedGate = 'passed' | 'failed' | 'incomplete';
+
+/**
+ * 報告された結果と検証証跡から品質ゲートを判定する。完了以外・失敗した検査が 1 件でもあれば `failed`、検査が無い・未実行を含むなら
+ * `incomplete`、すべて通過したときだけ `passed`（Task を成功にできるのは `passed` だけ）。
+ */
+function evaluateReportedGate(
+  outcome: 'completed' | 'failed' | 'cancelled',
+  checks: ReadonlyArray<{ result: 'pass' | 'fail' | 'not-run' }>,
+): { gate: ReportedGate; counts: { pass: number; fail: number; notRun: number } } {
+  const counts = {
+    pass: checks.filter((c) => c.result === 'pass').length,
+    fail: checks.filter((c) => c.result === 'fail').length,
+    notRun: checks.filter((c) => c.result === 'not-run').length,
+  };
+  const gate: ReportedGate = outcome !== 'completed' || counts.fail > 0 ? 'failed' : counts.notRun > 0 || checks.length === 0 ? 'incomplete' : 'passed';
+  return { gate, counts };
+}
+
+/** `report_result` の結果種別 → 確定済み attempt の状態。確定済みの報告が「同じ結果の再報告」かの判定に使う。 */
+const ATTEMPT_STATUS_FOR_OUTCOME = { completed: 'SUCCEEDED', failed: 'FAILED', cancelled: 'CANCELLED' } as const satisfies Record<string, AttemptRecord['status']>;
+
+/** 計画判定の決定記録の要約に残る危険度（`high` / `critical` は G-RESULT が必須: AO-004 I9）。再起動後も承認要否を判定するための永続された根拠。 */
+const PLAN_DECISION_HIGH_RISK = /^kind=\S+ mode=\S+ action=\S+ risk=(?:high|critical)\b/;
+
+/** 完了を照合で確定した（証跡なし）Task が、検証の報告を待っていることを示すチェックポイントの理由。 */
+export const RESULT_AWAITING_VERIFICATION_REASON = 'result-awaiting-verification';
 
 // ---------------------------------------------------------------------------
 // Run 単位の直列化（AO-016 R5）
@@ -2157,6 +2187,10 @@ export class MochiyaOrchestratorService {
       const to = this.#syncReservation(r.attemptId);
       if (to !== null && to !== r.status) reservations.push({ reservationId: r.reservationId, from: r.status, to });
     }
+    // 照合で完了が確定した attempt は、`report_result` と同じ規則で Task・Run を扱う（証跡が無いので検証待ちとして残す）
+    for (const rec of report.reconciliations) {
+      if (rec.to === 'RECONCILED_COMPLETED' && rec.from !== 'RECONCILED_COMPLETED') this.#recordReconciledCompletion(rec);
+    }
     const haltedRuns = new Set<string>();
     for (const rec of report.reconciliations) {
       if (!rec.found) continue;
@@ -2278,6 +2312,7 @@ export class MochiyaOrchestratorService {
       decisions: this.#storage.decisions.listByRun(run.runId),
       checkpoints: this.#storage.checkpoints.listByRun(run.runId),
       activeSlots,
+      awaitingVerification: this.#awaitingVerification(run.runId, tasks),
       plans: [...this.#plans.values()]
         .filter((p) => p.runId === run.runId)
         .map((p) => ({ planId: p.planId, taskId: p.taskId, outcome: p.outcome, dryRun: p.dryRun, invalidatedReason: p.invalidatedReason })),
@@ -2303,14 +2338,7 @@ export class MochiyaOrchestratorService {
       return this.#result('report_result', false, { reason: 'ATTEMPT_NOT_FOUND' });
     }
     const intent = this.#intentForAttempt(input.attemptId);
-    const checks = input.evidence?.checks ?? [];
-    const counts = {
-      pass: checks.filter((c) => c.result === 'pass').length,
-      fail: checks.filter((c) => c.result === 'fail').length,
-      notRun: checks.filter((c) => c.result === 'not-run').length,
-    };
-    const gate: 'passed' | 'failed' | 'incomplete' =
-      input.outcome !== 'completed' || counts.fail > 0 ? 'failed' : counts.notRun > 0 || checks.length === 0 ? 'incomplete' : 'passed';
+    const { gate, counts } = evaluateReportedGate(input.outcome, input.evidence?.checks ?? []);
 
     if (!input.externalTerminationConfirmed) {
       // 未確認の終了は何も終端化しない（予約・スロット・排他を保持して照合を待つ）
@@ -2324,7 +2352,7 @@ export class MochiyaOrchestratorService {
     }
     if (intent === null) return this.#result('report_result', false, { reason: 'INTENT_NOT_FOUND' });
     if (isTerminalDispatchIntentStatus(intent.status) || attempt.endedAt !== null) {
-      return this.#result('report_result', false, { reason: 'ALREADY_FINALIZED', intent, attempt });
+      return this.#reportOnFinalizedAttempt(input, attempt, intent, gate, counts);
     }
 
     let failure: { kind: FailureKind; nextAction: FailureNextAction | null } | null = null;
@@ -2345,23 +2373,10 @@ export class MochiyaOrchestratorService {
     }
     const reservationStatus = this.#syncReservation(input.attemptId);
 
-    const at = this.#iso();
     let approval: unknown = null;
     const checkpoint = this.#storage.transaction(() => {
-      if (input.outcome === 'completed' && gate === 'passed') {
-        const task = this.#storage.tasks.get(input.taskId);
-        if (task !== null && !isTerminalTaskStatus(task.status)) {
-          if (task.status === 'PENDING' || task.status === 'PAUSED') this.#storage.tasks.update(input.taskId, { status: 'RUNNING', updatedAt: at });
-          this.#storage.tasks.update(input.taskId, { status: 'SUCCEEDED', updatedAt: at });
-        }
-        const allDone = this.#storage.tasks.listByRun(input.runId).every((t) => t.status === 'SUCCEEDED');
-        const run = this.#storage.runs.get(input.runId);
-        if (allDone && run !== null && !this.#isHalted(input.runId)) {
-          const needsResultGate = [...this.#plans.values()].some((p) => p.runId === input.runId && p.approvalGates.includes('G-RESULT'));
-          this.#advanceRun(input.runId, 'VERIFYING');
-          if (needsResultGate) approval = this.#controller.requestApproval({ runId: input.runId, gate: 'G-RESULT', note: 'result verification' });
-          else this.#advanceRun(input.runId, 'SUCCEEDED');
-        }
+      if (input.outcome === 'completed') {
+        approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
       }
       return this.#controller.recordCheckpoint({
         runId: input.runId,
@@ -2896,6 +2911,136 @@ export class MochiyaOrchestratorService {
       assertRunTransition(run.status, next);
       this.#storage.runs.updateStatus(runId, next, this.#iso());
     }
+  }
+
+  /** この Run が結果の検証承認（G-RESULT）を要するか。メモリ上の計画に加え、永続化された計画判定の危険度でも判定する（再起動後も有効）。 */
+  #resultGateRequired(runId: string): boolean {
+    if ([...this.#plans.values()].some((p) => p.runId === runId && p.approvalGates.includes('G-RESULT'))) return true;
+    return this.#storage.decisions.listByRun(runId).some((d) => PLAN_DECISION_HIGH_RISK.test(d.summary));
+  }
+
+  /**
+   * 完了が確定した attempt に対する Task / Run の前進。`report_result` と照合経路（起動時の復旧）の共通規則（トランザクション内で呼ぶ）。
+   *
+   * - 品質ゲートが `passed`（全検査が通過）のときだけ Task を `SUCCEEDED` にし、全 Task が成功なら Run を `VERIFYING` へ進める
+   *   （G-RESULT が必要なら承認を要求して `VERIFYING` に留め、不要なら `SUCCEEDED`）。
+   * - それ以外（証跡なし・未実行を含む・失敗）は何も進めない。Task は `RUNNING` のまま「検証待ち」として残り、
+   *   `report_result(completed, externalTerminationConfirmed: true, evidence)` で後から完了できる。
+   */
+  #advanceAfterCompletion(params: { runId: string; taskId: string; gate: ReportedGate }): { advanced: boolean; approval: unknown } {
+    if (params.gate !== 'passed') return { advanced: false, approval: null };
+    const at = this.#iso();
+    let approval: unknown = null;
+    const task = this.#storage.tasks.get(params.taskId);
+    if (task !== null && !isTerminalTaskStatus(task.status)) {
+      if (task.status === 'PENDING' || task.status === 'PAUSED') this.#storage.tasks.update(params.taskId, { status: 'RUNNING', updatedAt: at });
+      this.#storage.tasks.update(params.taskId, { status: 'SUCCEEDED', updatedAt: at });
+    }
+    const allDone = this.#storage.tasks.listByRun(params.runId).every((t) => t.status === 'SUCCEEDED');
+    const run = this.#storage.runs.get(params.runId);
+    if (allDone && run !== null && !this.#isHalted(params.runId)) {
+      this.#advanceRun(params.runId, 'VERIFYING');
+      if (this.#resultGateRequired(params.runId)) approval = this.#controller.requestApproval({ runId: params.runId, gate: 'G-RESULT', note: 'result verification' });
+      else this.#advanceRun(params.runId, 'SUCCEEDED');
+    }
+    return { advanced: true, approval };
+  }
+
+  /**
+   * 照合（起動時の復旧）で完了が確定した attempt を、`report_result` と同じ規則で扱う。証跡が無いので品質ゲートは `incomplete`
+   * となり、Task・Run は成功にしない（照合だけで成功扱いにしない）。代わりに検証待ちをチェックポイントとして残し、
+   * `report_result` で証跡を渡して完了できることを明示する。
+   */
+  #recordReconciledCompletion(rec: { runId: string; taskId: string; attemptId: string }): void {
+    this.#storage.transaction(() => {
+      const attempt = this.#storage.attempts.get(rec.attemptId);
+      if (attempt === null) return;
+      this.#advanceAfterCompletion({ runId: rec.runId, taskId: rec.taskId, gate: 'incomplete' });
+      this.#controller.recordCheckpoint({
+        runId: rec.runId,
+        taskId: rec.taskId,
+        reason: RESULT_AWAITING_VERIFICATION_REASON,
+        summary: `attempt ${attempt.ordinal} reconciled completed without evidence; task stays RUNNING until report_result(completed, externalTerminationConfirmed:true, evidence) verifies it`,
+      });
+    });
+  }
+
+  /**
+   * Task の検証待ちの対象になる attempt（AO-018）。Task が終端でなく、未解決の attempt が無く、**最新の** attempt がこの Run の
+   * `SUCCEEDED` のときだけ、その attempt を返す。検証待ちの一覧と、確定済み attempt への再報告の適格性判定で共有する
+   * （古い attempt の再報告で、後続の attempt を無視して Task・Run を成功にしないため。R1-1）。
+   */
+  #verificationCandidate(runId: string, task: TaskRecord): AttemptRecord | null {
+    if (isTerminalTaskStatus(task.status)) return null;
+    const attempts = this.#storage.attempts.listByTask(task.taskId);
+    if (attempts.some((a) => a.endedAt === null)) return null;
+    const last = attempts.reduce<AttemptRecord | null>((latest, a) => (latest === null || a.ordinal > latest.ordinal ? a : latest), null);
+    return last !== null && last.runId === runId && last.status === 'SUCCEEDED' ? last : null;
+  }
+
+  /**
+   * 検証待ちの Task（`#verificationCandidate` を満たすもの）。照合・過去データを問わず導出する。停止中の Run では再報告が
+   * 拒否されて実行できないので一覧に出さない（停止の解除が先。R1-2）。
+   */
+  #awaitingVerification(runId: string, tasks: readonly TaskRecord[]): Array<{ taskId: string; attemptId: string }> {
+    if (this.#isHalted(runId)) return [];
+    const awaiting: Array<{ taskId: string; attemptId: string }> = [];
+    for (const task of tasks) {
+      const candidate = this.#verificationCandidate(runId, task);
+      if (candidate !== null) awaiting.push({ taskId: task.taskId, attemptId: candidate.attemptId });
+    }
+    return awaiting;
+  }
+
+  /**
+   * 既に確定済みの attempt への `report_result`。通常は `ALREADY_FINALIZED` で拒否するが、確定済みの結果が報告と一致する完了
+   * （attempt `SUCCEEDED` / 意図 `RECONCILED_COMPLETED`）に限り、取り残された Task・Run を冪等に前進させる（照合で完了が確定したが
+   * 検証が済んでいない場合の、明示的な完了手順）。報告が確定済みの結果と食い違う場合は、何も変えずに拒否する。
+   */
+  #reportOnFinalizedAttempt(
+    input: ToolInput<'report_result'>,
+    attempt: AttemptRecord,
+    intent: DispatchIntentRecord,
+    gate: ReportedGate,
+    counts: { pass: number; fail: number; notRun: number },
+  ): MochiyaToolResult {
+    const finalizedOutcome = intent.status === 'RECONCILED_COMPLETED' ? 'completed' : intent.status === 'RECONCILED_FAILED' ? 'failed' : 'cancelled';
+    const matches = attempt.status === ATTEMPT_STATUS_FOR_OUTCOME[input.outcome] && finalizedOutcome === input.outcome;
+    const reject = (extra: Record<string, unknown> = {}): MochiyaToolResult =>
+      this.#result('report_result', false, { reason: 'ALREADY_FINALIZED', intent, attempt, finalizedOutcome, ...extra });
+    if (!matches || input.outcome !== 'completed') return reject();
+    const run = this.#storage.runs.get(input.runId);
+    const task = this.#storage.tasks.get(input.taskId);
+    if (run === null || task === null || isTerminalRunStatus(run.status) || isTerminalTaskStatus(task.status)) return reject();
+    if (this.#isHalted(input.runId)) return reject({ halted: true });
+    // R1-1: 再報告できるのは、検証待ちの対象（最新で、未解決の後続 attempt が無い attempt）だけ
+    if (this.#verificationCandidate(input.runId, task)?.attemptId !== attempt.attemptId) return reject({ notLatestAttempt: true });
+    if (gate !== 'passed') return reject({ qualityGate: gate, checks: counts, awaitingVerification: true, nextAction: 'report_result_with_passing_evidence' });
+
+    let approval: unknown = null;
+    const checkpoint = this.#storage.transaction(() => {
+      approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
+      return this.#controller.recordCheckpoint({
+        runId: input.runId,
+        taskId: input.taskId,
+        reason: 'result-reported',
+        summary: `attempt ${attempt.ordinal} outcome=${input.outcome} gate=${gate} checks pass=${counts.pass} fail=${counts.fail} notRun=${counts.notRun} reviewed=${input.evidence?.reviewed === true} finalized-replay`,
+      });
+    });
+    return this.#result('report_result', true, {
+      finalized: true,
+      replayed: true,
+      qualityGate: gate,
+      checks: counts,
+      failure: null,
+      reservationStatus: this.#syncReservation(input.attemptId),
+      approval,
+      checkpoint,
+      attempt: this.#storage.attempts.get(input.attemptId),
+      intent: this.#intentForAttempt(input.attemptId),
+      run: this.#storage.runs.get(input.runId),
+      nextAction: 'none',
+    });
   }
 
   #invalidatePlans(match: (p: PlanSnapshot) => boolean, reason: string): void {

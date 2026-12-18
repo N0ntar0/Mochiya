@@ -247,6 +247,11 @@ Run ごとのロック（上記）は**プロセス内**の直列化です。同
      - 完了していた: `outcome: "completed"`（`evidence.checks` を添える）。失敗していた: `outcome: "failed"`（`failure` を添える）。
   4. その後、`plan_task`（同じ `runId`）で計画し直し、**新しい冪等キー**で `dispatch_task` する。使用量は予約の精算と次の観測で反映されます。
   `report_result` を呼べるのは起動可能ライターだけです（それ以外のプロセスは `writer-lease-held`）。
+- **照合で完了が確定したあとの Task / Run（AO-018）**: 起動直後の自動照合で子が `completed` と確定すると、意図は `RECONCILED_COMPLETED`、attempt は `SUCCEEDED`、予約・スロットは精算・返却されます。ただし照合は検証の証跡（`evidence.checks`）を持たないため、`report_result` で証跡なしの完了を報告したときと同じく**品質ゲートは `incomplete`** で、Task・Run は成功にしません（照合だけで成功扱いにしない）。Task と Run は `RUNNING` のまま「検証待ち」として残り、`result-awaiting-verification` のチェックポイントが 1 件記録され、`get_run_status` の `awaitingVerification`（`taskId` と `attemptId` の一覧）にも出ます。完了させるには、成果物を確認したうえで、**確定済みの attempt に対して** `report_result` を呼びます。
+  - `outcome: "completed"`・`externalTerminationConfirmed: true`・`evidence: { checks: [{ name, result: "pass" }, ...], reviewed }`（全検査が `pass`）。確定済みの結果が `completed` と一致し、ゲートが `passed` なら、Task は `SUCCEEDED`、全 Task が成功なら Run は `VERIFYING` を経て `SUCCEEDED`（G-RESULT が必要な高リスクの Run は `VERIFYING` で承認待ちに留まる）になります。結果は `replayed: true` で返ります。
+  - 証跡なし・`not-run` を含む・`fail` を含む報告、および確定済みの結果と食い違う報告（照合で失敗 / 取消と確定した attempt への `completed` など）は `ALREADY_FINALIZED` で拒否され、何も変わりません。失敗・取消の照合結果は従来どおり自動では成功扱いにならず、`UNKNOWN_OUTCOME` は上の手動解決手順のとおりです。
+  - 修正前に照合された過去データ（attempt が `SUCCEEDED`・予約 `settled` のまま Task / Run が `RUNNING`）も、同じ手順で前進します（`awaitingVerification` は attempt の状態から導出するので、チェックポイントが無くても出ます）。完了後の再報告は `ALREADY_FINALIZED` で、状態は変わりません。
+  - `cancel_run` の照合で完了が確定した場合は、利用者の取消が優先され Run・Task は `CANCELLED` になります（検証待ちは残りません）。
 - **プール定義の不一致（多層防御）**: ライターは、DB に保存されたプール定義（必須の窓）が自分の設定（`models.pools`）と一致しなければ、外部起動せず `PRE_LAUNCH_REJECTED`（`error.message` は `pool-config-mismatch`）で予約・スロット・意図を解放・取消します（リースの外から DB が直接書き換えられた場合などの最後の防御）。
 - **複数の T3 スレッドが同じ DB に対して `mochiya mcp --live` を起動した場合**、最初に起動した 1 つだけが起動可能になり、残りは読み取り専用です。スレッドごとに独立して委譲したいときは、`--db` を別にしてください（Run・予約・スロットは DB 単位なので、使用量の予約は DB をまたいで共有されません）。
 - 非ライブ（既定）の構成にはリースは関係せず、動作は変わりません（リースの行も作りません）。非ライブのプロセスが同じ DB の状態変更ツールを実行することは、このリースでは防げません（`--live` を使う DB は、`--live` のプロセスだけが書く運用にしてください）。

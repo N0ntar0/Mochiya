@@ -3257,3 +3257,280 @@ describe('R5: 同じ Run の dispatch / cancel / replan / report は直列化さ
     h.storage.close();
   });
 });
+
+// ---------------------------------------------------------------------------
+// AO-018: 照合で確定した結果と Task / Run の状態
+// ---------------------------------------------------------------------------
+
+describe('AO-018: 照合で完了が確定しても Run / Task が RUNNING のまま取り残されない', () => {
+  interface Started {
+    runId: string;
+    taskId: string;
+    attemptId: string;
+    intentId: string;
+    reservationId: string;
+    hash: string;
+  }
+
+  /** 計画 → 起動までを行い、後続の再起動照合・報告に使う識別子を返す。 */
+  async function start(h: Harness, taskId: string, extra: Record<string, unknown> = {}): Promise<Started> {
+    const p = await selectedPlan(h, taskId, extra);
+    const d = await dispatch(h, p.runId, taskId, p.planId, `key-${taskId}`);
+    assert.equal(d.launched, true, JSON.stringify(d));
+    assert.equal(h.storage.runs.get(p.runId)?.status, 'RUNNING');
+    assert.equal(h.storage.tasks.get(taskId)?.status, 'RUNNING');
+    return {
+      runId: p.runId,
+      taskId,
+      attemptId: str(rec(d.attempt).attemptId),
+      intentId: str(rec(d.intent).intentId),
+      reservationId: str(rec(d.reservation).reservationId),
+      hash: str(rec(d.intent).idempotencyKeyHash),
+    };
+  }
+
+  /** 子が外部で終了していた状況の再起動: 同じ DB を開き直し、`lookup` の結果を与えて `recoverOnRestart()` を実行する。 */
+  async function restartAndRecover(h: Harness, lookups: Array<[string, Partial<AgentLookupResult>]>): Promise<{ h2: Harness; report: Awaited<ReturnType<MochiyaOrchestratorService['recoverOnRestart']>> }> {
+    h.storage.close();
+    const runner2 = new MockRunner('ok');
+    for (const [hash, result] of lookups) runner2.lookupResults.set(hash, { found: true, externalRunId: 'ext-recovered', state: 'completed', observedRoute: ROUTE_A, ...result });
+    const h2 = harness({ dbPath: h.dbPath, runner: runner2, ingest: false });
+    const report = await h2.service.recoverOnRestart();
+    assert.equal(runner2.launches.length, 0, 'recovery must not relaunch');
+    return { h2, report };
+  }
+
+  const reasons = (h: Harness, runId: string): string[] => h.storage.checkpoints.listByRun(runId).map((c) => c.reason);
+  const statusOf = (h: Harness, runId: string, taskId: string): { run: string | undefined; task: string | undefined } => ({
+    run: h.storage.runs.get(runId)?.status,
+    task: h.storage.tasks.get(taskId)?.status,
+  });
+  const PASSING = { checks: [{ name: 'unit', result: 'pass' }], reviewed: true } as const;
+  const report = (h: Harness, s: Started, outcome: 'completed' | 'failed' | 'cancelled', extra: Record<string, unknown> = {}): Promise<MochiyaToolResult> =>
+    h.service.callTool('report_result', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, outcome, externalTerminationConfirmed: true, ...extra });
+
+  it('起動時の照合で完了が確定した Task は「検証待ち」として残り（成功扱いにしない）、report_result(証跡付き) で report_result 経由と同じ終端状態になる', async () => {
+    const h = harness();
+    // 対照: report_result 経由（正規の経路）
+    const control = await start(h, 'task-ctl');
+    const controlReport = await report(h, control, 'completed', { evidence: PASSING });
+    assert.equal(controlReport.ok, true, JSON.stringify(controlReport));
+    const controlStatus = statusOf(h, control.runId, control.taskId);
+    assert.deepEqual(controlStatus, { run: 'SUCCEEDED', task: 'SUCCEEDED' });
+
+    const s = await start(h, 'task-rec');
+    const { h2, report: recovery } = await restartAndRecover(h, [[s.hash, { state: 'completed' }]]);
+    // 照合は意図・attempt・予約・スロットを精算する（従来どおり）
+    assert.equal(h2.storage.dispatchIntents.getByIdempotencyKeyHash(s.hash)?.status, 'RECONCILED_COMPLETED');
+    assert.equal(h2.storage.attempts.get(s.attemptId)?.status, 'SUCCEEDED');
+    assert.equal(h2.storage.quota.listReservationsByStatus(['settled']).some((r) => r.reservationId === s.reservationId), true);
+    assert.equal(heldSlots(h2).filter((slot) => slot.taskId === s.taskId).length, 0);
+    assert.equal(recovery.reconciliations.length, 1);
+    // 証跡が無いので成功扱いにしない: Task・Run は RUNNING のまま、検証待ちが永続され、get_run_status にも出る
+    assert.deepEqual(statusOf(h2, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    assert.equal(reasons(h2, s.runId).filter((r) => r === 'result-awaiting-verification').length, 1);
+    const status = await h2.service.callTool('get_run_status', { runId: s.runId });
+    assert.deepEqual(status.awaitingVerification, [{ taskId: s.taskId, attemptId: s.attemptId }]);
+    assert.deepEqual(h2.storage.approvals.listByRun(s.runId), []);
+    // 再度の照合は何もしない（検証待ちのチェックポイントを重複して作らない）
+    await h2.service.recoverOnRestart();
+    assert.equal(reasons(h2, s.runId).filter((r) => r === 'result-awaiting-verification').length, 1);
+
+    // 検証待ちの完了手順: 証跡なし・不合格の報告は何も進めず、合格の証跡付き報告で report_result 経由と同じ終端状態になる
+    const noEvidence = await report(h2, s, 'completed');
+    assert.equal(noEvidence.ok, false);
+    assert.equal(noEvidence.reason, 'ALREADY_FINALIZED');
+    assert.equal(noEvidence.awaitingVerification, true);
+    const failing = await report(h2, s, 'completed', { evidence: { checks: [{ name: 'unit', result: 'fail' }] } });
+    assert.equal(failing.ok, false);
+    assert.deepEqual(statusOf(h2, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    const done = await report(h2, s, 'completed', { evidence: PASSING });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(done.replayed, true);
+    assert.equal(done.qualityGate, 'passed');
+    assert.deepEqual(statusOf(h2, s.runId, s.taskId), controlStatus);
+    assert.equal(rec(done.attempt).status, 'SUCCEEDED');
+    assert.deepEqual((await h2.service.callTool('get_run_status', { runId: s.runId })).awaitingVerification, []);
+    // 冪等: 完了後の再報告は拒否され、何も変わらない
+    const again = await report(h2, s, 'completed', { evidence: PASSING });
+    assert.equal(again.ok, false);
+    assert.equal(again.reason, 'ALREADY_FINALIZED');
+    assert.deepEqual(statusOf(h2, s.runId, s.taskId), controlStatus);
+    h2.storage.close();
+  });
+
+  it('取り残された既存データ（attempt SUCCEEDED・予約 settled・Task/Run RUNNING）は、一致する結果の report_result が冪等に前進させ、食い違う結果は拒否する', async () => {
+    const h = harness();
+    const s = await start(h, 'task-str');
+    // 修正前の起動時照合が残した状態を直接再現する（意図 RECONCILED_COMPLETED / attempt SUCCEEDED / 予約・スロット精算済み、Task・Run は RUNNING）
+    h.storage.transaction(() => {
+      const at = T0;
+      h.storage.dispatchIntents.updateStatus(s.intentId, 'RECONCILED_COMPLETED', at);
+      h.storage.attempts.update(s.attemptId, { status: 'SUCCEEDED', endedAt: at, failureKind: null });
+      h.service.quotaManager.settle(s.reservationId);
+      h.storage.attempts.update(s.attemptId, { reservationStatus: 'settled' });
+    });
+    assert.deepEqual(statusOf(h, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    assert.deepEqual((await h.service.callTool('get_run_status', { runId: s.runId })).awaitingVerification, [{ taskId: s.taskId, attemptId: s.attemptId }], '過去データも検証待ちとして導出される');
+
+    // 食い違う結果（確定済みは完了）: 拒否され、何も変わらない
+    for (const outcome of ['failed', 'cancelled'] as const) {
+      const mismatch = await report(h, s, outcome);
+      assert.equal(mismatch.ok, false, outcome);
+      assert.equal(mismatch.reason, 'ALREADY_FINALIZED');
+      assert.equal(mismatch.finalizedOutcome, 'completed');
+      assert.deepEqual(statusOf(h, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' });
+      assert.equal(h.storage.attempts.get(s.attemptId)?.status, 'SUCCEEDED');
+    }
+    // 終了未確認の報告は従来どおり何も終端化しない
+    const unconfirmed = await report(h, s, 'completed', { externalTerminationConfirmed: false, evidence: PASSING });
+    assert.equal(unconfirmed.finalized, false);
+    assert.deepEqual(statusOf(h, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    // 一致する結果でも証跡が不合格・不足なら前進しない
+    assert.equal((await report(h, s, 'completed')).ok, false);
+    assert.equal((await report(h, s, 'completed', { evidence: { checks: [{ name: 'unit', result: 'not-run' }] } })).ok, false);
+    assert.deepEqual(statusOf(h, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    // 一致する結果 + 合格の証跡: Task・Run が前進する
+    const advanced = await report(h, s, 'completed', { evidence: PASSING });
+    assert.equal(advanced.ok, true, JSON.stringify(advanced));
+    assert.equal(advanced.reservationStatus, 'settled');
+    assert.deepEqual(statusOf(h, s.runId, s.taskId), { run: 'SUCCEEDED', task: 'SUCCEEDED' });
+    h.storage.close();
+  });
+
+  it('照合で失敗・取消が確定した結果と UNKNOWN_OUTCOME のままの結果は、自動で成功扱いにせず、成功の報告でも前進しない', async () => {
+    const h = harness();
+    const failed = await start(h, 'task-f');
+    const cancelled = await start(h, 'task-c');
+    const { h2 } = await restartAndRecover(h, [
+      [failed.hash, { state: 'failed' }],
+      [cancelled.hash, { state: 'cancelled' }],
+    ]);
+    // 照合できない（lookup が未発見）意図は別の DB で確かめる（同時起動の上限を超えないため）
+    const hu = harness();
+    const unknown = await start(hu, 'task-u');
+    const { h2: h2u } = await restartAndRecover(hu, [[unknown.hash, { found: false, externalRunId: null, state: 'unknown', observedRoute: null }]]);
+    assert.equal(h2.storage.dispatchIntents.getByIdempotencyKeyHash(failed.hash)?.status, 'RECONCILED_FAILED');
+    assert.equal(h2.storage.dispatchIntents.getByIdempotencyKeyHash(cancelled.hash)?.status, 'CANCELLED');
+    assert.equal(h2u.storage.dispatchIntents.getByIdempotencyKeyHash(unknown.hash)?.status, 'UNKNOWN_OUTCOME');
+    for (const [hh, s] of [[h2, failed], [h2, cancelled], [h2u, unknown]] as const) {
+      assert.deepEqual(statusOf(hh, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' }, s.taskId);
+      assert.ok(!reasons(hh, s.runId).includes('result-awaiting-verification'), s.taskId);
+      assert.deepEqual((await hh.service.callTool('get_run_status', { runId: s.runId })).awaitingVerification, [], s.taskId);
+    }
+    assert.equal(h2u.storage.attempts.get(unknown.attemptId)?.endedAt, null, 'UNKNOWN_OUTCOME の attempt は終了させない');
+    // 失敗・取消が確定した attempt へ「完了」を報告しても Task / Run は前進しない
+    for (const s of [failed, cancelled]) {
+      const wrong = await report(h2, s, 'completed', { evidence: PASSING });
+      assert.equal(wrong.ok, false, s.taskId);
+      assert.equal(wrong.reason, 'ALREADY_FINALIZED');
+      assert.deepEqual(statusOf(h2, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' }, s.taskId);
+    }
+    // 照合されていない意図への完了の報告は、従来どおり照合の経路（意図・attempt の確定）に入るだけで、Task の成功は証跡次第
+    const viaReport = await report(h2u, unknown, 'completed');
+    assert.equal(viaReport.ok, true);
+    assert.equal(viaReport.qualityGate, 'incomplete');
+    assert.deepEqual(statusOf(h2u, unknown.runId, unknown.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    h2.storage.close();
+    h2u.storage.close();
+  });
+
+  it('G-RESULT が必要な Run（高リスク）は、再起動後の証跡付き報告でも VERIFYING で承認待ちに留まる（承認要否は永続された計画判定から復元する）', async () => {
+    const highTier = (route: RouteKey): RouterRoute => ({
+      ...routerRoute(route),
+      profile: { tier: 4, capabilities: ['ui'], suitabilityPriors: { feature: 80 }, providerInstanceId: route.providerInstanceId },
+    });
+    const h = harness({ routes: [highTier(ROUTE_A), highTier(ROUTE_B)] });
+    const highAnalysis = { ...analysis('task-hi'), risk: { level: 'high', floorReasons: ['sample-floor'] } };
+    const p = await h.service.callTool('plan_task', { analysis: highAnalysis, environment: env() });
+    assert.equal(p.outcome, 'selected', JSON.stringify(p));
+    assert.ok((p.approvalGates as string[]).includes('G-RESULT'));
+    const d = await dispatch(h, str(p.runId), 'task-hi', str(p.planId), 'key-task-hi');
+    assert.equal(d.launched, true, JSON.stringify(d));
+    const s: Started = {
+      runId: str(p.runId),
+      taskId: 'task-hi',
+      attemptId: str(rec(d.attempt).attemptId),
+      intentId: str(rec(d.intent).intentId),
+      reservationId: str(rec(d.reservation).reservationId),
+      hash: str(rec(d.intent).idempotencyKeyHash),
+    };
+    const { h2 } = await restartAndRecover(h, [[s.hash, { state: 'completed' }]]);
+    assert.deepEqual(statusOf(h2, s.runId, s.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    const done = await report(h2, s, 'completed', { evidence: PASSING });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.deepEqual(statusOf(h2, s.runId, s.taskId), { run: 'VERIFYING', task: 'SUCCEEDED' });
+    assert.equal(h2.storage.approvals.listByRun(s.runId).filter((a) => a.gate === 'G-RESULT' && a.status === 'pending').length, 1);
+    h2.storage.close();
+  });
+
+  /** 照合で A が完了確定した後、同じ Run・Task を再計画して後続の attempt B を起動する（R1-1 の前提）。 */
+  async function startFollowUp(h2: Harness, a: Started): Promise<Started> {
+    const p = await selectedPlan(h2, a.taskId, { runId: a.runId });
+    assert.equal(p.runId, a.runId);
+    const d = await dispatch(h2, a.runId, a.taskId, p.planId, `key-${a.taskId}-b`);
+    assert.equal(d.launched, true, JSON.stringify(d));
+    return {
+      runId: a.runId,
+      taskId: a.taskId,
+      attemptId: str(rec(d.attempt).attemptId),
+      intentId: str(rec(d.intent).intentId),
+      reservationId: str(rec(d.reservation).reservationId),
+      hash: str(rec(d.intent).idempotencyKeyHash),
+    };
+  }
+
+  it('R1-1 再現: 後続の attempt B が実行中なら、古い attempt A の再報告は拒否され、Task / Run を成功にしない', async () => {
+    const h = harness();
+    const a = await start(h, 'task-r11-running');
+    const { h2 } = await restartAndRecover(h, [[a.hash, { state: 'completed' }]]);
+    const b = await startFollowUp(h2, a);
+    const replay = await report(h2, a, 'completed', { evidence: PASSING });
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.reason, 'ALREADY_FINALIZED');
+    assert.equal(replay.notLatestAttempt, true);
+    assert.deepEqual(statusOf(h2, a.runId, a.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    assert.equal(heldSlots(h2).filter((slot) => slot.attemptId === b.attemptId).length, 1, 'B のスロットはそのまま');
+    assert.deepEqual((await h2.service.callTool('get_run_status', { runId: a.runId })).awaitingVerification, [], '未解決の B があるので検証待ちにしない');
+    h2.storage.close();
+  });
+
+  it('R1-1 再現: 後続の attempt B が失敗で確定していても、古い attempt A の再報告は拒否され、Task / Run を成功にしない', async () => {
+    const h = harness();
+    const a = await start(h, 'task-r11-failed');
+    const { h2 } = await restartAndRecover(h, [[a.hash, { state: 'completed' }]]);
+    const b = await startFollowUp(h2, a);
+    const failedB = await report(h2, b, 'failed', { failure: { exitCode: 1, status: 'failed' } });
+    assert.equal(h2.storage.attempts.get(b.attemptId)?.status, 'FAILED', JSON.stringify(failedB));
+    const replay = await report(h2, a, 'completed', { evidence: PASSING });
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.notLatestAttempt, true);
+    assert.notEqual(h2.storage.tasks.get(a.taskId)?.status, 'SUCCEEDED');
+    assert.notEqual(h2.storage.runs.get(a.runId)?.status, 'SUCCEEDED');
+    assert.deepEqual((await h2.service.callTool('get_run_status', { runId: a.runId })).awaitingVerification, [], '最新の attempt は失敗なので検証待ちにしない');
+    h2.storage.close();
+  });
+
+  it('R1-2: 停止中の Run（実行先の不一致）では、実行できない検証待ちを一覧に出さない', async () => {
+    const h = harness();
+    const s = await start(h, 'task-r12');
+    const { h2 } = await restartAndRecover(h, [[s.hash, { state: 'completed', observedRoute: ROUTE_B }]]);
+    const status = await h2.service.callTool('get_run_status', { runId: s.runId });
+    assert.equal(status.halted, true, JSON.stringify(status));
+    assert.deepEqual(status.awaitingVerification, []);
+    h2.storage.close();
+  });
+
+  it('cancel_run の照合で完了が確定しても、利用者の取消が優先され Run / Task は CANCELLED になる（検証待ちを残さない）', async () => {
+    const h = harness();
+    const s = await start(h, 'task-cx');
+    h.runner.lookupResults.set(s.hash, { found: true, externalRunId: 'ext-1', state: 'completed', observedRoute: ROUTE_A });
+    const cancelled = await h.service.callTool('cancel_run', { runId: s.runId });
+    assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(s.hash)?.status, 'RECONCILED_COMPLETED');
+    assert.deepEqual(statusOf(h, s.runId, s.taskId), { run: 'CANCELLED', task: 'CANCELLED' });
+    assert.ok(!reasons(h, s.runId).includes('result-awaiting-verification'));
+    assert.deepEqual((await h.service.callTool('get_run_status', { runId: s.runId })).awaitingVerification, []);
+    h.storage.close();
+  });
+});

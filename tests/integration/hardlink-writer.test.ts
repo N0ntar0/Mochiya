@@ -19,6 +19,8 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough } from 'node:stream';
 import { DB_HARDLINKED_MESSAGE, runCli } from '../../src/cli/index.ts';
 import { createLiveRuntime } from '../../src/cli/live-runtime.ts';
@@ -429,6 +431,53 @@ describe('R10-1: リンク先がまだ無いシンボリックリンク（dangli
       assert.equal(storage.writerLease.status, 'held');
     } finally {
       storage.close();
+    }
+  });
+});
+
+describe('R11-1: 実パスの解決に失敗した直後に別のプロセスがリンク先を作っても、別名から書込み権を取らない', () => {
+  it('R11-1 再現（realpath が ENOENT を返した直後にリンク先の DB が作られる競合を固定）: not-held（io-error）で、実体側を開いたライターと二重にならない', (t) => {
+    const dir = tempDir('dangling-race');
+    mkdirSync(join(dir, 'real'), { recursive: true });
+    const target = join(dir, 'real', 'new db.sqlite');
+    const alias = join(dir, 'alias db.sqlite');
+    if (!symlinkOrSkip(t, target, alias)) return;
+
+    const original = fs.realpathSync;
+    let raced = false;
+    // 別名の解決が失敗した「直後」に、別のプロセスがリンク先を初期化したのと同じ状態を作る
+    const patched = ((path: fs.PathLike, options?: fs.EncodingOption) => {
+      try {
+        return original(path, options);
+      } catch (error) {
+        if (!raced && String(path) === alias) {
+          raced = true;
+          seedDbFile(target);
+        }
+        throw error;
+      }
+    }) as typeof fs.realpathSync;
+    fs.realpathSync = Object.assign(patched, { native: original.native });
+    syncBuiltinESMExports();
+    let viaAlias: SqliteStorage | null = null;
+    try {
+      viaAlias = new SqliteStorage({ dbPath: alias, writerLease: {} });
+    } finally {
+      fs.realpathSync = original;
+      syncBuiltinESMExports();
+    }
+    try {
+      assert.equal(raced, true, '前提: 解決失敗の直後にリンク先が作られた');
+      assert.deepEqual(viaAlias.writerLease, { status: 'not-held', denial: 'io-error' });
+      assert.equal(viaAlias.holdsWriterLease(), false);
+      const viaReal = new SqliteStorage({ dbPath: target, writerLease: {} });
+      try {
+        assert.equal(viaReal.writerLease.status, 'held', '実体のパスから開いたライターだけが書込み権を持つ');
+      } finally {
+        viaReal.close();
+      }
+    } finally {
+      viaAlias.close();
     }
   });
 });

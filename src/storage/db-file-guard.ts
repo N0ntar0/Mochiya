@@ -55,29 +55,31 @@ function isSymbolicLink(path: string): boolean {
   }
 }
 
-/**
- * リンク先がまだ無いシンボリックリンク（dangling）か（R10-1）。SQLite は開いたときにリンク先へ新しい DB を作るので、
- * **開く前**に判定する必要がある（開いた後はリンク先が存在して dangling でなくなる）。
- */
-export function isDanglingSymlink(dbPath: string): boolean {
-  const absolute = resolve(dbPath);
-  return isSymbolicLink(absolute) && statOrNull(absolute) === null;
+/** `resolveDbRealPath` の結果。`unresolvedSymlink` が true なら、そのパスではリースを取らない（R10-1 / R11-1）。 */
+export interface ResolvedDbPath {
+  path: string;
+  /** 実パスに解決できず、かつ最後の要素がシンボリックリンクだった（リンク先が未作成など）。 */
+  unresolvedSymlink: boolean;
 }
 
 /**
  * DB のパスからシンボリックリンクを解決した実パスを返す（R9-2）。DB 本体がまだ無ければ、親ディレクトリの実パスとファイル名から作る。
  * 解決できない場合（親ディレクトリも無い等）は絶対パスをそのまま返し、以降の検査・SQLite の open に任せる。
- * リンク先が無いシンボリックリンク（dangling）は解決できずに別名のまま残るので、`checkDbFiles` が拒否する（R10-1）。
+ *
+ * 実パスに解決できなかったのに最後の要素がシンボリックリンクなら（リンク先が未作成の dangling など）、`unresolvedSymlink: true` を返す。
+ * 判定は**解決に失敗したこの時点の 1 回**で確定させる（R11-1）。後から dangling かを調べ直すと、その間に別のプロセスがリンク先を
+ * 作った場合に判定が変わり、監視対象が別名のまま固定されて実体側のサイドカーを見落とすため。リンク先の状態にかかわらず拒否する。
  */
-export function resolveDbRealPath(dbPath: string): string {
+export function resolveDbRealPath(dbPath: string): ResolvedDbPath {
   const absolute = resolve(dbPath);
   try {
-    return realpathSync(absolute);
+    return { path: realpathSync(absolute), unresolvedSymlink: false };
   } catch {
+    if (isSymbolicLink(absolute)) return { path: absolute, unresolvedSymlink: true };
     try {
-      return join(realpathSync(dirname(absolute)), basename(absolute));
+      return { path: join(realpathSync(dirname(absolute)), basename(absolute)), unresolvedSymlink: false };
     } catch {
-      return absolute;
+      return { path: absolute, unresolvedSymlink: false };
     }
   }
 }

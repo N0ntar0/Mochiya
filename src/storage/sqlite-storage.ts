@@ -100,7 +100,7 @@ import {
   writeLease,
 } from './writer-lease.ts';
 import type { WriterLeaseOptions, WriterLeaseState } from './writer-lease.ts';
-import { checkDbFiles, isDanglingSymlink, resolveDbRealPath } from './db-file-guard.ts';
+import { checkDbFiles, resolveDbRealPath } from './db-file-guard.ts';
 import { IntentNotLaunchableError } from './launch-stage.ts';
 import type { IntentLaunchStage, LaunchStageStorage } from './launch-stage.ts';
 import type { DbFileIdentity } from './db-file-guard.ts';
@@ -1118,10 +1118,11 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
 
   constructor(options: SqliteStorageOptions) {
     // R9-2: リース対象は、シンボリックリンクを解決した実パスで検査し、SQLite も同じ実パスで開く（実際に使われるサイドカーを検査する）
-    this.#leasedDbPath =
+    const resolved =
       options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath) ? resolveDbRealPath(options.dbPath) : null;
-    // R10-1: リンク先が無いシンボリックリンクは、開く前に判定する（SQLite が開くとリンク先が作られて判定できなくなる）
-    const danglingAlias = this.#leasedDbPath !== null && isDanglingSymlink(options.dbPath);
+    this.#leasedDbPath = resolved?.path ?? null;
+    // R10-1 / R11-1: 実パスに解決できなかったシンボリックリンクは、解決に失敗した時点の判定で（開く前に）リースを取らないと決める
+    const danglingAlias = resolved?.unresolvedSymlink === true;
     this.#db = new DatabaseSync(this.#leasedDbPath ?? options.dbPath, { enableForeignKeyConstraints: true, timeout: 5000 });
     this.#db.exec('PRAGMA busy_timeout = 5000');
     this.#db.exec('PRAGMA foreign_keys = ON');

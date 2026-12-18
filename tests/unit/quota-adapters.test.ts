@@ -380,6 +380,90 @@ function codexStdout(readResult: unknown, opts: { initOk?: boolean; readError?: 
   return lines.join('\n') + '\n';
 }
 
+/**
+ * 実機（2026-12-18 計測）と同じ形の匿名 fixture。現スキーマにない項目（`individualLimit` / `spendControlReached` /
+ * `rateLimitReachedType` / `rateLimitResetCredits` / `accountId` 等）を含む。値はすべてプレースホルダー。
+ * `marker` を渡すと、外部由来の自由文字列項目（accountId・クレジットの id / title / description・limitName・normalModelSlug）へ入れる。
+ */
+function realCodexReadResult(marker = 'placeholder'): Record<string, unknown> {
+  const limit = {
+    limitId: 'placeholder_limit',
+    limitName: marker === 'placeholder' ? null : `name-${marker}`,
+    normalModelSlug: marker === 'placeholder' ? null : `slug-${marker}`,
+    primary: { usedPercent: 49, windowDurationMins: 300, resetsAt: EPOCH_PRIMARY },
+    secondary: { usedPercent: 47, windowDurationMins: 10080, resetsAt: EPOCH_SECONDARY },
+    credits: { hasCredits: false, unlimited: false, balance: '0' },
+    individualLimit: null,
+    spendControlReached: false,
+    planType: 'plus',
+    rateLimitReachedType: null,
+  };
+  return {
+    ordinaryUsageAllowed: true,
+    rateLimits: limit,
+    rateLimitsByLimitId: { placeholder_limit: limit },
+    rateLimitResetCredits: {
+      availableCount: 1,
+      credits: [
+        { id: `credit-${marker}`, resetType: 'placeholder', status: 'available', grantedAt: 1797000000, expiresAt: 1799000000, title: `title-${marker}`, description: `description-${marker}` },
+      ],
+    },
+    accountId: `account-${marker}`,
+    rateLimitUpsell: null,
+  };
+}
+
+interface AppServerLikeOptions {
+  /** 応答（`id: 2`）を返さない（標準入力を開けたままでも返らない異常系）。 */
+  neverRespond?: boolean;
+  readResult?: unknown;
+}
+
+/**
+ * 実機の `codex app-server` の挙動を再現するランナー（実プロセスは起動しない）。
+ * - `closeStdinWhen` が無い（= `input` の直後に標準入力を閉じる）呼び出しは、`id: 2` の応答を返す前に終了する（`id: 1` の応答のみ）。
+ * - `closeStdinWhen` がある呼び出しは、`id: 1` の応答・通知・分割された `id: 2` の応答・末尾の通知の順に出力し、判定が `true` を返した
+ *   時点で標準入力が閉じたとみなして終了コード 0 で終わる。判定が `true` にならなければ（応答なし）タイムアウトとして返す。
+ */
+function appServerLikeRunner(opts: AppServerLikeOptions = {}): {
+  runner: ProcessRunner;
+  calls: Call[];
+  /** 標準入力を閉じた時点で取り込み済みだった標準出力（`closeStdinWhen` が `true` を返した時点。早期終了・未到達は null）。 */
+  closedAt: Array<string | null>;
+} {
+  const calls: Call[] = [];
+  const closedAt: Array<string | null> = [];
+  const readResult = opts.readResult ?? realCodexReadResult();
+  const initLine = JSON.stringify({ id: 1, result: { userAgent: 'synthetic/0.0.0', codexHome: '/synthetic/codex-home', platformFamily: 'placeholder', platformOs: 'placeholder' } });
+  const notification = JSON.stringify({ method: 'account/updated', params: { authMode: 'placeholder', planType: 'placeholder', reason: 'placeholder' }, emittedAtMs: 1797000000000 });
+  const responseLine = JSON.stringify({ id: 2, result: readResult });
+  const half = Math.floor(responseLine.length / 2);
+  const runner: ProcessRunner = {
+    async run(command, args, options) {
+      calls.push({ command, args, options });
+      const closeWhen = options?.closeStdinWhen;
+      if (closeWhen === undefined) {
+        closedAt.push(null);
+        return result({ stdout: `${initLine}\n${notification}\n` }); // 応答前に終了する
+      }
+      const chunks = opts.neverRespond === true
+        ? [`${initLine}\n${notification}\n`]
+        : [`${initLine}\n${notification}\n`, `${notification}\n${responseLine.slice(0, half)}`, `${responseLine.slice(half)}\n`, `${notification}\n`];
+      let stdout = '';
+      for (const [index, chunk] of chunks.entries()) {
+        stdout += chunk;
+        if (closeWhen(stdout)) {
+          closedAt.push(stdout);
+          return result({ stdout: stdout + chunks.slice(index + 1).join('') }); // EOF を受けて、残りの通知を出して終了コード 0
+        }
+      }
+      closedAt.push(null);
+      return result({ stdout, exitCode: null, signal: 'SIGKILL', timedOut: true }); // 標準入力を開けたまま応答が来ない
+    },
+  };
+  return { runner, calls, closedAt };
+}
+
 function codexSource(runner: ProcessRunner, overrides: Partial<ConstructorParameters<typeof CodexQuotaSource>[0]> = {}) {
   return new CodexQuotaSource({ runner, poolId: 'pool_codex', now, env: {}, authMethod: 'chatgpt', ...overrides });
 }
@@ -431,6 +515,94 @@ describe('CodexQuotaSource', () => {
     assert.equal(messages[0]?.id, 1);
     assert.equal(messages[1]?.id, undefined, 'initialized は通知（id なし）');
     assert.equal(messages[2]?.id, 2);
+  });
+
+  describe('AO-017: 応答（id 一致）を受け取るまで標準入力を閉じない（実機の app-server は早期 EOF で応答前に終了する）', () => {
+    it('対照（モックの再現性）: closeStdinWhen を渡さず input 直後に閉じると、応答を返す前に終了し rate limits response not found になる', async () => {
+      const early: ProcessRunner = {
+        run: (command, args, options) => appServerLikeRunner().runner.run(command, args, { ...options, closeStdinWhen: undefined }),
+      };
+      const snapshot = only(await codexSource(early).fetchSnapshots());
+      assertInvalid(snapshot);
+      assert.deepEqual(snapshot.errors, ['rate limits response not found']);
+    });
+
+    it('実機形式の応答（追加項目つき）で fresh（schemaStatus ok・full）になり、課金が subscription-verified になる', async () => {
+      const { runner, calls, closedAt } = appServerLikeRunner();
+      const source = codexSource(runner);
+      const snapshot = only(await source.fetchSnapshots());
+      assertValid(snapshot);
+      assert.equal(snapshot.completeness, 'full');
+      assert.equal(snapshot.observedPlanIdentity, 'plus');
+      assert.equal(windowOf(snapshot, 'primary').remainingPercent, 51);
+      assert.equal(windowOf(snapshot, 'secondary').remainingPercent, 53);
+      assert.equal(snapshot.windows.length, 2, '主枠と同じキーの rateLimitsByLimitId は二重計上しない');
+      assert.equal(source.getBillingEvidence()?.class, 'subscription-verified');
+      assert.equal(calls.length, 1);
+      assert.equal(typeof calls[0]?.options?.closeStdinWhen, 'function');
+      const closed = closedAt[0] ?? '';
+      assert.ok(closed.includes('"id":2'), '標準入力を閉じたのは id: 2 の応答を受け取った後');
+    });
+
+    it('標準入力を閉じるのは id が一致する応答（result / error）を受け取ってからだけ（通知・id: 1・途中の行・別 id・入れ子の id では閉じない）', async () => {
+      const { runner, calls } = appServerLikeRunner();
+      await codexSource(runner).fetchSnapshots();
+      const closeWhen = calls[0]?.options?.closeStdinWhen;
+      assert.ok(closeWhen);
+      const init = JSON.stringify({ id: 1, result: {} });
+      const response = JSON.stringify({ id: 2, result: { rateLimits: {} } });
+      assert.equal(closeWhen(''), false);
+      assert.equal(closeWhen(`${init}\n`), false, 'initialize の応答だけ');
+      assert.equal(closeWhen(`${init}\n${JSON.stringify({ method: 'account/updated', params: { id: 2, result: {} } })}\n`), false, '通知（入れ子の id は無関係）');
+      assert.equal(closeWhen(`${init}\n${response.slice(0, 20)}`), false, '応答が途中まで');
+      assert.equal(closeWhen(`${JSON.stringify({ id: 3, result: {} })}\n`), false, '別 id');
+      assert.equal(closeWhen(`${JSON.stringify({ id: '2', result: {} })}\n`), false, '文字列の id');
+      assert.equal(closeWhen(`${JSON.stringify({ id: 2 })}\n`), false, 'result も error もない');
+      assert.equal(closeWhen('log line {"id":2,"result":{}}\n'), false, 'JSON でない行');
+      assert.equal(closeWhen(`${init}\n${response}`), true, '改行なしでも完全な 1 行なら応答');
+      assert.equal(closeWhen(`${init}\r\n${response}\r\n`), true, 'CRLF');
+      assert.equal(closeWhen(`${init}\n${JSON.stringify({ id: 2, error: { code: -32000 } })}\n`), true, 'エラー応答でも閉じる（待ち続けない）');
+    });
+
+    it('応答が来ない（標準入力を開けたままでもタイムアウト）なら invalid / process timed out。課金は unknown', async () => {
+      const { runner } = appServerLikeRunner({ neverRespond: true });
+      const source = codexSource(runner);
+      const snapshot = only(await source.fetchSnapshots());
+      assertInvalid(snapshot);
+      assert.deepEqual(snapshot.errors, ['process timed out']);
+      assert.equal(source.getBillingEvidence()?.class, 'unknown');
+    });
+
+    it('timeoutMs・maxOutputBytes は従来どおりランナーへ渡す', async () => {
+      const { runner, calls } = appServerLikeRunner();
+      await codexSource(runner, { timeoutMs: 1234, maxOutputBytes: 4321 }).fetchSnapshots();
+      assert.equal(calls[0]?.options?.timeoutMs, 1234);
+      assert.equal(calls[0]?.options?.maxOutputBytes, 4321);
+    });
+
+    it('出力上限超過（truncated）は従来どおり invalid', async () => {
+      const { runner } = scriptedRunner({ stdout: codexStdout(codexReadResult()), truncated: true });
+      assert.deepEqual(only(await codexSource(runner).fetchSnapshots()).errors, ['process output truncated']);
+    });
+
+    it('外部由来の新項目（accountId・クレジットの id / title / description・limitName・normalModelSlug）は snapshot・課金根拠・errors に残らない', async () => {
+      const MARK = 'ZmarkerAO017secret';
+      const { runner } = appServerLikeRunner({ readResult: realCodexReadResult(MARK) });
+      const source = codexSource(runner);
+      const snapshots = await source.fetchSnapshots();
+      assertValid(only(snapshots));
+      const text = JSON.stringify([snapshots, source.getBillingEvidence()]);
+      assert.ok(!text.includes(MARK), '外部由来の新項目が応答へ漏れている');
+      for (const field of ['accountId', 'rateLimitResetCredits', 'limitName', 'normalModelSlug', 'title', 'description', 'userAgent', 'codexHome']) {
+        assert.ok(!text.includes(field), `${field} が応答へ漏れている`);
+      }
+      // 新項目が不正な形でスキーマ検証が失敗しても、errors に値は載らない（パスとコードだけ）
+      const broken = realCodexReadResult(MARK);
+      (broken.rateLimits as Record<string, unknown>).primary = `bad-${MARK}`;
+      const failed = only(await codexSource(appServerLikeRunner({ readResult: broken }).runner).fetchSnapshots());
+      assertInvalid(failed);
+      assert.ok(!JSON.stringify(failed).includes(MARK));
+    });
   });
 
   it('primary: null は「不明」の窓（remaining null / confidence unknown）で、100% にも 0% にもしない', async () => {

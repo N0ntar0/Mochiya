@@ -2,8 +2,12 @@
  * Codex の 0 トークン `QuotaSource`（AO-005 §4.2 / quota-access.md）。
  *
  * `codex app-server` の stdio JSON-RPC へ `initialize` → `initialized` → `account/rateLimits/read` を
- * 1 回の `ProcessRunner.run(..., { input })` で送り、`primary` / `secondary` の `usedPercent` から
+ * 1 回の `ProcessRunner.run(..., { input, closeStdinWhen })` で送り、`primary` / `secondary` の `usedPercent` から
  * 残量（`100 - usedPercent`）を求める。追加の `rateLimitsByLimitId` は `scope: 'model'` として扱う。
+ *
+ * 実機（2026-12-18 計測。CLI 更新時は再確認すること）の `app-server` は、要求を送った直後に標準入力を閉じると
+ * `account/rateLimits/read` の応答を返す前に終了する。そのため `id` が一致する応答行を受け取るまで標準入力を開けておき、
+ * 受け取ったら閉じる（`closeStdinWhen`。タイムアウト・出力上限は従来どおり有効）。
  *
  * 方針:
  * - 認証ファイルは読まない。プール ID・モデル対応は設定でのみ受け取る。
@@ -313,6 +317,7 @@ export class CodexQuotaSource implements QuotaSource {
     try {
       result = await o.runner.run(o.command ?? DEFAULT_COMMAND, o.args ?? DEFAULT_ARGS, {
         input,
+        closeStdinWhen: hasRateLimitsResponse,
         timeoutMs: o.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         maxOutputBytes: o.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
         ...(o.env ? { env: o.env } : {}),
@@ -430,6 +435,25 @@ function kindFromDuration(minutes: number | undefined): QuotaWindow['kind'] | nu
 function epochSecondsToIso(seconds: number): string | null {
   const date = new Date(seconds * 1000);
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+/**
+ * 標準出力の全文に、`account/rateLimits/read` への応答（`id` 一致・`result` または `error` を持つ JSON 行）が
+ * 含まれるか。`closeStdinWhen` の判定に使う（応答を受け取るまで標準入力を閉じない）。通知・ログ行・途中までの行は無視する。
+ */
+function hasRateLimitsResponse(stdout: string): boolean {
+  for (const line of stdout.split('\n')) {
+    const text = line.trim();
+    if (!text.startsWith('{')) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (isRecord(value) && value.id === RATE_LIMITS_ID && ('result' in value || 'error' in value)) return true;
+  }
+  return false;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

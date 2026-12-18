@@ -43,7 +43,7 @@ describe('AO-011 E2E 部品: 環境の隔離（R1-4）', () => {
     const script = 'process.stdout.write(JSON.stringify(Object.keys(process.env).filter((k) => k.startsWith("T3CODE_"))))';
     // 対比: 親の環境をそのまま渡す素の実行器は T3CODE_* を継承する（旧実装の guardedSignal 経路）
     const inherited = await nodeExec(process.execPath, ['-e', script], { timeoutMs: 20_000, env: polluted });
-    assert.deepEqual(JSON.parse(inherited.stdout), ['T3CODE_THREAD_ID', 'T3CODE_HOME']);
+    assert.deepEqual((JSON.parse(inherited.stdout) as string[]).sort(), ['T3CODE_HOME', 'T3CODE_THREAD_ID']);
     const bound = await exec(process.execPath, ['-e', script], { timeoutMs: 20_000, env: polluted });
     assert.deepEqual(JSON.parse(bound.stdout), [], '呼び出し側の env を上書きして T3CODE_* を除く');
     const unspecified = await exec(process.execPath, ['-e', script], { timeoutMs: 20_000 });
@@ -91,7 +91,7 @@ describe('AO-011 E2E 部品: probe の配置（R1-8）', () => {
         }
         if (!entry.name.endsWith('.ts')) continue;
         for (const m of readFileSync(full, 'utf8').matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)['"](\.[^'"]+)['"]/g)) {
-          if (!existsSync(resolve(dirname(full), m[1] as string))) bad.push(`${full.slice(workflowsDir.length)} -> ${m[1]}`);
+          if (!existsSync(resolve(dirname(full), m[1] as string))) bad.push(`${full.slice(workflowsDir.length).replaceAll('\\', '/')} -> ${m[1]}`);
         }
       }
     };
@@ -223,7 +223,8 @@ const readLog = (log: string): Array<{ args: string[]; t3env: string[]; pid: num
     : [];
 
 describe('AO-011 E2E スクリプト（偽の t3）: 環境の隔離・SIGINT の後始末・起動失敗（R1-4 / R1-9）', () => {
-  it('親が T3CODE_* を持っていても T3 へのすべての呼び出しに渡らない。SIGINT でサーバーを止め、終了を待ち、一時ディレクトリを消す', async () => {
+  // Windows の child.kill('SIGINT') は POSIX のシグナル配送ではなく強制終了になり、ハンドラが走らないため対象外にする
+  it('親が T3CODE_* を持っていても T3 へのすべての呼び出しに渡らない。SIGINT でサーバーを止め、終了を待ち、一時ディレクトリを消す', { skip: process.platform === 'win32' }, async () => {
     const tmp = tempDir('tmpdir');
     const bin = join(tempDir('bin'), 't3-fake.mjs');
     writeFileSync(bin, FAKE_T3);

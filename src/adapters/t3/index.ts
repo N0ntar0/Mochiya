@@ -2,3 +2,4 @@
 export * from './catalog.ts';
 export * from './thread-adapter.ts';
 export * from './external-mcp-adapter.ts';
+export * from './capabilities-snapshot.ts';

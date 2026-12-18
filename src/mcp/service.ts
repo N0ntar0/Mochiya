@@ -184,6 +184,27 @@ function isObservingSource(source: QuotaSource): source is ObservingQuotaSource 
   return (source as { selfThrottled?: unknown }).selfThrottled === true && typeof (source as { observe?: unknown }).observe === 'function';
 }
 
+/**
+ * 起動可能ライターのリース（`src/storage/writer-lease.ts`）の確認口（AO-016 R6）。サービスは「いま保持しているか」だけを同期で
+ * 確認する。`false` なら（取得できなかった・奪われた・削除された）状態変更ツールと再起動照合を拒否し、外部起動もしない。
+ */
+export interface WriterLeaseGuard {
+  isHeld(): boolean;
+}
+
+/** 起動可能ライターのリースを保持していない（別のプロセスが保持している等）ときの、状態変更ツールの固定の拒否コード。 */
+export const WRITER_LEASE_REFUSAL = 'writer-lease-held';
+
+/** リースを保持しない状態での `recoverOnRestart()`。メッセージに入力値を含めない。 */
+export class WriterLeaseHeldError extends Error {
+  readonly code = WRITER_LEASE_REFUSAL;
+
+  constructor() {
+    super(WRITER_LEASE_REFUSAL);
+    this.name = 'WriterLeaseHeldError';
+  }
+}
+
 export interface MochiyaOrchestratorServiceOptions {
   storage: QuotaStorage;
   policy: PolicyConfig;
@@ -198,6 +219,13 @@ export interface MochiyaOrchestratorServiceOptions {
    * 以前の良い観測へ戻らず `QUOTA_REFRESH_FAILED` で拒否する。未指定なら従来どおり取り込み済みの観測だけで判定する。
    */
   launchQuotaSources?: (route: RouteKey) => readonly QuotaSource[];
+  /**
+   * 起動可能ライターのリース（R6）。ライブ構成（`createLiveRuntime`）は、ファイル DB に対して取得したリース（取得できなければ
+   * 常に `false` を返す確認口）を渡す。指定されていて保持していない間は、状態変更ツール（`plan_task`（dryRun 以外・使用量の再取得）/
+   * `dispatch_task` / `cancel_run` / `replan_task` / `report_result` / `get_quota_status` の `refresh`）と `recoverOnRestart()` を
+   * `writer-lease-held` で拒否する（読み取りツールは動く）。未指定（既定の非ライブ・`:memory:`）は従来どおり。
+   */
+  writerLease?: WriterLeaseGuard;
   now?: () => Date;
   idFactory?: (prefix: string) => string;
   minStatisticsSample?: number;
@@ -701,6 +729,7 @@ export class MochiyaOrchestratorService {
   readonly #runner: AgentRunner | null;
   readonly #sources: readonly QuotaSource[];
   readonly #launchSources: ((route: RouteKey) => readonly QuotaSource[]) | null;
+  readonly #writerLease: WriterLeaseGuard | null;
   readonly #now: () => Date;
   readonly #newId: (prefix: string) => string;
   readonly #minSample: number;
@@ -725,6 +754,7 @@ export class MochiyaOrchestratorService {
     this.#runner = options.runner ?? null;
     this.#sources = options.quotaSources ?? [];
     this.#launchSources = options.launchQuotaSources ?? null;
+    this.#writerLease = options.writerLease ?? null;
     this.#now = options.now ?? (() => new Date());
     this.#newId = options.idFactory ?? defaultIdFactory;
     this.#minSample = options.minStatisticsSample ?? DEFAULT_MIN_STATISTICS_SAMPLE;
@@ -752,6 +782,16 @@ export class MochiyaOrchestratorService {
 
   #result(tool: MochiyaToolName, ok: boolean, payload: Record<string, unknown>): MochiyaToolResult {
     return redactValue({ ok, tool, enforcementNotice: ENFORCEMENT_NOTICE, ...payload }) as MochiyaToolResult;
+  }
+
+  /** 起動可能ライターのリースを保持していない（指定されていて、いまは保持していない）か。確認は同期（ファイルのトークンを読む）。 */
+  #leaseLost(): boolean {
+    return this.#writerLease !== null && !this.#writerLease.isHeld();
+  }
+
+  /** リースを保持していなければ、状態変更ツールの固定の拒否結果（何も書かない）。保持していれば null。 */
+  #writerRefusal(tool: MochiyaToolName, extra: Record<string, unknown> = {}): MochiyaToolResult | null {
+    return this.#leaseLost() ? this.#result(tool, false, { ...extra, reason: WRITER_LEASE_REFUSAL }) : null;
   }
 
   /**
@@ -816,6 +856,8 @@ export class MochiyaOrchestratorService {
       })),
       runtimeModes,
       runnerAvailable: this.#runner !== null,
+      /** 外部起動できるか（ランナーがあり、起動可能ライターのリースを保持している: R6）。 */
+      launchCapable: this.#runner !== null && !this.#leaseLost(),
       constraints: {
         dispatchEntryPoint: 'dispatch_task',
         nestedDelegation: false,
@@ -883,6 +925,11 @@ export class MochiyaOrchestratorService {
 
   async getQuotaStatus(args: unknown = {}): Promise<MochiyaToolResult> {
     const input = parseInput('get_quota_status', args);
+    // 使用量の再取得は DB へ書く（観測の取り込み）ので、リースを保持しないサービスは拒否する（読むだけなら動く）
+    if (input.refresh === true) {
+      const refused = this.#writerRefusal('get_quota_status');
+      if (refused !== null) return refused;
+    }
     const refresh = input.refresh === true ? await this.#refreshQuota() : [];
     const now = this.#now();
     const repo = this.#storage.quota;
@@ -961,6 +1008,11 @@ export class MochiyaOrchestratorService {
    */
   async planTask(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('plan_task', args);
+    // dryRun は DB を変更しないが、使用量の再取得（refreshQuota）は観測を書くので、どちらもリースが要る（R6）
+    if (input.dryRun !== true || input.refreshQuota === true) {
+      const refused = this.#writerRefusal('plan_task');
+      if (refused !== null) return refused;
+    }
     const catalog = await this.#catalog.getCatalog();
     const refresh = input.refreshQuota === true ? await this.#refreshQuota() : [];
     const runId = input.runId ?? this.#newId('run');
@@ -1259,6 +1311,8 @@ export class MochiyaOrchestratorService {
    */
   async dispatchTask(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('dispatch_task', args);
+    const refused = this.#writerRefusal('dispatch_task', { launched: false });
+    if (refused !== null) return refused;
     // outbox の意図は外部起動の前にコミットされていなければならない（外側のロールバックで意図が消えない: H3）
     if (this.#storage.isInTransaction()) throw new Error('dispatch_task cannot run inside an outer transaction');
     return this.#gate.runShared(input.runId, () => this.#dispatchTaskLocked(input));
@@ -1782,6 +1836,8 @@ export class MochiyaOrchestratorService {
    */
   #launchDenied(permit: LaunchPermit, plan: PlanSnapshot): string | null {
     if (permit.revoked !== null) return permit.revoked;
+    // R6: 起動可能ライターのリースを失っていれば（別のプロセスが保持している・ファイルが消された）外部起動しない
+    if (this.#leaseLost()) return 'writer-lease-lost';
     const run = this.#storage.runs.get(permit.runId);
     if (run === null) return 'run-not-found';
     if (this.#isHalted(permit.runId)) return 'run-halted';
@@ -1822,8 +1878,14 @@ export class MochiyaOrchestratorService {
    * また、照合で観測した実ルート・権限モードを希望値と照合し、不一致なら Run を停止する（R1-5）。
    */
   async recoverOnRestart(): Promise<RecoveryResult> {
+    // R6: 照合は意図・予約・Run を書き換えるので、起動可能ライターのリースを保持していなければ実行しない（別のライターの起動の途中の
+    // 意図を UNKNOWN_OUTCOME に固定してしまう: R6-4）。
+    if (this.#leaseLost()) throw new WriterLeaseHeldError();
     // R5: 全体排他。実行中の Run 操作（起動の途中の意図を含む）がすべて終わるまで待ち、照合の間は新しい操作を入口で止める。
-    return this.#gate.runExclusive(() => this.#recoverLocked());
+    return this.#gate.runExclusive(() => {
+      if (this.#leaseLost()) throw new WriterLeaseHeldError();
+      return this.#recoverLocked();
+    });
   }
 
   async #recoverLocked(): Promise<RecoveryResult> {
@@ -1967,6 +2029,8 @@ export class MochiyaOrchestratorService {
   /** 結果の報告。意図・予約・Run を進めるので、その Run のロックの下で実行する（R5）。 */
   async reportResult(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('report_result', args);
+    const refused = this.#writerRefusal('report_result');
+    if (refused !== null) return refused;
     return this.#gate.runShared(input.runId, () => this.#reportResultLocked(input));
   }
 
@@ -2065,6 +2129,8 @@ export class MochiyaOrchestratorService {
   /** 失敗の分類と再計画。意図・予約・Run・計画を進めるので、その Run のロックの下で実行する（R5）。 */
   async replanTask(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('replan_task', args);
+    const refused = this.#writerRefusal('replan_task');
+    if (refused !== null) return refused;
     return this.#gate.runShared(input.runId, () => this.#replanTaskLocked(input));
   }
 
@@ -2125,6 +2191,8 @@ export class MochiyaOrchestratorService {
    */
   async cancelRun(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('cancel_run', args);
+    const refused = this.#writerRefusal('cancel_run');
+    if (refused !== null) return refused;
     return this.#gate.runShared(input.runId, () => this.#cancelRunLocked(input));
   }
 

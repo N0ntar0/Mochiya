@@ -35,10 +35,11 @@ import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot, RouteKe
 import { displayRouteId } from '../core/quota/cache.ts';
 import { billingRejectReason } from '../core/quota/reservation.ts';
 import type { RouterRoute } from '../core/router/router.ts';
-import { MochiyaOrchestratorService } from '../mcp/service.ts';
+import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL } from '../mcp/service.ts';
 import type { LaunchPermission, ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
-import { SqliteStorage } from '../storage/index.ts';
+import { SqliteStorage, acquireWriterLease, dbNeedsWriterLease } from '../storage/index.ts';
+import type { WriterLease, WriterLeaseDenial } from '../storage/index.ts';
 import type { DoctorCatalog, DoctorLiveInput } from './doctor.ts';
 import type { CliRuntime } from './index.ts';
 
@@ -961,35 +962,65 @@ export interface LiveRuntime extends CliRuntime {
   /** `--catalog` の読込結果（未指定なら null）。 */
   catalogLoad: CatalogLoadResult | null;
   diagnose(): Promise<LiveDiagnostics>;
+  /**
+   * 起動可能ライターのリースの状態（R6）。`held`: このプロセスが DB の唯一の起動可能ライター。`not-held`: 別のプロセスが保持している
+   * （または判定不能）ため、状態変更ツールは `writer-lease-held` で拒否され、外部起動しない。`not-required`: `:memory:` の DB。
+   */
+  writerLease?: { status: 'held' | 'not-required' } | { status: 'not-held'; denial: WriterLeaseDenial };
 }
 
 /** 実行時構成（`--live`）: SQLite + ライブカタログ（提出されたスナップショット）+ QuotaSource + `T3AgentRunner`。 */
 export function createLiveRuntime(options: LiveRuntimeOptions): LiveRuntime {
   const policy = loadPolicyConfig(options.policyPath);
   const models = loadModelsConfig(options.modelsPath);
-  const storage = new SqliteStorage({ dbPath: options.dbPath });
+  // R6: ファイル DB では、外部起動できるサービスを DB ごとに 1 つに限る。取得できなくても起動は続ける（読み取りだけの縮退）。
+  let lease: WriterLease | null = null;
+  let writerLease: NonNullable<LiveRuntime['writerLease']> = { status: 'not-required' };
+  if (dbNeedsWriterLease(options.dbPath)) {
+    const acquired = acquireWriterLease(options.dbPath);
+    if (acquired.ok) {
+      lease = acquired.lease;
+      writerLease = { status: 'held' };
+    } else {
+      writerLease = { status: 'not-held', denial: acquired.denial };
+    }
+  }
+  const guard = writerLease.status === 'not-required' ? undefined : { isHeld: () => lease !== null && lease.isHeld() };
+  let storage: SqliteStorage | null = null;
   try {
+    storage = new SqliteStorage({ dbPath: options.dbPath });
+    const db = storage;
     const context = createLiveContext({ ...options, policy, models });
     const catalogLoad = options.catalogPath === undefined || options.catalogPath === null ? null : context.loadCatalogFile(options.catalogPath);
     const service = new MochiyaOrchestratorService({
-      storage,
+      storage: db,
       policy,
       models,
       catalog: context.catalogProvider,
       runner: context.agentRunner,
       quotaSources: context.quotaSources,
       launchQuotaSources: (route) => context.launchQuotaSources(route),
+      ...(guard === undefined ? {} : { writerLease: guard }),
       ...(options.now === undefined ? {} : { now: options.now }),
     });
     return {
       service,
-      close: () => storage.close(),
-      catalogSubmission: context.catalogSubmission,
+      close: () => {
+        try {
+          db.close();
+        } finally {
+          lease?.release();
+        }
+      },
+      // 起動可能ライターでないプロセスは、カタログの提出も受け付けない（launch-capable でないので使い道がなく、他方と混同させない）
+      catalogSubmission: { submit: (args) => (guard !== undefined && !guard.isHeld() ? { ok: false, reason: WRITER_LEASE_REFUSAL } : context.catalogSubmission.submit(args)) },
       catalogLoad,
       diagnose: () => context.diagnose(),
+      writerLease,
     };
   } catch (error) {
-    storage.close();
+    storage?.close();
+    lease?.release();
     throw error;
   }
 }

@@ -51,6 +51,12 @@ export const USAGE = `usage:
   --catalog  --live 用。orchestrator_capabilities の出力ファイル（MCP 経由なら submit_catalog_snapshot で渡す）
 `;
 
+/** `--live` で、同じ DB の起動可能ライターのリースを別のプロセスが保持しているときに stderr へ出す案内（R6）。 */
+export const WRITER_LEASE_NOT_HELD_MESSAGE =
+  'mochiya: この DB の書込み権（起動可能ライターのリース）を別の Mochiya プロセスが保持しているため、このプロセスは起動できません（読み取り専用で動作し、' +
+  'plan_task / dispatch_task / cancel_run / replan_task / report_result 等の状態変更ツールは writer-lease-held で拒否されます）。' +
+  '別の --db を指定するか、もう一方のプロセスを停止してから起動し直してください。';
+
 export const EXIT = { ok: 0, error: 1, usage: 2, halted: 3 } as const;
 
 export interface CliWriter {
@@ -257,6 +263,9 @@ async function openLiveRuntime(
   });
   if (runtime.catalogLoad !== null && !runtime.catalogLoad.ok) {
     (deps.stderr ?? process.stderr).write(`mochiya: --catalog was not loaded (${runtime.catalogLoad.reason}); all routes are catalog-missing\n`);
+  }
+  if (runtime.writerLease?.status === 'not-held') {
+    (deps.stderr ?? process.stderr).write(`${WRITER_LEASE_NOT_HELD_MESSAGE}（理由: ${runtime.writerLease.denial}）\n`);
   }
   return runtime;
 }

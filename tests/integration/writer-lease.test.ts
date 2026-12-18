@@ -1,0 +1,569 @@
+/**
+ * AO-016 R6 回帰テスト（結合）: 同じ SQLite DB を開く複数のサービスは、起動可能なライターを 1 つに限る。
+ *
+ * - 起動可能ライターのリース（`src/storage/writer-lease.ts`）を取れたサービスだけが、状態変更ツール・再起動照合・外部起動を行う。
+ *   取れなかったサービスは、読み取りツールだけ動き、状態変更ツールを固定コード `writer-lease-held` で拒否する（DB を一切書かない）。
+ * - R6-1（取消と起動の交錯）/ R6-2（別サービスの使用量再取得が起動中の観測を書き換える）/ R6-4（別サービスの再起動照合が
+ *   起動の途中の意図を UNKNOWN_OUTCOME に固定する）の再現を、2 つのサービス・別々の接続・同じ一時 SQLite ファイルで確認する。
+ *
+ * 実 LLM・実 CLI・プロバイダー認証は使わない（モックの AgentRunner / QuotaSource と匿名 fixture のみ）。
+ * 実行: node --test tests/integration/writer-lease.test.ts
+ */
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { WRITER_LEASE_NOT_HELD_MESSAGE, runCli } from '../../src/cli/index.ts';
+import type { CliWriter } from '../../src/cli/index.ts';
+import { createLiveRuntime } from '../../src/cli/live-runtime.ts';
+import { loadPolicyConfig } from '../../src/core/config/loader.ts';
+import type { AgentLaunchRequest, AgentLaunchResult, AgentLookupResult, AgentRunner, ProcessRunner } from '../../src/core/contracts/ports.ts';
+import type { ExecutionEnvironment, ModelsConfig, PolicyConfig, PoolSnapshot, QuotaWindow, RouteKey, TaskAnalysis, TaskPacket } from '../../src/core/contracts/schemas.ts';
+import { level5 } from '../../src/core/mode-planner/planner.ts';
+import type { RouterRoute } from '../../src/core/router/router.ts';
+import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL, WriterLeaseHeldError } from '../../src/mcp/service.ts';
+import type { MochiyaToolResult, ObservingQuotaSource, QuotaObservation, WriterLeaseGuard } from '../../src/mcp/service.ts';
+import { SqliteStorage, acquireWriterLease, writerLeasePath } from '../../src/storage/index.ts';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const policy: PolicyConfig = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
+const tempRoot = mkdtempSync(join(tmpdir(), 'mochiya ao016 r6 lease '));
+after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+let dirSeq = 0;
+function tempDir(label: string): string {
+  dirSeq += 1;
+  const dir = join(tempRoot, `${label} ${dirSeq} with space`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+const T0 = '2026-12-18T00:00:00.000Z';
+const POOL = 'pool-sub-a';
+const ROUTE_A: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-a', reasoningEffort: 'high' };
+const display = (r: RouteKey): string => `${r.providerInstanceId}::${r.modelId}::${r.reasoningEffort}`;
+
+const MODELS: ModelsConfig = {
+  pools: [{ id: POOL, requiredWindowIds: ['session', 'weekly_all'] }],
+  bindings: [{ match: { providerInstanceId: 'provider-a' }, accountPoolId: POOL }],
+  scopeAliases: [],
+  routes: { defaults: { allowedInvocations: ['interactive'] } },
+  profiles: [{ providerInstanceId: 'provider-a', modelId: 'model-a', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 80 } }],
+  estimatePriors: { byImplementationLoad: { '1': { session: [0.5, 1, 2], weekly: [0.1, 0.2, 0.5] } } },
+  preferences: { prefer: [] },
+};
+
+const ROUTER_ROUTE: RouterRoute = {
+  ...ROUTE_A,
+  routeId: display(ROUTE_A),
+  providerOptions: { effort: ROUTE_A.reasoningEffort },
+  usagePool: { accountPoolId: POOL, modelScopedPoolIds: [] },
+  billing: { class: 'subscription-verified', verifiedAt: T0, evidence: ['auth-status:subscription'] },
+  allowedInvocations: ['interactive'],
+  profile: { tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 80 }, providerInstanceId: ROUTE_A.providerInstanceId },
+  catalogVersion: 'cat-1',
+  availability: { inLiveCatalog: true, providerEnabled: true, authenticated: true, optionValuesSupported: true },
+  runtimeModes: ['full-access'],
+};
+
+function win(windowId: string, remaining: number, kind: QuotaWindow['kind']): QuotaWindow {
+  return {
+    poolId: POOL,
+    windowId,
+    kind,
+    scope: 'account',
+    remainingPercent: remaining,
+    resetsAt: '2026-12-18T05:00:00.000Z',
+    observedAt: T0,
+    source: 'synthetic-source',
+    confidence: 'verified',
+    required: true,
+    planEpoch: 0,
+  };
+}
+
+function okSnapshot(id: string): PoolSnapshot {
+  return {
+    snapshotId: id,
+    poolId: POOL,
+    planEpoch: 0,
+    observedPlanIdentity: null,
+    observedAt: T0,
+    source: 'synthetic-source',
+    completeness: 'full',
+    schemaStatus: 'ok',
+    windows: [win('session', 90, 'session'), win('weekly_all', 90, 'weekly')],
+    errors: [],
+  };
+}
+
+function env(): ExecutionEnvironment {
+  return {
+    isGitRepo: true,
+    hasInitialCommit: true,
+    baseCommit: 'abc1234',
+    dirty: false,
+    dirtyPaths: [],
+    inProgressOperation: null,
+    worktreeAvailable: true,
+    freeChildSlots: 2,
+    maxChildConcurrency: 2,
+    observedAt: T0,
+  };
+}
+
+function analysis(taskId: string): TaskAnalysis {
+  return {
+    schemaVersion: 1,
+    taskId,
+    objective: 'sample objective',
+    kind: 'feature',
+    complexity: { score: level5(1), rationale: 'r', confidence: 'high' },
+    implementationLoad: { score: level5(1), rationale: 'r', confidence: 'high' },
+    risk: { level: 'normal', floorReasons: [] },
+    scope: { repo: 'sample', allowedPaths: ['src/a'], readOnlyPaths: [], excludedPaths: [], dependencies: [], outOfScope: [] },
+    separability: { level: 'none' },
+    ambiguity: { level: 'low', openQuestions: [] },
+    requiredCapabilities: [],
+    acceptanceCriteria: ['tests pass'],
+    estimatedDemand: {
+      entries: [{ poolId: POOL, role: 'parent-analysis', unit: 'window-percent', low: 0.1, high: 0.5, uncertainty: 'low', basis: 'heuristic' }],
+      totalUpperByPool: { [POOL]: 1 },
+    },
+    assumptions: [],
+    analysis: { method: 'parent-ai', stage: 'S0', analyzedAt: T0 },
+  };
+}
+
+function packet(taskId: string): TaskPacket {
+  return {
+    schemaVersion: 1,
+    taskId,
+    objective: 'sample objective',
+    baseCommit: 'abc1234',
+    allowedPaths: ['src/a'],
+    readOnlyPaths: [],
+    excludedPaths: [],
+    constraints: [],
+    acceptanceCriteria: ['tests pass'],
+    requiredChecks: [],
+    dependencies: [],
+    permissions: { delegate: false, deploy: false, push: false },
+    handoff: { decisions: [], changedFiles: [], testResults: [], unresolved: [] },
+  };
+}
+
+function str(v: unknown): string {
+  assert.equal(typeof v, 'string', `expected string, got ${JSON.stringify(v)}`);
+  return v as string;
+}
+
+function rec(v: unknown): Record<string, unknown> {
+  assert.ok(typeof v === 'object' && v !== null && !Array.isArray(v), `expected object, got ${JSON.stringify(v)}`);
+  return v as Record<string, unknown>;
+}
+
+interface Deferred {
+  promise: Promise<void>;
+  resolve: () => void;
+}
+const deferred = (): Deferred => {
+  let resolveFn!: () => void;
+  const promise = new Promise<void>((r) => (resolveFn = r));
+  return { promise, resolve: resolveFn };
+};
+/** 保留中の操作が進まないことを確かめるため、マクロタスクを何度か回す。 */
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 25; i += 1) await new Promise<void>((r) => setImmediate(r));
+};
+const tracked = <T>(promise: Promise<T>): { promise: Promise<T>; done: () => boolean } => {
+  let finished = false;
+  const wrapped = promise.finally(() => void (finished = true));
+  wrapped.catch(() => undefined);
+  return { promise: wrapped, done: () => finished };
+};
+
+/** 世代を進めない観測ソース。`observe()` の n 回目（通算）に台本のフックを走らせる。`snapshot` で返すスナップショットを差し替えられる。 */
+class ScriptedSource implements ObservingQuotaSource {
+  readonly selfThrottled = true as const;
+  readonly sourceId = 'synthetic-r6';
+  readonly instanceKey = POOL;
+  observes = 0;
+  readonly hooks = new Map<number, () => Promise<void>>();
+  async observe(): Promise<QuotaObservation> {
+    this.observes += 1;
+    const hook = this.hooks.get(this.observes);
+    if (hook !== undefined) await hook();
+    return { generation: 1, snapshots: [okSnapshot(`snap-r6-${this.observes}`)] };
+  }
+
+  fetchSnapshots(): Promise<PoolSnapshot[]> {
+    return this.observe().then((o) => o.snapshots);
+  }
+
+  bindLaunchObservation(): void {}
+  unbindLaunchObservation(): void {}
+}
+
+/** 起動・照合を台本で止められるランナー。起動済みのスレッドは `lookup` で見つかる。 */
+class ScriptedRunner implements AgentRunner {
+  readonly launches: AgentLaunchRequest[] = [];
+  readonly cancels: string[] = [];
+  lookupCalls = 0;
+  lookupGate: Promise<void> | null = null;
+  readonly externalByHash = new Map<string, string>();
+
+  async launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+    this.launches.push(request);
+    const externalRunId = `ext-${this.launches.length}`;
+    this.externalByHash.set(request.idempotencyKeyHash, externalRunId);
+    return { externalRunId, observedRoute: request.route, startedAt: T0 };
+  }
+
+  async lookup(idempotencyKeyHash: string): Promise<AgentLookupResult> {
+    this.lookupCalls += 1;
+    if (this.lookupGate !== null) await this.lookupGate;
+    const externalRunId = this.externalByHash.get(idempotencyKeyHash);
+    return externalRunId === undefined
+      ? { found: false, externalRunId: null, state: 'unknown', observedRoute: null }
+      : { found: true, externalRunId, state: 'running', observedRoute: ROUTE_A };
+  }
+
+  async cancel(externalRunId: string): Promise<void> {
+    this.cancels.push(externalRunId);
+  }
+}
+
+interface Node {
+  storage: SqliteStorage;
+  source: ScriptedSource;
+  runner: ScriptedRunner;
+  service: MochiyaOrchestratorService;
+  /** リースを取得できたか。 */
+  isWriter: boolean;
+  release(): void;
+}
+
+/** 同じ DB ファイルを開くサービス 1 つ。起動可能ライターのリースを（本物のロックファイルで）取りに行き、取れなければ保持しない確認口を渡す。 */
+function node(dbPath: string): Node {
+  const acquired = acquireWriterLease(dbPath);
+  const guard: WriterLeaseGuard = acquired.ok ? acquired.lease : { isHeld: () => false };
+  const storage = new SqliteStorage({ dbPath });
+  const source = new ScriptedSource();
+  const runner = new ScriptedRunner();
+  const service = new MochiyaOrchestratorService({
+    storage,
+    policy,
+    models: MODELS,
+    runner,
+    quotaSources: [source],
+    launchQuotaSources: () => [source],
+    catalog: { getCatalog: () => ({ catalogVersion: 'cat-1', routes: [ROUTER_ROUTE], runtimeModes: ['full-access'] }) },
+    writerLease: guard,
+    now: () => new Date(Date.parse(T0) + 2000),
+  });
+  return {
+    storage,
+    source,
+    runner,
+    service,
+    isWriter: acquired.ok,
+    release: () => {
+      storage.close();
+      if (acquired.ok) acquired.lease.release();
+    },
+  };
+}
+
+const planArgs = (taskId: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ analysis: analysis(taskId), environment: env(), ...extra });
+
+async function planOf(n: Node, taskId: string, runId?: string): Promise<{ runId: string; planId: string }> {
+  const planned = await n.service.callTool('plan_task', planArgs(taskId, { refreshQuota: true, ...(runId === undefined ? {} : { runId }) }));
+  assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+  return { runId: str(planned.runId), planId: str(planned.planId) };
+}
+
+const dispatchOf = (n: Node, taskId: string, p: { runId: string; planId: string }, key = `${taskId}-key`): Promise<MochiyaToolResult> =>
+  n.service.callTool('dispatch_task', { runId: p.runId, taskId, planId: p.planId, idempotencyKey: key, packet: packet(taskId) });
+
+const openReservations = (n: Node) => n.storage.quota.listReservationsByStatus(['held', 'claimed', 'active', 'unknown_outcome']);
+
+const refused = (r: MochiyaToolResult, tool: string): void => {
+  assert.equal(r.ok, false, JSON.stringify(r));
+  assert.equal(r.tool, tool);
+  assert.equal(r.reason, WRITER_LEASE_REFUSAL);
+  assert.equal(r.reason, 'writer-lease-held');
+};
+
+describe('R6-1: 同じ DB の起動可能ライターは 1 つだけ（取消と起動が別サービスで交錯しない）', () => {
+  it('R6-1 再現: S2（別接続・同じ SQLite）の cancel_run は writer-lease-held で拒否され、S1 の B の起動と交錯しない。取消は唯一のライター S1 が一貫して処理する', async () => {
+    const dbPath = join(tempDir('r6-1'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(dbPath);
+    assert.deepEqual([s1.isWriter, s2.isWriter], [true, false]);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+
+    const pa = await planOf(s1, 'task-a');
+    const pb = await planOf(s1, 'task-b', pa.runId);
+    const a = await dispatchOf(s1, 'task-a', pa);
+    assert.equal(a.launched, true, JSON.stringify(a));
+
+    // S1: B は予約の前の再取得で止まる
+    const gateB = deferred();
+    s1.source.hooks.set(s1.source.observes + 1, () => gateB.promise);
+    const bP = tracked(dispatchOf(s1, 'task-b', pb));
+    await settle();
+    assert.equal(bP.done(), false, 'B は再取得の途中');
+
+    // S2: 取消を始めても拒否される（A の照合にも入らない・DB を変更しない）
+    const c2 = await s2.service.callTool('cancel_run', { runId: pa.runId });
+    refused(c2, 'cancel_run');
+    assert.equal(s2.runner.lookupCalls, 0, 'S2 は照合へ入らない');
+    assert.equal(s1.storage.runs.get(pa.runId)?.status, 'RUNNING');
+
+    gateB.resolve();
+    const b = await bP.promise;
+    assert.equal(b.launched, true, JSON.stringify(b));
+    assert.equal(s1.runner.launches.length, 2);
+
+    // 唯一のライター S1 の取消は、A・B の両方を取り消し、未解決の意図・保持中のスロットを残さない
+    const c1 = await s1.service.callTool('cancel_run', { runId: pa.runId });
+    assert.equal(c1.ok, true, JSON.stringify(c1));
+    assert.deepEqual([...(c1.cancelledIntents as string[])].sort(), [str(rec(a.intent).intentId), str(rec(b.intent).intentId)].sort());
+    assert.deepEqual(c1.unresolvedIntents, []);
+    assert.deepEqual(c1.heldSlots, []);
+    assert.deepEqual(openReservations(s1), []);
+    assert.equal(s1.storage.runs.get(pa.runId)?.status, 'CANCELLED');
+    // B の attempt も終端（endedAt あり）で、保持中のスロットがない
+    assert.ok(s1.storage.attempts.listByTask('task-b').every((x) => x.endedAt !== null));
+    assert.deepEqual(s1.storage.quota.listSlots('held'), []);
+    s2.release();
+    s1.release();
+  });
+
+  it('リースを持たないサービスは、読み取りツール（get_capabilities / get_run_status / get_quota_status / plan_task dryRun / get_model_statistics）だけ動く', async () => {
+    const dbPath = join(tempDir('r6-readonly'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+
+    const caps = await s2.service.callTool('get_capabilities', {});
+    assert.equal(caps.ok, true);
+    assert.equal(caps.runnerAvailable, true);
+    assert.equal(caps.launchCapable, false, '保持していない S2 は launch-capable ではない');
+    assert.equal((await s1.service.callTool('get_capabilities', {})).launchCapable, true);
+
+    assert.equal((await s2.service.callTool('get_run_status', { runId: pa.runId })).ok, true);
+    assert.equal((await s2.service.callTool('get_quota_status', {})).ok, true);
+    assert.equal((await s2.service.callTool('get_model_statistics', {})).ok, true);
+    const dry = await s2.service.callTool('plan_task', planArgs('task-dry', { dryRun: true }));
+    assert.equal(dry.ok, true, JSON.stringify(dry));
+    assert.equal(s2.source.observes, 0, '読み取りツールは使用量を再取得しない');
+    s2.release();
+    s1.release();
+  });
+
+  it('リースを持たないサービスの状態変更ツール（plan_task 正式 / dryRun+refreshQuota / dispatch / cancel / replan / report / get_quota_status refresh）はすべて writer-lease-held で拒否され、DB・ソース・ランナーに触れない', async () => {
+    const dbPath = join(tempDir('r6-refusals'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const before = JSON.stringify({ runs: s1.storage.runs.list(), tasks: s1.storage.tasks.listByRun(pa.runId), cps: s1.storage.checkpoints.listByRun(pa.runId) });
+
+    refused(await s2.service.callTool('plan_task', planArgs('task-new')), 'plan_task');
+    refused(await s2.service.callTool('plan_task', planArgs('task-dry', { dryRun: true, refreshQuota: true })), 'plan_task');
+    const d = await s2.service.callTool('dispatch_task', { runId: pa.runId, taskId: 'task-a', planId: pa.planId, idempotencyKey: 'k', packet: packet('task-a') });
+    refused(d, 'dispatch_task');
+    assert.equal(d.launched, false);
+    refused(await s2.service.callTool('cancel_run', { runId: pa.runId }), 'cancel_run');
+    refused(await s2.service.callTool('replan_task', { runId: pa.runId, taskId: 'task-a', attemptId: 'attempt-x', signal: { status: 'failed' } }), 'replan_task');
+    refused(
+      await s2.service.callTool('report_result', { runId: pa.runId, taskId: 'task-a', attemptId: 'attempt-x', outcome: 'completed', externalTerminationConfirmed: true }),
+      'report_result',
+    );
+    refused(await s2.service.callTool('get_quota_status', { refresh: true }), 'get_quota_status');
+    await assert.rejects(() => s2.service.recoverOnRestart(), WriterLeaseHeldError);
+
+    assert.equal(s2.source.observes, 0, '再取得しない');
+    assert.equal(s2.runner.launches.length + s2.runner.lookupCalls + s2.runner.cancels.length, 0, 'ランナーに触れない');
+    const after = JSON.stringify({ runs: s1.storage.runs.list(), tasks: s1.storage.tasks.listByRun(pa.runId), cps: s1.storage.checkpoints.listByRun(pa.runId) });
+    assert.equal(after, before, 'DB は変わらない');
+    s2.release();
+    s1.release();
+  });
+
+  it('リースの保持者が終了（release）すれば、次のサービスが起動可能ライターになり、残っていた計画を起動できる', async () => {
+    const dbPath = join(tempDir('r6-handover'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(dbPath);
+    assert.deepEqual([s1.isWriter, s2.isWriter], [true, false]);
+    s1.release();
+    assert.equal(existsSync(writerLeasePath(dbPath)), false, 'release でロックファイルが消える');
+    const s3 = node(dbPath);
+    assert.equal(s3.isWriter, true);
+    s3.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s3, 'task-a');
+    assert.equal((await dispatchOf(s3, 'task-a', pa)).launched, true);
+    s3.release();
+    s2.release();
+  });
+
+  it('ロックファイルが消された（奪われた）保持者は、以降の状態変更ツールと外部起動を拒否する（fail-closed）', async () => {
+    const dbPath = join(tempDir('r6-lost'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    unlinkSync(writerLeasePath(dbPath));
+    const d = await dispatchOf(s1, 'task-a', pa);
+    refused(d, 'dispatch_task');
+    assert.equal(s1.runner.launches.length, 0);
+    s1.release();
+  });
+
+  it('起動の途中（再検証の await 中）でリースを失ったら、外部起動せず PRE_LAUNCH_REJECTED（writer-lease-lost）で予約・スロット・意図を解放する', async () => {
+    const dbPath = join(tempDir('r6-lost-midflight'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    // dispatch の再取得（1 回目）が済んだ後の再検証（2 回目）でロックファイルが消える
+    s1.source.hooks.set(s1.source.observes + 2, async () => {
+      unlinkSync(writerLeasePath(dbPath));
+    });
+    const d = await dispatchOf(s1, 'task-a', pa);
+    assert.equal(d.launched, false, JSON.stringify(d));
+    assert.equal(d.reason, 'PRE_LAUNCH_REJECTED');
+    assert.deepEqual([rec(d.error).name, rec(d.error).message], ['LaunchPermissionRevoked', 'writer-lease-lost']);
+    assert.equal(s1.runner.launches.length, 0);
+    assert.deepEqual(openReservations(s1), []);
+    assert.deepEqual(s1.storage.quota.listSlots('held'), []);
+    s1.release();
+  });
+});
+
+describe('R6-2 / R6-4: 別サービスの使用量再取得・再起動照合は、起動可能ライターの起動の途中の状態を書き換えない', () => {
+  it('R6-2（リース）: S1 が再検証の途中の間に S2 が get_quota_status({refresh:true}) で永続化しようとしても拒否され、S1 は有効な観測のまま起動する', async () => {
+    const dbPath = join(tempDir('r6-2-lease'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+
+    const gate = deferred();
+    s1.source.hooks.set(s1.source.observes + 2, () => gate.promise); // 起動前の再検証（クレーム後）で止まる
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    assert.equal(dP.done(), false);
+
+    // S2 の再取得は拒否される（無効な観測を永続化させない）
+    s2.source.hooks.set(1, async () => undefined);
+    refused(await s2.service.callTool('get_quota_status', { refresh: true }), 'get_quota_status');
+    assert.equal(s2.source.observes, 0, 'S2 はソースを観測しない');
+    assert.equal(s1.storage.quota.getPool(POOL)?.latestSchemaStatus, 'ok');
+
+    gate.resolve();
+    const d = await dP.promise;
+    assert.equal(d.launched, true, JSON.stringify(d));
+    s2.release();
+    s1.release();
+  });
+
+  it('R6-4 再現: S1 の起動クレーム後の再検証の途中に S2 が recoverOnRestart() しても拒否され（意図に触れない）、S1 の意図は UNKNOWN_OUTCOME にならず DISPATCHED で完了する', async () => {
+    const dbPath = join(tempDir('r6-4'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    const s2 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+
+    const gate = deferred();
+    s1.source.hooks.set(s1.source.observes + 2, () => gate.promise);
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    const intentsBefore = s1.storage.dispatchIntents.listByStatus('INTENT_RECORDED');
+    assert.equal(intentsBefore.length, 1, '起動クレーム済み・外部起動前の意図がある');
+
+    await assert.rejects(() => s2.service.recoverOnRestart(), WriterLeaseHeldError);
+    assert.equal(s2.runner.lookupCalls, 0);
+    assert.equal(s1.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 0, '意図は UNKNOWN_OUTCOME に固定されない');
+
+    gate.resolve();
+    const d = await dP.promise;
+    assert.equal(d.launched, true, JSON.stringify(d));
+    assert.equal(rec(d.intent).status, 'DISPATCHED');
+    assert.equal(s1.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 0);
+    assert.ok(s1.storage.attempts.listByTask('task-a').every((x) => x.reservationStatus === 'active'));
+    s2.release();
+    s1.release();
+  });
+});
+
+describe('createLiveRuntime / CLI: 同じ DB の 2 つ目の --live プロセスは起動可能ライターにならない', () => {
+  const noProcesses: ProcessRunner = {
+    run: () => Promise.reject(new Error('no external process may run in this test')),
+  } as unknown as ProcessRunner;
+
+  const open = (dbPath: string) =>
+    createLiveRuntime({
+      dbPath,
+      policyPath: join(repoRoot, 'config', 'policies.yaml'),
+      modelsPath: join(repoRoot, 'config', 'models.example.yaml'),
+      repoRoot,
+      runner: noProcesses,
+      offlineCatalog: () => ({ catalogVersion: 'offline', routes: [], runtimeModes: [] }),
+    });
+
+  it('1 つ目は held、2 つ目は not-held（capabilities の launchCapable=false・状態変更ツールと submit_catalog_snapshot を writer-lease-held で拒否）。close で解放され、次は held になる', async () => {
+    const dbPath = join(tempDir('r6-runtime'), 'state db.sqlite');
+    const first = open(dbPath);
+    const second = open(dbPath);
+    assert.deepEqual(first.writerLease, { status: 'held' });
+    assert.equal(second.writerLease?.status, 'not-held');
+    assert.equal((await first.service.callTool('get_capabilities', {})).launchCapable, true);
+    assert.equal((await second.service.callTool('get_capabilities', {})).launchCapable, false);
+    assert.equal((await second.service.callTool('cancel_run', { runId: 'run-x' })).reason, 'writer-lease-held');
+    assert.deepEqual(await second.catalogSubmission.submit({ capabilities: {} }), { ok: false, reason: 'writer-lease-held' });
+    second.close();
+    assert.equal(existsSync(writerLeasePath(dbPath)), true, 'not-held 側の close はリースを消さない');
+    first.close();
+    assert.equal(existsSync(writerLeasePath(dbPath)), false);
+    const third = open(dbPath);
+    assert.deepEqual(third.writerLease, { status: 'held' });
+    third.close();
+  });
+
+  it(':memory: の DB はリース不要（not-required・ロックファイルを作らない）', () => {
+    const runtime = open(':memory:');
+    assert.deepEqual(runtime.writerLease, { status: 'not-required' });
+    runtime.close();
+    assert.equal(existsSync(':memory:.writer.lock'), false);
+  });
+
+  it('CLI: 別プロセスがリースを保持している DB で mochiya mcp --live を起動すると、stderr に日本語の案内（別の --db か他方の停止）を出し、起動は続ける（読み取り専用）', async () => {
+    const dbPath = join(tempDir('r6-cli'), 'state db.sqlite');
+    const holder = open(dbPath);
+    const stderr: string[] = [];
+    const err: CliWriter = { write: (c) => stderr.push(c) };
+    const input = new PassThrough();
+    input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } } })}\n`);
+    const out = new PassThrough();
+    const code = await runCli(['mcp', '--live', '--db', dbPath, '--repo', repoRoot], {
+      stderr: err,
+      stdout: { write: () => true },
+      cwd: repoRoot,
+      createLiveRuntime: (o) => createLiveRuntime({ ...o, runner: noProcesses }),
+      mcpInput: input,
+      mcpOutput: out,
+    });
+    assert.equal(code, 0);
+    const text = stderr.join('');
+    assert.ok(text.includes(WRITER_LEASE_NOT_HELD_MESSAGE), text);
+    assert.match(text, /別の --db を指定するか/);
+    assert.equal(existsSync(writerLeasePath(dbPath)), true, '保持者のロックは、後から来たプロセスの終了で消えない');
+    assert.equal(readFileSync(writerLeasePath(dbPath), 'utf8').includes('"token"'), true);
+    holder.close();
+  });
+});

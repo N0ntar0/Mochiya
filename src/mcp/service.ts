@@ -161,10 +161,21 @@ export interface ObservingQuotaSource extends QuotaSource {
    * 終えた直後に同期で呼ぶ。ライブ構成は、起動の最終確認（外部プロセス起動の直前）でこの世代と現在の世代を比べ、
    * 食い違えば（別の呼び出しが新しい観測を得ていれば）事前拒否する。起動ごとの値なので、並行する別の起動の観測で隠されない。
    */
-  bindLaunchObservation?(attemptId: string, generation: number): void;
-  /** `bindLaunchObservation` の記録を破棄する（起動が成功・拒否・失敗のいずれで終わっても呼ぶ）。 */
+  bindLaunchObservation?(attemptId: string, generation: number, permission?: LaunchPermission): void;
+  /**
+   * `bindLaunchObservation` の記録を破棄する（起動が成功・拒否・失敗のいずれで終わっても呼ぶ。記録の途中で例外が出た場合も呼ぶ）。
+   * 1 つのソースの破棄が例外を投げても、サービスは残りのソースの破棄を続ける。
+   */
   unbindLaunchObservation?(attemptId: string): void;
 }
+
+/**
+ * 起動の「起動許可」の確認（AO-016 R4-1）。サービスが所有し、起動（attemptId）ごとに `bindLaunchObservation` の第 3 引数で
+ * ソースへ渡す。**同期**で現在の状態を読み、起動してよくなければ固定の理由コードを、よければ `null` を返す。
+ * 返す条件: Run の停止・取消・終端、計画の失効、プールの plan 変更（planEpoch 不一致）、意図の取消・予約の解放、
+ * または取消・不一致停止による撤回。ライブ構成は外部プロセス起動の直前（await なし）にこれを呼び、非 null なら事前拒否する。
+ */
+export type LaunchPermission = () => string | null;
 
 function isObservingSource(source: QuotaSource): source is ObservingQuotaSource {
   return (source as { selfThrottled?: unknown }).selfThrottled === true && typeof (source as { observe?: unknown }).observe === 'function';
@@ -380,6 +391,19 @@ export type DispatchRejectCode =
 // ---------------------------------------------------------------------------
 // 内部の計画スナップショット
 // ---------------------------------------------------------------------------
+
+/** 起動中の dispatch が持つ起動許可の状態（R4-1）。`revoked` が非 null なら以降の外部起動は行わない。 */
+interface LaunchPermit {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly intentId: string;
+  readonly reservationId: string;
+  readonly idempotencyKeyHash: string;
+  /** `pre-launch`: 外部起動の呼出し前（撤回すれば確実に起動しない）。`launching`: ランナーの呼出し中（撤回しても起動済みかは確定できない）。 */
+  phase: 'pre-launch' | 'launching';
+  revoked: string | null;
+}
 
 interface PlanStepBinding {
   stepId: string;
@@ -601,6 +625,8 @@ export class MochiyaOrchestratorService {
   readonly #ingestedGeneration = new Map<string, number>();
   /** 外部起動の await 中の意図（同一プロセス内の取消・照合で起動中の意図を誤って確定させない）。 */
   readonly #inflight = new Set<string>();
+  /** 起動中（await 中）の dispatch の起動許可（attemptId → 許可）。取消・不一致停止が同期で撤回する（R4-1）。 */
+  readonly #launchPermits = new Map<string, LaunchPermit>();
 
   constructor(options: MochiyaOrchestratorServiceOptions) {
     this.#storage = options.storage;
@@ -1275,51 +1301,80 @@ export class MochiyaOrchestratorService {
     // 7. コミット済みの outbox の後で外部起動する
     const intent = this.#requireIntent(idempotencyKeyHash);
     let launch: AgentLaunchResult;
+    // R4-1: この起動の「起動許可」。await をまたいで Run の停止・取消・計画の失効・プールの plan 変更・意図の取消が起きたら、
+    // 取消・停止の側が同期で撤回する（または検査が現在の状態から拒否する）。外部起動の直前の同期検査と、ライブ構成では
+    // 外部プロセス起動直前の同期ガード（ソースへ渡す `permission`）が、この許可だけを見て起動の可否を決める。
+    const permit: LaunchPermit = { runId: input.runId, taskId: input.taskId, attemptId, intentId, reservationId, idempotencyKeyHash, phase: 'pre-launch', revoked: null };
+    const permission: LaunchPermission = () => this.#launchDenied(permit, plan);
+    this.#launchPermits.set(attemptId, permit);
     this.#inflight.add(intentId);
-    // 7a. 起動直前の再検証（R2-1）。予約に使った観測より新しい観測があれば取り込み、予約を再評価する。
-    // 再評価できない・満たさない場合は外部起動の前に確定拒否し、予約・スロットを解放する（fail-closed）。
-    // 再評価に使った観測の世代は起動（attemptId）ごとにソースへ記録し、起動の最終確認（外部プロセス起動の直前）が
-    // 並行する別の呼び出しの観測に隠されず「この予約を評価した観測」と比べられるようにする（R3-1）。
-    let boundSources: ObservingQuotaSource[] = [];
-    if (this.#launchSources !== null) {
-      let failure: string[] | null;
-      let evaluated = new Map<string, number>();
-      try {
-        ({ failure, evaluated } = await this.#revalidateBeforeLaunch(step.route, step.usagePool, reservationId, reservedWith));
-      } catch {
-        failure = ['quota-revalidation-error'];
-      }
-      if (failure !== null) {
-        this.#inflight.delete(intentId);
-        return this.#preLaunchRejected(intent, reservationId, { name: 'QuotaRevalidationFailed', message: failure.join(',') });
-      }
-      boundSources = (this.#launchSources(step.route) ?? []).filter(isObservingSource);
-      for (const source of boundSources) source.bindLaunchObservation?.(attemptId, evaluated.get(quotaSourceKey(source)) ?? 0);
-    }
+    // R4-3: 記録（bind）の途中で例外が出ても、記録済みの分を必ず破棄できるよう、bind を試みる前に一覧へ入れる。
+    const boundSources: ObservingQuotaSource[] = [];
     try {
-      launch = await runner.launch({
-        idempotencyKeyHash,
-        runId: input.runId,
-        taskId: input.taskId,
-        attemptId,
-        route: step.route,
-        providerOptions: step.providerOptions,
-        ...(plan.requestedRuntimeMode === null ? {} : { runtimeMode: plan.requestedRuntimeMode }),
-        packet,
-        isolation: input.isolation ?? 'none',
-        workspaceRef: input.workspaceRef ?? null,
-      });
-    } catch (error) {
-      this.#inflight.delete(intentId);
-      // R1-11: 外部プロセス起動前に確定した拒否は未起動と証明できるため、意図を取消し予約・スロットを解放する。
-      if (isPreLaunchRejection(error)) {
-        return this.#preLaunchRejected(intent, reservationId, summarizeError(error));
+      // 7a. 起動直前の再検証（R2-1）。予約に使った観測より新しい観測があれば取り込み、予約を再評価する。
+      // 再評価できない・満たさない場合は外部起動の前に確定拒否し、予約・スロットを解放する（fail-closed）。
+      // 再評価に使った観測の世代は起動（attemptId）ごとにソースへ記録し、起動の最終確認（外部プロセス起動の直前）が
+      // 並行する別の呼び出しの観測に隠されず「この予約を評価した観測」と比べられるようにする（R3-1）。
+      if (this.#launchSources !== null) {
+        let failure: string[] | null;
+        let evaluated = new Map<string, number>();
+        try {
+          ({ failure, evaluated } = await this.#revalidateBeforeLaunch(step.route, step.usagePool, reservationId, reservedWith));
+        } catch {
+          failure = ['quota-revalidation-error'];
+        }
+        if (failure !== null) {
+          return this.#preLaunchRejected(intent, reservationId, { name: 'QuotaRevalidationFailed', message: failure.join(',') });
+        }
+        // R4-1: 再検証の await の間に、取消・停止・計画の失効などで許可が撤回されていないか（ここから起動まで await なし）
+        const denied = this.#launchDenied(permit, plan);
+        if (denied !== null) return this.#preLaunchRejected(intent, reservationId, { name: 'LaunchPermissionRevoked', message: denied });
+        try {
+          for (const source of (this.#launchSources(step.route) ?? []).filter(isObservingSource)) {
+            boundSources.push(source);
+            source.bindLaunchObservation?.(attemptId, evaluated.get(quotaSourceKey(source)) ?? 0, permission);
+          }
+        } catch {
+          // 外部起動の前に確定した失敗（未起動と証明できる）。記録は finally で破棄する
+          return this.#preLaunchRejected(intent, reservationId, { name: 'LaunchBindingFailed', message: 'launch-binding-failed' });
+        }
       }
-      return this.#launchOutcomeUnknown(intent, reservationId, summarizeError(error));
+      // R4-1: 外部起動の呼出しの直前の最終確認（await なし）。観測ソースを持たない構成でもここで必ず確認する
+      const finalDenied = this.#launchDenied(permit, plan);
+      if (finalDenied !== null) return this.#preLaunchRejected(intent, reservationId, { name: 'LaunchPermissionRevoked', message: finalDenied });
+      permit.phase = 'launching';
+      try {
+        launch = await runner.launch({
+          idempotencyKeyHash,
+          runId: input.runId,
+          taskId: input.taskId,
+          attemptId,
+          route: step.route,
+          providerOptions: step.providerOptions,
+          ...(plan.requestedRuntimeMode === null ? {} : { runtimeMode: plan.requestedRuntimeMode }),
+          packet,
+          isolation: input.isolation ?? 'none',
+          workspaceRef: input.workspaceRef ?? null,
+        });
+      } catch (error) {
+        // R1-11: 外部プロセス起動前に確定した拒否は未起動と証明できるため、意図を取消し予約・スロットを解放する。
+        if (isPreLaunchRejection(error)) {
+          return this.#preLaunchRejected(intent, reservationId, summarizeError(error));
+        }
+        return this.#launchOutcomeUnknown(intent, reservationId, summarizeError(error));
+      }
     } finally {
-      for (const source of boundSources) source.unbindLaunchObservation?.(attemptId);
+      // どの経路で終わっても、記録の破棄・起動中の印・起動許可を片づける（以降の記録処理は await を挟まない）
+      for (const source of boundSources) {
+        try {
+          source.unbindLaunchObservation?.(attemptId);
+        } catch {
+          // 1 つの破棄の失敗で残りの破棄を止めない
+        }
+      }
+      this.#inflight.delete(intentId);
+      this.#launchPermits.delete(attemptId);
     }
-    this.#inflight.delete(intentId);
 
     // 8. 起動確認・実行先照合・権限モード照合・決定ログ（不一致なら Run を停止: R1-1 / R1-3）
     try {
@@ -1370,6 +1425,8 @@ export class MochiyaOrchestratorService {
         summary: `kind=${plan.kind} dispatch plan=${plan.planId} step=${step.stepId} executed=${check.unobserved ? 'unobserved' : check.mismatch ? 'mismatch' : 'match'}${check.runtimeViolation === null ? '' : ` runtimeMode=${check.runtimeViolation}`}`,
       });
       const halted = this.#storage.transaction(() => {
+        // `externalRunId`（T3 のスレッド ID）は照合・取消のキーなので、信頼境界の例外として生のまま保持する。秘密値ではなく、
+        // T3 が発行した識別子だけを前提とする（文字種・長さの検査は `SAFE_THREAD_ID`）。他の観測値は下の照合でラベル化・ハッシュ化される。
         this.#applyIntent(intent, 'DISPATCHED', { externalRunId: launch.externalRunId, startedAt: launch.startedAt });
         this.#quota.markActive(reservationId);
         this.#storage.attempts.update(attemptId, { reservationStatus: 'active' });
@@ -1575,6 +1632,21 @@ export class MochiyaOrchestratorService {
 
   /** 起動前確定拒否（外部プロセス未起動）: 意図を CANCELLED にし、予約とスロットを解放する（R1-11）。 */
   #preLaunchRejected(intent: DispatchIntentRecord, reservationId: string, error: { name: string; message: string }): MochiyaToolResult {
+    this.#finalizePreLaunch(intent, reservationId, error.name);
+    return this.#reject('PRE_LAUNCH_REJECTED', {
+      launched: false,
+      intent: this.#requireIntent(intent.idempotencyKeyHash),
+      attempt: this.#storage.attempts.get(intent.attemptId),
+      reservation: this.#quota.getReservation(reservationId),
+      error,
+    });
+  }
+
+  /**
+   * 未起動と確定した意図の後始末（冪等）。意図が `INTENT_RECORDED` なら CANCELLED、予約が held / claimed なら解放し
+   * （スロットも解放される）、チェックポイントを残す。`cancelRun` が撤回済みの起動中の意図を確定させるときにも使う（R4-1）。
+   */
+  #finalizePreLaunch(intent: DispatchIntentRecord, reservationId: string, errorName: string): void {
     this.#storage.transaction(() => {
       const current = this.#requireIntent(intent.idempotencyKeyHash);
       if (current.status === 'INTENT_RECORDED') {
@@ -1589,16 +1661,42 @@ export class MochiyaOrchestratorService {
         runId: intent.runId,
         taskId: intent.taskId,
         reason: 'pre-launch-rejected',
-        summary: `attempt ${intent.attemptId}: pre-launch rejection confirmed (${error.name}); reservation and slot released`,
+        summary: `attempt ${intent.attemptId}: pre-launch rejection confirmed (${errorName}); reservation and slot released`,
       });
     });
-    return this.#reject('PRE_LAUNCH_REJECTED', {
-      launched: false,
-      intent: this.#requireIntent(intent.idempotencyKeyHash),
-      attempt: this.#storage.attempts.get(intent.attemptId),
-      reservation: this.#quota.getReservation(reservationId),
-      error,
-    });
+  }
+
+  /**
+   * 起動許可の確認（R4-1・同期）。起動してよくなければ固定の理由コード、よければ null。
+   * 撤回（取消・不一致停止）に加え、現在の永続状態からも判定する（撤回の取りこぼしがあっても fail-closed）:
+   * Run の停止・取消・終端 / 計画の失効 / 意図が `INTENT_RECORDED` でない / 予約が `claimed` でない /
+   * プールの plan 変更（lifecycle・planEpoch の不一致）。
+   */
+  #launchDenied(permit: LaunchPermit, plan: PlanSnapshot): string | null {
+    if (permit.revoked !== null) return permit.revoked;
+    const run = this.#storage.runs.get(permit.runId);
+    if (run === null) return 'run-not-found';
+    if (this.#isHalted(permit.runId)) return 'run-halted';
+    if (!isDispatchableRunStatus(run.status)) return `run-not-dispatchable:${run.status}`;
+    if (plan.invalidatedReason !== null) return 'plan-invalidated';
+    const intent = this.#storage.dispatchIntents.getByIdempotencyKeyHash(permit.idempotencyKeyHash);
+    if (intent === null || intent.status !== 'INTENT_RECORDED') return 'intent-not-owned';
+    const reservation = this.#quota.getReservation(permit.reservationId);
+    if (reservation === null || reservation.status !== 'claimed') return 'reservation-not-claimed';
+    for (const [poolId, epoch] of Object.entries(reservation.planEpochs)) {
+      const pool = this.#quota.getPool(poolId);
+      if (pool === null) return 'pool-unbound';
+      if (pool.lifecycle === 'plan-change-pending' || pool.lifecycle === 'disabled') return 'pool-plan-change-pending';
+      if (pool.planEpoch !== epoch) return 'epoch-mismatch';
+    }
+    return null;
+  }
+
+  /** Run の起動中の dispatch の起動許可を同期で撤回する（取消・不一致停止から呼ぶ）。`exceptAttemptId` は撤回しない。 */
+  #revokeLaunchPermits(runId: string, reason: string, exceptAttemptId: string | null = null): void {
+    for (const permit of this.#launchPermits.values()) {
+      if (permit.runId === runId && permit.attemptId !== exceptAttemptId && permit.revoked === null) permit.revoked = reason;
+    }
   }
 
   #releaseIfHeld(reservationId: string, reason: string): void {
@@ -1912,9 +2010,20 @@ export class MochiyaOrchestratorService {
 
     const cancelled: string[] = [];
     const unresolved: Array<{ intentId: string; status: DispatchIntentStatus; reason: string }> = [];
+    // R4-1: 最初の await より前に、この Run で起動準備中の dispatch の起動許可を同期で撤回する。以降に起動の最終確認へ
+    // 到達した dispatch は（Run の状態が更新される前でも）外部起動しない。
+    this.#revokeLaunchPermits(input.runId, 'run-cancelled');
     for (const intent of this.#unresolvedIntentsFor((i) => i.runId === input.runId)) {
       if (this.#inflight.has(intent.intentId)) {
-        unresolved.push({ intentId: intent.intentId, status: intent.status, reason: 'launch-in-flight' });
+        // 外部起動の呼出し前（pre-launch）で撤回済みなら未起動と確定しているので、ここで意図・予約・スロットを確定させる。
+        // ランナー呼出し中（launching）のものは起動済みか確定できないので、従来どおり未確定として残す。
+        const permit = this.#permitForIntent(intent.intentId);
+        if (permit !== undefined && permit.phase === 'pre-launch' && permit.revoked !== null) {
+          this.#finalizePreLaunch(intent, permit.reservationId, 'LaunchPermissionRevoked');
+          cancelled.push(intent.intentId);
+        } else {
+          unresolved.push({ intentId: intent.intentId, status: intent.status, reason: 'launch-in-flight' });
+        }
         continue;
       }
       let externalRunId = intent.externalRunId;
@@ -2225,6 +2334,8 @@ export class MochiyaOrchestratorService {
     executedLabel: string;
     runtimeViolation: string | null;
   }): void {
+    // R4-1: 同じ Run で起動準備中（await 中）の別の dispatch が、停止後に外部起動しないよう、起動許可を同期で撤回する
+    this.#revokeLaunchPermits(params.runId, 'run-halted', params.attemptId);
     this.#controller.recordCheckpoint({
       runId: params.runId,
       taskId: params.taskId,
@@ -2365,6 +2476,11 @@ export class MochiyaOrchestratorService {
     if (target === 'RECONCILED_COMPLETED') patch.failureKind = null;
     if (outcome.finish && attempt.endedAt === null) patch.endedAt = at;
     this.#storage.attempts.update(attempt.attemptId, patch);
+  }
+
+  #permitForIntent(intentId: string): LaunchPermit | undefined {
+    for (const permit of this.#launchPermits.values()) if (permit.intentId === intentId) return permit;
+    return undefined;
   }
 
   #unresolvedIntentsFor(match: (i: DispatchIntentRecord) => boolean): DispatchIntentRecord[] {

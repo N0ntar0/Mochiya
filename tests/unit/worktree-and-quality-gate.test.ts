@@ -967,15 +967,15 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(await g(fx.repo, 'ls-tree', 'HEAD', 'contracts/sub'), '', 'gitlink は混入していない');
   });
 
-  it('R3-3: マージ直後に MERGE_HEAD が消失（git merge --quit 相当）してステージ変更が残留しても、後始末でクリーン復旧し復旧不能なら MERGE_ABORT_FAILED を返す', async () => {
-    const fx = await makeRepo();
-    const wt = await makeWorktree(fx, 'quit-case');
-    write(wt.dir, 'app/new-r3.ts', body('new-r3'));
-    const sha = await commitAll(wt.dir, 'add app/new-r3.ts');
-    await integrationBranch(fx);
-    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+  it('R3-3 / R5-1: MERGE_HEAD 消失時（merge --quit 等）やステージ済み並行編集がある場合は自動 reset せず変更を保全し MERGE_ABORT_FAILED を返す', async () => {
+    // ケース 1 (R3-3): merge --no-commit 直後に git merge --quit で MERGE_HEAD を消す → 自動 reset せず MERGE_ABORT_FAILED を返す
+    const fx1 = await makeRepo();
+    const wt1 = await makeWorktree(fx1, 'quit-case');
+    write(wt1.dir, 'app/new-r3.ts', body('new-r3'));
+    const sha1 = await commitAll(wt1.dir, 'add app/new-r3.ts');
+    await integrationBranch(fx1);
+    const head1 = await g(fx1.repo, 'rev-parse', 'HEAD');
 
-    // ケース 1: merge --no-commit 直後に git merge --quit で MERGE_HEAD を消す → 後始末（reset）でクリーンに戻る
     const quitRunner: Parameters<typeof integrateSequentially>[0]['runner'] = {
       async run(command, args, opts) {
         const out = await runner.run(command, args, opts);
@@ -985,32 +985,71 @@ describe('RG-HIGH-7 integrateSequentially', () => {
         return out;
       },
     };
-    const res1 = await integrateSequentially({ runner: quitRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    const res1 = await integrateSequentially({ runner: quitRunner, repoDir: fx1.repo, units: [unit('a', wt1.branch, sha1, fx1.base)] });
     assert.equal(res1.ok, false);
-    assert.equal(res1.rejections[0]?.code, 'GIT_COMMAND_FAILED');
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
-    assert.equal(await g(fx.repo, 'status', '--porcelain'), '', '残留した A  app/new-r3.ts が後始末で消去されている');
-    assert.equal(existsSync(join(fx.repo, 'app/new-r3.ts')), false);
+    assert.ok(res1.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res1.rejections));
+    assert.ok(res1.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res1.rejections));
+    assert.equal(await g(fx1.repo, 'rev-parse', 'HEAD'), head1);
 
-    // ケース 2: さらに後始末（reset）も失敗させると、MERGE_ABORT_FAILED を確実に返す
-    const unrecoverableRunner: Parameters<typeof integrateSequentially>[0]['runner'] = {
+    // ケース 2 (R5-1 経路 1): マージ直前に利用者が編集・git add → merge exit 2 → 最初の状態取得のみ失敗
+    // → reset --merge せず利用者のステージ済み編集を保全し、MERGE_ABORT_FAILED を返す
+    const fx2 = await makeRepo();
+    const wt2 = await makeWorktree(fx2, 'r5-staged-before-merge');
+    write(wt2.dir, 'app/index.ts', `${body('app-index')}// child change\n`);
+    const sha2 = await commitAll(wt2.dir, 'child edits app/index.ts');
+    await integrationBranch(fx2);
+    const head2 = await g(fx2.repo, 'rev-parse', 'HEAD');
+    const stagedUserContent = `${body('app-index')}// precious staged user edit\n`;
+    let injectedStaged = false;
+    let failedStateOnce = false;
+    const r5Path1Runner: Parameters<typeof integrateSequentially>[0]['runner'] = {
       async run(command, args, opts) {
-        if (args[0] === 'reset') {
-          return { exitCode: 1, signal: null, stdout: '', stderr: 'injected reset failure', timedOut: false, truncated: false, durationMs: 0 };
+        if (!injectedStaged && args[0] === 'merge' && args.includes('--no-commit')) {
+          injectedStaged = true;
+          write(fx2.repo, 'app/index.ts', stagedUserContent);
+          await g(fx2.repo, 'add', 'app/index.ts');
         }
+        if (injectedStaged && !failedStateOnce && args[0] === 'rev-parse' && args.includes('--absolute-git-dir')) {
+          failedStateOnce = true;
+          return { exitCode: 128, signal: null, stdout: '', stderr: 'injected state probe failure', timedOut: false, truncated: false, durationMs: 0 };
+        }
+        return runner.run(command, args, opts);
+      },
+    };
+    const res2 = await integrateSequentially({ runner: r5Path1Runner, repoDir: fx2.repo, units: [unit('a', wt2.branch, sha2, fx2.base)] });
+    assert.equal(res2.ok, false);
+    assert.ok(res2.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res2.rejections));
+    assert.ok(res2.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res2.rejections));
+    assert.equal(await g(fx2.repo, 'rev-parse', 'HEAD'), head2);
+    assert.equal(readFileSync(join(fx2.repo, 'app/index.ts'), 'utf8').replace(/\r\n/g, '\n'), stagedUserContent, '利用者のステージ済み編集が保全されている');
+    assert.match(await g(fx2.repo, 'status', '--porcelain'), /M\s+app\/index\.ts/);
+
+    // ケース 3 (R5-1 経路 2): マージ成功 → merge --quit → 利用者が別ファイルを編集・git add
+    // → reset --merge せず利用者のステージ済み編集を保全し、MERGE_ABORT_FAILED を返す
+    const fx3 = await makeRepo();
+    const wt3 = await makeWorktree(fx3, 'r5-staged-after-quit');
+    write(wt3.dir, 'app/new-r5.ts', body('new-r5'));
+    const sha3 = await commitAll(wt3.dir, 'add app/new-r5.ts');
+    await integrationBranch(fx3);
+    const head3 = await g(fx3.repo, 'rev-parse', 'HEAD');
+    const otherUserContent = '// precious user staged doc\n';
+    const r5Path2Runner: Parameters<typeof integrateSequentially>[0]['runner'] = {
+      async run(command, args, opts) {
         const out = await runner.run(command, args, opts);
         if (args[0] === 'merge' && args.includes('--no-commit') && out.exitCode === 0) {
           await runner.run(command, ['merge', '--quit'], opts);
+          write(fx3.repo, 'docs/user-staged.md', otherUserContent);
+          await g(fx3.repo, 'add', 'docs/user-staged.md');
         }
         return out;
       },
     };
-    const res2 = await integrateSequentially({ runner: unrecoverableRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-    assert.equal(res2.ok, false);
-    assert.ok(res2.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res2.rejections));
-    assert.ok(res2.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res2.rejections));
-    // 後片付け
-    await g(fx.repo, 'reset', '--hard', 'HEAD');
+    const res3 = await integrateSequentially({ runner: r5Path2Runner, repoDir: fx3.repo, units: [unit('a', wt3.branch, sha3, fx3.base)] });
+    assert.equal(res3.ok, false);
+    assert.ok(res3.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res3.rejections));
+    assert.ok(res3.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res3.rejections));
+    assert.equal(await g(fx3.repo, 'rev-parse', 'HEAD'), head3);
+    assert.equal(readFileSync(join(fx3.repo, 'docs/user-staged.md'), 'utf8').replace(/\r\n/g, '\n'), otherUserContent, '利用者の別ファイルステージ済み編集が保全されている');
   });
 
   it('R4-1: 事前検査後・マージ直前に利用者が未コミット編集を加えた場合、編集を消去せず保全したまま MERGE_ABORT_FAILED を報告する', async () => {

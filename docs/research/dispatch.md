@@ -238,3 +238,21 @@
 - 脅威モデル（Round 10 以降に明示）: 単一ライターのリースは、複数プロセス・パスの別名・異常終了・引き継ぎ・通常の SQLite / OS の挙動による誤用を防ぐ。動作中の SQLite ファイルを手作業で意図的に操作する行為は対象外（LOW）。
 - 既知の制約（ガイドに記載）: `--live` の DB は `--live` のプロセスだけが書く／書込みプロセス以外からの取消は不可／既定構成では実行中スレッドを中断できない／壊れた・他ホストのリース記録は手動で解消。
 - 3-OS CI（`4469192`、[run 50299490053](https://github.com/N0ntar0/Mochiya/actions/runs/50299490053)）: Linux / Windows / macOS すべて成功し、Round 12 の条件を満たして **Go**。Windows では使用中サイドカーの rename を OS が `EBUSY` で拒否したため、R9-1 の 2 テストは理由付きの `not-run`（入れ替え自体が起きない）。それ以外のハードリンク・シンボリックリンクのテストは Windows でも実行・成功。
+
+---
+
+## AO-018（Issue #27）照合後の Run / Task 前進 委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（不具合の実機観測・統合・R1 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | 初回 `--live` 実行で、照合後に Run / Task が `RUNNING` のまま残ることを観測。範囲照合・全テスト再実行 | Claude Max | **PASS** |
+| Wave 1（実装） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。実行先一致を確認 | Claude Max | **PASS**（`58f2800`） |
+| 独立レビュー Round 1（`58f2800`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり（`reviewIndependence: independent`） | ChatGPT Plus | **No-Go**（HIGH 1 / LOW 1） |
+| 独立レビュー Round 2（`10fb838`） | 同上 | 独自再現で R1 解消を確認 | ChatGPT Plus | **Go**（新規指摘 0 件） |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (HIGH) | 古い attempt への再報告で、後続 attempt が実行中・失敗済みでも Task / Run を成功にできた | **採用・親が修正**（`10fb838`）。検証待ちの一覧と再報告の適格性を共通の判定（最新 attempt が成功・未解決の attempt なし）に統一し、それ以外は `notLatestAttempt` で拒否 |
+| R1-2 (LOW) | 停止中の Run に、実行できない検証待ちが表示された | **採用・親が修正**（`10fb838`）。停止中は一覧に出さない |
+
+- 未解決: `RECONCILED_FAILED` 後の `replan_task` が例外になる（別 Issue 候補）。DAG runner 独自の復旧は対象外。

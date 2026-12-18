@@ -63,7 +63,6 @@ import type {
   TaskPacket,
   TaskRecord,
   UsagePoolBinding,
-  ReasoningEffort,
 } from '../core/contracts/schemas.ts';
 import {
   allowListedId,

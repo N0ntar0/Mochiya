@@ -23,6 +23,7 @@ import { stringify as stringifyYaml } from 'yaml';
 import { runCli } from '../../src/cli/index.ts';
 import type { CliRuntime, CliWriter } from '../../src/cli/index.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
+import { costMultiplier } from '../../src/core/router/cost.ts';
 import type { AgentLaunchRequest, AgentLaunchResult, AgentLookupResult, AgentRunner, QuotaSource } from '../../src/core/contracts/ports.ts';
 import type { ExecutionRecord, ModelsConfig, PolicyConfig, PoolSnapshot, QuotaWindow, RouteKey } from '../../src/core/contracts/schemas.ts';
 import { stratifyRecords } from '../../src/core/analytics/index.ts';
@@ -34,6 +35,7 @@ import { SqliteStorage, WriterLeaseNotHeldError } from '../../src/storage/index.
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const policyPath = join(repoRoot, 'config', 'policies.yaml');
 const policy: PolicyConfig = loadPolicyConfig(policyPath);
+const round3 = (v: number): number => Math.round(v * 1000) / 1000;
 const tempRoot = mkdtempSync(join(tmpdir(), 'mochiya ao012 analytics '));
 after(() => rmSync(tempRoot, { recursive: true, force: true }));
 
@@ -314,7 +316,9 @@ describe('実績記録: 確定した試行ごとに 1 件（確定経路ごと�
     assert.equal(record.internalRetryCount, 0);
     // 予測消費: 予約の窓別の期待値・上側（load 2 の事前値）と、観測差分の基準（起動直前の観測残量）
     const session = record.predicted.find((p) => p.windowId === 'session');
-    assert.deepEqual([session?.expectedPercent, session?.upperPercent, session?.baselineRemainingPercent, session?.scopeKey], [2, 4, 80, '*']);
+    // 予測は予約の見積り（事前値 × AO-022 の相対コスト係数。上側は縮めない）をそのまま写す
+    const m = costMultiplier(policy.routing.costMultipliers, 3, 'high');
+    assert.deepEqual([session?.expectedPercent, session?.upperPercent, session?.baselineRemainingPercent, session?.scopeKey], [round3(2 * m), round3(4 * Math.max(1, m)), 80, '*']);
     assert.ok(record.predicted.some((p) => p.windowId === 'weekly_all'));
     // 観測消費はまだ無く、未観測として明示する（% ポイントの値も API 換算も捏造しない）
     assert.deepEqual([record.observedAttribution, record.observedSource, record.observedAt, record.observed], ['unknown', 'none', null, []]);

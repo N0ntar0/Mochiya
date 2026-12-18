@@ -1,0 +1,376 @@
+/**
+ * `mochiya` CLI（AO-009）。
+ *
+ *   mochiya doctor [--json] [--repo <dir>] [--policy <path>] [--models <path>]
+ *   mochiya plan --dry-run [--json] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+ *   mochiya run [--json] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+ *   mochiya mcp [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+ *
+ * - `plan --dry-run` は外部起動を一切行わず、`DecisionRecord` と強制範囲外通知を出力する。
+ * - `run` は `MochiyaOrchestratorService`（`plan_task` → `dispatch_task`）経由の管理実行だけを行い、
+ *   承認待ち・安全停止・実行先不一致停止を構造化して出力する（終了コード 3）。
+ * - `mcp` はローカル stdio MCP サーバーを起動する（ネットワーク待受なし）。
+ * - 実行時の依存（ライブカタログ・AgentRunner・QuotaSource）は `createRuntime` で注入する。既定の構成はライブカタログを
+ *   持たないため全ルートが catalog-missing となり、何も起動しない（安全側）。
+ *
+ * 終了コード: 0 = 成功 / 1 = 実行時エラー / 2 = 使い方の誤り / 3 = 安全停止・承認待ち・拒否。
+ */
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import type { Readable, Writable } from 'node:stream';
+import { pathToFileURL } from 'node:url';
+import { parse as parseYaml } from 'yaml';
+import type { BinaryResolver } from '../core/contracts/ports.ts';
+import type { ModelsConfig, PolicyConfig } from '../core/contracts/schemas.ts';
+import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
+import { redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
+import type { PoolObservation, RouterRoute } from '../core/router/router.ts';
+import { ENFORCEMENT_NOTICE, MochiyaOrchestratorService } from '../mcp/service.ts';
+import type { MochiyaToolResult, RouteCatalogSnapshot } from '../mcp/service.ts';
+import { MochiyaStdioMcpServer } from '../mcp/stdio-server.ts';
+import { SqliteStorage } from '../storage/index.ts';
+import { formatDoctorReport, runDoctor } from './doctor.ts';
+import type { DoctorCatalog } from './doctor.ts';
+
+export const USAGE = `usage:
+  mochiya doctor [--json] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya plan --dry-run [--json] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya run [--json] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya mcp [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya --help
+`;
+
+export const EXIT = { ok: 0, error: 1, usage: 2, halted: 3 } as const;
+
+export interface CliWriter {
+  write(chunk: string): unknown;
+}
+
+/** CLI が必要とするサービスの最小形。 */
+export interface CliService {
+  callTool(name: string, args: unknown): Promise<MochiyaToolResult>;
+}
+
+export interface CliRuntime {
+  service: CliService;
+  close(): void;
+}
+
+export interface CliRuntimeOptions {
+  repoRoot: string;
+  dbPath: string;
+  policyPath: string;
+  modelsPath: string;
+}
+
+export interface CliDeps {
+  stdout?: CliWriter;
+  stderr?: CliWriter;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  binaryResolver?: BinaryResolver;
+  catalog?: DoctorCatalog | null;
+  billingEvidence?: ReadonlyArray<{ routeId: string; billing: unknown }> | null;
+  quotaSnapshots?: readonly PoolObservation[] | null;
+  now?: () => Date;
+  /** 実行時の構成（サービス・ストレージ）。未指定なら `createDefaultRuntime`。 */
+  createRuntime?: (options: CliRuntimeOptions) => CliRuntime | Promise<CliRuntime>;
+  mcpInput?: Readable;
+  mcpOutput?: Writable;
+}
+
+// ---------------------------------------------------------------------------
+// 引数解析
+// ---------------------------------------------------------------------------
+
+class UsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UsageError';
+  }
+}
+
+interface ParsedArgs {
+  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'help';
+  json: boolean;
+  dryRun: boolean;
+  input: string | null;
+  repo: string | null;
+  policy: string | null;
+  models: string | null;
+  db: string | null;
+}
+
+const VALUE_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
+  doctor: ['--repo', '--policy', '--models'],
+  plan: ['--input', '--db', '--repo', '--policy', '--models'],
+  run: ['--input', '--db', '--repo', '--policy', '--models'],
+  mcp: ['--db', '--repo', '--policy', '--models'],
+  help: [],
+};
+const BOOL_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
+  doctor: ['--json'],
+  plan: ['--json', '--dry-run'],
+  run: ['--json'],
+  mcp: [],
+  help: [],
+};
+
+export function parseArgs(argv: readonly string[]): ParsedArgs {
+  if (argv.length === 0) throw new UsageError('missing command');
+  if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
+    return { command: 'help', json: false, dryRun: false, input: null, repo: null, policy: null, models: null, db: null };
+  }
+  const command = argv[0];
+  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp') throw new UsageError('unknown command');
+  const out: ParsedArgs = { command, json: false, dryRun: false, input: null, repo: null, policy: null, models: null, db: null };
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const flag = eq > 0 ? arg.slice(0, eq) : arg;
+    if (BOOL_FLAGS[command].includes(flag) && eq < 0) {
+      if (flag === '--json') out.json = true;
+      if (flag === '--dry-run') out.dryRun = true;
+      continue;
+    }
+    if (VALUE_FLAGS[command].includes(flag)) {
+      let value: string | undefined;
+      if (eq > 0) value = arg.slice(eq + 1);
+      else {
+        value = argv[i + 1];
+        i += 1;
+      }
+      if (value === undefined || value === '' || (eq < 0 && value.startsWith('--'))) throw new UsageError(`missing value for ${flag}`);
+      const key = flag.slice(2) as 'input' | 'repo' | 'policy' | 'models' | 'db';
+      out[key] = value;
+      continue;
+    }
+    throw new UsageError(arg.startsWith('-') ? `unknown flag ${flag}` : 'unexpected argument');
+  }
+  if (command === 'plan' && !out.dryRun) throw new UsageError('plan requires --dry-run (use `mochiya run` for managed execution)');
+  if ((command === 'plan' || command === 'run') && out.input === null) throw new UsageError('missing --input <file>');
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 既定の実行時構成
+// ---------------------------------------------------------------------------
+
+/**
+ * ライブカタログなしの既定カタログ。モデル設定のプロファイルをルートとして並べるが、ライブカタログで確認できないため
+ * すべて `inLiveCatalog: false`・課金 `unknown` とし、ルーターは HF-1 / HF-2 で除外する（何も起動しない）。
+ */
+export function offlineCatalog(models: ModelsConfig, policy: PolicyConfig): RouteCatalogSnapshot {
+  const effort = policy.routing.autoEffortLevels[0] ?? 'medium';
+  const routes: RouterRoute[] = models.profiles.map((p) => {
+    const binding = models.bindings.find((b) => b.match.providerInstanceId === p.providerInstanceId);
+    return {
+      routeId: `${p.providerInstanceId}::${p.modelId}::${effort}`,
+      providerInstanceId: p.providerInstanceId,
+      modelId: p.modelId,
+      reasoningEffort: effort,
+      providerOptions: {},
+      usagePool: { accountPoolId: binding?.accountPoolId ?? null, modelScopedPoolIds: [] },
+      billing: { class: 'unknown', verifiedAt: null, evidence: [] },
+      allowedInvocations: models.routes.defaults.allowedInvocations,
+      profile: { tier: p.tier, capabilities: p.capabilities, suitabilityPriors: p.suitabilityPriors, providerInstanceId: p.providerInstanceId },
+      ...(p.modelFamilyKey === undefined ? {} : { modelFamilyKey: p.modelFamilyKey }),
+      catalogVersion: 'offline',
+      availability: { inLiveCatalog: false, providerEnabled: false, authenticated: false, optionValuesSupported: false },
+    };
+  });
+  return { catalogVersion: 'offline', routes, runtimeModes: [] };
+}
+
+/** 既定の構成: ファイル（または `:memory:`）SQLite + ライブカタログなし + AgentRunner なし。 */
+export function createDefaultRuntime(options: CliRuntimeOptions): CliRuntime {
+  const policy = loadPolicyConfig(options.policyPath);
+  const models = loadModelsConfig(options.modelsPath);
+  const storage = new SqliteStorage({ dbPath: options.dbPath });
+  const service = new MochiyaOrchestratorService({ storage, policy, models, catalog: { getCatalog: () => offlineCatalog(models, policy) } });
+  return { service, close: () => storage.close() };
+}
+
+// ---------------------------------------------------------------------------
+// サブコマンド
+// ---------------------------------------------------------------------------
+
+function readInputFile(path: string): unknown {
+  const text = readFileSync(path, 'utf8');
+  // JSON は YAML のサブセットなので YAML パーサーで両方を読む
+  return parseYaml(text);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function emit(out: CliWriter, json: boolean, payload: Record<string, unknown>, text: string[]): void {
+  const safe = redactValue(payload);
+  if (json) out.write(`${JSON.stringify(safe, null, 2)}\n`);
+  else out.write(`${redactText(text.join('\n'))}\n`);
+}
+
+function summaryOf(result: MochiyaToolResult): string {
+  const decision = result.decision;
+  return isRecord(decision) && typeof decision.summary === 'string' ? decision.summary : '';
+}
+
+async function withRuntime<T>(deps: CliDeps, args: ParsedArgs, fn: (runtime: CliRuntime) => Promise<T>): Promise<T> {
+  const cwd = deps.cwd ?? process.cwd();
+  const repoRoot = resolve(cwd, args.repo ?? '.');
+  const env = deps.env ?? process.env;
+  const runtimeOptions: CliRuntimeOptions = {
+    repoRoot,
+    dbPath: args.db === null ? (env.MOCHIYA_DB_PATH ?? ':memory:') : args.db === ':memory:' ? ':memory:' : resolve(cwd, args.db),
+    policyPath: resolve(cwd, args.policy ?? join(repoRoot, 'config', 'policies.yaml')),
+    modelsPath: resolve(cwd, args.models ?? join(repoRoot, 'config', 'models.example.yaml')),
+  };
+  const runtime = await (deps.createRuntime ?? createDefaultRuntime)(runtimeOptions);
+  try {
+    return await fn(runtime);
+  } finally {
+    runtime.close();
+  }
+}
+
+async function cmdDoctor(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
+  const cwd = deps.cwd ?? process.cwd();
+  const repoRoot = resolve(cwd, args.repo ?? '.');
+  const report = runDoctor({
+    repoRoot,
+    ...(deps.platform === undefined ? {} : { platform: deps.platform }),
+    ...(deps.binaryResolver === undefined ? {} : { binaryResolver: deps.binaryResolver }),
+    ...(deps.env === undefined ? {} : { env: deps.env }),
+    ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
+    ...(deps.billingEvidence === undefined ? {} : { billingEvidence: deps.billingEvidence }),
+    ...(deps.quotaSnapshots === undefined ? {} : { quotaSnapshots: deps.quotaSnapshots }),
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+    ...(args.policy === null ? {} : { policyConfigPath: resolve(cwd, args.policy) }),
+    ...(args.models === null ? {} : { modelsConfigPath: resolve(cwd, args.models) }),
+  });
+  if (args.json) out.write(`${JSON.stringify(report, null, 2)}\n`);
+  else out.write(formatDoctorReport(report));
+  return report.ok ? EXIT.ok : EXIT.error;
+}
+
+async function cmdPlan(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
+  const input = readInputFile(resolve(deps.cwd ?? process.cwd(), args.input as string));
+  if (!isRecord(input)) throw new UsageError('--input must contain a plan_task object');
+  return withRuntime(deps, args, async (runtime) => {
+    const result = await runtime.service.callTool('plan_task', { ...input, dryRun: true });
+    emit(out, args.json, { status: result.ok ? 'planned' : 'rejected', launches: 0, result }, [
+      `plan (dry-run): ${result.ok ? String(result.outcome) : `rejected (${String(result.reason ?? 'error')})`}`,
+      `planId: ${String(result.planId ?? '-')}`,
+      `launches: 0`,
+      summaryOf(result),
+      `notice: ${ENFORCEMENT_NOTICE}`,
+    ]);
+    return result.ok ? EXIT.ok : EXIT.halted;
+  });
+}
+
+type RunStatusLabel = 'launched' | 'approval-required' | 'paused' | 'halted-route-mismatch' | 'unknown-outcome' | 'rejected';
+
+async function cmdRun(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
+  const input = readInputFile(resolve(deps.cwd ?? process.cwd(), args.input as string));
+  if (!isRecord(input) || !isRecord(input.plan) || input.packet === undefined) {
+    throw new UsageError('--input must contain { plan: <plan_task args>, packet: <TaskPacket>, idempotencyKey?, stepId? }');
+  }
+  const planArgs = input.plan;
+  return withRuntime(deps, args, async (runtime) => {
+    const plan = await runtime.service.callTool('plan_task', { ...planArgs, dryRun: false });
+    let status: RunStatusLabel;
+    let dispatch: MochiyaToolResult | null = null;
+    if (!plan.ok) status = 'rejected';
+    else if (plan.outcome === 'needs-approval') status = 'approval-required';
+    else if (plan.outcome !== 'selected' || plan.dispatchable !== true) status = 'paused';
+    else {
+      const idempotencyKey = typeof input.idempotencyKey === 'string' && input.idempotencyKey !== '' ? input.idempotencyKey : `cli-${randomBytes(12).toString('hex')}`;
+      dispatch = await runtime.service.callTool('dispatch_task', {
+        runId: plan.runId,
+        taskId: plan.taskId,
+        planId: plan.planId,
+        idempotencyKey,
+        packet: input.packet,
+        ...(typeof input.stepId === 'string' ? { stepId: input.stepId } : {}),
+      });
+      if (dispatch.halted === true) status = 'halted-route-mismatch';
+      else if (dispatch.reason === 'LAUNCH_OUTCOME_UNKNOWN') status = 'unknown-outcome';
+      else if (dispatch.ok && dispatch.launched === true) status = 'launched';
+      else status = 'rejected';
+    }
+    emit(out, args.json, { status, plan, dispatch, enforcementNotice: ENFORCEMENT_NOTICE }, [
+      `run: ${status}`,
+      `plan: ${String(plan.outcome ?? plan.reason ?? '-')} (planId ${String(plan.planId ?? '-')})`,
+      dispatch === null ? 'dispatch: not attempted' : `dispatch: ${dispatch.launched === true ? 'launched' : `not launched (${String(dispatch.reason ?? 'error')})`}`,
+      summaryOf(plan),
+      `notice: ${ENFORCEMENT_NOTICE}`,
+    ]);
+    return status === 'launched' ? EXIT.ok : EXIT.halted;
+  });
+}
+
+async function cmdMcp(args: ParsedArgs, deps: CliDeps, err: CliWriter): Promise<number> {
+  return withRuntime(deps, args, async (runtime) => {
+    const server = new MochiyaStdioMcpServer({
+      service: runtime.service,
+      ...(deps.mcpInput === undefined ? {} : { input: deps.mcpInput }),
+      ...(deps.mcpOutput === undefined ? {} : { output: deps.mcpOutput }),
+      log: err,
+    });
+    await server.start();
+    return EXIT.ok;
+  });
+}
+
+/** CLI のエントリポイント（テストから直接呼べる）。終了コードを返す。 */
+export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promise<number> {
+  const out = deps.stdout ?? process.stdout;
+  const err = deps.stderr ?? process.stderr;
+  let args: ParsedArgs;
+  try {
+    args = parseArgs(argv);
+  } catch (error) {
+    err.write(`mochiya: ${error instanceof Error ? redactText(error.message) : 'invalid arguments'}\n${USAGE}`);
+    return EXIT.usage;
+  }
+  try {
+    switch (args.command) {
+      case 'help':
+        out.write(USAGE);
+        return EXIT.ok;
+      case 'doctor':
+        return await cmdDoctor(args, deps, out);
+      case 'plan':
+        return await cmdPlan(args, deps, out);
+      case 'run':
+        return await cmdRun(args, deps, out);
+      case 'mcp':
+        return await cmdMcp(args, deps, err);
+    }
+  } catch (error) {
+    if (error instanceof UsageError) {
+      err.write(`mochiya: ${redactText(error.message)}\n${USAGE}`);
+      return EXIT.usage;
+    }
+    const safe = summarizeError(error);
+    err.write(`mochiya: ${safe.name}: ${safe.message}\n`);
+    return EXIT.error;
+  }
+}
+
+// 直接実行されたときだけ起動する（テストからの import では何もしない）
+const entry = process.argv[1];
+if (entry !== undefined && import.meta.url === pathToFileURL(resolve(entry)).href) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    () => {
+      process.exitCode = EXIT.error;
+    },
+  );
+}

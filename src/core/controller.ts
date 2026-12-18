@@ -273,6 +273,20 @@ function attemptOutcomeFor(status: DispatchIntentStatus): { status: AttemptStatu
   }
 }
 
+/**
+ * 確定済みの失敗種別から、`classifyFailure` で同じ種別に分類される正準シグナル（AO-020）。分類表を複製せず `classifyFailure` を
+ * 唯一の正本にするための対応表で、`evaluateFinalizedFailure` が保存済みの `failureKind` から分類を復元するときだけ使う。
+ */
+const CANONICAL_SIGNAL_FOR_KIND: Readonly<Record<FailureKind, FailureSignal>> = {
+  cancelled: { status: 'cancelled' },
+  permission_or_input_required: { errorCode: 'permission_denied' },
+  quota_rate_limit: { errorCode: 'rate_limit_exceeded' },
+  transient_infra: { errorCode: 'timeout' },
+  code_test_failure: { errorCode: 'test_failed' },
+  design_quality_failure: { errorCode: 'quality_gate_rejected' },
+  unknown: { status: 'failed' },
+};
+
 function defaultIdFactory(prefix: string): string {
   return `${prefix}_${randomBytes(12).toString('hex')}`;
 }
@@ -777,18 +791,7 @@ export class ControllerCore {
       }
 
       const updated = this.#requireAttempt(attemptId);
-      const run = this.#requireRun(updated.runId);
-      const budget = evaluateRetryBudget(
-        this.#storage.attempts.listByTask(taskId),
-        { route: options.nextRoute ?? null, replanCount: run.replanCount },
-        this.#policy,
-      );
-      const retryAllowed = finalized && classification.retryable && budget.allowed;
-      const nextAction: FailureNextAction = finalized
-        ? ControllerCore.#nextActionFor(classification, retryAllowed)
-        : classification.kind === 'permission_or_input_required'
-          ? 'pause_for_user'
-          : 'await_termination';
+      const { budget, retryAllowed, nextAction } = this.#decideFailure(updated, classification, finalized, options.nextRoute);
 
       const checkpoint = this.#insertCheckpoint({
         runId: updated.runId,
@@ -802,6 +805,85 @@ export class ControllerCore {
       const finalIntent = intent === null ? null : this.#requireIntent(intent.idempotencyKeyHash);
       return { classification, finalized, attempt: updated, intent: finalIntent, checkpoint, budget, retryAllowed, nextAction };
     });
+  }
+
+  /**
+   * 照合などで既に失敗が確定した attempt（`FAILED` + 意図 `RECONCILED_FAILED`）を、通常の失敗報告と同じ規則（保守的な分類・累積リトライ上限・
+   * 次の行動）で評価する（AO-020）。`classifyAndRecordFailure` と違い、終了済みの attempt へ二度目の終端記録（`endedAt` / 意図 / attempt 状態）を
+   * 書かない。分類は呼び出し元のシグナルではなく、確定時に記録された `failureKind`（無ければ `unknown`）を使うので、後から分類を緩めて
+   * 上限を迂回することはできない。内部リトライ回数は単調非減少で記録する（冪等・上限を緩めない）。
+   *
+   * 冪等: 同じ attempt・同じ種別のチェックポイントが既にあれば（通常の失敗報告が残したものを含む）、新しく作らず再利用する。
+   * 呼び出し元（サービス）が、最新の attempt であること・Run が未処理であることを確認したうえで Run の遷移を行う。
+   *
+   * 終了していない attempt・失敗以外で終了した attempt・`RECONCILED_FAILED` 以外の意図は `InvalidStateTransitionError` で拒否する。
+   */
+  evaluateFinalizedFailure(
+    taskId: string,
+    attemptId: string,
+    options: Pick<RecordFailureOptions, 'internalRetryCount' | 'nextRoute'> = {},
+  ): FailureRecordResult {
+    return this.#storage.transaction(() => {
+      const attempt = this.#requireAttempt(attemptId);
+      if (attempt.taskId !== taskId) throw new Error('attempt does not belong to the task');
+      const intent = this.#anyIntentForAttempt(attemptId);
+      if (attempt.status !== 'FAILED' || attempt.endedAt === null) {
+        throw new InvalidStateTransitionError('attempt', attempt.status, 'FAILED');
+      }
+      if (intent !== null && intent.status !== 'RECONCILED_FAILED') {
+        throw new InvalidStateTransitionError('dispatch_intent', intent.status, 'RECONCILED_FAILED');
+      }
+
+      const kind: FailureKind = attempt.failureKind ?? 'unknown';
+      const classification: FailureClassification = {
+        ...classifyFailure(CANONICAL_SIGNAL_FOR_KIND[kind]),
+        evidence: ['finalized-attempt:stored-kind'],
+      };
+      if (options.internalRetryCount !== undefined) {
+        const internalRetryCount = Math.max(attempt.internalRetryCount ?? 0, Math.max(0, Math.trunc(options.internalRetryCount)));
+        if (internalRetryCount !== (attempt.internalRetryCount ?? 0)) this.#storage.attempts.update(attemptId, { internalRetryCount });
+      }
+
+      const updated = this.#requireAttempt(attemptId);
+      const { budget, retryAllowed, nextAction } = this.#decideFailure(updated, classification, true, options.nextRoute);
+      const prefix = `attempt ${updated.ordinal} `;
+      const existing = this.#storage.checkpoints
+        .listByRun(updated.runId)
+        .find((c) => c.taskId === taskId && c.reason === `failure:${classification.kind}` && c.summary.startsWith(prefix) && c.summary.includes('finalized=true'));
+      const checkpoint =
+        existing ??
+        this.#insertCheckpoint({
+          runId: updated.runId,
+          taskId,
+          reason: `failure:${classification.kind}`,
+          fromMode: null,
+          toMode: null,
+          summary: `attempt ${updated.ordinal} ${classification.kind}; finalized=true; action=${classification.action}; next=${nextAction}; budget=${budget.reason}`,
+        });
+      return { classification, finalized: true, attempt: updated, intent, checkpoint, budget, retryAllowed, nextAction };
+    });
+  }
+
+  /** 失敗の評価（累積リトライ予算・次の行動）。`classifyAndRecordFailure` と `evaluateFinalizedFailure` で同じ規則を使う。 */
+  #decideFailure(
+    attempt: AttemptRecord,
+    classification: FailureClassification,
+    finalized: boolean,
+    nextRoute: RouteKey | undefined,
+  ): { budget: RetryBudgetEvaluation; retryAllowed: boolean; nextAction: FailureNextAction } {
+    const run = this.#requireRun(attempt.runId);
+    const budget = evaluateRetryBudget(
+      this.#storage.attempts.listByTask(attempt.taskId),
+      { route: nextRoute ?? null, replanCount: run.replanCount },
+      this.#policy,
+    );
+    const retryAllowed = finalized && classification.retryable && budget.allowed;
+    const nextAction: FailureNextAction = finalized
+      ? ControllerCore.#nextActionFor(classification, retryAllowed)
+      : classification.kind === 'permission_or_input_required'
+        ? 'pause_for_user'
+        : 'await_termination';
+    return { budget, retryAllowed, nextAction };
   }
 
   static #nextActionFor(classification: FailureClassification, retryAllowed: boolean): FailureNextAction {

@@ -61,7 +61,7 @@ import type {
   UsagePoolBinding,
 } from '../core/contracts/schemas.ts';
 import { ControllerCore } from '../core/controller.ts';
-import type { FailureNextAction, IntentReconciliation } from '../core/controller.ts';
+import type { FailureNextAction, FailureRecordResult, IntentReconciliation } from '../core/controller.ts';
 import { planExecutionMode } from '../core/mode-planner/planner.ts';
 import type { ModePlanResult } from '../core/mode-planner/planner.ts';
 import { QuotaRefreshCoordinator, displayRouteId, pressureBand, quotaSourceKey, windowCapacityReason, windowKeyOf, windowKeyString } from '../core/quota/cache.ts';
@@ -82,6 +82,7 @@ import {
   canTransitionRun,
   isDispatchableRunStatus,
   isDispatchableTaskStatus,
+  isTerminalAttemptStatus,
   isTerminalDispatchIntentStatus,
   isTerminalRunStatus,
   isTerminalTaskStatus,
@@ -765,6 +766,12 @@ const PLAN_DECISION_HIGH_RISK = /^kind=\S+ mode=\S+ action=\S+ risk=(?:high|crit
 
 /** 完了を照合で確定した（証跡なし）Task が、検証の報告を待っていることを示すチェックポイントの理由。 */
 export const RESULT_AWAITING_VERIFICATION_REASON = 'result-awaiting-verification';
+
+/**
+ * `replan_task` が確定した失敗に対する再計画の判断を適用したことを示すチェックポイントの理由（AO-020）。同じ attempt への再呼び出しで
+ * Run の遷移・`replanCount` を二重に進めないための冪等性の印で、通常の失敗経路と照合で確定した失敗の経路の両方が残す。
+ */
+export const REPLAN_APPLIED_REASON = 'replan-applied';
 
 // ---------------------------------------------------------------------------
 // Run 単位の直列化（AO-016 R5）
@@ -2355,36 +2362,42 @@ export class MochiyaOrchestratorService {
       return this.#reportOnFinalizedAttempt(input, attempt, intent, gate, counts);
     }
 
-    let failure: { kind: FailureKind; nextAction: FailureNextAction | null } | null = null;
-    if (input.outcome === 'failed' && intent.status === 'DISPATCHED') {
-      const res = this.#controller.classifyAndRecordFailure(input.taskId, input.attemptId, input.failure ?? { status: 'failed' }, { externalTerminationConfirmed: true });
-      failure = { kind: res.classification.kind, nextAction: res.nextAction };
-    } else {
-      this.#storage.transaction(() => {
-        const current = this.#requireIntent(intent.idempotencyKeyHash);
-        if (input.outcome === 'completed') this.#applyIntent(current, 'RECONCILED_COMPLETED', {});
-        else if (input.outcome === 'cancelled') this.#applyIntent(current, 'CANCELLED', {});
-        else {
-          const kind = classifyFailure(input.failure ?? { status: 'failed' }).kind;
-          this.#applyIntent(current, 'RECONCILED_FAILED', { failureKind: kind });
-          failure = { kind, nextAction: null };
-        }
-      });
-    }
-    const reservationStatus = this.#syncReservation(input.attemptId);
-
-    let approval: unknown = null;
-    const checkpoint = this.#storage.transaction(() => {
-      if (input.outcome === 'completed') {
-        approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
+    // 分類・終端化から `result-reported` までを 1 つのトランザクションにする。途中で止まると、確定済みの失敗チェックポイントだけが
+    // 残り、`replan_task` が旧版の適用済みデータと誤認して再計画できなくなるため（AO-020 R2-1）。
+    const finalized = this.#storage.transaction(() => {
+      let failure: { kind: FailureKind; nextAction: FailureNextAction | null } | null = null;
+      if (input.outcome === 'failed' && intent.status === 'DISPATCHED') {
+        const res = this.#controller.classifyAndRecordFailure(input.taskId, input.attemptId, input.failure ?? { status: 'failed' }, { externalTerminationConfirmed: true });
+        failure = { kind: res.classification.kind, nextAction: res.nextAction };
+      } else {
+        this.#storage.transaction(() => {
+          const current = this.#requireIntent(intent.idempotencyKeyHash);
+          if (input.outcome === 'completed') this.#applyIntent(current, 'RECONCILED_COMPLETED', {});
+          else if (input.outcome === 'cancelled') this.#applyIntent(current, 'CANCELLED', {});
+          else {
+            const kind = classifyFailure(input.failure ?? { status: 'failed' }).kind;
+            this.#applyIntent(current, 'RECONCILED_FAILED', { failureKind: kind });
+            failure = { kind, nextAction: null };
+          }
+        });
       }
-      return this.#controller.recordCheckpoint({
-        runId: input.runId,
-        taskId: input.taskId,
-        reason: 'result-reported',
-        summary: `attempt ${attempt.ordinal} outcome=${input.outcome} gate=${gate} checks pass=${counts.pass} fail=${counts.fail} notRun=${counts.notRun} reviewed=${input.evidence?.reviewed === true}`,
+      const reservationStatus = this.#syncReservation(input.attemptId);
+
+      let approval: unknown = null;
+      const checkpoint = this.#storage.transaction(() => {
+        if (input.outcome === 'completed') {
+          approval = this.#advanceAfterCompletion({ runId: input.runId, taskId: input.taskId, gate }).approval;
+        }
+        return this.#controller.recordCheckpoint({
+          runId: input.runId,
+          taskId: input.taskId,
+          reason: 'result-reported',
+          summary: `attempt ${attempt.ordinal} outcome=${input.outcome} gate=${gate} checks pass=${counts.pass} fail=${counts.fail} notRun=${counts.notRun} reviewed=${input.evidence?.reviewed === true}`,
+        });
       });
+      return { failure, reservationStatus, approval, checkpoint };
     });
+    const { failure, reservationStatus, approval, checkpoint } = finalized;
     return this.#result('report_result', true, {
       finalized: true,
       qualityGate: gate,
@@ -2418,12 +2431,83 @@ export class MochiyaOrchestratorService {
     if (attempt === null || attempt.runId !== input.runId || attempt.taskId !== input.taskId) {
       return this.#result('replan_task', false, { reason: 'ATTEMPT_NOT_FOUND' });
     }
-    // 自由文 `message` は分類にのみ使われ、永続化・返却されない
-    const res = this.#controller.classifyAndRecordFailure(input.taskId, input.attemptId, input.signal, {
-      ...(input.externalTerminationConfirmed === undefined ? {} : { externalTerminationConfirmed: input.externalTerminationConfirmed }),
-      ...(input.internalRetryCount === undefined ? {} : { internalRetryCount: input.internalRetryCount }),
-      ...(input.nextRoute === undefined ? {} : { nextRoute: input.nextRoute }),
+    const intent = this.#intentForAttempt(input.attemptId);
+    // AO-020: 起動の有無が分からない（応答喪失）attempt は、起動済みの可能性があるので再計画・再起動の根拠にしない。何も書かずに拒否する。
+    if (attempt.status === 'UNKNOWN_OUTCOME' || intent?.status === 'UNKNOWN_OUTCOME') {
+      return this.#result('replan_task', false, { reason: 'UNKNOWN_OUTCOME_UNRESOLVED', attempt, intent });
+    }
+    const task = this.#storage.tasks.get(input.taskId);
+    if (attempt.endedAt !== null || isTerminalAttemptStatus(attempt.status) || (intent !== null && isTerminalDispatchIntentStatus(intent.status))) {
+      return this.#replanFinalizedFailure(input, attempt, intent, task);
+    }
+    // 自由文 `message` は分類にのみ使われ、永続化・返却されない。
+    // 分類・終端化から遷移・適用の印までを 1 つのトランザクションにする（途中で止まると旧版の適用済みデータと誤認されるため。AO-020 R2-1）
+    return this.#storage.transaction(() => {
+      const res = this.#controller.classifyAndRecordFailure(input.taskId, input.attemptId, input.signal, {
+        ...(input.externalTerminationConfirmed === undefined ? {} : { externalTerminationConfirmed: input.externalTerminationConfirmed }),
+        ...(input.internalRetryCount === undefined ? {} : { internalRetryCount: input.internalRetryCount }),
+        ...(input.nextRoute === undefined ? {} : { nextRoute: input.nextRoute }),
+      });
+      return this.#applyReplanDecision(input, res, false);
     });
+  }
+
+  /**
+   * 既に失敗が確定した attempt（照合・`report_result(failed)` で `FAILED` / `RECONCILED_FAILED`）への `replan_task`（AO-020）。
+   * 通常の失敗経路と同じ規則（`#applyReplanDecision`）で評価するが、終了済み attempt へ二度目の終端記録はしない。
+   *
+   * - 対象にできるのは、Task が終端でなく、未解決の attempt が無く、**最新の** attempt が失敗で確定したものだけ
+   *   （古い失敗で上限を迂回したり、後続の attempt に影響したりしないため）。それ以外は何も変えずに `ALREADY_FINALIZED` で拒否する。
+   * - 同じ attempt への再呼び出しは冪等（`#replanApplied`）: 遷移も計数も二重に行わない。
+   */
+  #replanFinalizedFailure(
+    input: ToolInput<'replan_task'>,
+    attempt: AttemptRecord,
+    intent: DispatchIntentRecord | null,
+    task: TaskRecord | null,
+  ): MochiyaToolResult {
+    const finalizedOutcome = intent?.status === 'RECONCILED_COMPLETED' ? 'completed' : intent?.status === 'CANCELLED' ? 'cancelled' : attempt.status;
+    const reject = (extra: Record<string, unknown> = {}): MochiyaToolResult =>
+      this.#result('replan_task', false, { reason: 'ALREADY_FINALIZED', attempt, intent, finalizedOutcome, ...extra });
+    if (task === null) return reject();
+    const failed = attempt.status === 'FAILED' && intent?.status === 'RECONCILED_FAILED';
+    if (!failed) return reject();
+    if (this.#latestSettledAttempt(input.runId, task.taskId)?.attemptId !== attempt.attemptId) return reject({ notLatestAttempt: true });
+    const applied = this.#replanApplied(attempt);
+    if (!applied && isTerminalTaskStatus(task.status)) return reject();
+    // 評価（失敗チェックポイントの新規作成を含む）と適用（遷移・印）は 1 つのトランザクションにする。途中で止まると、印が無いのに
+    // 失敗チェックポイントだけが残り、旧版の適用済みデータと見分けが付かなくなる（R1-1）。
+    return this.#storage.transaction(() => {
+      const res = this.#controller.evaluateFinalizedFailure(input.taskId, input.attemptId, {
+        ...(input.internalRetryCount === undefined ? {} : { internalRetryCount: input.internalRetryCount }),
+        ...(input.nextRoute === undefined ? {} : { nextRoute: input.nextRoute }),
+      });
+      return this.#applyReplanDecision(input, res, applied);
+    });
+  }
+
+  /**
+   * この attempt の失敗に対する再計画の判断を、既に適用済みか（冪等性の根拠）。次のどちらかなら適用済みとみなす。
+   * - 適用時に残す印（`replan-applied`）がある。
+   * - 印の無い旧版のデータ（R1-1）: 旧版の `replan_task` は、確認済みの失敗で attempt を終了させ、`finalized=true` の失敗チェックポイントだけを残して
+   *   Run を遷移させていた（印は無い）。一方 `report_result(failed)` は同じ失敗チェックポイントに加えて `result-reported` を残すが、遷移はしない。
+   *   よって「確定済みの失敗チェックポイントがあり、`result-reported` が無い」attempt は旧版の再計画で処理済みとみなす。
+   *   迷う場合は、二重計数より再適用の拒否（印の無い冪等応答）を選ぶ。
+   */
+  #replanApplied(attempt: AttemptRecord): boolean {
+    const prefix = `attempt ${attempt.ordinal} `;
+    const own = this.#storage.checkpoints.listByRun(attempt.runId).filter((c) => c.taskId === attempt.taskId && c.summary.startsWith(prefix));
+    if (own.some((c) => c.reason === REPLAN_APPLIED_REASON)) return true;
+    const legacyReplan = own.some((c) => c.reason.startsWith('failure:') && c.summary.includes('finalized=true'));
+    return legacyReplan && !own.some((c) => c.reason === 'result-reported');
+  }
+
+  /**
+   * 失敗の評価結果（`classifyAndRecordFailure` / `evaluateFinalizedFailure`）を Run・Task へ反映する。通常の失敗経路と、照合で確定した
+   * 失敗の経路の共通規則: 入力待ち・要確認は `PAUSED`、確定かつ上限超過は `FAILED`（Task も `FAILED`）、確定した再計画・別ルートは `REPLAN`。
+   * `replayed`（適用済み）のときは遷移も印も残さず、評価結果だけを返す（同じ attempt の再呼び出しで計数・遷移を二重に進めない）。
+   */
+  #applyReplanDecision(input: ToolInput<'replan_task'>, res: FailureRecordResult, replayed: boolean): MochiyaToolResult {
     const reservationStatus = res.finalized ? this.#syncReservation(input.attemptId) : null;
 
     let runTransition: RunStatus | null = null;
@@ -2435,17 +2519,34 @@ export class MochiyaOrchestratorService {
       this.#controller.transitionRun(input.runId, to);
       runTransition = to;
     };
-    if (!halted && !isTerminalRunStatus(run.status)) {
-      if (res.nextAction === 'pause_for_user' || res.nextAction === 'inspect') go('PAUSED');
-      else if (res.finalized && !res.budget.allowed) {
-        go('FAILED');
-        const task = this.#storage.tasks.get(input.taskId);
-        if (task !== null && !isTerminalTaskStatus(task.status)) this.#storage.tasks.update(input.taskId, { status: 'FAILED', updatedAt: this.#iso() });
-      } else if (res.finalized && (res.nextAction === 'replan' || res.nextAction === 'reroute')) {
-        go('REPLAN');
+    if (!replayed) {
+      this.#storage.transaction(() => {
+        if (!halted && !isTerminalRunStatus(run.status)) {
+          if (res.nextAction === 'pause_for_user' || res.nextAction === 'inspect') go('PAUSED');
+          else if (res.finalized && !res.budget.allowed) {
+            go('FAILED');
+            const task = this.#storage.tasks.get(input.taskId);
+            if (task !== null && !isTerminalTaskStatus(task.status)) this.#storage.tasks.update(input.taskId, { status: 'FAILED', updatedAt: this.#iso() });
+          } else if (res.finalized && (res.nextAction === 'replan' || res.nextAction === 'reroute')) {
+            go('REPLAN');
+          }
+        }
+        if (res.finalized) {
+          this.#controller.recordCheckpoint({
+            runId: input.runId,
+            taskId: input.taskId,
+            reason: REPLAN_APPLIED_REASON,
+            // 適用した時点の上限評価（再利用する失敗チェックポイントは報告時点の評価のまま残るので、ここで実際の判定を残す）。固定語彙のみ。
+            summary: `attempt ${res.attempt.ordinal} ${res.classification.kind}; next=${res.nextAction}; runTransition=${runTransition ?? 'none'}; budget=${res.budget.allowed ? 'allowed' : 'exceeded'}; exceeded=${res.budget.exceededLimit ?? 'none'}`,
+          });
+        }
+      });
+      // 再計画・別ルート・上限超過の判断は、Run の遷移が起きたか（既に REPLAN 等で遷移できない場合を含む）に関わらず、この Task の古い計画を無効にする（R1-2）
+      const pausing = res.nextAction === 'pause_for_user' || res.nextAction === 'inspect';
+      if (!pausing && res.finalized && (!res.budget.allowed || res.nextAction === 'replan' || res.nextAction === 'reroute')) {
+        this.#invalidatePlans((p) => p.taskId === input.taskId, `replan:${res.classification.kind}`);
       }
     }
-    if (runTransition === 'REPLAN' || runTransition === 'FAILED') this.#invalidatePlans((p) => p.taskId === input.taskId, `replan:${res.classification.kind}`);
     return this.#result('replan_task', true, {
       classification: res.classification,
       finalized: res.finalized,
@@ -2457,6 +2558,7 @@ export class MochiyaOrchestratorService {
       halted,
       checkpoint: res.checkpoint,
       run: this.#storage.runs.get(input.runId),
+      ...(replayed ? { replayed: true } : {}),
     });
   }
 
@@ -2972,10 +3074,19 @@ export class MochiyaOrchestratorService {
    */
   #verificationCandidate(runId: string, task: TaskRecord): AttemptRecord | null {
     if (isTerminalTaskStatus(task.status)) return null;
-    const attempts = this.#storage.attempts.listByTask(task.taskId);
+    const last = this.#latestSettledAttempt(runId, task.taskId);
+    return last !== null && last.status === 'SUCCEEDED' ? last : null;
+  }
+
+  /**
+   * Task の**最新の** attempt。未解決（未終了）の attempt が無く、最新の attempt がこの Run のものであるときだけ返す。
+   * 検証待ち（`#verificationCandidate`）と、確定済みの失敗への `replan_task`（`#replanFinalizedFailure`）で共有する（AO-018 / AO-020）。
+   */
+  #latestSettledAttempt(runId: string, taskId: string): AttemptRecord | null {
+    const attempts = this.#storage.attempts.listByTask(taskId);
     if (attempts.some((a) => a.endedAt === null)) return null;
     const last = attempts.reduce<AttemptRecord | null>((latest, a) => (latest === null || a.ordinal > latest.ordinal ? a : latest), null);
-    return last !== null && last.runId === runId && last.status === 'SUCCEEDED' ? last : null;
+    return last !== null && last.runId === runId ? last : null;
   }
 
   /**

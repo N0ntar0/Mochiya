@@ -12,6 +12,7 @@
  */
 import assert from 'node:assert/strict';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -246,14 +247,14 @@ interface Harness {
   dbPath: string;
 }
 
-function harness(options: { dbPath?: string; runner?: MockRunner; routes?: RouterRoute[]; ingest?: boolean } = {}): Harness {
+function harness(options: { dbPath?: string; runner?: MockRunner; routes?: RouterRoute[]; ingest?: boolean; policy?: PolicyConfig } = {}): Harness {
   const dbPath = options.dbPath ?? join(tempDir('db'), 'state db.sqlite');
   const storage = new SqliteStorage({ dbPath });
   const runner = options.runner ?? new MockRunner();
   const source = new MockQuotaSource();
   const service = new MochiyaOrchestratorService({
     storage,
-    policy,
+    policy: options.policy ?? policy,
     models: MODELS,
     runner,
     quotaSources: [source],
@@ -3531,6 +3532,503 @@ describe('AO-018: 照合で完了が確定しても Run / Task が RUNNING の�
     assert.deepEqual(statusOf(h, s.runId, s.taskId), { run: 'CANCELLED', task: 'CANCELLED' });
     assert.ok(!reasons(h, s.runId).includes('result-awaiting-verification'));
     assert.deepEqual((await h.service.callTool('get_run_status', { runId: s.runId })).awaitingVerification, []);
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-020: 照合で失敗が確定した後の replan_task
+// ---------------------------------------------------------------------------
+
+describe('AO-020: 照合で失敗が確定した attempt への replan_task は通常の失敗経路と同じ規則で進む', () => {
+  interface Started {
+    runId: string;
+    taskId: string;
+    attemptId: string;
+    hash: string;
+    reservationId: string;
+  }
+
+  const DESIGN = { errorCode: 'quality_gate_rejected' } as const;
+  const CODE_TEST = { errorCode: 'test_failed' } as const;
+
+  async function start(h: Harness, taskId: string): Promise<Started> {
+    const p = await selectedPlan(h, taskId);
+    const d = await dispatch(h, p.runId, taskId, p.planId, `key-${taskId}`);
+    assert.equal(d.launched, true, JSON.stringify(d));
+    return {
+      runId: p.runId,
+      taskId,
+      attemptId: str(rec(d.attempt).attemptId),
+      hash: str(rec(d.intent).idempotencyKeyHash),
+      reservationId: str(rec(d.reservation).reservationId),
+    };
+  }
+
+  /** 同じ DB を開き直して `recoverOnRestart()` を実行する（起動は一切しない）。 */
+  async function restartAndRecover(h: Harness, lookups: Array<[string, Partial<AgentLookupResult>]>, policyOverride?: PolicyConfig): Promise<Harness> {
+    h.storage.close();
+    const runner2 = new MockRunner('ok');
+    for (const [hash, result] of lookups) runner2.lookupResults.set(hash, { found: true, externalRunId: 'ext-recovered', state: 'failed', observedRoute: ROUTE_A, ...result });
+    const h2 = harness({ dbPath: h.dbPath, runner: runner2, ingest: false, ...(policyOverride === undefined ? {} : { policy: policyOverride }) });
+    await h2.service.recoverOnRestart();
+    assert.equal(runner2.launches.length, 0, 'recovery must not relaunch');
+    return h2;
+  }
+
+  /** 失敗の暫定分類を先に残す（終了未確認の報告は何も終端化しない）。照合の `failed` はこの分類を引き継ぐ。 */
+  async function provisional(h: Harness, s: Started, signal: Record<string, unknown>): Promise<void> {
+    const r = await h.service.callTool('replan_task', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, signal, externalTerminationConfirmed: false });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.finalized, false);
+    assert.equal(h.storage.attempts.get(s.attemptId)?.endedAt, null);
+  }
+
+  const replan = (h: Harness, s: { runId: string; taskId: string; attemptId: string }, signal: Record<string, unknown> = { status: 'failed' }, extra: Record<string, unknown> = {}): Promise<MochiyaToolResult> =>
+    h.service.callTool('replan_task', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, signal, ...extra });
+
+  /** Run / Task の状態と、失敗の確定・再計画に関するチェックポイント（暫定のものを除く）。通常経路との比較に使う。 */
+  function outcomeOf(h: Harness, s: Started): { run: string | undefined; task: string | undefined; replanCount: number | undefined; checkpoints: string[] } {
+    return {
+      run: h.storage.runs.get(s.runId)?.status,
+      task: h.storage.tasks.get(s.taskId)?.status,
+      replanCount: h.storage.runs.get(s.runId)?.replanCount,
+      checkpoints: h.storage.checkpoints
+        .listByRun(s.runId)
+        .filter((c) => c.reason === 'replan' || c.reason === 'replan-applied' || (c.reason.startsWith('failure:') && c.summary.includes('finalized=true')))
+        .map((c) => `${c.reason}|${c.summary.replace(/budget=.*$/, '')}`)
+        .sort(), // 時刻が固定のテストでは並びが不定なので、種類で比較する
+    };
+  }
+  const budgetOf = (r: MochiyaToolResult): unknown => r.budget;
+
+  it('再起動の照合で失敗が確定した attempt への replan_task は、例外にならず、通常の失敗経路（replan_task の確認済み失敗）と同じ遷移・チェックポイント・上限評価になる', async () => {
+    const h = harness();
+    const control = await start(h, 'task-ctl');
+    const controlRes = await replan(h, control, DESIGN, { externalTerminationConfirmed: true });
+    assert.equal(controlRes.ok, true, JSON.stringify(controlRes));
+    assert.equal(controlRes.nextAction, 'replan');
+    assert.equal(controlRes.runTransition, 'REPLAN');
+
+    const controlOutcome = outcomeOf(h, control);
+    const s = await start(h, 'task-rec');
+    await provisional(h, s, DESIGN);
+    const h2 = await restartAndRecover(h, [[s.hash, { state: 'failed' }]]);
+    assert.equal(h2.storage.dispatchIntents.getByIdempotencyKeyHash(s.hash)?.status, 'RECONCILED_FAILED');
+    assert.equal(h2.storage.attempts.get(s.attemptId)?.status, 'FAILED');
+    assert.deepEqual([h2.storage.runs.get(s.runId)?.status, h2.storage.tasks.get(s.taskId)?.status], ['RUNNING', 'RUNNING'], '照合だけでは取り残される');
+
+    const res = await replan(h2, s, { status: 'failed', message: `password=${SIGNAL_SECRET}` });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.finalized, true);
+    assert.equal(res.nextAction, controlRes.nextAction);
+    assert.equal(res.runTransition, controlRes.runTransition);
+    assert.deepEqual(rec(res.classification).kind, rec(controlRes.classification).kind);
+    assert.deepEqual(budgetOf(res), budgetOf(controlRes));
+    assert.equal(res.retryAllowed, controlRes.retryAllowed);
+    assert.deepEqual(outcomeOf(h2, s), controlOutcome, 'Run / Task / replanCount / チェックポイント（種類と要約）が通常経路と同じ');
+    assert.equal(rec(res.run).replanCount, 1);
+    // 終了済み attempt へ二度目の終端記録は書かない
+    const attempt = h2.storage.attempts.get(s.attemptId);
+    assert.equal(attempt?.status, 'FAILED');
+    assert.equal(attempt?.failureKind, 'design_quality_failure');
+    assert.equal(h2.storage.dispatchIntents.getByIdempotencyKeyHash(s.hash)?.status, 'RECONCILED_FAILED');
+    assert.ok(!JSON.stringify(res).includes(SIGNAL_SECRET) && !dbBytes(h2.dbPath).includes(SIGNAL_SECRET), '自由文は返却も永続化もされない');
+    h2.storage.close();
+  });
+
+  it('失敗の種別が不明（unknown）のまま確定した attempt は、通常の経路と同じく inspect → Run を PAUSED にする（分類を緩めない）。呼び出し側のシグナルで分類を上書きできない', async () => {
+    const h = harness();
+    const control = await start(h, 'task-ctl-u');
+    const controlRes = await replan(h, control, { status: 'failed' }, { externalTerminationConfirmed: true });
+    assert.equal(controlRes.runTransition, 'PAUSED');
+    const controlOutcome = outcomeOf(h, control);
+    const s = await start(h, 'task-rec-u');
+    const h2 = await restartAndRecover(h, [[s.hash, { state: 'failed' }]]);
+    assert.equal(h2.storage.attempts.get(s.attemptId)?.failureKind, 'unknown');
+    // 呼び出し側が「一時的な障害」と主張しても、確定済みの分類（unknown）で評価する
+    const res = await replan(h2, s, { errorCode: 'timeout' });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(rec(res.classification).kind, 'unknown');
+    assert.equal(res.nextAction, 'inspect');
+    assert.equal(res.runTransition, 'PAUSED');
+    assert.deepEqual(outcomeOf(h2, s), controlOutcome);
+    assert.equal(h2.storage.attempts.get(s.attemptId)?.failureKind, 'unknown');
+    h2.storage.close();
+  });
+
+  it('report_result(failed) → replan_task（仕様どおりの通常の失敗報告）も、確定済みの失敗として例外にならず、replan_task の確認済み失敗と同じ遷移になる', async () => {
+    const h = harness();
+    const control = await start(h, 'task-ctl-rr');
+    const controlRes = await replan(h, control, DESIGN, { externalTerminationConfirmed: true });
+    const s = await start(h, 'task-rr');
+    const reported = await h.service.callTool('report_result', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: DESIGN });
+    assert.equal(reported.ok, true, JSON.stringify(reported));
+    assert.deepEqual([h.storage.runs.get(s.runId)?.status, h.storage.tasks.get(s.taskId)?.status], ['RUNNING', 'RUNNING']);
+    const res = await replan(h, s, DESIGN);
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.runTransition, controlRes.runTransition);
+    assert.deepEqual(budgetOf(res), budgetOf(controlRes));
+    assert.deepEqual(outcomeOf(h, s).checkpoints.map((c) => c.split('|')[0]), outcomeOf(h, control).checkpoints.map((c) => c.split('|')[0]));
+    assert.equal(outcomeOf(h, s).replanCount, outcomeOf(h, control).replanCount);
+    assert.equal(outcomeOf(h, s).run, outcomeOf(h, control).run);
+    h.storage.close();
+  });
+
+  it('取り残された既存データ（attempt FAILED・意図 RECONCILED_FAILED・予約 settled、Task/Run RUNNING）も replan_task で前進する', async () => {
+    const h = harness();
+    const s = await start(h, 'task-str');
+    h.storage.transaction(() => {
+      const intent = h.storage.dispatchIntents.getByIdempotencyKeyHash(s.hash);
+      assert.ok(intent);
+      h.storage.dispatchIntents.updateStatus(intent.intentId, 'RECONCILED_FAILED', T0);
+      h.storage.attempts.update(s.attemptId, { status: 'FAILED', endedAt: T0, failureKind: 'design_quality_failure' });
+      h.service.quotaManager.settle(s.reservationId);
+      h.storage.attempts.update(s.attemptId, { reservationStatus: 'settled' });
+    });
+    assert.deepEqual([h.storage.runs.get(s.runId)?.status, h.storage.tasks.get(s.taskId)?.status], ['RUNNING', 'RUNNING']);
+    const res = await replan(h, s);
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.runTransition, 'REPLAN');
+    assert.equal(h.storage.runs.get(s.runId)?.status, 'REPLAN');
+    h.storage.close();
+  });
+
+  it('累積リトライ上限に達していれば通常どおり Run / Task が FAILED になる。同じ attempt への繰り返しの replan_task は遷移も計数も二重に進めない（冪等）', async () => {
+    const strict: PolicyConfig = { ...policy, maxAttemptsPerTask: 1 };
+    const h = harness({ policy: strict });
+    const control = await start(h, 'task-ctl-lim');
+    const controlRes = await replan(h, control, CODE_TEST, { externalTerminationConfirmed: true });
+    assert.equal(controlRes.runTransition, 'FAILED', JSON.stringify(controlRes));
+    const controlOutcome = outcomeOf(h, control);
+    const s = await start(h, 'task-lim');
+    await provisional(h, s, CODE_TEST);
+    const h2 = await restartAndRecover(h, [[s.hash, { state: 'failed' }]], strict);
+    const first = await replan(h2, s);
+    assert.equal(first.ok, true, JSON.stringify(first));
+    assert.equal(rec(first.budget).allowed, false);
+    assert.equal(rec(first.budget).exceededLimit, 'maxAttemptsPerTask');
+    assert.equal(first.runTransition, 'FAILED');
+    assert.deepEqual(outcomeOf(h2, s), controlOutcome);
+    assert.equal(outcomeOf(h2, s).task, 'FAILED');
+    const after = outcomeOf(h2, s);
+    const checkpointCount = h2.storage.checkpoints.listByRun(s.runId).length;
+    for (let i = 0; i < 3; i += 1) {
+      const again = await replan(h2, s);
+      assert.equal(again.ok, true, JSON.stringify(again));
+      assert.equal(again.replayed, true);
+      assert.equal(again.runTransition, null);
+    }
+    assert.deepEqual(outcomeOf(h2, s), after);
+    assert.equal(h2.storage.checkpoints.listByRun(s.runId).length, checkpointCount, '繰り返しでチェックポイントも増えない');
+    h2.storage.close();
+  });
+
+  it('REPLAN になった後の繰り返しの replan_task は replanCount を増やさず、上限評価の悪化で Run を FAILED にもしない（通常経路の再呼び出しも同様）', async () => {
+    const strict: PolicyConfig = { ...policy, maxAttemptsPerTask: 2 };
+    const h = harness({ policy: strict });
+    const s = await start(h, 'task-idem');
+    await provisional(h, s, DESIGN);
+    const h2 = await restartAndRecover(h, [[s.hash, { state: 'failed' }]], strict);
+    const first = await replan(h2, s);
+    assert.equal(first.runTransition, 'REPLAN', JSON.stringify(first));
+    assert.equal(h2.storage.runs.get(s.runId)?.replanCount, 1);
+    for (let i = 0; i < 3; i += 1) {
+      const again = await replan(h2, s);
+      assert.equal(again.ok, true, JSON.stringify(again));
+      assert.equal(again.replayed, true);
+      assert.deepEqual([h2.storage.runs.get(s.runId)?.status, h2.storage.runs.get(s.runId)?.replanCount, h2.storage.tasks.get(s.taskId)?.status], ['REPLAN', 1, 'RUNNING']);
+    }
+    // 通常経路（確認済み失敗の replan_task）の再呼び出しも冪等
+    const n = await start(h2, 'task-idem-normal');
+    const nFirst = await replan(h2, n, DESIGN, { externalTerminationConfirmed: true });
+    assert.equal(nFirst.runTransition, 'REPLAN');
+    const nAgain = await replan(h2, n, DESIGN, { externalTerminationConfirmed: true });
+    assert.equal(nAgain.ok, true, JSON.stringify(nAgain));
+    assert.equal(nAgain.replayed, true);
+    assert.deepEqual([h2.storage.runs.get(n.runId)?.status, h2.storage.runs.get(n.runId)?.replanCount], ['REPLAN', 1]);
+    h2.storage.close();
+  });
+
+  /** 照合で A が失敗確定した後、同じ Run・Task へ後続の attempt B を起動する（A は replan_task 未適用のまま）。 */
+  async function startFollowUp(h2: Harness, a: Started): Promise<Started> {
+    const p = await selectedPlan(h2, a.taskId, { runId: a.runId });
+    assert.equal(p.runId, a.runId);
+    const d = await dispatch(h2, a.runId, a.taskId, p.planId, `key-${a.taskId}-b`);
+    assert.equal(d.launched, true, JSON.stringify(d));
+    return { runId: a.runId, taskId: a.taskId, attemptId: str(rec(d.attempt).attemptId), hash: str(rec(d.intent).idempotencyKeyHash), reservationId: str(rec(d.reservation).reservationId) };
+  }
+
+  for (const variant of ['running', 'succeeded', 'failed'] as const) {
+    it(`古い失敗 attempt A は、後続の attempt B が ${variant} のとき replan_task で使えない（上限の迂回・B への影響を拒否し、何も変えない）`, async () => {
+      const h = harness();
+      const a = await start(h, `task-old-${variant}`);
+      await provisional(h, a, DESIGN);
+      const h2 = await restartAndRecover(h, [[a.hash, { state: 'failed' }]]);
+      const b = await startFollowUp(h2, a);
+      if (variant === 'succeeded') {
+        const done = await h2.service.callTool('report_result', {
+          runId: b.runId, taskId: b.taskId, attemptId: b.attemptId, outcome: 'completed', externalTerminationConfirmed: true,
+          evidence: { checks: [{ name: 'unit', result: 'pass' }], reviewed: true },
+        });
+        assert.equal(done.ok, true, JSON.stringify(done));
+      } else if (variant === 'failed') {
+        const failed = await h2.service.callTool('report_result', { runId: b.runId, taskId: b.taskId, attemptId: b.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: { status: 'failed' } });
+        assert.equal(failed.ok, true, JSON.stringify(failed));
+      }
+      const before = {
+        run: h2.storage.runs.get(a.runId),
+        task: h2.storage.tasks.get(a.taskId)?.status,
+        checkpoints: h2.storage.checkpoints.listByRun(a.runId).length,
+        attempts: h2.storage.attempts.listByTask(a.taskId).map((x) => [x.attemptId, x.status, x.endedAt]),
+        slots: heldSlots(h2).length,
+      };
+      const res = await replan(h2, a);
+      assert.equal(res.ok, false, JSON.stringify(res));
+      assert.equal(res.reason, 'ALREADY_FINALIZED');
+      assert.equal(res.notLatestAttempt, true);
+      assert.deepEqual(
+        {
+          run: h2.storage.runs.get(a.runId),
+          task: h2.storage.tasks.get(a.taskId)?.status,
+          checkpoints: h2.storage.checkpoints.listByRun(a.runId).length,
+          attempts: h2.storage.attempts.listByTask(a.taskId).map((x) => [x.attemptId, x.status, x.endedAt]),
+          slots: heldSlots(h2).length,
+        },
+        before,
+      );
+      assert.ok(!h2.storage.checkpoints.listByRun(a.runId).some((c) => c.reason === 'replan-applied' && c.summary.startsWith('attempt 1 ')));
+      h2.storage.close();
+    });
+  }
+
+  it('成功・取消で確定した attempt への replan_task は、例外ではなく ALREADY_FINALIZED で拒否される（何も変えない）', async () => {
+    const h = harness();
+    const ok = await start(h, 'task-done');
+    await h.service.callTool('report_result', {
+      runId: ok.runId, taskId: ok.taskId, attemptId: ok.attemptId, outcome: 'completed', externalTerminationConfirmed: true,
+      evidence: { checks: [{ name: 'unit', result: 'pass' }], reviewed: true },
+    });
+    const res = await replan(h, ok);
+    assert.equal(res.ok, false, JSON.stringify(res));
+    assert.equal(res.reason, 'ALREADY_FINALIZED');
+    assert.equal(h.storage.runs.get(ok.runId)?.status, 'SUCCEEDED');
+    h.storage.close();
+  });
+
+  it('UNKNOWN_OUTCOME（起動の有無が不明）の attempt への replan_task は固定コードで拒否され、再計画も再起動もしない（予約・スロット・排他を保持）', async () => {
+    const h = harness();
+    const s = await start(h, 'task-unk');
+    const h2 = await restartAndRecover(h, [[s.hash, { found: false, externalRunId: null, state: 'unknown', observedRoute: null }]]);
+    assert.equal(h2.storage.dispatchIntents.getByIdempotencyKeyHash(s.hash)?.status, 'UNKNOWN_OUTCOME');
+    const before = {
+      checkpoints: h2.storage.checkpoints.listByRun(s.runId).length,
+      run: h2.storage.runs.get(s.runId),
+      task: h2.storage.tasks.get(s.taskId)?.status,
+      attempt: h2.storage.attempts.get(s.attemptId),
+      slots: heldSlots(h2).filter((slot) => slot.taskId === s.taskId).length,
+    };
+    for (const extra of [{}, { externalTerminationConfirmed: true }]) {
+      const res = await replan(h2, s, { errorCode: 'quality_gate_rejected' }, extra);
+      assert.equal(res.ok, false, JSON.stringify(res));
+      assert.equal(res.reason, 'UNKNOWN_OUTCOME_UNRESOLVED');
+    }
+    assert.equal(h2.runner.launches.length, 0, '再起動しない');
+    assert.deepEqual(
+      {
+        checkpoints: h2.storage.checkpoints.listByRun(s.runId).length,
+        run: h2.storage.runs.get(s.runId),
+        task: h2.storage.tasks.get(s.taskId)?.status,
+        attempt: h2.storage.attempts.get(s.attemptId),
+        slots: heldSlots(h2).filter((slot) => slot.taskId === s.taskId).length,
+      },
+      before,
+    );
+    assert.equal(h2.storage.attempts.get(s.attemptId)?.endedAt, null);
+    assert.equal(h2.storage.dispatchIntents.getByIdempotencyKeyHash(s.hash)?.status, 'UNKNOWN_OUTCOME');
+    h2.storage.close();
+  });
+
+  it('R1-1: 旧版が通常の replan_task で処理済みの attempt（印 replan-applied が無い既存データ）は、plan_task で PLANNED へ戻った後の replan_task でも、replanCount を二重に増やさず、状態も変えない', async () => {
+    const strict: PolicyConfig = { ...policy, maxAttemptsPerTask: 3 };
+    const h = harness({ policy: strict });
+    const s = await start(h, 'task-legacy');
+    const first = await replan(h, s, DESIGN, { externalTerminationConfirmed: true });
+    assert.equal(first.runTransition, 'REPLAN', JSON.stringify(first));
+    assert.equal(h.storage.runs.get(s.runId)?.replanCount, 1);
+    // 旧版のデータを再現する: 印（replan-applied）だけを消す。旧版の replan_task が残した確定済みの失敗チェックポイントは残る
+    h.storage.close();
+    const raw = new DatabaseSync(h.dbPath);
+    raw.prepare("DELETE FROM checkpoints WHERE reason = 'replan-applied'").run();
+    raw.close();
+    const h2 = harness({ dbPath: h.dbPath, policy: strict, ingest: false });
+    h2.service.quotaManager.ingestSnapshot(snapshot());
+    assert.ok(!h2.storage.checkpoints.listByRun(s.runId).some((c) => c.reason === 'replan-applied'));
+    // 再計画を作り直して PLANNED へ戻す（同じ attempt が最新のまま）
+    await selectedPlan(h2, s.taskId, { runId: s.runId });
+    assert.equal(h2.storage.runs.get(s.runId)?.status, 'PLANNED');
+    const before = { run: h2.storage.runs.get(s.runId), task: h2.storage.tasks.get(s.taskId)?.status, checkpoints: h2.storage.checkpoints.listByRun(s.runId).length };
+    for (let i = 0; i < 2; i += 1) {
+      const again = await replan(h2, s, DESIGN);
+      assert.equal(again.ok, true, JSON.stringify(again));
+      assert.equal(again.replayed, true);
+      assert.equal(again.runTransition, null);
+    }
+    assert.deepEqual({ run: h2.storage.runs.get(s.runId), task: h2.storage.tasks.get(s.taskId)?.status, checkpoints: h2.storage.checkpoints.listByRun(s.runId).length }, before);
+    assert.equal(h2.storage.runs.get(s.runId)?.replanCount, 1, '二重に計数しない');
+    assert.equal(h2.storage.runs.get(s.runId)?.status, 'PLANNED');
+    h2.storage.close();
+  });
+
+  it('R2-1: 通常の report_result(failed) / replan_task が最後の記録の書込みで失敗しても、途中の記録は残らず（旧版の適用済みと誤認されず）、障害解除後の再試行で一度だけ適用される', async () => {
+    for (const path of ['report', 'replan'] as const) {
+      const h = harness();
+      const s = await start(h, `task-inject-${path}`);
+      const runBefore = h.storage.runs.get(s.runId);
+      // 最後に書く記録（report: result-reported / replan: replan-applied）の挿入だけを失敗させる
+      const last = path === 'report' ? 'result-reported' : 'replan-applied';
+      const raw = new DatabaseSync(h.dbPath);
+      raw.exec(`CREATE TRIGGER inject_fault BEFORE INSERT ON checkpoints WHEN NEW.reason = '${last}' BEGIN SELECT RAISE(ABORT, 'injected'); END`);
+      let failed = false;
+      try {
+        const res =
+          path === 'report'
+            ? await h.service.callTool('report_result', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: DESIGN })
+            : await replan(h, s, DESIGN, { externalTerminationConfirmed: true });
+        failed = res.ok === false;
+      } catch {
+        failed = true;
+      }
+      assert.equal(failed, true, `${path}: 障害注入で失敗する`);
+      // 全体が巻き戻る: 確定済みの失敗チェックポイントも、attempt の終了も、Run の遷移も残らない
+      const own = h.storage.checkpoints.listByRun(s.runId).filter((c) => c.taskId === s.taskId);
+      assert.ok(!own.some((c) => c.reason.startsWith('failure:')), `${path}: 失敗チェックポイントが部分的に残らない`);
+      assert.equal(h.storage.attempts.get(s.attemptId)?.endedAt, null, `${path}: attempt は終了していない`);
+      assert.deepEqual(h.storage.runs.get(s.runId), runBefore, `${path}: Run は変わらない`);
+      raw.exec('DROP TRIGGER inject_fault');
+      raw.close();
+      // 障害解除後の再試行: 旧版の適用済みと誤認されず、一度だけ適用される
+      if (path === 'report') {
+        const reported = await h.service.callTool('report_result', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: DESIGN });
+        assert.equal(reported.ok, true, JSON.stringify(reported));
+      }
+      const res = await replan(h, s, DESIGN, { externalTerminationConfirmed: true });
+      assert.equal(res.ok, true, `${path}: ${JSON.stringify(res)}`);
+      assert.notEqual(res.replayed, true, `${path}: 適用済みと誤認しない`);
+      assert.equal(res.runTransition, 'REPLAN', path);
+      assert.equal(h.storage.runs.get(s.runId)?.replanCount, 1, path);
+      h.storage.close();
+    }
+  });
+
+  it('R1-1: report_result(failed) だけで処理した attempt（result-reported あり）は旧版の再計画済みとみなされず、replan_task で通常どおり一度だけ適用される', async () => {
+    const h = harness();
+    const s = await start(h, 'task-rr-notlegacy');
+    const reported = await h.service.callTool('report_result', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: DESIGN });
+    assert.equal(reported.ok, true, JSON.stringify(reported));
+    const own = h.storage.checkpoints.listByRun(s.runId).filter((c) => c.taskId === s.taskId);
+    assert.ok(own.some((c) => c.reason.startsWith('failure:') && c.summary.includes('finalized=true')));
+    assert.ok(own.some((c) => c.reason === 'result-reported'));
+    const res = await replan(h, s, DESIGN);
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.notEqual(res.replayed, true);
+    assert.equal(res.runTransition, 'REPLAN');
+    assert.equal(h.storage.runs.get(s.runId)?.replanCount, 1);
+    h.storage.close();
+  });
+
+  /** 同じ Run の Task A が先に REPLAN へ進めた後、Task B の失敗が確定する。B の古い計画は、判断の適用で無効になっていなければならない。 */
+  for (const [label, signal] of [
+    ['replan', DESIGN],
+    ['reroute', { errorCode: 'rate_limit_exceeded' }],
+  ] as const) {
+    for (const path of ['finalized', 'normal'] as const) {
+      it(`R1-2: Run が既に REPLAN（別 Task の再計画）でも、Task B の失敗が ${label} と判断されたら B の古い計画を無効にする（${path === 'finalized' ? '確定済みの失敗経路' : '通常の失敗経路'}）`, async () => {
+        const h = harness();
+        const a = await start(h, `task-a-${label}-${path}`);
+        const bPlan = await selectedPlan(h, `task-b-${label}-${path}`, { runId: a.runId }); // B の古い計画（まだ使わない）
+        const bTask = `task-b-${label}-${path}`;
+        const bFirst = await selectedPlan(h, bTask, { runId: a.runId });
+        const bd = await dispatch(h, a.runId, bTask, bFirst.planId, `key-${bTask}`);
+        assert.equal(bd.launched, true, JSON.stringify(bd));
+        const b: Started = { runId: a.runId, taskId: bTask, attemptId: str(rec(bd.attempt).attemptId), hash: str(rec(bd.intent).idempotencyKeyHash), reservationId: str(rec(bd.reservation).reservationId) };
+        // A が先に Run を REPLAN にする
+        const aRes = await replan(h, a, DESIGN, { externalTerminationConfirmed: true });
+        assert.equal(aRes.runTransition, 'REPLAN', JSON.stringify(aRes));
+        // B の失敗を確定させ、判断を適用する（REPLAN → REPLAN は遷移できないので runTransition は null）
+        let bRes: MochiyaToolResult;
+        if (path === 'finalized') {
+          const reported = await h.service.callTool('report_result', { runId: b.runId, taskId: b.taskId, attemptId: b.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: signal });
+          assert.equal(reported.ok, true, JSON.stringify(reported));
+          bRes = await replan(h, b, signal);
+        } else {
+          bRes = await replan(h, b, signal, { externalTerminationConfirmed: true });
+        }
+        assert.equal(bRes.ok, true, JSON.stringify(bRes));
+        assert.equal(bRes.nextAction, label, JSON.stringify(bRes));
+        assert.equal(bRes.runTransition, null, 'Run は既に REPLAN');
+        // 別の計画で Run を PLANNED へ戻す（A の再計画）。B の古い計画は、無効のままでなければならない
+        await selectedPlan(h, a.taskId, { runId: a.runId });
+        assert.equal(h.storage.runs.get(a.runId)?.status, 'PLANNED');
+        const launchesBefore = h.runner.launches.length;
+        for (const stale of [bPlan.planId, bFirst.planId]) {
+          const again = await dispatch(h, a.runId, bTask, stale, `key-${bTask}-again-${stale}`);
+          assert.equal(again.launched, false, JSON.stringify(again));
+          assert.equal(again.reason, 'PLAN_INVALIDATED', JSON.stringify(again));
+          assert.match(str(again.invalidatedReason), /^replan:/);
+        }
+        assert.equal(h.runner.launches.length, launchesBefore, '外部起動しない');
+        h.storage.close();
+      });
+    }
+  }
+
+  it('R1-3: replan-applied の印は、適用した時点の上限評価（超過した上限を含む）を固定語彙で残す。報告時点の失敗チェックポイントは書き換えない', async () => {
+    const strict: PolicyConfig = { ...policy, maxAttemptsPerTask: 2 };
+    const h = harness({ policy: strict });
+    const s = await start(h, 'task-marker');
+    const reported = await h.service.callTool('report_result', { runId: s.runId, taskId: s.taskId, attemptId: s.attemptId, outcome: 'failed', externalTerminationConfirmed: true, failure: CODE_TEST });
+    assert.equal(reported.ok, true, JSON.stringify(reported));
+    const failureCp = h.storage.checkpoints.listByRun(s.runId).find((c) => c.reason === 'failure:code_test_failure' && c.summary.includes('finalized=true'));
+    assert.ok(failureCp);
+    assert.match(failureCp.summary, /budget=within retry budget/, '報告時点では上限内');
+    // 呼び出し元が内部リトライを追加申告する → 適用時の評価は上限超過
+    const res = await replan(h, s, CODE_TEST, { internalRetryCount: 5 });
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(rec(res.budget).allowed, false);
+    assert.equal(rec(res.budget).exceededLimit, 'maxAttemptsPerTask');
+    assert.equal(res.runTransition, 'FAILED');
+    const marker = h.storage.checkpoints.listByRun(s.runId).find((c) => c.reason === 'replan-applied');
+    assert.ok(marker);
+    assert.match(marker.summary, /; budget=exceeded; exceeded=maxAttemptsPerTask$/);
+    const unchanged = h.storage.checkpoints.listByRun(s.runId).find((c) => c.checkpointId === failureCp.checkpointId);
+    assert.deepEqual(unchanged, failureCp, '報告時点の記録は書き換えない');
+    h.storage.close();
+  });
+
+  it('R1-3: 上限内で適用した印は budget=allowed; exceeded=none になる', async () => {
+    const h = harness();
+    const s = await start(h, 'task-marker-ok');
+    const res = await replan(h, s, DESIGN, { externalTerminationConfirmed: true });
+    assert.equal(res.runTransition, 'REPLAN', JSON.stringify(res));
+    const marker = h.storage.checkpoints.listByRun(s.runId).find((c) => c.reason === 'replan-applied');
+    assert.ok(marker);
+    assert.match(marker.summary, /; budget=allowed; exceeded=none$/);
+    h.storage.close();
+  });
+
+  it('cancel_run の照合で失敗が確定した場合は従来どおり Run / Task が CANCELLED になり、その attempt への replan_task は Run を動かさず拒否される', async () => {
+    const h = harness();
+    const s = await start(h, 'task-cx');
+    h.runner.lookupResults.set(s.hash, { found: true, externalRunId: 'ext-1', state: 'failed', observedRoute: ROUTE_A });
+    const cancelled = await h.service.callTool('cancel_run', { runId: s.runId });
+    assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(s.hash)?.status, 'RECONCILED_FAILED');
+    assert.deepEqual([h.storage.runs.get(s.runId)?.status, h.storage.tasks.get(s.taskId)?.status], ['CANCELLED', 'CANCELLED']);
+    const res = await replan(h, s, DESIGN);
+    assert.equal(res.ok, false, JSON.stringify(res));
+    assert.equal(res.reason, 'ALREADY_FINALIZED');
+    assert.deepEqual([h.storage.runs.get(s.runId)?.status, h.storage.runs.get(s.runId)?.replanCount, h.storage.tasks.get(s.taskId)?.status], ['CANCELLED', 0, 'CANCELLED']);
     h.storage.close();
   });
 });

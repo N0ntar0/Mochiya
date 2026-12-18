@@ -417,7 +417,7 @@ flowchart TD
 | HF-2 | 課金確認・許可 | `billing.class === 'subscription-verified'`、または `billing.class === 'paid-api' && allowPaidApi === true && 予算上限設定済み`。**`unknown` は `allowPaidApi` に関係なく常に除外** | `billing-paid-api-not-allowed`, `billing-unknown`, `billing-evidence-stale` |
 | HF-3 | 規約・起動形態 | 要求された起動形態（`interactive` / `unattended`）が `allowedInvocations` に含まれる。未確認の無人実行は既定で不可 | `invocation-not-permitted:unattended` |
 | HF-4 | 権限・`runtimeMode` | タスクが要する権限（編集・ネットワーク・承認ゲート対象操作）が、起動経路で指定可能かつ親の権限を超えない。子からの再委譲は不可（`allowNestedDelegation: false`） | `runtime-mode-incompatible`, `exceeds-parent-permission`, `nested-delegation-forbidden`, `approval-required` |
-| HF-5 | Tier・能力・品質下限 | `profile !== null`、`profile.tier ≥ minTier`、`requiredCapabilities ⊆ profile.capabilities`、リスク別品質下限（例: `high`/`critical` は Tier 3 以上かつ独立レビュー計画を含む）を満たす | `profile-missing`, `below-min-tier`, `capability-missing:<cap>`, `below-quality-floor` |
+| HF-5 | Tier・推論強度・能力・品質下限 | `profile !== null`、`profile.tier ≥ minTier`、`minEffort` が指定されていれば **ルートの抽象推論強度 ≥ `minEffort`**（`low` < `medium` < `high` < `xhigh` < `max`。`requestedRouteId` の要求ルートにも適用）、`requiredCapabilities ⊆ profile.capabilities`、リスク別品質下限（例: `high`/`critical` は Tier 3 以上かつ独立レビュー計画を含む）を満たす | `profile-missing`, `below-min-tier`, `effort-below-floor`, `capability-missing:<cap>`, `below-quality-floor` |
 | HF-6 | プール・残量 | 全関連プールが `lifecycle === 'active'` かつ `providerBlocked === false`、全適用窓が §4.3 を通過（新鮮・必須窓あり・範囲内）、消費推定が **有限非負かつ全適用窓を網羅**（§7.2）、全窓で `effectiveRemaining − estimate ≥ safetyBufferPercent`、バンドが `stop` でない | `pool-plan-change-pending`, `pool-provider-blocked`, `pool-unbound`, U-1〜U-8 の各コード, `estimate-invalid`, `estimate-window-uncovered`, `insufficient:<windowId>`, `band-stop:<windowId>` |
 | HF-7 | 並列・失敗除外 | 実行計画の同時子数 ≤ `maxChildConcurrency`（既定 2、上限 3）で永続スロットに空きがある。当該タスクで除外済みのルート（同一失敗の再試行上限到達・quota 失敗中のプール）でない。`maxAttemptsPerTask` / `maxModelSwitches` 未超過 | `concurrency-exhausted`, `route-failure-excluded`, `attempts-exhausted`, `switches-exhausted` |
 
@@ -528,9 +528,10 @@ expected' = min(100, expected × multiplier)       lower' = min(100, lower × mu
 upper'    = min(100, upper × max(1, multiplier))
 ```
 
-- 係数は設定 `routing.costMultipliers`（`tier`: `0`〜`4`、`effort`: `low`〜`max`）。キーは tier と抽象推論強度のみで、モデル ID・契約名・プロバイダー名は使わない。値は正の有限値で、**高い tier・高い推論強度ほど小さくならない**（単調非減少。逆転は設定検証エラー）。
+- 係数は設定 `routing.costMultipliers`（`tier`: `0`〜`4`、`effort`: `low`〜`max`）。キーは tier と抽象推論強度のみで、モデル ID・契約名・プロバイダー名は使わない。値は正の有限値で、**高い tier・高い推論強度ほど小さくならない**（単調非減少。逆転は設定検証エラー）。単調性は **未設定キーを 1.0 とした実効値** で検証する（設定済みのキーだけを比べると `effort: { low: 2 }` = 実効値 `[2, 1, 1, 1, 1]` の逆転が通ってしまうため。`tier: { 1: 0.5, 4: 2 }` も tier 0 の実効値 1.0 > tier 1 の 0.5 で逆転）。
 - 表・キーが未設定なら係数は 1.0 で、見積りは係数導入前と値が完全に一致する（後方互換）。
 - **ハードフィルタは係数で緩まない**: HF-6・予約・`quotaOpportunity` が使う上側推定 `upper` は `max(1, 係数)` を掛けるため、係数 < 1（低 tier・低推論強度）でも **縮まない**。係数 > 1 では `upper` が増え、使用枠の検査はより厳しくなる方向にだけ働く。したがって「係数なしで HF-6 に不合格の計画は、どの係数でも不合格」が成り立つ。`expected` のみが係数どおりに縮み、ソフトスコア（`consumptionEfficiency` と §6.4 のタイブレーク③）にだけ効く。品質下限（HF-5）・課金（HF-2）は係数と無関係に評価する。
+- **推論強度の下限は係数と独立**: タスクの `minEffort`（AO-004 §3.2。complexity 別の `modePolicy.minEffortByComplexity` から planner が実行単位の `executor.minEffort` として算出し、サービスが `RouterTask.minEffort` へ渡す）は **HF-5 で評価し、スコアリングの前に下限未満のルートを除外する**。係数（`effort.low = 0.7` など）で `consumptionEfficiency` が上がっても、下限未満の経路は候補にならない。係数だけでは、複雑度の高いタスクでも安い `low` が選ばれ得た（独立レビュー R1-1 の再現: complexity 5・同一モデル・同一プールで `high` 73.3 < `low` 83.1）。`minEffort` を渡さない呼出し・表のない設定は下限なしで従来どおり。
 - 係数はこの見積りの生成側（計画生成）で掛け、検証（§7.2）の不変条件 `0 ≤ lower ≤ expected ≤ upper ≤ 100` は係数適用後も保たれる。予約（§7.3）も係数適用後の見積りで行う。
 - `suitability` の消費加重平均の重みは係数適用後の `expected` を使う（ステップ間の相対比のみに影響する）。
 - 同梱の既定値（`config/policies.yaml`）は **初期仮説**: `tier: {0: 0.25, 1: 0.5, 2: 0.75, 3: 1.0, 4: 1.5}`、`effort: {low: 0.7, medium: 1.0, high: 1.3, xhigh: 1.6, max: 2.0}`（tier 3 / medium を基準 1.0）。実績（AO-012）で調整する。
@@ -876,7 +877,7 @@ routing:
   tieEpsilon: 0.5
   switching: { minImprovementMargin: 10, cooldownSeconds: 900 }
   autoEffortLevels: [low, medium, high, xhigh, max]   # プロバイダー固有値は自動選定しない
-  costMultipliers:                # 相対コスト係数（§6.2.1。初期仮説。単調非減少。省略時は 1.0）
+  costMultipliers:                # 相対コスト係数（§6.2.1。初期仮説。単調非減少（未設定キーは 1.0 として検証）。省略時は 1.0）
     tier: { 0: 0.25, 1: 0.5, 2: 0.75, 3: 1.0, 4: 1.5 }
     effort: { low: 0.7, medium: 1.0, high: 1.3, xhigh: 1.6, max: 2.0 }
 

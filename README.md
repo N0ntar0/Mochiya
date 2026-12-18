@@ -69,7 +69,7 @@ node src/cli/index.ts doctor
 node src/cli/index.ts doctor --models .mochiya/models.yaml
 
 # 判断だけを記録する（外部起動なし）
-node src/cli/index.ts plan --dry-run --input <task.yaml> --models .mochiya/models.yaml
+node src/cli/index.ts plan --dry-run --input plan.yaml --models .mochiya/models.yaml
 ```
 
 個人用設定は [config/models.example.yaml](config/models.example.yaml) をコピーし、T3 Code の `orchestrator_capabilities` で確認した実在のモデル ID だけを書きます。
@@ -83,13 +83,13 @@ node src/cli/index.ts plan --dry-run --input <task.yaml> --models .mochiya/model
 node src/cli/index.ts doctor --live --catalog caps.json
 
 # 管理実行（unknown / paid-api の課金・不明な使用量・古いカタログは自動委譲しない）
-node src/cli/index.ts run --live --catalog caps.json --input <task.yaml> --models .mochiya/models.yaml
+node src/cli/index.ts run --live --catalog caps.json --input run.yaml --models .mochiya/models.yaml
 
 # MCP サーバー（--live のときだけ submit_catalog_snapshot ツールを公開）
 node src/cli/index.ts mcp --live --models .mochiya/models.yaml
 ```
 
-詳細: [実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md)
+`plan.yaml`（`plan_task` の引数）と `run.yaml`（`{ plan, packet, ... }`）は形式が異なります。入力例と `refreshQuota: true` の位置は、[実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md)を参照してください。
 
 ---
 

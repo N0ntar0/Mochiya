@@ -178,3 +178,32 @@
 | **Round 3** (`33c07b5`) | **R3-1 (HIGH) / R3-2 (MEDIUM)** | 外部起動成功後のクライアント例外（`preLaunchRejected: true`）伝播（R3-1）、`pm=` 欠落の旧形式チェックポイント復旧時の部分観測検知漏れ（R3-2） | **全 2 件採用・修正＋回帰テスト追加**（`6f41418`）。`launchThread` 以降の `normalizePostLaunchError` 適用、旧形式 `routeLabel` の `canonicalRouteId` 暗号検証復元＋欠落時フェイルクローズ化。R3-2 は Round 4 で完全解消 |
 | **Round 4** (`6f41418`) | **R4-1 (HIGH)** | 起動後の同期 throw（`interruptThread` 同期例外・`threadId` getter 同期例外）の正規化漏れ | **採用・修正＋回帰テスト追加**（`5b25f43`）。`client.launchThread()` から事後検証・`interruptThread`・返却までを単一 `try/catch` で包括保護 |
 | **Round 5** (`5b25f43`) | **R5-1 (HIGH)** | 悪意ある例外オブジェクトの `preLaunchRejected` getter による throw / 値反転（初回 `false`→次回 `true`） | **採用・根本修正＋回帰テスト追加**（`6a0e2b7`）。`normalizePostLaunchError` が常に新規 `T3AdapterRejectedError(reason, false)` を生成し外部例外を返さない設計＋`isPreLaunchRejection` のデータプロパティ限定（getter 非呼出し）。Round 6 で **完全解消・残存指摘 0 件・Go** |
+
+---
+
+## Phase 3（AO-010 / Issue #10 / PR #21）委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠の確認可否 | 判定と制約 |
+|---|---|---|---|---|
+| 親（設計統括・Wave 統合・E2E 結合・Rounds 3〜18 修正・PR 管理） | Antigravity 親モデル | 0 トークン残量確認の上で Wave 分割・契約統合・全指摘の根本修正と 3 環境・3-OS CI 検証を実施 | `agy usage --json`（0 トークン） | **PASS**。マージせず PR #21（`feat/ao-009-mcp-cli-t3-adapter` 積み上げ）で保留 |
+| AO-010 Wave 1A（Worktree Integrator `RG-HIGH-7`・Quality Gate・子再委譲監査） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task` 完了後、`src/core/worktree/`・`src/core/quality-gate/`・単体テスト 35 件 PASS を再検証 | Claude Max サブスク共有枠（0 トークン確認済み） | **PASS**。コミット `6954b6f` |
+| AO-010 Wave 1B（安全フェイルオーバー・DAG ランナー・親モデル切替） | `claudeAgent` / `claude-opus-5-5` (`effort: high`) | `delegate_task` 完了後、`src/core/failover/`・`src/core/orchestrator/`・自律実行結合テスト統合で 3 環境 851/851 PASS | Claude Max サブスク共有枠 | **PASS**。コミット `6954b6f` |
+| Phase 3 独立レビュー Round 1（`6954b6f`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・`git archive` 複製 851/851 PASS＋実 Git 独自再現（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠（0 トークン確認済み） | **No-go（HIGH 7 件 R1-1〜R1-7 / MEDIUM 6 件 R1-8〜R1-13）** |
+| AO-010 Wave 2A / 2B（Round 1 全 13 件修正） | Wave 2A: `claude-sonnet-5-5` / Wave 2B: `claude-opus-5-5` | Worktree・Quality Gate・Failover・DAG Runner の全 13 件を修正・回帰テスト追加 | Claude Max サブスク共有枠 | **PASS**。コミット `1fc2ebc` |
+| Phase 3 独立再レビュー Round 2（`1fc2ebc`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・実 Git 独自再現（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠 | **No-go（11 解消・2 部分解消／R2-1〜R2-3 HIGH 3・R2-4 MEDIUM 1＋Win/macOS CI 互換修正要）。Quality Gate / Failover / DAG Runner は以後指摘 0 件で確定** |
+| AO-010 Wave 3（Round 2 全 4 件＋3-OS CI 互換修正） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `--no-relative`・ルート統一・パス正規化・3-OS 互換を修正 | Claude Max サブスク共有枠 | **PASS**。コミット `5bfaed4` |
+| Phase 3 独立再レビュー Rounds 3〜9（`5bfaed4`〜`81d34ee`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 各ラウンド実 Git 独自再現・3 環境検証（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠 | ライブチェックアウト統合方式の TOCTOU・競合限界を順次解消し、純オブジェクトストア統合へ刷新 |
+| Phase 3 独立再レビュー Rounds 10〜13（`b2ce43e`〜`36f7444`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 各ラウンド実 Git 独自再現・3-OS CI 検証（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠 | `--no-replace-objects`、ゼロ OID 作成専用公開、`refs/mochiya/integrations/*` 名前空間分離で **`integrateSequentially` は Round 14 以降指摘 0 件で完全確定** |
+| Phase 3 独立再レビュー Rounds 14〜18（`5d96229`〜`67c6da5`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 各ラウンド実 Git 独自再現・3-OS CI 検証（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠 | `cleanupWorktree` の dirty worktree 非破壊保全（`writerStopped: true`・vault 隔離・排他 `index.lock`/`HEAD.lock`/`locked`・非再帰 `rmdir(2)`・生 Buffer `readlinkSync`・原子 `linkSync`/`symlinkSync` 復元・`<linkedGitDir>` 原子隔離・`chmod 000` 外部ロック復元）を完成 |
+| Phase 3 独立再レビュー Round 19（`6177778`・読み取り専用） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | リポジトリ無変更（0 行）・`git archive` 複製 890/890 PASS・実 Git 独自再現全 PASS（`reviewIndependence: independent`） | ChatGPT Plus サブスク共有枠 | **Go（R18-1 完全解消・新規指摘 HIGH 0 / MEDIUM 0 / LOW 0・Issue #10 受入条件全 PASS・3-OS CI 確認済み）** |
+
+### Phase 3 独立レビュー主要指摘事項と親の裁定（Rounds 1〜19 要約）
+
+| ラウンド | 重大度・ID | 指摘内容と根拠 | 親の裁定・根本対応と固定コミット |
+|---|---|---|---|
+| **Round 1** (`6954b6f`) | **R1-1〜R1-7 (HIGH 7) / R1-8〜R1-13 (MEDIUM 6)** | コピー両端スコープ検証（R1-1）、マージ後ツリー再検証（R1-2）、保護ブランチ既定 `production`（R1-3）、`\` パス解釈（R1-4）、`high`/`critical` 承認ゲート非緩和（R1-5）、プール除外漏れ（R1-6）、親切替重複送信（R1-7）、空実装者レビュー拒否（R1-8）、DAG 途中中断・監査・空 `HOME` テスト互換（R1-9〜R1-13） | **全 13 件採用・Wave 2A/2B 修正＋回帰テスト追加**（`1fc2ebc`）。Quality Gate・Failover・DAG Runner の指摘は Round 2 で完全解消 |
+| **Round 2** (`1fc2ebc`) | **R2-1〜R2-3 (HIGH 3) / R2-4 (MEDIUM 1)** | `diff.relative=true`・サブディレクトリ `repoDir` 迂回（R2-1）、統合失敗時復旧（R2-2）、ベース配下 symlink 作成拒否（R2-3）、大文字小文字区別（R2-4）＋Win/macOS CI 互換 | **全 4 件採用・Wave 3 修正**（`5bfaed4`） |
+| **Rounds 3〜9** (`5bfaed4`〜`81d34ee`) | **R3〜R9 (Worktree 統合の保護ブランチ・並行編集保全)** | `diff.ignoreSubmodules=all` 下の gitlink、symlink+`..`、`merge --abort` によるステージ変更消失、保護ブランチ `HEAD` 切替競合、ignore ファイル上書き | **全件採用・純オブジェクトストア方式へ根本刷新**（`68d289f`〜`b2ce43e`）。ベース作業ツリー・`.git/index` を一切触らず不変ツリーからコミット構築 |
+| **Rounds 10〜13** (`b2ce43e`〜`36f7444`) | **R10〜R13 (`integrateSequentially` 最終堅牢化＋`cleanupWorktree` 基盤)** | `git replace` 迂回（R10-2）、`refs/heads/*` 公開と `git switch`/`switch --orphan` 競合（R10-1/R11-1/R12-1/R13-1）、自動ロールバック禁止（R11-2）、`cleanupWorktree` の ignore・index 省略フラグ・遅延ファイル（R10-3/R11-3/R11-4/R12-2/R13-2） | **全件採用・根本対応**（`4239b0c`〜`5d96229`）。全 Git 呼出に `--no-replace-objects`、`refs/mochiya/integrations/<targetBranch>` へのゼロ OID 作成専用原子公開により **`integrateSequentially` は Round 14 以降指摘 0 件** |
+| **Rounds 14〜17** (`5d96229`〜`ab35526`) | **R14〜R17 (`cleanupWorktree` 非破壊保全の厳密化)** | 退避後ステージ変更・`HEAD` 基準（R14-1/R15-2）、復元競合時の vault 保護と非上書き原子復元（R14-2/R15-1/R16-1）、オープン FD/cwd 検知（R14-3）、`core.fileMode` 実行ビット（R14-4）、`.gitattributes` 順序（R14-5）、排他 `locked` 所有トークンと原子隔離（R16-2/R17-1）、非 UTF-8 symlink 生 Buffer 照合（R17-2） | **全件採用・根本対応**（`7ab7a62`〜`67c6da5`）。排他 `index.lock`/`HEAD.lock`/`locked`、`linkSync`/`symlinkSync` 非上書き復元、`<linkedGitDir>` 原子隔離、`readlinkSync(..., { encoding: 'buffer' })` を実装 |
+| **Round 18** (`67c6da5`) | **R18-1 (HIGH 1)** | `chmod 000` 等の読取り不能な外部 `locked` ファイルで `releaseWorktreeLockIfOwned()` が隔離先を元位置へ戻さずロック無効化 | **採用・根本修正＋回帰テスト追加**（`6177778`）。`lstatSync().isFile()` かつ内容一致のみ所有と判定し、読取り失敗・非通常ファイルは外部ロックとして `linkSync` 復元（復元不能時は `RESTORE_CONFLICT` 返却・隔離先保全）。Round 19 で **完全解消・残存指摘 0 件・Go** |

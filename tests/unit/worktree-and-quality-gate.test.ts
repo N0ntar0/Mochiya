@@ -126,10 +126,10 @@ async function integrationBranch(fx: Fixture, name = 'integration/run-1', startP
   return name;
 }
 
-/** 非チェックアウト統合ブランチのツリー内にファイルが存在するかを検証する。 */
+/** 非チェックアウト統合ブランチのツリー内にファイルが存在するかを検証する（`-z` で非 ASCII パスのクォートを無効化）。 */
 async function branchHasPath(repoDir: string, branch: string, relPath: string): Promise<boolean> {
-  const out = await g(repoDir, 'ls-tree', '-r', '--name-only', branch, '--', relPath);
-  return out.split(/\r?\n/).includes(relPath);
+  const out = await g(repoDir, 'ls-tree', '-r', '--name-only', '-z', branch, '--', relPath);
+  return out.split('\0').includes(relPath);
 }
 
 // ---------------------------------------------------------------------------

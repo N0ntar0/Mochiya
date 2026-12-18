@@ -13,7 +13,7 @@
  * - 返却値・詳細文字列に生 stderr・実機絶対パス・秘密値を含めない（終了コードと固定文言のみ。名前は `redactText`）。
  */
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, sep } from 'node:path';
 import type { ProcessRunner } from '../contracts/ports.ts';
 import { isPathWithin, isPathWithinInsensitive, normalizeRepoRelPath, pathsOverlap } from '../contracts/schemas.ts';
 import type { SuppressionCode } from '../contracts/schemas.ts';
@@ -186,7 +186,7 @@ async function inspectBaseRepo(ctx: GitContext, repoDir: string): Promise<BaseRe
   const root = top.root;
   const head = await git(ctx, root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
   const headSha = head.ok && isFullCommitSha(head.stdout.trim()) ? head.stdout.trim() : null;
-  const status = await git(ctx, root, ['status', '--porcelain=v1', '--untracked-files=all']);
+  const status = await git(ctx, root, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
   // 状態が取れないときは「汚れている」とみなす（不明を安全側に倒す）。
   const dirtyLines = status.ok ? status.stdout.split(/\r?\n/).filter((line) => line.length > 0) : ['?? (status unavailable)'];
   return { isGitRepo: true, root, headSha, dirtyLines, inProgress: await detectInProgress(ctx, root) };
@@ -370,26 +370,50 @@ function reject(code: WorktreeRejectionCode, detail: string): { ok: false; code:
   return { ok: false, code, detail };
 }
 
+/** パス文字列に未解決の親参照セグメント（`..`）が含まれるか（symlink と組合せた隔離迂回を入口で遮断する）。 */
+function hasParentTraversal(targetPath: string): boolean {
+  return targetPath.split(/[\\/]/).includes('..');
+}
+
 /**
- * パスを実パスへ正規化する。存在する最も近い祖先ディレクトリに `realpathSync.native` を適用し、未作成の末尾セグメントを
- * そのまま連結する。既存パスと未作成パスで同じ基準（symlink 解決・macOS の `/var` → `/private/var`・Windows の 8.3 短縮名）に
- * 揃えるための関数で、ルートまで存在しないときだけ `resolve` にフォールバックする。
+ * パスを実パスへ正規化する。ルートからセグメント単位で存在するプレフィックスに `realpathSync.native` を適用しながら
+ * 進み、symlink を解決した上で `..` を評価することで、OS / Git が実際に操作するパスと一致させる（R2-3・R3-2）。
  */
 export function canonicalizePath(targetPath: string): string {
-  const absolute = resolve(targetPath);
-  const pending: string[] = [];
-  let current = absolute;
-  for (;;) {
+  const abs = isAbsolute(targetPath) ? targetPath : join(process.cwd(), targetPath);
+  const parsedRoot = parse(abs).root;
+  const rest = abs.slice(parsedRoot.length);
+  const rawSegments = rest.split(/[\\/]+/).filter((s) => s.length > 0 && s !== '.');
+  let current = parsedRoot;
+  try {
+    current = realpathSync.native(current);
+  } catch {
+    // 存在しないドライブ等ではそのまま進める
+  }
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i]!;
+    if (seg === '..') {
+      current = dirname(current);
+      continue;
+    }
+    const candidate = join(current, seg);
     try {
-      const real = realpathSync.native(current);
-      return pending.length === 0 ? real : join(real, ...pending.reverse());
+      current = realpathSync.native(candidate);
     } catch {
-      const parent = dirname(current);
-      if (parent === current) return absolute;
-      pending.push(basename(current));
-      current = parent;
+      const remaining: string[] = [seg];
+      for (let j = i + 1; j < rawSegments.length; j += 1) {
+        const next = rawSegments[j]!;
+        if (next === '..') {
+          if (remaining.length > 0) remaining.pop();
+          else current = dirname(current);
+        } else {
+          remaining.push(next);
+        }
+      }
+      return remaining.length === 0 ? current : join(current, ...remaining);
     }
   }
+  return current;
 }
 
 /** 比較用のキー。Windows ではドライブレター・大文字小文字・`\\?\` 接頭辞を正規化する。 */
@@ -413,8 +437,8 @@ export async function createIsolatedWorktree(input: CreateIsolatedWorktreeInput)
   const { repoDir, worktreeDir, branch, baseCommit } = input;
   if (!isSafeRefName(branch)) return reject('INVALID_REF', 'branch name is not a safe ref name');
   if (!isHexCommitId(baseCommit)) return reject('INVALID_BASE_COMMIT', 'baseCommit must be a lowercase hex commit id');
-  if (!isAbsolute(worktreeDir) || worktreeDir.includes('\0') || worktreeDir.startsWith('-')) {
-    return reject('INVALID_PATH', 'worktreeDir must be an absolute path');
+  if (!isAbsolute(worktreeDir) || worktreeDir.includes('\0') || worktreeDir.startsWith('-') || hasParentTraversal(worktreeDir)) {
+    return reject('INVALID_PATH', 'worktreeDir must be an absolute path without parent traversal segments');
   }
   if (isSameOrInsidePath(repoDir, worktreeDir)) return reject('INVALID_PATH', 'worktreeDir must be outside the base repository');
 
@@ -619,7 +643,17 @@ export function evaluateDiffEntries(entries: readonly NameStatusEntry[], scope: 
  * `git diff --name-status -z` の共通オプション。大量の変更でも rename / copy 検出を打ち切らせない（打ち切りは迂回経路になる）。
  * `--no-relative` は `diff.relative=true` 設定＋サブディレクトリ実行で、ディレクトリ外の変更が出力から消えるのを防ぐ。
  */
-const NAME_STATUS_DIFF_FLAGS: readonly string[] = ['--no-ext-diff', '--name-status', '-z', '-M', '-C', '--find-copies-harder', '-l0', '--no-relative'];
+const NAME_STATUS_DIFF_FLAGS: readonly string[] = [
+  '--no-ext-diff',
+  '--name-status',
+  '-z',
+  '-M',
+  '-C',
+  '--find-copies-harder',
+  '-l0',
+  '--no-relative',
+  '--ignore-submodules=none',
+];
 
 /**
  * `baseCommit..reviewedCommitSha` の差分を検査する。
@@ -807,7 +841,7 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
     const fail = async (failures: IntegrationRejection[]): Promise<IntegrateSequentiallyResult> => {
       const aborted = await abortMergeIfInProgress(input, repoDir);
       const after = await inspectBaseRepo(input, repoDir);
-      if (!aborted && (after.dirtyLines.length > 0 || !after.inProgress.ok || after.inProgress.op !== null)) {
+      if (!aborted || !after.isGitRepo || !after.inProgress.ok || after.inProgress.op !== null || after.dirtyLines.length > 0) {
         failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'base repository could not be restored automatically' });
       }
       return rejected(failures, { integrationBranch, integrated, headBefore: state.headSha, headAfter: after.headSha, lockfileChanges });
@@ -871,21 +905,28 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
 }
 
 /**
- * 進行中のマージがあれば `git merge --abort` で統合先を元に戻す。戻せた（または進行中でない）なら true。
- * 状態を取得できないときは「進行中でない」と断定せず、`git reset --merge` で残存マージ状態の除去を試みる。
+ * 進行中のマージや中途半端なステージ残存（`git merge --quit` 等での状態消失を含む）を後始末し、
+ * ベースリポジトリが実際にクリーン（進行中操作なし・未コミット/未追跡ゼロ）であることを検証して返す（R3-3）。
  */
 async function abortMergeIfInProgress(ctx: GitContext, repoDir: string): Promise<boolean> {
+  const isClean = (s: BaseRepoState): boolean =>
+    s.isGitRepo && s.inProgress.ok && s.inProgress.op === null && s.dirtyLines.length === 0;
+
   const detected = await detectInProgress(ctx, repoDir);
-  if (detected.ok && detected.op !== 'merge') return true;
-  if (detected.ok) {
-    const aborted = await git(ctx, repoDir, ['merge', '--abort']);
-    if (aborted.ok) return true;
+  if (detected.ok && detected.op === 'merge') {
+    await git(ctx, repoDir, ['merge', '--abort']);
   }
-  // 中止に失敗（または状態不明）なら、マージ状態を残さないよう HEAD へ戻す（統合先ブランチ自身のコミットは変えない）。
-  const reset = await git(ctx, repoDir, ['reset', '--merge']);
-  if (!reset.ok) return false;
-  const after = await detectInProgress(ctx, repoDir);
-  return after.ok && after.op === null;
+  const afterAbort = await inspectBaseRepo(ctx, repoDir);
+  if (isClean(afterAbort)) return true;
+
+  // MERGE_HEAD が消失してステージ変更だけ残っているケースや merge --abort 失敗時は reset --merge → reset --hard HEAD で復旧を試みる。
+  await git(ctx, repoDir, ['reset', '--merge']);
+  const afterMergeReset = await inspectBaseRepo(ctx, repoDir);
+  if (isClean(afterMergeReset)) return true;
+
+  await git(ctx, repoDir, ['reset', '--hard', 'HEAD']);
+  const afterHardReset = await inspectBaseRepo(ctx, repoDir);
+  return isClean(afterHardReset);
 }
 
 /** 単位 1 件を検証し、拒否理由を `rejections` へ追加する。検査に通れば差分レポートを返す。 */
@@ -986,7 +1027,9 @@ function cleanupResult(partial: Partial<CleanupWorktreeResult>): CleanupWorktree
  */
 export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<CleanupWorktreeResult> {
   const { repoDir, worktreeDir } = input;
-  if (!isAbsolute(worktreeDir) || worktreeDir.includes('\0')) return cleanupResult({ code: 'INVALID_PATH', detail: 'worktreeDir must be an absolute path' });
+  if (!isAbsolute(worktreeDir) || worktreeDir.includes('\0') || hasParentTraversal(worktreeDir)) {
+    return cleanupResult({ code: 'INVALID_PATH', detail: 'worktreeDir must be an absolute path without parent traversal segments' });
+  }
 
   // R2-1: サブディレクトリが渡されてもリポジトリルートで実行する
   const top = await resolveRepoRoot(input, repoDir);
@@ -1004,7 +1047,7 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
   if (!registered.slice(1).includes(target)) return cleanupResult({ code: 'NOT_A_WORKTREE', detail: 'path is not a linked worktree of the repository' });
   if (!existsSync(worktreeDir)) return cleanupResult({ code: 'WORKTREE_MISSING', detail: 'worktree directory no longer exists' });
 
-  const status = await git(input, worktreeDir, ['status', '--porcelain=v1', '--untracked-files=all']);
+  const status = await git(input, worktreeDir, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
   if (!status.ok) return cleanupResult({ code: 'GIT_COMMAND_FAILED', detail: gitFailureDetail('status', status) });
   const dirtyCount = status.stdout.split(/\r?\n/).filter((line) => line.length > 0).length;
   const detected = await detectInProgress(input, worktreeDir);

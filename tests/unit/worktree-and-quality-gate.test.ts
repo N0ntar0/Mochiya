@@ -410,6 +410,16 @@ describe('createIsolatedWorktree', () => {
     const viaLinkRepo = await createIsolatedWorktree({ ...ctx, repoDir: link, worktreeDir: join(fx.repo, 'nested'), branch: 'task/via-link2', baseCommit: fx.base });
     assert.equal(viaLinkRepo.ok === false && viaLinkRepo.code, 'INVALID_PATH');
     assert.equal(existsSync(join(fx.repo, 'nested')), false);
+
+    // R3-2: symlink + 親参照 `..`（alias -> repo/app のとき alias/../nested は OS 上 repo/nested）も隔離違反として拒否する
+    const appAlias = join(fx.dir, 'app-alias');
+    symlinkSync(join(fx.repo, 'app'), appAlias, 'dir');
+    const traversalViaAlias = `${appAlias}${process.platform === 'win32' ? '\\..\\nested-r3' : '/../nested-r3'}`;
+    assert.equal(isSameOrInsidePath(fx.repo, traversalViaAlias), true);
+    const r32 = await createIsolatedWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: traversalViaAlias, branch: 'task/r3-2', baseCommit: fx.base });
+    assert.equal(r32.ok === false && r32.code, 'INVALID_PATH');
+    assert.equal(existsSync(join(fx.repo, 'nested-r3')), false);
+    assert.equal(await g(fx.repo, 'branch', '--list', 'task/r3-2'), '', 'ブランチも作られない');
   });
 
   it('未初期化ディレクトリは GIT_NOT_INITIALIZED', async () => {
@@ -749,8 +759,9 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     await integrationBranch(fx);
     await g(fx.repo, 'mv', 'app/index.ts', 'contracts/moved.ts');
     const head = await commitAll(fx.repo, 'integration moves index into contracts');
-    // Windows（core.autocrlf=true）では CRLF になり得るため、文字列ではなく実ファイルのバイト列で無傷を検証する
-    const movedBytes = readFileSync(join(fx.repo, 'contracts/moved.ts'));
+    // Windows（core.autocrlf=true）では git merge --abort の再チェックアウトで CRLF に変換され得るため、
+    // 改行を LF に揃えた内容比較 + git status クリーン確認 + git show HEAD 確認で無傷を検証する
+    const movedLf = readFileSync(join(fx.repo, 'contracts/moved.ts'), 'utf8').replace(/\r\n/g, '\n');
 
     // 子の base..reviewed 差分だけを見れば app/index.ts の変更に過ぎず、スコープ内に見える
     const childOnly = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
@@ -763,7 +774,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.deepEqual(res.integrated, []);
     assert.equal(res.headAfter, head);
     assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, '統合先 HEAD は元のまま');
-    assert.deepEqual(readFileSync(join(fx.repo, 'contracts/moved.ts')), movedBytes, 'contracts/moved.ts は無傷');
+    assert.equal(readFileSync(join(fx.repo, 'contracts/moved.ts'), 'utf8').replace(/\r\n/g, '\n'), movedLf, 'contracts/moved.ts は無傷');
     assert.equal(await g(fx.repo, 'status', '--porcelain'), '', '作業ツリー・インデックスはクリーン');
     assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
   });
@@ -911,6 +922,77 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     await integrationBranch(fx);
     const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', a.branch, sha, newer)] });
     assert.equal(res.rejections[0]?.code, 'BASE_NOT_ANCESTOR');
+  });
+
+  it('R3-1: diff.ignoreSubmodules=all でも gitlink（160000）追加を inspectWorktreeDiff / integrateSequentially が検知・拒否する', async () => {
+    const fx = await makeRepo();
+    await g(fx.repo, 'config', 'diff.ignoreSubmodules', 'all');
+    const wt = await makeWorktree(fx, 'gitlink');
+    // readOnlyPaths（contracts）配下に gitlink（mode 160000）を追加する
+    await g(wt.dir, 'update-index', '--add', '--cacheinfo', `160000,${fx.base},contracts/sub`);
+    await g(wt.dir, 'commit', '-q', '-m', 'add gitlink under contracts');
+    const sha = await g(wt.dir, 'rev-parse', 'HEAD');
+
+    // 前提: 素の git diff は diff.ignoreSubmodules=all により空になり得る
+    assert.equal(await g(fx.repo, 'diff', '--name-only', `${fx.base}..${sha}`, '--'), '');
+
+    const report = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
+    assert.equal(report.ok, false);
+    assert.ok(report.violations.some((v) => v.code === 'MODIFIED_READ_ONLY_PATH' && v.path === 'contracts/sub'), JSON.stringify(report.violations));
+
+    await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+    assert.equal(await g(fx.repo, 'ls-tree', 'HEAD', 'contracts/sub'), '', 'gitlink は混入していない');
+  });
+
+  it('R3-3: マージ直後に MERGE_HEAD が消失（git merge --quit 相当）してステージ変更が残留しても、後始末でクリーン復旧し復旧不能なら MERGE_ABORT_FAILED を返す', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'quit-case');
+    write(wt.dir, 'app/new-r3.ts', body('new-r3'));
+    const sha = await commitAll(wt.dir, 'add app/new-r3.ts');
+    await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+
+    // ケース 1: merge --no-commit 直後に git merge --quit で MERGE_HEAD を消す → 後始末（reset）でクリーンに戻る
+    const quitRunner: Parameters<typeof integrateSequentially>[0]['runner'] = {
+      async run(command, args, opts) {
+        const out = await runner.run(command, args, opts);
+        if (args[0] === 'merge' && args.includes('--no-commit') && out.exitCode === 0) {
+          await runner.run(command, ['merge', '--quit'], opts);
+        }
+        return out;
+      },
+    };
+    const res1 = await integrateSequentially({ runner: quitRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res1.ok, false);
+    assert.equal(res1.rejections[0]?.code, 'GIT_COMMAND_FAILED');
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '', '残留した A  app/new-r3.ts が後始末で消去されている');
+    assert.equal(existsSync(join(fx.repo, 'app/new-r3.ts')), false);
+
+    // ケース 2: さらに後始末（reset）も失敗させると、MERGE_ABORT_FAILED を確実に返す
+    const unrecoverableRunner: Parameters<typeof integrateSequentially>[0]['runner'] = {
+      async run(command, args, opts) {
+        if (args[0] === 'reset') {
+          return { exitCode: 1, signal: null, stdout: '', stderr: 'injected reset failure', timedOut: false, truncated: false, durationMs: 0 };
+        }
+        const out = await runner.run(command, args, opts);
+        if (args[0] === 'merge' && args.includes('--no-commit') && out.exitCode === 0) {
+          await runner.run(command, ['merge', '--quit'], opts);
+        }
+        return out;
+      },
+    };
+    const res2 = await integrateSequentially({ runner: unrecoverableRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res2.ok, false);
+    assert.ok(res2.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res2.rejections));
+    assert.ok(res2.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res2.rejections));
+    // 後片付け
+    await g(fx.repo, 'reset', '--hard', 'HEAD');
   });
 
   it('マージ衝突時は git merge --abort でベースをクリーンに戻して失敗を返す', async () => {

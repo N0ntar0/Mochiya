@@ -1859,5 +1859,61 @@ describe('Round 1 独立レビュー回帰（R1-2 / R1-3 / R1-4 / R1-11 / R1-12 
     assert.ok(err6 instanceof T3AdapterRejectedError);
     assert.equal(err6.preLaunchRejected, false);
     assert.equal(isPreLaunchRejection(err6), false);
+
+    // 7) R5-1: 例外オブジェクトの preLaunchRejected getter が throw する / 初回 false→次回 true へ反転する場合も常に新しい false エラーへ正規化する
+    const makeHostileClient = (thrown: unknown): ExternalT3McpClient => ({
+      async listCapabilities() {
+        return CATALOG;
+      },
+      async launchThread() {
+        return {
+          get threadId() {
+            throw thrown;
+          },
+        };
+      },
+      async interruptThread() {},
+      async readThread() {
+        return {};
+      },
+    });
+
+    const throwingGetterErr = Object.defineProperty(new Error('hostile'), 'preLaunchRejected', {
+      get() {
+        throw new T3AdapterRejectedError('nested-throw', true);
+      },
+    });
+    const ext7 = new ExternalT3McpAdapter({ client: makeHostileClient(throwingGetterErr), approved: true, policy: POLICY, now: () => NOW });
+    let err7: unknown;
+    try {
+      await ext7.launchThread({ project: 'proj', prompt: 'hi', ...BASE });
+    } catch (e) {
+      err7 = e;
+    }
+    assert.ok(err7 instanceof T3AdapterRejectedError);
+    assert.notEqual(err7, throwingGetterErr);
+    assert.equal(err7.preLaunchRejected, false);
+    assert.equal(isPreLaunchRejection(err7), false);
+
+    let reads = 0;
+    const flippingGetterErr = Object.defineProperty(new Error('flip'), 'preLaunchRejected', {
+      get() {
+        reads += 1;
+        return reads > 1;
+      },
+    });
+    const ext8 = new ExternalT3McpAdapter({ client: makeHostileClient(flippingGetterErr), approved: true, policy: POLICY, now: () => NOW });
+    let err8: unknown;
+    try {
+      await ext8.launchThread({ project: 'proj', prompt: 'hi', ...BASE });
+    } catch (e) {
+      err8 = e;
+    }
+    assert.ok(err8 instanceof T3AdapterRejectedError);
+    assert.notEqual(err8, flippingGetterErr);
+    assert.equal(err8.preLaunchRejected, false);
+    assert.equal(isPreLaunchRejection(err8), false);
+    assert.equal(isPreLaunchRejection(err8), false, 'repeated check must remain false');
+    assert.equal(reads, 0, 'hostile getter must never be invoked');
   });
 });

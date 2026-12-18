@@ -126,9 +126,15 @@ export function runtimeModeViolation(input: { actual: unknown; requested?: strin
   return null;
 }
 
-/** 外部プロセスを起動する前の確定拒否か（`T3AdapterRejectedError` / `UnsafeProcessArgumentError` 等）。 */
+/** 外部プロセスを起動する前の確定拒否か（`T3AdapterRejectedError` / `UnsafeProcessArgumentError` 等のデータプロパティのみ許可）。 */
 export function isPreLaunchRejection(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && (error as { preLaunchRejected?: unknown }).preLaunchRejected === true;
+  if (typeof error !== 'object' || error === null) return false;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(error, 'preLaunchRejected');
+    return desc !== undefined && desc.get === undefined && desc.value === true;
+  } catch {
+    return false;
+  }
 }
 
 export interface ObservedModelRef {

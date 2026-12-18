@@ -340,3 +340,22 @@
 | R1-1 (HIGH) | complexity 由来の最低推論強度がなく、既定のコスト係数で complexity 5 でも `low` が選ばれた（AO-004 §3 の未実装部分が顕在化） | **採用・範囲追加**（Issue #37 に記録）。`modePolicy.minEffortByComplexity`（既定 1–2: low / 3: medium / 4–5: high）を HF-5 で強制（`effort-below-floor`）。下位設定による引き下げは拒否 |
 | R1-2 (MEDIUM) | 係数表の一部指定で、省略キー（1.0）を含む実効値の単調性が保証されなかった | **採用**。実効値で単調性を検証 |
 | R2-1 (MEDIUM) | 独立レビュー必須時、HF-5 の前に組み合わせを 50 件で打ち切るため、経路の並び順次第で `paused` になった | **採用・親が修正**。組み合わせの生成前に下限未満の経路を除外。並び順を変えた回帰テストを追加 |
+
+---
+
+## AO-024（Issue #41）Antigravity を委譲可能にする 委譲・検証・独立レビュー記録（2026-12-19）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（実機測定・Issue 作成・裁定・R2 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | `agy login --status` / `agy usage --json` の形式を 0 トークンで測定。実装後、`modelIds` を設定したコピーで `doctor --live` を実行し 3 プロバイダーの課金確認・4 プールの使用量 fresh を確認（申告前） | Claude Max | **PASS** |
+| Wave 1 / Wave 2（実装・R1 修正） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。実行先一致を確認 | Claude Max | **PASS**（`f907084` / `c93be7d`） |
+| 独立レビュー Round 1（`f907084`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 公式資料と静的確認（`reviewIndependence: independent`） | ChatGPT Plus | **Conditional Go**（MEDIUM 2 / LOW 1） |
+| 独立レビュー Round 2（`c93be7d`） | 同上 | 静的確認 | ChatGPT Plus | **Conditional Go**（MEDIUM 1 / LOW 1） → 親が修正して条件を満たし **Go** |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (MEDIUM) | 異なる quotaGroup が同じプールを共有すると、未報告グループのモデルが他グループの残量・課金根拠で選択された | **採用**。quotaGroup とプールを 1 対 1 に強制 |
+| R1-2 (MEDIUM) | Google OAuth は Pay As You Go・AI credits の消費と両立し得る（公式資料）。OAuth とグループ報告だけでは追加課金なしを証明できない | **採用・範囲追加**（Issue #41 に記録）。個人設定での本人の申告（`billingAttestation: subscription-no-overflow`）を必須化。申告がなければ `unknown` |
+| R1-3 (LOW) | アカウント部分の許可範囲が広い | **採用**。メールアドレス形式に限定 |
+| R2-1 (MEDIUM) | グループ未指定の binding が、同じプールの申告済みグループの課金根拠・残量を継承できた | **採用・親が修正**。同一プロバイダー・同一プールでグループの有無の混在を拒否 |
+| R2-2 (LOW) | 出力の空白の扱いがガイドの記述より広い | **採用・親が修正**。ガイドに空白・改行の正規化（Codex と同じ）を明記 |

@@ -325,3 +325,31 @@ describe('R4: summarizeError は ZodError と名乗るだけのエラーを信�
     assert.deepEqual(summarizeError(real), { name: 'ZodError', message: 'schema validation failed (<key>.0.<key>:custom)' });
   });
 });
+
+describe('Issue #47 R2: 探索上限・偽の issue コード', () => {
+  it('R2-1: union の候補数上限で打ち切ったら、固定フィールド名と同名でも <key> にする', () => {
+    const obj = z.object({ modelId: z.number() });
+    const rec = z.record(z.string().min(2));
+    const schema = z.union([...Array<typeof obj>(63).fill(obj), rec] as unknown as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]]);
+    const result = schema.safeParse({ modelId: 'x' });
+    assert.equal(result.success, false);
+    for (const issue of result.error!.issues) assert.equal(safeIssuePath(issue.path, schema).includes('modelId'), false);
+  });
+
+  it('R2-1: 包みの深さ上限で打ち切ったら、以降の要素を <key> にする', () => {
+    let deep: z.ZodTypeAny = z.record(z.string().min(2));
+    for (let i = 0; i < 33; i++) deep = deep.optional();
+    const schema = z.union([z.object({ modelId: z.number() }), deep]);
+    const result = schema.safeParse({ modelId: 'x' });
+    assert.equal(result.success, false);
+    for (const issue of result.error!.issues) assert.equal(safeIssuePath(issue.path, schema).includes('modelId'), false);
+    assert.equal(safeIssuePath(['modelId', 'entries'], schema), '<key>.<key>');
+  });
+
+  it('R2-2: Zod に無い code を名乗る偽の ZodError は固定文言にする', () => {
+    const fake = Object.assign(new Error('ignored'), { name: 'ZodError', issues: [{ path: ['marker'], code: 'zzIssue47Marker' }] });
+    assert.deepEqual(summarizeError(fake), { name: 'ZodError', message: 'schema validation failed' });
+    const real = Object.assign(new Error('ignored'), { name: 'ZodError', issues: [{ path: ['a'], code: 'custom' }] });
+    assert.equal(summarizeError(real).message, 'schema validation failed (<key>:custom)');
+  });
+});

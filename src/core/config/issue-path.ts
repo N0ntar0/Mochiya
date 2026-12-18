@@ -32,15 +32,22 @@ function defOf(schema: unknown): Def | null {
 /**
  * 包み・合成を展開して、具体的な形（object / record / array / tuple / set）の定義だけにする。
  * union / intersection / pipeline は全ての選択肢を返す。
+ * 上限（`MAX_CANDIDATES` / `MAX_UNWRAP`）で探索を打ち切った場合は `truncated: true`。未探索の選択肢が
+ * 利用者キーを受け入れる可能性があるため、呼出元はその位置以降を `<key>` に倒す。
  */
-function concreteDefs(schemas: readonly unknown[]): Def[] {
+function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; truncated: boolean } {
   const out: Def[] = [];
+  let truncated = false;
   const queue: Array<{ schema: unknown; depth: number }> = schemas.map((schema) => ({ schema, depth: 0 }));
   let visited = 0;
   while (queue.length > 0 && visited < MAX_CANDIDATES) {
     visited++;
     const item = queue.shift();
-    if (item === undefined || item.depth > MAX_UNWRAP) continue;
+    if (item === undefined) continue;
+    if (item.depth > MAX_UNWRAP) {
+      truncated = true;
+      continue;
+    }
     const def = defOf(item.schema);
     if (def === null) continue;
     const push = (schema: unknown): void => {
@@ -89,7 +96,8 @@ function concreteDefs(schemas: readonly unknown[]): Def[] {
         break;
     }
   }
-  return out;
+  if (queue.length > 0) truncated = true;
+  return { defs: out, truncated };
 }
 
 function shapeOf(def: Def): Record<string, unknown> {
@@ -104,11 +112,13 @@ function catchallOf(def: Def): unknown {
 }
 
 /** 候補スキーマ群に対して、文字列の要素 1 つ分を進める。 */
-function stepString(candidates: readonly unknown[], segment: string): { text: string; next: unknown[] } {
+function stepString(candidates: readonly unknown[], segment: string): { text: string; next: unknown[]; truncated: boolean } {
   let fixedField = false;
   let dynamicKey = false;
   const next: unknown[] = [];
-  for (const def of concreteDefs(candidates)) {
+  const { defs, truncated } = concreteDefs(candidates);
+  if (truncated) return { text: DYNAMIC_KEY_PLACEHOLDER, next: [], truncated };
+  for (const def of defs) {
     switch (def['typeName']) {
       case 'ZodObject': {
         const shape = shapeOf(def);
@@ -134,13 +144,16 @@ function stepString(candidates: readonly unknown[], segment: string): { text: st
         break;
     }
   }
-  return { text: fixedField && !dynamicKey ? segment : DYNAMIC_KEY_PLACEHOLDER, next };
+  return { text: fixedField && !dynamicKey ? segment : DYNAMIC_KEY_PLACEHOLDER, next, truncated: false };
 }
 
 /** 候補スキーマ群に対して、数値の添字 1 つ分を進める。 */
 function stepIndex(candidates: readonly unknown[], index: number): unknown[] {
   const next: unknown[] = [];
-  for (const def of concreteDefs(candidates)) {
+  const { defs, truncated } = concreteDefs(candidates);
+  // 打ち切った場合は候補を捨てる（以降の文字列は全て `<key>` になる）
+  if (truncated) return [];
+  for (const def of defs) {
     switch (def['typeName']) {
       case 'ZodArray':
         next.push(def['type']);

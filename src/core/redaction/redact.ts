@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import { safeIssuePath } from '../config/issue-path.ts';
+import { ZodIssueCode } from 'zod';
 
 const REDACTED = '[REDACTED]';
 
@@ -551,11 +552,14 @@ export function redactValue(value: unknown): unknown {
 
 type ZodIssueLike = { path: ReadonlyArray<string | number>; code: string };
 
+/** Zod が定義する issue コード。これ以外の `code` を名乗る issue は偽の ZodError として固定文言に倒す。 */
+const KNOWN_ZOD_ISSUE_CODES: ReadonlySet<string> = new Set(Object.values(ZodIssueCode));
+
 /** issue が `path`（文字列 / 数値の配列）と `code`（文字列）を持つ形か。 */
 function isZodIssueLike(issue: unknown): issue is ZodIssueLike {
   if (typeof issue !== 'object' || issue === null) return false;
   const { path, code } = issue as { path?: unknown; code?: unknown };
-  return typeof code === 'string' && Array.isArray(path) && path.every((segment) => typeof segment === 'string' || typeof segment === 'number');
+  return typeof code === 'string' && KNOWN_ZOD_ISSUE_CODES.has(code) && Array.isArray(path) && path.every((segment) => typeof segment === 'string' || typeof segment === 'number');
 }
 
 /**

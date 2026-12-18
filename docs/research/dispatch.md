@@ -419,3 +419,21 @@
 | R2-2 (HIGH) | symlink 経由の移行でリンクが 0644 の通常ファイルに置換された | **採用**。通常ファイル以外を書込み前に拒否（終了コード 1） |
 | R2-3 (MEDIUM) | doctor の `config` チェックが Zod パスの利用者キーを出力した | **採用**。スキーマ外のキーを `<key>` に置換。他経路の Zod パス出力は横断的な後続 Issue（レビュアーも妥当と裁定） |
 | R3-1 (LOW) | 固定フィールド名と同名の record キー（例 `suitabilityPriors.modelId`）が露出した | **採用・親が修正**。`z.record` を値に持つフィールドの直後の要素は常に `<key>`。変異確認済み |
+## Issue #47 Zod issue パスの利用者キー秘匿 委譲・検証・独立レビュー記録（2026-12-19）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（Issue 起票・R2 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | R2 の探索打ち切り・偽 code を修正、変異確認・全テスト再実行 | Claude Max | **PASS** |
+| 実装・R1 修正 | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。各修正に変異確認 | Claude Max | **PASS**（`511010d` / `6d0b6d9`） |
+| 独立レビュー Round 1（`511010d`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり（`reviewIndependence: independent`） | ChatGPT Plus | **Conditional Go**（MEDIUM 2 / LOW 2） |
+| 独立レビュー Round 2（`6d0b6d9`） | 同上 | 独自再現あり・`npm test` 1,680 PASS | ChatGPT Plus | **Conditional Go**（MEDIUM 1 / LOW 1） → 親が修正して条件を満たし **Go** |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1 (MEDIUM) | `redactValue()` が入れ子の ZodError の `message` をそのまま扱った | **採用**。Error 分岐を `summarizeError` に統一 |
+| R2 (MEDIUM) | 固定フィールド名の集合による判定が `array(record)`・ルート record のキーを露出した | **採用**。ルートスキーマを辿る実装に変更し全呼出元へスキーマを渡す。スキーマ不明時は数値以外を全て `<key>` |
+| R3 (LOW) | Claude / Antigravity の独自パス整形が残った | **採用**。`safeIssuePath` に統一 |
+| R4 (LOW) | 形の不正な偽 ZodError で `summarizeError` が例外になった | **採用**。issue の形を検証し固定文言へフォールバック |
+| R2-1 (MEDIUM) | 候補数・展開深度の上限で打ち切ると、未探索の record を無視して固定名を表示した | **採用・親が修正**。打ち切りを呼出元へ通知し、その位置以降を `<key>`。両上限の回帰テスト・変異確認 |
+| R2-2 (LOW) | 偽 ZodError の任意 `code` を出力した | **採用・親が修正**。`ZodIssueCode` の既知値のみ許可 |
+| 診断の減少 | スキーマを持たない CLI 最上位の設定エラーが `<key>.1.<key>:custom` になる。`superRefine` の文言は利用者 ID を補間するため非表示 | **許容**（レビュアー裁定）。ローダーで検証済みスキーマから安全なパスを持つ専用エラーへ変換する改善は後続候補 |

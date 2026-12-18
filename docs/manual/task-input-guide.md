@@ -45,13 +45,14 @@ estimatedDemand:                           # 任意。省略すると「不明�
   - { poolId: example-pool, low: 0.1, high: 0.5, uncertainty: low }
 estimatedWallClockMinutes: { low: 5, high: 20 }   # 任意
 modifier: default                          # 任意。default | economy | quality
-refreshQuota: true                         # 任意。計画の前に使用量を取り直す（初回の --live では true にする）
+refreshQuota: true                         # 任意。計画の前に使用量を取り直す（省略時は true。取り直さないときだけ false を明示）
 repo: example-repo                         # 任意。論理名（実機の絶対パスは書かない。省略時は local-repo）
 specRef: "Issue #28"                       # 任意。仕様の参照（全文を貼らない）
 ```
 
 - **パス**は、リポジトリ相対でなければなりません（`../` で外へ出るもの・絶対パス・`allowedPaths` そのものを `readOnlyPaths` / `excludedPaths` が覆う重なりは拒否されます。許可したディレクトリの配下の一部だけを読み取り専用・除外にすることはできます）。`./` の除去・重複の除去などの正規化は、計画とパケットで同じ結果になります。
 - **`modifier`** は書込みを伴う `default` / `economy` / `quality` だけです。読み取り専用の `plan` / `review` は `allowedPaths` を持てないため、タスクファイルでは扱えません（従来の `--input` を使ってください）。
+- **`refreshQuota`**: 省略すると **`true`**（計画の前に使用量を取り直す）になります。古い・空の使用量のまま計画しないための既定です。取り直しを避けたいときだけ `refreshQuota: false` を明示してください（そのまま `false` で渡ります）。この既定は `--task` / `task show` だけのもので、従来の `--input` では `plan_task` の引数に書いたとおり（省略時は取り直さない）です。
 - **`estimatedDemand`**: プール ID は、`--models` の設定の `pools[].id` のものだけが使えます（設定にない ID は拒否）。値は親の分析・計画段階の消費（ウィンドウ消費率 %）の見積りとして記録され、`uncertainty` を省略すると `medium` になります。**省略すると数値は作らず、設定の全プールを「不明（`unit: unknown`）」として明示します**（使用量不明を残量ありとみなさない）。実際のルート選択は、これまでどおり `models.yaml` の事前見積り（`estimatePriors`）と観測した使用量で行われます。
 
 ## 何が自動で入るか

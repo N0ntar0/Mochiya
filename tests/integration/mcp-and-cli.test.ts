@@ -3464,6 +3464,63 @@ describe('AO-018: 照合で完了が確定しても Run / Task が RUNNING の�
     h2.storage.close();
   });
 
+  /** 照合で A が完了確定した後、同じ Run・Task を再計画して後続の attempt B を起動する（R1-1 の前提）。 */
+  async function startFollowUp(h2: Harness, a: Started): Promise<Started> {
+    const p = await selectedPlan(h2, a.taskId, { runId: a.runId });
+    assert.equal(p.runId, a.runId);
+    const d = await dispatch(h2, a.runId, a.taskId, p.planId, `key-${a.taskId}-b`);
+    assert.equal(d.launched, true, JSON.stringify(d));
+    return {
+      runId: a.runId,
+      taskId: a.taskId,
+      attemptId: str(rec(d.attempt).attemptId),
+      intentId: str(rec(d.intent).intentId),
+      reservationId: str(rec(d.reservation).reservationId),
+      hash: str(rec(d.intent).idempotencyKeyHash),
+    };
+  }
+
+  it('R1-1 再現: 後続の attempt B が実行中なら、古い attempt A の再報告は拒否され、Task / Run を成功にしない', async () => {
+    const h = harness();
+    const a = await start(h, 'task-r11-running');
+    const { h2 } = await restartAndRecover(h, [[a.hash, { state: 'completed' }]]);
+    const b = await startFollowUp(h2, a);
+    const replay = await report(h2, a, 'completed', { evidence: PASSING });
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.reason, 'ALREADY_FINALIZED');
+    assert.equal(replay.notLatestAttempt, true);
+    assert.deepEqual(statusOf(h2, a.runId, a.taskId), { run: 'RUNNING', task: 'RUNNING' });
+    assert.equal(heldSlots(h2).filter((slot) => slot.attemptId === b.attemptId).length, 1, 'B のスロットはそのまま');
+    assert.deepEqual((await h2.service.callTool('get_run_status', { runId: a.runId })).awaitingVerification, [], '未解決の B があるので検証待ちにしない');
+    h2.storage.close();
+  });
+
+  it('R1-1 再現: 後続の attempt B が失敗で確定していても、古い attempt A の再報告は拒否され、Task / Run を成功にしない', async () => {
+    const h = harness();
+    const a = await start(h, 'task-r11-failed');
+    const { h2 } = await restartAndRecover(h, [[a.hash, { state: 'completed' }]]);
+    const b = await startFollowUp(h2, a);
+    const failedB = await report(h2, b, 'failed', { failure: { exitCode: 1, status: 'failed' } });
+    assert.equal(h2.storage.attempts.get(b.attemptId)?.status, 'FAILED', JSON.stringify(failedB));
+    const replay = await report(h2, a, 'completed', { evidence: PASSING });
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.notLatestAttempt, true);
+    assert.notEqual(h2.storage.tasks.get(a.taskId)?.status, 'SUCCEEDED');
+    assert.notEqual(h2.storage.runs.get(a.runId)?.status, 'SUCCEEDED');
+    assert.deepEqual((await h2.service.callTool('get_run_status', { runId: a.runId })).awaitingVerification, [], '最新の attempt は失敗なので検証待ちにしない');
+    h2.storage.close();
+  });
+
+  it('R1-2: 停止中の Run（実行先の不一致）では、実行できない検証待ちを一覧に出さない', async () => {
+    const h = harness();
+    const s = await start(h, 'task-r12');
+    const { h2 } = await restartAndRecover(h, [[s.hash, { state: 'completed', observedRoute: ROUTE_B }]]);
+    const status = await h2.service.callTool('get_run_status', { runId: s.runId });
+    assert.equal(status.halted, true, JSON.stringify(status));
+    assert.deepEqual(status.awaitingVerification, []);
+    h2.storage.close();
+  });
+
   it('cancel_run の照合で完了が確定しても、利用者の取消が優先され Run / Task は CANCELLED になる（検証待ちを残さない）', async () => {
     const h = harness();
     const s = await start(h, 'task-cx');

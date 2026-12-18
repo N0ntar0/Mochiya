@@ -2965,15 +2965,29 @@ export class MochiyaOrchestratorService {
     });
   }
 
-  /** 検証待ちの Task（完了が確定した attempt があり、未解決の attempt が無いのに、Task が終端でない）。照合・過去データを問わず導出する。 */
+  /**
+   * Task の検証待ちの対象になる attempt（AO-018）。Task が終端でなく、未解決の attempt が無く、**最新の** attempt がこの Run の
+   * `SUCCEEDED` のときだけ、その attempt を返す。検証待ちの一覧と、確定済み attempt への再報告の適格性判定で共有する
+   * （古い attempt の再報告で、後続の attempt を無視して Task・Run を成功にしないため。R1-1）。
+   */
+  #verificationCandidate(runId: string, task: TaskRecord): AttemptRecord | null {
+    if (isTerminalTaskStatus(task.status)) return null;
+    const attempts = this.#storage.attempts.listByTask(task.taskId);
+    if (attempts.some((a) => a.endedAt === null)) return null;
+    const last = attempts.reduce<AttemptRecord | null>((latest, a) => (latest === null || a.ordinal > latest.ordinal ? a : latest), null);
+    return last !== null && last.runId === runId && last.status === 'SUCCEEDED' ? last : null;
+  }
+
+  /**
+   * 検証待ちの Task（`#verificationCandidate` を満たすもの）。照合・過去データを問わず導出する。停止中の Run では再報告が
+   * 拒否されて実行できないので一覧に出さない（停止の解除が先。R1-2）。
+   */
   #awaitingVerification(runId: string, tasks: readonly TaskRecord[]): Array<{ taskId: string; attemptId: string }> {
+    if (this.#isHalted(runId)) return [];
     const awaiting: Array<{ taskId: string; attemptId: string }> = [];
     for (const task of tasks) {
-      if (isTerminalTaskStatus(task.status)) continue;
-      const attempts = this.#storage.attempts.listByTask(task.taskId);
-      if (attempts.some((a) => a.endedAt === null)) continue;
-      const last = attempts[attempts.length - 1];
-      if (last !== undefined && last.runId === runId && last.status === 'SUCCEEDED') awaiting.push({ taskId: task.taskId, attemptId: last.attemptId });
+      const candidate = this.#verificationCandidate(runId, task);
+      if (candidate !== null) awaiting.push({ taskId: task.taskId, attemptId: candidate.attemptId });
     }
     return awaiting;
   }
@@ -2999,6 +3013,8 @@ export class MochiyaOrchestratorService {
     const task = this.#storage.tasks.get(input.taskId);
     if (run === null || task === null || isTerminalRunStatus(run.status) || isTerminalTaskStatus(task.status)) return reject();
     if (this.#isHalted(input.runId)) return reject({ halted: true });
+    // R1-1: 再報告できるのは、検証待ちの対象（最新で、未解決の後続 attempt が無い attempt）だけ
+    if (this.#verificationCandidate(input.runId, task)?.attemptId !== attempt.attemptId) return reject({ notLatestAttempt: true });
     if (gate !== 'passed') return reject({ qualityGate: gate, checks: counts, awaitingVerification: true, nextAction: 'report_result_with_passing_evidence' });
 
     let approval: unknown = null;

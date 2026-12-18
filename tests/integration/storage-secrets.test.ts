@@ -3,7 +3,8 @@
  *
  * 全ドメインテーブル（runs / tasks / attempts / dispatch_intents / decisions / checkpoints / approvals、
  * schema v7 の quota_pools / quota_snapshots / quota_windows / quota_reservations / quota_reservation_windows /
- * execution_slots / quota_reflection_ledger / unattributed_drift / slot_policy）のすべてに 1 行以上の実データを入れ、
+ * execution_slots / quota_reflection_ledger / unattributed_drift / slot_policy、v10 の attempt_profiles / execution_records /
+ * policy_history）のすべてに 1 行以上の実データを入れ、
  * すべての書込み経路へ書込み経路ごとに異なる合成秘密値を注入する。
  * その後、全テーブルの全行と DB ファイル（WAL を含む）の生バイトに、合成秘密値が 1 つも残っていないことを検証する。
  * WAL は close 前（チェックポイント前）にも走査する（M5）。H1 の合成ベクター（引用符内の改行・ログ行中の Cookie・
@@ -380,6 +381,100 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
   };
   storage.attempts.insert(withUnlisted(directAttempt2, 'attempt2'));
   storage.attempts.update('attempt-direct-2', withUnlisted({ routeId: blob('attemptroute2'), status: 'FAILED', endedAt: NOW }, 'attemptpatch'));
+  // AO-012: 実績テーブル（attempt_profiles / execution_records / policy_history）。許可リスト外プロパティを付けて直接書き込み、
+  // 識別子に秘密値を含む記録は拒否されることも確かめる
+  const analyticsPrediction = {
+    poolId: 'pool-direct',
+    windowId: 'session',
+    scopeKey: '*',
+    planEpoch: 0,
+    expectedPercent: 3,
+    upperPercent: 6,
+    baselineRemainingPercent: 80,
+    baselineObservedAt: NOW,
+    periodResetsAt: null,
+  };
+  storage.analytics.insertProfile(
+    withUnlisted(
+      {
+        attemptId: 'attempt-direct',
+        runId: run.runId,
+        taskId: 'task-direct',
+        kind: 'feature' as const,
+        complexity: 3 as const,
+        implementationLoad: 2 as const,
+        risk: 'normal' as const,
+        mode: 'A' as const,
+        reviewRequired: 'none' as const,
+        routeId: 'rt_0123456789abcdef0123456789abcdef',
+        providerInstanceId: 'provider-direct',
+        modelId: 'model-direct',
+        reasoningEffort: 'high' as const,
+        tier: 2 as const,
+        recordedAt: NOW,
+      },
+      'profile',
+    ),
+  );
+  const analyticsRecord = {
+    attemptId: 'attempt-direct',
+    runId: run.runId,
+    taskId: 'task-direct',
+    ordinal: 1,
+    kind: 'feature' as const,
+    complexity: 3 as const,
+    implementationLoad: 2 as const,
+    risk: 'normal' as const,
+    mode: 'A' as const,
+    reviewRequired: 'none' as const,
+    routeId: 'rt_0123456789abcdef0123456789abcdef',
+    providerInstanceId: 'provider-direct',
+    modelId: 'model-direct',
+    reasoningEffort: 'high' as const,
+    tier: 2 as const,
+    predicted: [analyticsPrediction],
+    outcome: 'failed' as const,
+    failureKind: 'unknown' as const,
+    startedAt: NOW,
+    endedAt: NOW,
+    durationSeconds: 12,
+    internalRetryCount: 1,
+    qualityGate: 'failed' as const,
+    tests: { pass: 1, fail: 2, notRun: 0 },
+    reviewIndependence: 'unknown' as const,
+    rework: 'unknown' as const,
+    apiListPriceUsd: null,
+    recordedAt: NOW,
+  };
+  storage.analytics.insertExecutionRecord(withUnlisted(analyticsRecord, 'execrecord'));
+  storage.analytics.attachObservation('attempt-direct', {
+    observed: [{ poolId: 'pool-direct', windowId: 'session', scopeKey: '*', observedPercent: 4 }],
+    attribution: 'aggregate-delta',
+    source: 'quota-window-delta',
+    observedAt: NOW,
+    concurrentAttempts: 1,
+    externalDrift: false,
+  });
+  storage.analytics.recordPolicyIfChanged(
+    withUnlisted({ policyVersion: 1, policyHash: 'a'.repeat(32), tuningHash: null, sections: { quota: 'b'.repeat(16) }, recordedAt: NOW }, 'policyhist'),
+  );
+  const analyticsRejections: unknown[] = [];
+  for (const bad of [
+    () => storage.analytics.insertProfile({ ...analyticsRecord, attemptId: 'attempt-direct-2', routeId: 'rt_1', providerInstanceId: blob('profileprov'), recordedAt: NOW } as never),
+    () => storage.analytics.insertExecutionRecord({ ...analyticsRecord, attemptId: 'attempt-direct-2', modelId: blob('recordmodel') }),
+    () =>
+      storage.analytics.insertExecutionRecord({
+        ...analyticsRecord,
+        attemptId: 'attempt-direct-2',
+        predicted: [{ ...analyticsPrediction, poolId: blob('predictedpool') }],
+      }),
+  ]) {
+    try {
+      bad();
+    } catch (error) {
+      analyticsRejections.push(error);
+    }
+  }
   const idemKey3 = `client_secret=synthIdemSecretThree`;
   rawIdempotencyKeys.push(idemKey3, 'synthIdemSecretThree');
   const directIntent: DispatchIntentRecord = {
@@ -646,6 +741,20 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     ALL_SECRETS.push(uuidId);
     assert.throws(() => storage.checkpoints.insert({ ...directCheckpoint, checkpointId: uuidId }), StorageValidationError);
     assert.equal(storage.runs.get(secretId), null);
+  });
+
+  it('実績テーブル（AO-012）: 識別子に秘密値を含む記録は保存せず、許可リスト外プロパティは保存しない', () => {
+    assert.equal(analyticsRejections.length, 3, 'every secret-bearing analytics write must be rejected');
+    for (const error of analyticsRejections) {
+      assert.ok(error instanceof StorageValidationError, 'rejection must be a StorageValidationError');
+      for (const secret of ALL_SECRETS) assert.ok(!error.message.includes(secret), 'rejection message must not echo the value');
+    }
+    assert.equal(storage.analytics.getProfile('attempt-direct-2'), null);
+    assert.equal(storage.analytics.getExecutionRecord('attempt-direct-2'), null);
+    const stored = storage.analytics.getExecutionRecord('attempt-direct');
+    assert.equal(stored?.observedAttribution, 'aggregate-delta');
+    assert.ok(!JSON.stringify(stored).includes('stderr'));
+    assert.equal(storage.analytics.listPolicyHistory().length, 1);
   });
 
   it('冪等キーはハッシュで保存され、ストレージは生キーを（書込み・検索とも）拒否する', async () => {

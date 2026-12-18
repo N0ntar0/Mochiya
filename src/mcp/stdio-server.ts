@@ -202,6 +202,9 @@ export const MOCHIYA_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
               },
             },
             reviewed: { type: 'boolean' },
+            reviewIndependence: { type: 'string', enum: ['independent', 'non-independent'] },
+            rework: { type: 'boolean' },
+            apiListPriceUsd: { type: 'number', minimum: 0 },
           },
         },
         failure: failureSignal,
@@ -238,7 +241,7 @@ export const MOCHIYA_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: 'get_model_statistics',
-    description: `タスク種別（または計画）× ルート別の試行・成功・失敗・母数を集計する。母数不足は低信頼として明示する。${OUTSIDE}`,
+    description: `タスク種別（または計画）× ルート別の試行・成功・失敗・母数を集計する（statistics）。加えて、確定した試行の実績記録を「種別 × 複雑さの帯 × ルート」へ層別し、母数（sampleSize）・成功率の信頼区間（Wilson）・消費の平均/中央値/散らばり・フラグ（insufficient-sample / inseparable-consumption）を返す（strata）。サブスクの % ポイントと API 定価換算（USD）は混ぜない。母数不足と集計差分は明示する。${OUTSIDE}`,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -246,6 +249,9 @@ export const MOCHIYA_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         runId: identifier,
         groupBy: { type: 'string', enum: ['task-kind', 'plan'] },
         minSampleSize: { type: 'integer', minimum: 1, maximum: 1000 },
+        kind: { type: 'string', enum: ['research', 'documentation', 'ui', 'feature', 'bugfix', 'refactor', 'migration', 'review', 'ops'] },
+        routeId: { type: 'string', minLength: 1, maxLength: 400 },
+        includePolicyHistory: { type: 'boolean' },
       },
     },
   },

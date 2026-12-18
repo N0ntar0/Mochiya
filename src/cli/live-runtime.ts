@@ -18,6 +18,7 @@
  */
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
+import { detectAntigravityAuthType } from '../adapters/antigravity/auth-status.ts';
 import { AntigravityQuotaSource, ANTIGRAVITY_SOURCE_ID } from '../adapters/antigravity/quota-source.ts';
 import { ClaudeQuotaSource, CLAUDE_USAGE_SOURCE_ID } from '../adapters/claude/quota-source.ts';
 import { CodexQuotaSource, CODEX_SOURCE_ID, hashWindowIdentity } from '../adapters/codex/quota-source.ts';
@@ -98,8 +99,9 @@ export interface LiveContextOptions {
   /** スナップショットの `driverKind` → アダプター種別（既定 `DEFAULT_DRIVER_KINDS`）。 */
   driverKinds?: Readonly<Record<string, LiveProviderKind>>;
   /**
-   * 認証方式を 0 トークンで確認できないプロバイダー（Antigravity）の観測値（例: doctor 等で確認した認証方式）。
-   * 未指定なら `subscription-verified` にならない（`unknown`）。
+   * Antigravity の認証方式の明示指定（プロバイダーインスタンス ID → 認証方式）。指定したインスタンスは `agy login --status` を
+   * 実行せず、この値を使う。未指定のインスタンスは `agy login --status`（0 トークン）の許可リスト判定で確認し、
+   * 確認できなければ `subscription-verified` にならない（`unknown`）。
    */
   authTypes?: Readonly<Record<string, string>>;
   /**
@@ -580,11 +582,13 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
         async run() {
           const command = ctx.resolve(binary);
           if (command === null) return missingBinary(poolIds);
+          // 明示指定が無ければ `agy login --status`（0 トークン）で確認する。確認できなければ null（unknown）。
+          const authType = (Object.hasOwn(ctx.authTypes, providerInstanceId) ? ctx.authTypes[providerInstanceId] : undefined) ?? (await detectAntigravityAuthType(ctx.runner, command, ctx.env));
           const source = new AntigravityQuotaSource({
             runner: ctx.runner,
             groups,
             command,
-            authType: ctx.authTypes[providerInstanceId] ?? null,
+            authType,
             now: ctx.now,
             ...(ctx.env === undefined ? {} : { env: ctx.env }),
           });

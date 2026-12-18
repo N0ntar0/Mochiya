@@ -35,7 +35,8 @@ export const DEFAULT_ANTIGRAVITY_API_KEY_ENV_NAMES: readonly string[] = [
 
 /** 従量課金経路とみなす認証方式（正規化後の小文字）。 */
 const PAID_AUTH_TYPES: ReadonlySet<string> = new Set(['gemini-api-key', 'vertex-ai', 'api-key']);
-const SUBSCRIPTION_AUTH_TYPE = 'oauth-personal';
+/** サブスク（アカウント権利）方式とみなす認証方式。`agy login --status` の許可リスト判定（`auth-status.ts`）もこの値へ写す。 */
+export const SUBSCRIPTION_AUTH_TYPE = 'oauth-personal';
 
 export interface AntigravityGroupBinding {
   /** `agy usage --json` の `groups[].name`（完全一致）。 */

@@ -45,6 +45,7 @@ import { planExecutionMode } from './mode-planner/planner.ts';
 import type { ModePlannerInput, ModePlanResult } from './mode-planner/planner.ts';
 import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from './recovery/failure-classifier.ts';
 import type { FailureClassification, FailureSignal, RetryBudgetEvaluation } from './recovery/failure-classifier.ts';
+import { safeIssuePath } from './config/issue-path.ts';
 import { hashIdempotencyKey, redactValue, summarizeError } from './redaction/redact.ts';
 import {
   InvalidStateTransitionError,
@@ -312,7 +313,7 @@ const GIT_COMMIT_SHA = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/;
 function validateDispatchPacket(packet: unknown, taskId: string): TaskPacket {
   const parsed = TaskPacketSchema.safeParse(packet);
   if (!parsed.success) {
-    const where = parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}:${i.code}`).join(', ');
+    const where = parsed.error.issues.map((i) => `${safeIssuePath(i.path, TaskPacketSchema)}:${i.code}`).join(', ');
     throw new InvalidTaskPacketError(`invalid task packet (${where})`);
   }
   if (parsed.data.taskId !== taskId) throw new InvalidTaskPacketError('task packet taskId does not match the dispatched task');

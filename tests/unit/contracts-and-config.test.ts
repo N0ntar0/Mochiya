@@ -918,7 +918,9 @@ describe('scripts/validate-config.ts', () => {
     const result = run(root);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /FAIL config\/models\.example\.yaml/);
-    assert.match(result.stderr, /profiles\.3\.suitabilityPriors\.chore: suitabilityPriors key must be a TaskKind/);
+    // Issue #47: record のキー（`chore`）と Zod の message（設定値を含みうる）は出さず、パスとコードだけにする
+    assert.match(result.stderr, /profiles\.3\.suitabilityPriors\.<key>: custom/);
+    assert.ok(!result.stderr.includes('chore'), result.stderr);
   });
 
   it('YAML 構文エラーでも exit 1 で FAIL を報告する', () => {

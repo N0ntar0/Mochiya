@@ -107,6 +107,7 @@ import type {
   UsagePoolState,
 } from '../core/contracts/schemas.ts';
 import { scopeKeyOf } from '../core/quota/cache.ts';
+import { safeIssuePath } from '../core/config/issue-path.ts';
 import { isIdempotencyKeyHash, isSensitiveKey, redactText, redactValue } from '../core/redaction/redact.ts';
 import {
   InvalidStateTransitionError,
@@ -886,7 +887,7 @@ function sanitizeNumericMap(map: Readonly<Record<string, number>>): Record<strin
 function validate<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
-    const where = parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}:${i.code}`).join(', ');
+    const where = parsed.error.issues.map((i) => `${safeIssuePath(i.path, schema)}:${i.code}`).join(', ');
     throw new StorageValidationError(`invalid ${label} (${where})`);
   }
   return parsed.data;

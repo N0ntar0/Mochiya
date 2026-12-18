@@ -16,6 +16,7 @@ import { z } from 'zod';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
 import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
+import { safeIssuePath } from '../../core/config/issue-path.ts';
 import { redactText } from '../../core/redaction/redact.ts';
 
 export const ANTIGRAVITY_SOURCE_ID = 'agy-usage';
@@ -222,7 +223,7 @@ export class AntigravityQuotaSource implements QuotaSource {
 
     const envelope = ResponseEnvelopeSchema.safeParse(fetched.value);
     if (!envelope.success) {
-      return this.#allInvalid(observedAt, [`unexpected response shape (${describeIssues(envelope.error)})`]);
+      return this.#allInvalid(observedAt, [`unexpected response shape (${describeIssues(envelope.error, ResponseEnvelopeSchema)})`]);
     }
     if (envelope.data.status !== undefined && envelope.data.status !== 'SUCCESS') {
       return this.#allInvalid(observedAt, ['usage command did not report success']);
@@ -257,7 +258,7 @@ export class AntigravityQuotaSource implements QuotaSource {
     if (matches.length > 1) return failed('configured group reported more than once');
 
     const group = GroupSchema.safeParse(matches[0]);
-    if (!group.success) return failed(`unexpected group shape (${describeIssues(group.error)})`);
+    if (!group.success) return failed(`unexpected group shape (${describeIssues(group.error, GroupSchema)})`);
 
     const windows: QuotaWindow[] = [];
     const seen = new Set<string>();
@@ -404,13 +405,10 @@ function launchErrorCode(error: unknown): string {
 }
 
 /** Zod の指摘をパスとコードだけに要約する（受け取った値は含めない）。 */
-function describeIssues(error: z.ZodError): string {
+function describeIssues(error: z.ZodError, schema: object): string {
   return error.issues
     .slice(0, 3)
-    .map((issue) => {
-      const path = issue.path.map((segment) => String(segment).replace(/[^A-Za-z0-9_.-]/g, '?').slice(0, 32)).join('.');
-      return `${path === '' ? '<root>' : path}:${issue.code}`;
-    })
+    .map((issue) => `${safeIssuePath(issue.path, schema)}:${issue.code}`)
     .join(', ');
 }
 

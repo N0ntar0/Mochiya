@@ -39,7 +39,7 @@ import type { ExecutionEnvironment, ModelsConfig, PolicyConfig, PoolSnapshot, Qu
 import { level5 } from '../../src/core/mode-planner/planner.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 import { ENFORCEMENT_NOTICE, MOCHIYA_TOOL_NAMES, MochiyaOrchestratorService, MochiyaStdioMcpServer } from '../../src/mcp/index.ts';
-import { ROUTE_MISMATCH_HALT_REASON } from '../../src/mcp/service.ts';
+import { ROUTE_MISMATCH_HALT_REASON, ToolInputError } from '../../src/mcp/service.ts';
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../../src/mcp/index.ts';
 import { createLaunchTokenIssuer } from '../../src/mcp/service.ts';
 import type { LaunchToken, LaunchTokenVerifier, ObservingQuotaSource, QuotaObservation } from '../../src/mcp/service.ts';
@@ -4183,6 +4183,56 @@ describe('AO-020: 照合で失敗が確定した attempt への replan_task は�
     assert.equal(res.ok, false, JSON.stringify(res));
     assert.equal(res.reason, 'ALREADY_FINALIZED');
     assert.deepEqual([h.storage.runs.get(s.runId)?.status, h.storage.runs.get(s.runId)?.replanCount, h.storage.tasks.get(s.taskId)?.status], ['CANCELLED', 0, 'CANCELLED']);
+    h.storage.close();
+  });
+});
+
+describe('Issue #47: ツール引数・パケット検証のエラーに利用者のキー（record のキー・未知キー）を出さない', () => {
+  const SENTINEL = 'zzIssue47SentinelKey';
+  /** 固定フィールド名（`entries`）と同名のキー。record の直後なので利用者キーとして伏せる。 */
+  const COLLIDING = 'entries';
+
+  it('plan_task の引数: totalUpperByPool のキー（任意名・固定フィールド名と同名）は <key>、固定フィールド名と添字は残る', async () => {
+    const h = harness();
+    const bad = planArgs('task-i47');
+    const demand = rec(rec(bad.analysis).estimatedDemand);
+    demand.totalUpperByPool = { [POOL]: 1, [SENTINEL]: -1, [COLLIDING]: -1 };
+    let caught: unknown;
+    try {
+      await h.service.callTool('plan_task', bad);
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof ToolInputError, String(caught));
+    assert.deepEqual(caught.issues, ['analysis.estimatedDemand.totalUpperByPool.<key>:too_small', 'analysis.estimatedDemand.totalUpperByPool.<key>:too_small']);
+    assert.ok(!caught.message.includes(SENTINEL) && !caught.message.includes(`totalUpperByPool.${COLLIDING}`), caught.message);
+    assert.ok(!JSON.stringify(caught.issues).includes(SENTINEL));
+    h.storage.close();
+  });
+
+  it('stdio MCP の invalid params 応答（data.issues）にもキーが出ない', async () => {
+    const h = harness();
+    const bad = planArgs('task-i47-stdio');
+    rec(rec(bad.analysis).estimatedDemand).totalUpperByPool = { [POOL]: 1, [SENTINEL]: -1 };
+    const { client, done } = startServer(h.service, 'ndjson');
+    await client.request('initialize', {});
+    const res = await client.request('tools/call', { name: 'plan_task', arguments: bad });
+    assert.equal(res.error?.code, -32602);
+    assert.deepEqual(rec(res.error?.data).issues, ['analysis.estimatedDemand.totalUpperByPool.<key>:too_small']);
+    client.input.end();
+    await done;
+    assert.ok(!client.rawOutput.includes(SENTINEL), 'raw stdio output must not include the key');
+    h.storage.close();
+  });
+
+  it('dispatch_task の実行時パケット検証: 未知キー・固定フィールド名と同名のキーを含むパケットの issues にキーが出ない', async () => {
+    const h = harness();
+    const p = await selectedPlan(h, 'task-i47-packet');
+    const bad = { ...packet('task-i47-packet'), permissions: { delegate: false, deploy: false, push: false, [SENTINEL]: true, taskId: 1 }, [SENTINEL]: 1 };
+    const result = await dispatch(h, p.runId, 'task-i47-packet', p.planId, 'k-i47', bad);
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.ok(!JSON.stringify(result).includes(SENTINEL), JSON.stringify(result));
+    assert.equal(h.runner.launches.length, 0);
     h.storage.close();
   });
 });

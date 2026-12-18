@@ -19,6 +19,7 @@ import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { install } from '../../scripts/lib/installer.ts';
 import { safeIssuePath } from '../../src/core/config/issue-path.ts';
+import { ModelsConfigSchema, RouteCandidateSchema } from '../../src/core/contracts/schemas.ts';
 import { formatDoctorReport, runDoctor, satisfiesNodeRange } from '../../src/cli/doctor.ts';
 import type { DoctorReport } from '../../src/cli/doctor.ts';
 import { runCli } from '../../src/cli/index.ts';
@@ -363,13 +364,13 @@ describe('R2-3: doctor の config チェックは Zod issue パスに利用者�
     assert.ok(!out.text.includes('zzunknownkindname'), 'CLI の --json 出力にもキー名が無い');
   });
 
-  it('safeIssuePath: 数値・固定フィールド名は残し、それ以外は <key>', () => {
-    assert.equal(safeIssuePath([]), '(root)');
-    assert.equal(safeIssuePath(['profiles', 3, 'suitabilityPriors', SECRET]), 'profiles.3.suitabilityPriors.<key>');
-    assert.equal(safeIssuePath(['profiles', 0, 'suitabilityPriors', 'token=abc123']), 'profiles.0.suitabilityPriors.<key>');
+  it('safeIssuePath: ルートスキーマを辿り、数値・固定フィールド名は残し、それ以外は <key>', () => {
+    assert.equal(safeIssuePath([], ModelsConfigSchema), '(root)');
+    assert.equal(safeIssuePath(['profiles', 3, 'suitabilityPriors', SECRET], ModelsConfigSchema), 'profiles.3.suitabilityPriors.<key>');
+    assert.equal(safeIssuePath(['profiles', 0, 'suitabilityPriors', 'token=abc123'], ModelsConfigSchema), 'profiles.0.suitabilityPriors.<key>');
     // R3-1: record のキーが固定フィールド名と同じ文字列でも利用者キーとして伏せる
-    assert.equal(safeIssuePath(['profiles', 3, 'suitabilityPriors', 'modelId']), 'profiles.3.suitabilityPriors.<key>');
-    assert.equal(safeIssuePath(['providerOptions', 'modelId']), 'providerOptions.<key>');
+    assert.equal(safeIssuePath(['profiles', 3, 'suitabilityPriors', 'modelId'], ModelsConfigSchema), 'profiles.3.suitabilityPriors.<key>');
+    assert.equal(safeIssuePath(['providerOptions', 'modelId'], RouteCandidateSchema), 'providerOptions.<key>');
   });
 });
 

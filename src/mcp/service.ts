@@ -86,6 +86,7 @@ import { QuotaRefreshCoordinator, displayRouteId, scopeKeyOf, pressureBand, quot
 import type { RouteQuotaAssessment } from '../core/quota/cache.ts';
 import { QuotaReservationManager, poolRegistrationsFromConfig } from '../core/quota/reservation.ts';
 import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from '../core/recovery/failure-classifier.ts';
+import { safeIssuePath } from '../core/config/issue-path.ts';
 import { sanitizeObservedRoute, sanitizeObservedValue } from '../core/redaction/observed.ts';
 import { hashIdempotencyKey, redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
 import { costMultiplier, scaleConsumptionEstimate } from '../core/router/cost.ts';
@@ -528,7 +529,7 @@ export class ToolInputError extends Error {
 function parseInput<T extends MochiyaToolName>(tool: T, args: unknown): ToolInput<T> {
   const parsed = ToolInputSchemas[tool].safeParse(args ?? {});
   if (!parsed.success) {
-    throw new ToolInputError(parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}:${i.code}`).slice(0, 20));
+    throw new ToolInputError(parsed.error.issues.map((i) => `${safeIssuePath(i.path, ToolInputSchemas[tool])}:${i.code}`).slice(0, 20));
   }
   return parsed.data as ToolInput<T>;
 }
@@ -717,7 +718,7 @@ type PacketValidation = { ok: true; packet: TaskPacket } | { ok: false; issues: 
 function validatePacket(raw: unknown, taskId: string, modifier: SkillModifier, plan: PlanSnapshot, stepRole: string): PacketValidation {
   const parsed = TaskPacketSchema.safeParse(raw);
   if (!parsed.success) {
-    return { ok: false, issues: parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}:${i.code}`).slice(0, 20) };
+    return { ok: false, issues: parsed.error.issues.map((i) => `${safeIssuePath(i.path, TaskPacketSchema)}:${i.code}`).slice(0, 20) };
   }
   const p = parsed.data;
   if (p.taskId !== taskId) return { ok: false, issues: ['taskId:mismatch'] };

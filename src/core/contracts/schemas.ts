@@ -1384,6 +1384,9 @@ export const ReflectionEventSchema = z
     amountPercent: z.number().finite().positive().max(100),
     fromObservedAt: IsoTimestamp,
     toObservedAt: IsoTimestamp,
+    /** この減少区間の開始・終了残量（`fromRemainingPercent - toRemainingPercent = amountPercent`）。複数予約への重複帰属を防ぐ共有上限に使う（R3-2）。 */
+    fromRemainingPercent: Percent.optional(),
+    toRemainingPercent: Percent.optional(),
   })
   .strict();
 export type ReflectionEvent = z.infer<typeof ReflectionEventSchema>;

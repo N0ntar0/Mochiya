@@ -1692,3 +1692,132 @@ describe('独立レビュー Round 2 回帰（R2-1〜R2-4）', () => {
     h.storage.close();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Round 3 独立レビュー回帰（R3-1〜R3-3。R3-4 は tests/unit/quota-and-router.test.ts）
+// ---------------------------------------------------------------------------
+
+describe('独立レビュー Round 3 回帰（R3-1〜R3-3）', () => {
+  it('R3-1 (H3): アカウント必須窓と同じ windowId を持つ別モデル固有窓の verified 観測では providerBlocked を解除しない', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)]));
+    h.setTime(100);
+    h.manager.reportProviderBlocked(POOL, null);
+
+    // 同一 windowId だが scope: 'model'・別モデル向けの verified 部分観測
+    h.setTime(120);
+    h.manager.ingestSnapshot(
+      snap(
+        [
+          win('session', 55, { observedAt: iso(120), scope: 'model', appliesToModels: ['model-other'], confidence: 'verified' }),
+          win('weekly_all', 65, { observedAt: iso(120), scope: 'model', appliesToModels: ['model-other'], confidence: 'verified' }),
+        ],
+        { observedAt: iso(120), completeness: 'partial' },
+      ),
+    );
+    assert.equal(h.manager.getPool(POOL)?.providerBlocked, true);
+    assert.equal(h.manager.assessRoute(ROUTE, BINDING).status, 'blocked');
+
+    // アカウント必須窓自身の verified 観測で解除
+    h.setTime(130);
+    h.manager.ingestSnapshot(snap([win('session', 55, { observedAt: iso(130) }), win('weekly_all', 65, { observedAt: iso(130) })], { observedAt: iso(130) }));
+    assert.equal(h.manager.getPool(POOL)?.providerBlocked, false);
+    assert.equal(h.manager.assessRoute(ROUTE, BINDING).status, 'ok');
+    h.storage.close();
+  });
+
+  it('R3-2 (H4): 複数の後発予約（B・C）が同じ起動後減少量（73→70 = 3pt）を重複帰属しない', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 80), win('weekly_all', 90)]));
+    const a = okReservation(reserveFor(h, 'tA', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, a).ok, true);
+    h.manager.markActive(a);
+
+    // 1 分: estimated 残 73
+    h.setTime(1 * MIN);
+    h.manager.ingestSnapshot(
+      snap(
+        [
+          win('session', 73, { observedAt: iso(1 * MIN), confidence: 'estimated' }),
+          win('weekly_all', 90, { observedAt: iso(1 * MIN), confidence: 'verified' }),
+        ],
+        { observedAt: iso(1 * MIN) },
+      ),
+    );
+
+    // 2〜3 分: B（上側 7）起動・精算
+    h.setTime(2 * MIN);
+    const b = okReservation(reserveFor(h, 'tB', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, b).ok, true);
+    h.manager.markActive(b);
+    h.setTime(3 * MIN);
+    h.manager.settle(b);
+
+    // 3〜4 分: C（上側 7）起動・精算
+    const c = okReservation(reserveFor(h, 'tC', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, c).ok, true);
+    h.manager.markActive(c);
+    h.setTime(4 * MIN);
+    h.manager.settle(c);
+
+    // 15 分: verified 残 70（A は実行中）→ B+C 合算控除は最大 3（未反映合計 11）、実効残量は最大 52
+    h.setTime(15 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(15 * MIN) }), win('weekly_all', 90, { observedAt: iso(15 * MIN) })], { observedAt: iso(15 * MIN) }));
+    const ub = unreflected(h, b, 'session');
+    const uc = unreflected(h, c, 'session');
+    assert.equal(ub, 4);
+    assert.equal(uc, 7);
+    assert.equal(ub + uc, 11);
+    assert.equal(effective(h, 'session'), 52);
+    assert.deepEqual(h.manager.listDrift(POOL), []);
+
+    // 16 分: A 精算 → 27 分: verified 残 70 → 80→73 の 7pt は A に帰属し、B+C の未反映合計はなお 11
+    h.setTime(16 * MIN);
+    h.manager.settle(a);
+    h.setTime(27 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(27 * MIN) }), win('weekly_all', 90, { observedAt: iso(27 * MIN) })], { observedAt: iso(27 * MIN) }));
+    assert.equal(unreflected(h, a, 'session'), 0);
+    assert.equal(unreflected(h, b, 'session') + unreflected(h, c, 'session'), 11);
+    assert.equal(effective(h, 'session'), 59);
+    h.storage.close();
+  });
+
+  it('R3-3 (H6): アカウント必須窓と同じ windowId を持つ別モデル固有窓だけの completeness: full では lastFullObservedAt を更新しない', () => {
+    const h = harness();
+    h.manager.registerPools([{ poolId: 'pool-r33', requiredWindowIds: ['session', 'weekly_all'] }]);
+    const binding: UsagePoolBinding = { accountPoolId: 'pool-r33', modelScopedPoolIds: [] };
+
+    // 部分観測でアカウント必須窓を揃える
+    h.manager.ingestSnapshot(
+      snap([win('session', 60, { poolId: 'pool-r33' }), win('weekly_all', 70, { poolId: 'pool-r33' })], { poolId: 'pool-r33', completeness: 'partial' }),
+    );
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'unknown');
+
+    // 同名 windowId だが scope: 'model'（別モデル）だけの full スナップショット
+    h.setTime(10);
+    h.manager.ingestSnapshot(
+      snap(
+        [
+          win('session', 55, { poolId: 'pool-r33', observedAt: iso(10), scope: 'model', appliesToModels: ['model-other'] }),
+          win('weekly_all', 65, { poolId: 'pool-r33', observedAt: iso(10), scope: 'model', appliesToModels: ['model-other'] }),
+        ],
+        { poolId: 'pool-r33', observedAt: iso(10), completeness: 'full' },
+      ),
+    );
+    assert.equal(h.manager.getPool('pool-r33')?.lastFullObservedAt, null);
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'unknown');
+
+    // アカウント窓を含む full で初めて ok
+    h.setTime(20);
+    h.manager.ingestSnapshot(
+      snap([win('session', 58, { poolId: 'pool-r33', observedAt: iso(20) }), win('weekly_all', 68, { poolId: 'pool-r33', observedAt: iso(20) })], {
+        poolId: 'pool-r33',
+        observedAt: iso(20),
+        completeness: 'full',
+      }),
+    );
+    assert.equal(h.manager.getPool('pool-r33')?.lastFullObservedAt, iso(20));
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'ok');
+    h.storage.close();
+  });
+});

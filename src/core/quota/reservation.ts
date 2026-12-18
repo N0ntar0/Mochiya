@@ -176,20 +176,6 @@ function isReflectable(w: Pick<StoredQuotaWindow, 'confidence' | 'source' | 'rem
   return w.confidence === 'verified' && w.source !== MANUAL_SOURCE && w.remainingPercent !== null;
 }
 
-/** 新しい区間から順に `amount` だけ取り除く（説明できない超過分は未帰属ドリフトとして台帳から外す）。 */
-function trimNewest(events: readonly ReflectionEvent[], amount: number): ReflectionEvent[] {
-  const out = [...events].sort((a, b) => Date.parse(a.toObservedAt) - Date.parse(b.toObservedAt));
-  let left = amount;
-  for (let i = out.length - 1; i >= 0 && left > EPSILON; i -= 1) {
-    const e = out[i] as ReflectionEvent;
-    const take = Math.min(e.amountPercent, left);
-    left -= take;
-    if (e.amountPercent - take <= EPSILON) out.splice(i, 1);
-    else out[i] = { ...e, amountPercent: e.amountPercent - take };
-  }
-  return out;
-}
-
 function laterIso(a: string | null, b: string): string {
   return a !== null && Date.parse(a) > Date.parse(b) ? a : b;
 }
@@ -515,9 +501,11 @@ export class QuotaReservationManager {
       if (stamped.scope === 'model' || stamped.required) owner = this.#withSticky(owner, stamped);
       touchedPools.set(owner.poolId, owner);
       const previous = this.#repo.getWindow(windowKeyOf(stamped));
+      // R3-3: アカウントプールの必須窓照合は scope: 'account' かつ全モデル適用の窓だけを対象とする（同名 model 窓の迂回を防ぐ）
       if (
         stamped.poolId === pool.poolId &&
         stamped.source !== MANUAL_SOURCE &&
+        (pool.layer !== 'account' || (stamped.scope === 'account' && appliesToAllModels(stamped.appliesToModels))) &&
         (previous === null || Date.parse(stamped.observedAt) >= Date.parse(previous.observedAt))
       ) {
         reportedPoolWindows.add(stamped.windowId);
@@ -534,8 +522,8 @@ export class QuotaReservationManager {
 
     for (const p of touchedPools.values()) {
       const fresh = this.#repo.getPool(p.poolId) ?? p;
-      // H3 / R2-2: ブロック記録より後に取得されたプロバイダー由来・検証済み観測（アカウントプールは全必須窓）でのみ解除する。
-      // 手動入力（source: 'manual'）・推定（confidence: 'estimated'）・無関係なモデル固有窓だけでは解除しない。
+      // H3 / R2-2 / R3-1: ブロック記録より後に取得されたプロバイダー由来・検証済み観測（アカウントプールは
+      // scope: 'account' の全必須窓）でのみ解除する。手動・推定・別モデル窓（同一 windowId を含む）では解除しない。
       let blockedCleared = false;
       if (fresh.providerBlocked && fresh.blockedAt !== null && verifiedUpdatedPools.has(p.poolId)) {
         const blockedAtMs = Date.parse(fresh.blockedAt);
@@ -552,7 +540,11 @@ export class QuotaReservationManager {
               (blockedUntilMs === null || Date.parse(w.observedAt) >= blockedUntilMs),
           );
         if (fresh.layer === 'account') {
-          const provedIds = new Set(postBlockProof.map((w) => w.windowId));
+          const provedIds = new Set(
+            postBlockProof
+              .filter((w) => w.scope === 'account' && appliesToAllModels(w.appliesToModels))
+              .map((w) => w.windowId),
+          );
           blockedCleared = fresh.requiredWindowIds.length > 0 && fresh.requiredWindowIds.every((id) => provedIds.has(id));
         } else {
           blockedCleared = postBlockProof.length > 0;
@@ -1157,7 +1149,7 @@ export class QuotaReservationManager {
         ? o.resetsAt
         : ledger.periodResetsAt;
 
-    // 区間差分
+    // 区間差分（垂直残量区間 [toRemainingPercent, fromRemainingPercent] として保持する: R3-2）
     let baseline = ledger.baselineRemainingPercent;
     let baselineObservedAt = ledger.baselineObservedAt;
     const events: ReflectionEvent[] = ledger.pendingEvents.map((e) => ({ ...e }));
@@ -1165,23 +1157,26 @@ export class QuotaReservationManager {
     if (step < -EPSILON) {
       this.#recordDrift(key, o, snapshotId, 'observed-increase', step, 0, step, at, 'observed remaining increased within the same window period');
     } else {
-      if (step > EPSILON) events.push({ amountPercent: Math.min(step, 100), fromObservedAt: ledger.baselineObservedAt, toObservedAt: o.observedAt });
+      if (step > EPSILON) {
+        events.push({
+          amountPercent: Math.min(step, 100),
+          fromObservedAt: ledger.baselineObservedAt,
+          toObservedAt: o.observedAt,
+          fromRemainingPercent: ledger.baselineRemainingPercent,
+          toRemainingPercent: remaining,
+        });
+      }
       baseline = remaining;
       baselineObservedAt = laterIso(ledger.baselineObservedAt, o.observedAt);
     }
 
-    // 割当: 区間ごとに、その終わりより前に起動していた reflectionLag 経過済みの精算済み予約へ FIFO。
-    // H4 / R2-3: 予約ごとの起動時基準残量（baselineRemainingPercent）からの実減少も帰属上限とし、
-    // 途中に estimated 観測を挟んだ場合でも起動前に起きていた減少を後発予約へ誤帰属させない。
+    // 割当: 減少区間 [segLow, segHigh] ごとに、その終わりより前に起動していた reflectionLag 経過済みの精算済み予約へ FIFO。
+    // H4 / R2-3 / R3-2: 予約 r（起動基準残量 b_r）は [segLow, min(segHigh, b_r)] の減少しか消費できず、
+    // 消費した分は [segLow, segLow + take] として区間から切り落とす（全予約で共有する帰属上限）。
+    // これにより任意の後発予約集合 S の合算控除量は常に max_{r in S}(b_r) - baseline 以下に保たれる。
     const lagMs = this.#policy.quota.reflectionLagSeconds * 1000;
     const observedMs = Date.parse(o.observedAt);
     const unreflected = new Map(rows.map((r) => [r.reservationId, r.unreflectedPercent]));
-    const maxRoomFor = (r: ReservationWindowView): number => {
-      if (r.baselineRemainingPercent === null) return 0;
-      const u = unreflected.get(r.reservationId) ?? 0;
-      const alreadyCredited = Math.max(0, r.upperPercent - u);
-      return Math.max(0, r.baselineRemainingPercent - baseline - alreadyCredited);
-    };
     const startedBefore = (r: ReservationWindowView, toMs: number): boolean =>
       r.claimedAt !== null &&
       r.baselineObservedAt !== null &&
@@ -1195,41 +1190,89 @@ export class QuotaReservationManager {
     let pending: ReflectionEvent[] = [];
     for (const e of [...events].sort((a, b) => Date.parse(a.toObservedAt) - Date.parse(b.toObservedAt))) {
       const toMs = Date.parse(e.toObservedAt);
-      let left = e.amountPercent;
+      let segLow = e.toRemainingPercent ?? Math.max(0, baseline);
+      const segHigh = e.fromRemainingPercent ?? Math.min(100, segLow + e.amountPercent);
       for (const r of eligible) {
-        if (left <= EPSILON) break;
+        if (segHigh - segLow <= EPSILON) break;
         const u = unreflected.get(r.reservationId) ?? 0;
-        if (u <= EPSILON || !startedBefore(r, toMs)) continue;
-        const room = maxRoomFor(r);
-        const c = Math.min(u, left, room);
-        if (c <= EPSILON) continue;
+        if (u <= EPSILON || !startedBefore(r, toMs) || r.baselineRemainingPercent === null) continue;
+        const usable = Math.min(segHigh, r.baselineRemainingPercent) - segLow;
+        if (usable <= EPSILON) continue;
+        const c = Math.min(u, usable);
         unreflected.set(r.reservationId, u - c);
         credits.set(r.reservationId, (credits.get(r.reservationId) ?? 0) + c);
-        left -= c;
+        segLow += c;
         credited += c;
       }
-      if (left > EPSILON) pending.push({ ...e, amountPercent: left });
+      if (segHigh - segLow > EPSILON) {
+        pending.push({
+          ...e,
+          amountPercent: segHigh - segLow,
+          toRemainingPercent: segLow,
+          fromRemainingPercent: segHigh,
+        });
+      }
     }
     for (const [reservationId, c] of credits) {
       const before = rows.find((r) => r.reservationId === reservationId)?.unreflectedPercent ?? 0;
       this.#repo.updateReservationWindow(reservationId, key, { unreflectedPercent: Math.max(0, before - c) });
     }
 
-    // 説明可能な残り: 区間の終わりより前に起動し、自身の起動基準からも減少が観測されている進行中・未反映予約の上限合算
+    // 説明可能な残り: 各未割当区間 [segLow, segHigh] を、起動基準残量 b_r の昇順に進行中・未反映予約へ照合し、
+    // どの予約でも説明できない上位部分（[cursor, segHigh]）だけを未帰属ドリフトとして切り落とす（R3-2）。
     let suddenDrop = false;
     const pendingTotal = pending.reduce((sum, e) => sum + e.amountPercent, 0);
     if (pendingTotal > EPSILON) {
-      const latestTo = Math.max(...pending.map((e) => Date.parse(e.toObservedAt)));
-      const explainable = rows.reduce((sum, r) => {
-        if (r.status === 'held' || !startedBefore(r, latestTo)) return sum;
-        const limit = r.status === 'settled' ? Math.max(0, unreflected.get(r.reservationId) ?? 0) : r.upperPercent;
-        return sum + Math.min(limit, maxRoomFor(r));
-      }, 0);
-      if (pendingTotal > explainable + EPSILON) {
-        const excess = pendingTotal - explainable;
-        this.#recordDrift(key, o, snapshotId, 'unattributed-consumption', pendingTotal + credited, credited + explainable, excess, at, 'observed decrease exceeds reserved upper estimates');
-        suddenDrop = excess > this.#suddenDropThreshold;
-        pending = trimNewest(pending, excess);
+      const remainingCap = new Map<string, number>();
+      for (const r of rows) {
+        if (r.status === 'held' || r.baselineRemainingPercent === null) continue;
+        const cap = r.status === 'settled' ? Math.max(0, unreflected.get(r.reservationId) ?? 0) : r.upperPercent;
+        if (cap > EPSILON) remainingCap.set(r.reservationId, cap);
+      }
+      const orderedRows = rows
+        .filter((r) => remainingCap.has(r.reservationId))
+        .sort((a, b) => (a.baselineRemainingPercent as number) - (b.baselineRemainingPercent as number) || a.reservationId.localeCompare(b.reservationId));
+      const kept: ReflectionEvent[] = [];
+      let explainedTotal = 0;
+      let excessTotal = 0;
+      for (const e of pending) {
+        const toMs = Date.parse(e.toObservedAt);
+        const segLow = e.toRemainingPercent ?? Math.max(0, baseline);
+        const segHigh = e.fromRemainingPercent ?? Math.min(100, segLow + e.amountPercent);
+        let cursor = segLow;
+        for (const r of orderedRows) {
+          if (segHigh - cursor <= EPSILON) break;
+          if (!startedBefore(r, toMs)) continue;
+          const cap = remainingCap.get(r.reservationId) ?? 0;
+          if (cap <= EPSILON) continue;
+          const avail = Math.min(segHigh, r.baselineRemainingPercent as number) - cursor;
+          if (avail <= EPSILON) continue;
+          const use = Math.min(cap, avail);
+          remainingCap.set(r.reservationId, cap - use);
+          cursor += use;
+        }
+        const segExplained = cursor - segLow;
+        const segExcess = segHigh - cursor;
+        explainedTotal += segExplained;
+        if (segExplained > EPSILON) {
+          kept.push({ ...e, amountPercent: segExplained, toRemainingPercent: segLow, fromRemainingPercent: cursor });
+        }
+        if (segExcess > EPSILON) excessTotal += segExcess;
+      }
+      if (excessTotal > EPSILON) {
+        this.#recordDrift(
+          key,
+          o,
+          snapshotId,
+          'unattributed-consumption',
+          pendingTotal + credited,
+          credited + explainedTotal,
+          excessTotal,
+          at,
+          'observed decrease exceeds reserved upper estimates',
+        );
+        suddenDrop = excessTotal > this.#suddenDropThreshold;
+        pending = kept;
       }
     }
     if (pending.length > MAX_PENDING_EVENTS) {

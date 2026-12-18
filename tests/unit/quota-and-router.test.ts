@@ -1250,4 +1250,36 @@ describe('独立レビュー回帰: Router の品質下限・明示指定・runt
     assert.equal(ok.outcome, 'selected');
     assert.equal(ok.selected?.plan.planId, 'impl-integrate-rev');
   });
+
+  it('R3-4 (H8): 独立した二系列の分割レビュー（実装1→レビュー1・実装2→レビュー2）は全作業完了後の独立レビューを満たさず HF-5 で除外する', () => {
+    const splitReviews: ExecutionPlanCandidate = {
+      planId: 'split-reviews',
+      mode: 'E',
+      maxConcurrentChildren: 2,
+      steps: [
+        { stepId: 's-impl-1', role: 'implement', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 2], ['weekly_all', 1]]), expectedMinutes: 5, dependsOn: [] },
+        { stepId: 's-rev-1', role: 'review', routeId: reviewer.routeId, estimate: estimate(reviewer, 'pool-b', [['session', 1], ['weekly_all', 1]]), expectedMinutes: 3, dependsOn: ['s-impl-1'] },
+        { stepId: 's-impl-2', role: 'implement', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 2], ['weekly_all', 1]]), expectedMinutes: 5, dependsOn: [] },
+        { stepId: 's-rev-2', role: 'review', routeId: reviewer.routeId, estimate: estimate(reviewer, 'pool-b', [['session', 1], ['weekly_all', 1]]), expectedMinutes: 3, dependsOn: ['s-impl-2'] },
+      ],
+    };
+    const finalReview: ExecutionPlanCandidate = {
+      planId: 'final-unified-review',
+      mode: 'E',
+      maxConcurrentChildren: 2,
+      steps: [
+        { stepId: 's-impl-1', role: 'implement', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 2], ['weekly_all', 1]]), expectedMinutes: 5, dependsOn: [] },
+        { stepId: 's-impl-2', role: 'implement', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 2], ['weekly_all', 1]]), expectedMinutes: 5, dependsOn: [] },
+        { stepId: 's-int', role: 'integrate', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 1], ['weekly_all', 1]]), expectedMinutes: 2, dependsOn: ['s-impl-1', 's-impl-2'] },
+        { stepId: 's-rev-final', role: 'review', routeId: reviewer.routeId, estimate: estimate(reviewer, 'pool-b', [['session', 1], ['weekly_all', 1]]), expectedMinutes: 3, dependsOn: ['s-int'] },
+      ],
+    };
+    const rejected = routeTask(input({ task: { ...NORMAL_TASK, risk: 'critical' }, routes: [impl, reviewer], plans: [splitReviews], quota: quotaFor(impl, reviewer) }));
+    assert.equal(rejected.outcome, 'paused');
+    assert.deepEqual(reasonOf(rejected), ['HF-5:below-quality-floor:independent-review-missing']);
+
+    const accepted = routeTask(input({ task: { ...NORMAL_TASK, risk: 'critical' }, routes: [impl, reviewer], plans: [splitReviews, finalReview], quota: quotaFor(impl, reviewer) }));
+    assert.equal(accepted.outcome, 'selected');
+    assert.equal(accepted.selected?.plan.planId, 'final-unified-review');
+  });
 });

@@ -383,9 +383,7 @@ function evaluatePlan(plan: ExecutionPlanCandidate, routes: ReadonlyMap<string, 
       const m = routes.get(s.routeId)?.route.modelId;
       return m !== undefined && !implementers.has(m);
     });
-    const covered =
-      independentReviews.length > 0 &&
-      workSteps.every((w) => independentReviews.some((rev) => ancestorsOf(rev.stepId).has(w.stepId)));
+    const covered = independentReviews.some((rev) => workSteps.every((w) => ancestorsOf(rev.stepId).has(w.stepId)));
     if (!covered) hf5.push({ routeId: firstRoute, filter: 'HF-5', reason: 'below-quality-floor:independent-review-missing' });
   }
   if (hf5.length > 0) return excluded(hf5);

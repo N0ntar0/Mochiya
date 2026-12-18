@@ -2150,6 +2150,8 @@ export class SqliteStorage implements QuotaStorage {
             amountPercent: e.amountPercent,
             fromObservedAt: e.fromObservedAt,
             toObservedAt: e.toObservedAt,
+            ...(e.fromRemainingPercent === undefined ? {} : { fromRemainingPercent: e.fromRemainingPercent }),
+            ...(e.toRemainingPercent === undefined ? {} : { toRemainingPercent: e.toRemainingPercent }),
           })),
         }, 'reflection ledger');
         this.#run(

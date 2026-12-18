@@ -246,7 +246,7 @@ export function assessRouteQuota(input: AssessRouteQuotaInput): RouteQuotaAssess
       return { status: 'unknown', reason: 'required-window-missing:(unconfigured)', pools: refs };
     }
     for (const id of p.requiredWindowIds) {
-      if (!relevant.some((w) => w.poolId === p.poolId && w.windowId === id)) {
+      if (!relevant.some((w) => w.poolId === p.poolId && w.windowId === id && (p.layer !== 'account' || (w.scope === 'account' && appliesToAllModels(w.appliesToModels))))) {
         return { status: 'unknown', reason: `required-window-missing:${id}`, pools: refs };
       }
     }

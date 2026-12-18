@@ -759,6 +759,25 @@ BEFORE DELETE ON policy_history
 BEGIN SELECT RAISE(ABORT, 'policy_history is append-only'); END;
 `;
 
+/**
+ * V11（AO-012 独立レビュー R1-4）: 実績の「一度だけの更新」をトリガーで強制する。
+ * - 検証結果: 反映後の品質ゲート（`NEW.quality_gate`）は `passed` / `failed` だけ。`incomplete` / `unknown` への更新（検証待ちのままの再更新）は拒否する。
+ * - 観測消費: 反映後に `observed_at` が NULL のままの更新（何度でも更新できる状態）を拒否する。
+ */
+const SCHEMA_V11 = `
+DROP TRIGGER IF EXISTS execution_records_observation_once;
+CREATE TRIGGER execution_records_observation_once
+BEFORE UPDATE OF observed_json, observed_attribution, observed_source, observed_at, concurrent_attempts, external_drift ON execution_records
+WHEN OLD.observed_at IS NOT NULL OR NEW.observed_at IS NULL
+BEGIN SELECT RAISE(ABORT, 'observed consumption can be attached only once'); END;
+
+DROP TRIGGER IF EXISTS execution_records_verification_once;
+CREATE TRIGGER execution_records_verification_once
+BEFORE UPDATE OF quality_gate, tests_pass, tests_fail, tests_not_run, review_independence, rework, api_list_price_usd ON execution_records
+WHEN OLD.quality_gate IN ('passed', 'failed') OR NEW.quality_gate NOT IN ('passed', 'failed')
+BEGIN SELECT RAISE(ABORT, 'verified results are immutable'); END;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
@@ -770,6 +789,7 @@ const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 8, sql: SCHEMA_V8 },
   { version: 9, sql: SCHEMA_V9 },
   { version: 10, sql: SCHEMA_V10 },
+  { version: 11, sql: SCHEMA_V11 },
 ];
 
 interface TransactionAsyncContext {
@@ -3035,7 +3055,8 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
         );
       },
       applyVerification: (attemptId, patch: ExecutionVerificationPatch) => {
-        const gate = validate(RecordedQualityGateSchema, patch.qualityGate, 'qualityGate');
+        // R1-4: 反映後の品質ゲートは確定した判定（passed / failed）だけ。検証待ちのまま（incomplete / unknown）の更新は一度だけの更新を空洞化させる
+        const gate = validate(RecordedQualityGateSchema.extract(['passed', 'failed']), patch.qualityGate, 'qualityGate');
         const independence = validate(RecordedReviewIndependenceSchema, patch.reviewIndependence, 'reviewIndependence');
         const rework = validate(ReworkSchema, patch.rework, 'rework');
         const price = validate(ApiListPriceUsdSchema, patch.apiListPriceUsd, 'apiListPriceUsd');

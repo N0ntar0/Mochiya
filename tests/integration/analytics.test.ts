@@ -1115,3 +1115,99 @@ describe('R1-2: 確定済みの検証待ちへの再報告は、Task の前進�
     assert.equal(recordCount(h), 1);
   });
 });
+
+describe('R1-3: 検証の再報告は、省略された任意の証跡（API 定価換算・レビュー独立性・手直し）を失わない', () => {
+  it('検査が未実行を含む（検証待ち）報告で申告した値は、検査をすべて通した再報告が省略しても保たれる。既知の値は別の明示値でも上書きされない', async () => {
+    const h = harness();
+    const s = await start(h);
+    h.clock.t = minutes(5);
+    const waiting = { checks: [{ name: 'unit', result: 'pass' }, { name: 'e2e', result: 'not-run' }], reviewed: true, reviewIndependence: 'independent', rework: true, apiListPriceUsd: 1.2 };
+    assert.equal((await h.service.callTool('report_result', reportArgs(s, { evidence: waiting }))).finalized, true);
+    const first = recordOf(h, s);
+    assert.deepEqual([first?.qualityGate, first?.reviewIndependence, first?.rework, first?.apiListPriceUsd], ['incomplete', 'independent', 'yes', 1.2]);
+
+    h.clock.t = minutes(20);
+    // 再報告は検査だけ（任意の証跡は省略）
+    const verified = await h.service.callTool('report_result', reportArgs(s, { evidence: { checks: [{ name: 'unit', result: 'pass' }, { name: 'e2e', result: 'pass' }] } }));
+    assert.equal(verified.ok, true, JSON.stringify(verified));
+    const after = recordOf(h, s);
+    assert.equal(after?.qualityGate, 'passed');
+    assert.deepEqual(after?.tests, { pass: 2, fail: 0, notRun: 0 });
+    assert.deepEqual([after?.reviewIndependence, after?.rework, after?.apiListPriceUsd], ['independent', 'yes', 1.2], '省略で unknown / null に戻らない');
+
+    // 別の検証待ちの記録: 既知の値を再報告の別の明示値で上書きしない
+    const h2 = harness();
+    const t = await start(h2);
+    h2.clock.t = minutes(30);
+    await h2.service.callTool('report_result', reportArgs(t, { evidence: { checks: [{ name: 'e2e', result: 'not-run' }], reviewIndependence: 'independent', apiListPriceUsd: 1.2 } }));
+    h2.clock.t = minutes(40);
+    await h2.service.callTool('report_result', reportArgs(t, { evidence: { checks: [{ name: 'e2e', result: 'pass' }], reviewIndependence: 'non-independent', rework: false, apiListPriceUsd: 9 } }));
+    const merged = recordOf(h2, t);
+    assert.deepEqual([merged?.qualityGate, merged?.reviewIndependence, merged?.apiListPriceUsd], ['passed', 'independent', 1.2], '既知の値は保つ');
+    assert.equal(merged?.rework, 'no', '既存が unknown だった項目は、再報告の明示値で埋まる');
+  });
+});
+
+describe('R1-4: 「一度だけの更新」はコードとトリガーの両方で強制される', () => {
+  const verificationPatch = (gate: ExecutionRecord['qualityGate']) => ({ qualityGate: gate, tests: null, reviewIndependence: 'unknown', rework: 'unknown', apiListPriceUsd: null }) as const;
+
+  it('applyVerification は passed / failed 以外（incomplete / unknown）への更新を拒否し、検証待ちの記録は変わらない', () => {
+    const storage = new SqliteStorage({ dbPath: ':memory:' });
+    seed(storage, { id: 'wait-0', kind: 'feature', complexity: 1, ok: true, gate: 'incomplete' });
+    for (const gate of ['incomplete', 'unknown'] as const) {
+      assert.throws(() => storage.analytics.applyVerification('attempt-wait-0', verificationPatch(gate)), /qualityGate/);
+    }
+    assert.equal(storage.analytics.getExecutionRecord('attempt-wait-0')?.qualityGate, 'incomplete');
+    assert.equal(storage.analytics.applyVerification('attempt-wait-0', verificationPatch('passed')), true);
+    assert.equal(storage.analytics.applyVerification('attempt-wait-0', verificationPatch('failed')), false, '二度目は拒否');
+    storage.close();
+  });
+
+  it('直接 SQL: 検証待ちの行を incomplete / unknown のまま何度でも更新する・検証結果の列だけを書き換える操作は、トリガーが拒否する', () => {
+    const dbPath = join(tempDir('r1-4-verify'), 'verify.sqlite');
+    const storage = new SqliteStorage({ dbPath });
+    seed(storage, { id: 'wait-0', kind: 'feature', complexity: 1, ok: true, gate: 'incomplete' });
+    storage.close();
+    const raw = new DatabaseSync(dbPath);
+    try {
+      const attempt = 'attempt-wait-0';
+      for (const sql of [
+        "UPDATE execution_records SET quality_gate = 'unknown' WHERE attempt_id = ?",
+        "UPDATE execution_records SET quality_gate = 'incomplete', rework = 'yes' WHERE attempt_id = ?",
+        "UPDATE execution_records SET rework = 'yes' WHERE attempt_id = ?",
+        "UPDATE execution_records SET api_list_price_usd = 3 WHERE attempt_id = ?",
+      ]) {
+        assert.throws(() => raw.prepare(sql).run(attempt), /verified results are immutable/, sql);
+      }
+      assert.equal(raw.prepare('SELECT quality_gate, rework FROM execution_records WHERE attempt_id = ?').get(attempt)?.rework, 'unknown');
+      // 確定した判定への最初の更新は通り、その後は拒否される
+      raw.prepare("UPDATE execution_records SET quality_gate = 'passed', rework = 'yes' WHERE attempt_id = ?").run(attempt);
+      assert.throws(() => raw.prepare("UPDATE execution_records SET quality_gate = 'failed' WHERE attempt_id = ?").run(attempt), /verified results are immutable/);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it('直接 SQL: 観測消費は observed_at を NULL のまま更新（何度でも更新できる状態）できず、反映後は拒否される', () => {
+    const dbPath = join(tempDir('r1-4-observe'), 'observe.sqlite');
+    const storage = new SqliteStorage({ dbPath });
+    seed(storage, { id: 'pending-0', kind: 'feature', complexity: 1, ok: true });
+    storage.close();
+    const raw = new DatabaseSync(dbPath);
+    try {
+      const attempt = 'attempt-pending-0';
+      for (const sql of [
+        "UPDATE execution_records SET observed_attribution = 'aggregate-delta' WHERE attempt_id = ?",
+        "UPDATE execution_records SET observed_json = '[]', observed_at = NULL WHERE attempt_id = ?",
+        "UPDATE execution_records SET concurrent_attempts = 1 WHERE attempt_id = ?",
+      ]) {
+        assert.throws(() => raw.prepare(sql).run(attempt), /observed consumption can be attached only once/, sql);
+      }
+      assert.equal(raw.prepare('SELECT observed_at FROM execution_records WHERE attempt_id = ?').get(attempt)?.observed_at, null);
+      raw.prepare("UPDATE execution_records SET observed_attribution = 'aggregate-delta', observed_source = 'quota-window-delta', observed_at = ? WHERE attempt_id = ?").run(T0, attempt);
+      assert.throws(() => raw.prepare("UPDATE execution_records SET concurrent_attempts = 2 WHERE attempt_id = ?").run(attempt), /observed consumption can be attached only once/);
+    } finally {
+      raw.close();
+    }
+  });
+});

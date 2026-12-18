@@ -70,9 +70,10 @@ import {
   changedSections,
   deriveObservation,
   fingerprintPolicy,
+  isConclusiveGate,
+  mergeVerificationPatch,
   observationWindowKey,
   stratifyRecords,
-  verificationPatchOf,
 } from '../core/analytics/index.ts';
 import type { RecordEvidence } from '../core/analytics/index.ts';
 import { ControllerCore } from '../core/controller.ts';
@@ -2948,8 +2949,9 @@ export class MochiyaOrchestratorService {
     if (analytics === null) return;
     const existing = analytics.getExecutionRecord(attemptId);
     if (existing !== null) {
-      if (evidence !== null && (existing.qualityGate === 'incomplete' || existing.qualityGate === 'unknown') && evidence.gate !== existing.qualityGate) {
-        analytics.applyVerification(attemptId, verificationPatchOf(evidence));
+      // R1-4: 反映できるのは確定した判定（passed / failed）だけ。検証待ち（incomplete / unknown）のままの報告は記録に触れない（一度だけの更新）
+      if (evidence !== null && (existing.qualityGate === 'incomplete' || existing.qualityGate === 'unknown') && isConclusiveGate(evidence.gate)) {
+        analytics.applyVerification(attemptId, mergeVerificationPatch(existing, evidence));
       }
       return;
     }

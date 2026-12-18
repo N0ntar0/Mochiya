@@ -17,6 +17,8 @@ import {
   complexityBandOf,
   deriveObservation,
   fingerprintPolicy,
+  isConclusiveGate,
+  mergeVerificationPatch,
   observationWindowKey,
   stableStringify,
   stratifyRecords,
@@ -540,6 +542,33 @@ describe('buildExecutionRecord / allowListedId / verificationPatchOf', () => {
     assert.equal(verificationPatchOf({ gate: 'passed', tests: null, reviewIndependence: 'non-independent' }).reviewIndependence, 'non-independent');
     assert.equal(verificationPatchOf({ gate: 'passed', tests: null, rework: true }).rework, 'yes');
     assert.equal(verificationPatchOf({ gate: 'passed', tests: null }).apiListPriceUsd, null);
+  });
+
+  it('R1-3 mergeVerificationPatch: 省略された任意の証跡は既存の値を保ち、既存が unknown / null のときだけ明示値で埋める（既知の値は上書きしない）', () => {
+    const waiting = record({ qualityGate: 'incomplete', tests: { pass: 1, fail: 0, notRun: 1 }, reviewIndependence: 'independent', rework: 'yes', apiListPriceUsd: 1.2 });
+    // 省略 → 既存を保つ（検査は再報告のものに置き換わる）
+    assert.deepEqual(mergeVerificationPatch(waiting, { gate: 'passed', tests: { pass: 2, fail: 0, notRun: 0 } }), {
+      qualityGate: 'passed',
+      tests: { pass: 2, fail: 0, notRun: 0 },
+      reviewIndependence: 'independent',
+      rework: 'yes',
+      apiListPriceUsd: 1.2,
+    });
+    // 既知の値は、再報告の別の明示値でも上書きしない
+    const conflicting = mergeVerificationPatch(waiting, { gate: 'passed', tests: null, reviewIndependence: 'non-independent', rework: false, apiListPriceUsd: 9 });
+    assert.deepEqual([conflicting.reviewIndependence, conflicting.rework, conflicting.apiListPriceUsd], ['independent', 'yes', 1.2]);
+    assert.deepEqual(conflicting.tests, { pass: 1, fail: 0, notRun: 1 }, '再報告が検査を持たなければ既存の検査を保つ');
+    // 既存が unknown / null なら、明示値で埋める
+    const blank = record({ qualityGate: 'unknown', tests: null });
+    const filled = mergeVerificationPatch(blank, { gate: 'failed', tests: { pass: 0, fail: 1, notRun: 0 }, reviewIndependence: 'independent', rework: false, apiListPriceUsd: 0.5 });
+    assert.deepEqual([filled.reviewIndependence, filled.rework, filled.apiListPriceUsd], ['independent', 'no', 0.5]);
+    // どちらも省略なら unknown / null のまま
+    const none = mergeVerificationPatch(blank, { gate: 'passed', tests: null });
+    assert.deepEqual([none.reviewIndependence, none.rework, none.apiListPriceUsd, none.tests], ['unknown', 'unknown', null, null]);
+  });
+
+  it('R1-4 isConclusiveGate: 反映できる判定は passed / failed だけ', () => {
+    assert.deepEqual((['passed', 'failed', 'incomplete', 'unknown'] as const).map(isConclusiveGate), [true, true, false, false]);
   });
 
   it('allowListedId: 伏せ字化で変わる値・複数行・長すぎる値は null（記録そのものは失敗させない）', () => {

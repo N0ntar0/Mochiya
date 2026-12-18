@@ -74,6 +74,31 @@ export function verificationPatchOf(evidence: RecordEvidence): ExecutionVerifica
   };
 }
 
+/** 検証結果として反映できる品質ゲート（検証待ちへ戻る値 `incomplete` / `unknown` は反映しない）。 */
+export function isConclusiveGate(gate: RecordedQualityGate): gate is 'passed' | 'failed' {
+  return gate === 'passed' || gate === 'failed';
+}
+
+/**
+ * 検証待ち（`incomplete` / `unknown`）の既存記録へ反映する検証結果（R1-3）。再報告で省略された任意の証跡は既存の値を保つ。
+ *
+ * 併合の規則（**既知の値は上書きしない**。単調に `unknown` / `null` → 既知へだけ進む）:
+ * - `reviewIndependence` / `rework`: 既存が `unknown` のときだけ、再報告の明示値で置き換える。省略・既存が既知なら既存を保つ。
+ * - `apiListPriceUsd`: 既存が `null` のときだけ、再報告の明示値で置き換える。
+ * - `tests`: 再報告が検査を報告していれば（`null` でなければ）それが検証証跡なので置き換える。省略（`null`）なら既存を保つ。
+ * - `qualityGate`: 再報告の判定（呼び出し側が `passed` / `failed` のときだけ反映する）。
+ */
+export function mergeVerificationPatch(existing: ExecutionRecord, evidence: RecordEvidence): ExecutionVerificationPatch {
+  const reported = verificationPatchOf(evidence);
+  return {
+    qualityGate: reported.qualityGate,
+    tests: reported.tests ?? existing.tests,
+    reviewIndependence: existing.reviewIndependence === 'unknown' ? reported.reviewIndependence : existing.reviewIndependence,
+    rework: existing.rework === 'unknown' ? reported.rework : existing.rework,
+    apiListPriceUsd: existing.apiListPriceUsd ?? reported.apiListPriceUsd,
+  };
+}
+
 /**
  * 確定した試行の実績記録を作る。記録しない（null）のは、まだ終了していない試行と、一度も起動されなかった取消
  * （予約を解放しただけで、消費も実行もない）。

@@ -70,6 +70,7 @@ import { QuotaReservationManager, poolRegistrationsFromConfig } from '../core/qu
 import { canonicalRouteId, classifyFailure, evaluateRetryBudget } from '../core/recovery/failure-classifier.ts';
 import { sanitizeObservedRoute, sanitizeObservedValue } from '../core/redaction/observed.ts';
 import { hashIdempotencyKey, redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
+import { costMultiplier, scaleConsumptionEstimate } from '../core/router/cost.ts';
 import { routeTask } from '../core/router/router.ts';
 import type { RouterRoute, RouterTask } from '../core/router/router.ts';
 import { IntentNotLaunchableError, hasLaunchStageSupport } from '../storage/launch-stage.ts';
@@ -1400,6 +1401,7 @@ export class MochiyaOrchestratorService {
   /**
    * 事前見積り（`models.estimatePriors`）から単一ルート計画（＋独立レビュー必須なら別モデルのレビュー付き計画）を生成する。
    * 見積りは各ルートの適用窓ごとに作る（窓の種別 `session` は短期、それ以外は長期の事前値）。不明なら生成しない。
+   * 事前値には `routing.costMultipliers`（tier × 推論強度の相対コスト係数）を掛ける。
    */
   #generatePlans(
     routes: readonly RouterRoute[],
@@ -1446,7 +1448,9 @@ export class MochiyaOrchestratorService {
               };
             })
           : [];
-      return { routeId: route.routeId, perWindow, basis: 'prior', sampleSize: 0 };
+      // tier・推論強度の相対コスト係数を掛ける（未設定は 1.0 で同一値。上側推定は縮めない: AO-005 §6.2）
+      const multiplier = costMultiplier(this.#policy.routing.costMultipliers, route.profile?.tier, route.reasoningEffort);
+      return scaleConsumptionEstimate({ routeId: route.routeId, perWindow, basis: 'prior', sampleSize: 0 }, multiplier);
     };
     const minutes = wallClockHigh ?? 30;
     const plans: ExecutionPlanCandidate[] = [];

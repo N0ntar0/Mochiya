@@ -771,6 +771,65 @@ describe('dispatch_task: 秘密値の非残留', () => {
 });
 
 // ---------------------------------------------------------------------------
+// AO-022: 計画生成での相対コスト係数（tier × 推論強度）
+// ---------------------------------------------------------------------------
+
+describe('AO-022: plan_task の事前見積りへ routing.costMultipliers を掛ける', () => {
+  const tiered = (key: RouteKey, tier: 0 | 1 | 2 | 3 | 4): RouterRoute => {
+    const base = routerRoute(key);
+    return base.profile === null ? base : { ...base, profile: { ...base.profile, tier } };
+  };
+  const TOP: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-a-top', reasoningEffort: 'max' };
+  const MID: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-b-mid', reasoningEffort: 'high' };
+  const SMALL: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-c-small', reasoningEffort: 'low' };
+  const routes = (): RouterRoute[] => [tiered(TOP, 4), tiered(MID, 3), tiered(SMALL, 1)];
+  const withoutTable: PolicyConfig = { ...policy, routing: { ...policy.routing, costMultipliers: undefined } };
+
+  const candidates = (result: MochiyaToolResult): Array<{ planId: string; components: Record<string, number> }> => {
+    const decision = rec(result.decision) as { candidates?: Array<{ planId: string; components?: Record<string, number> }> };
+    return (decision.candidates ?? []).map((c) => ({ planId: c.planId, components: c.components ?? {} }));
+  };
+
+  it('係数なし: 全候補の consumptionEfficiency が 100 で同点（従来どおり）。tier の低い経路がタイブレークで選ばれる', async () => {
+    const h = harness({ routes: routes(), policy: withoutTable });
+    const result = await plan(h, 'task-ao022-none');
+    assert.equal(result.outcome, 'selected', JSON.stringify(result));
+    const cands = candidates(result);
+    assert.equal(cands.length, 3);
+    assert.ok(cands.every((c) => c.components['consumptionEfficiency'] === 100));
+    assert.deepEqual(rec(result.selectedPlan).steps, [{ stepId: 'implement', role: 'implement', routeId: display(SMALL) }]);
+    h.storage.close();
+  });
+
+  it('係数あり: 同じ作業量でも低 tier・低推論強度ほど consumptionEfficiency が高く、最も安い経路が選ばれる', async () => {
+    const h = harness({ routes: routes() });
+    const result = await plan(h, 'task-ao022-table');
+    assert.equal(result.outcome, 'selected', JSON.stringify(result));
+    const eff = new Map(candidates(result).map((c) => [c.planId, c.components['consumptionEfficiency'] ?? NaN]));
+    const e = (key: RouteKey): number => eff.get(`gen:${display(key)}`) ?? NaN;
+    assert.equal(e(SMALL), 100);
+    assert.ok(e(MID) < e(SMALL) && e(TOP) < e(MID), JSON.stringify([...eff]));
+    assert.deepEqual(rec(result.selectedPlan).steps, [{ stepId: 'implement', role: 'implement', routeId: display(SMALL) }]);
+    h.storage.close();
+  });
+
+  it('予約は係数適用後の見積りで行い、上側推定は係数 < 1 でも元の事前値より小さくならない', async () => {
+    const h = harness({ routes: [tiered(SMALL, 1)] });
+    const { runId, planId } = await selectedPlan(h, 'task-ao022-upper');
+    const dispatched = await dispatch(h, runId, 'task-ao022-upper', planId, 'ao022-upper');
+    assert.equal(dispatched.ok, true, JSON.stringify(dispatched));
+    const held = allReservations(h);
+    assert.equal(held.length, 1);
+    const session = held[0]?.windows.find((w) => w.windowId === 'session');
+    // 事前値 implementationLoad=1 の session [0.5, 1, 2]。係数は tier 1 の 0.5 × low の 0.7 = 0.35（expected にだけ効く）
+    assert.ok(session !== undefined);
+    assert.ok(Math.abs(session.expectedPercent - 0.35) < 1e-9, `expected ${session.expectedPercent}`);
+    assert.equal(session.upperPercent, 2, 'upper は縮まない');
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // mochiya doctor（3 OS モック + 空白入りパス）
 // ---------------------------------------------------------------------------
 
@@ -872,6 +931,18 @@ describe('mochiya doctor: Linux / Windows / macOS モック環境 + 空白入り
     assert.ok(config.details.some((d) => d.startsWith('policies: invalid (config/policies.yaml)')));
     const err = new Capture();
     assert.equal(await runCli(['doctor', '--repo', bad], { stdout: new Capture(), stderr: err, binaryResolver: fixedResolver(null) }), 1);
+  });
+
+  it('AO-022: models の suitabilityPriors に未知の種別キーがあると config チェックが fail し、キー名のみ報告する', async () => {
+    const repo = makeRepo('unknown kind');
+    const modelsPath = join(repo, 'config', 'models.example.yaml');
+    writeFileSync(modelsPath, readFileSync(modelsPath, 'utf8').replace('suitabilityPriors: { ui: 65 }', 'suitabilityPriors: { docs: 65 }'));
+    const report = runDoctor({ repoRoot: repo, binaryResolver: fixedResolver(null), now: DOCTOR_NOW });
+    const config = checkOf(report, 'config');
+    assert.equal(config.status, 'fail');
+    assert.ok(config.details.some((d) => d.startsWith('models: invalid (config/models.example.yaml)') && d.includes('profiles.3.suitabilityPriors.docs:custom')), JSON.stringify(config.details));
+    assert.equal(report.ok, false);
+    assert.equal(await runCli(['doctor', '--repo', repo], { stdout: new Capture(), stderr: new Capture(), binaryResolver: fixedResolver(null) }), 1);
   });
 
   it('既定の PATH 解決器は空白入りディレクトリの実行ファイルを見つける（OS 共通）', () => {

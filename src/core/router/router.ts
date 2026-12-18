@@ -138,6 +138,10 @@ export interface ScoredPlan {
   components: ScoreComponents;
   /** 手動入力窓による限定実行を使う計画か。 */
   limited: boolean;
+  /** 再試行込み期待消費（全ステップの窓別 `expected` 合計）。タイブレーク③。 */
+  expectedConsumption: number;
+  /** 主要ステップ（implement / design。なければ全ステップ）の最大 tier。タイブレーク④。 */
+  maxTier: number;
 }
 
 export interface RouterResult {
@@ -498,7 +502,17 @@ function isCurrent(p: ScoredPlan, current: CurrentAssignment | undefined): boole
   return p.plan.planId === current.planId;
 }
 
-/** スコア差が tieEpsilon 以内なら ① contextContinuity ② 現行と同じ ③ planId 辞書順（乱数なし）。 */
+/** 期待消費の比較で浮動小数の誤差を同値として扱う桁（小数 6 桁）。 */
+function consumptionKey(v: number): number {
+  return Math.round(v * 1e6);
+}
+
+/**
+ * スコア差が tieEpsilon 以内なら ① contextContinuity が高い → ② 現行と同じ → ③ 再試行込み期待消費が少ない
+ * → ④ tier が低い（主要ステップの最大 tier） → ⑤ planId 辞書順（乱数なし）。
+ * ③④は同点の計画のうち、より安い・より低い tier の経路を選ぶための規則で、品質下限などのハードフィルタは
+ * この前に評価済み（通過した計画だけがここに来る）。
+ */
 function pickBest(plans: readonly ScoredPlan[], eps: number, current: CurrentAssignment | undefined): ScoredPlan | null {
   if (plans.length === 0) return null;
   const top = Math.max(...plans.map((p) => p.score));
@@ -507,9 +521,18 @@ function pickBest(plans: readonly ScoredPlan[], eps: number, current: CurrentAss
     (a, b) =>
       b.components.contextContinuity - a.components.contextContinuity ||
       Number(isCurrent(b, current)) - Number(isCurrent(a, current)) ||
+      consumptionKey(a.expectedConsumption) - consumptionKey(b.expectedConsumption) ||
+      a.maxTier - b.maxTier ||
       a.plan.planId.localeCompare(b.plan.planId),
   );
   return tied[0] ?? null;
+}
+
+/** 計画の主要ステップ（implement / design。なければ全ステップ）の最大 tier。プロファイル不明は 0 とみなす（HF-5 で通過済みのため通常は存在する）。 */
+function planMaxTier(plan: ExecutionPlanCandidate, routes: ReadonlyMap<string, RouteEvaluation>): number {
+  const main = plan.steps.filter((s) => s.role === 'implement' || s.role === 'design');
+  const steps = main.length > 0 ? main : plan.steps;
+  return Math.max(0, ...steps.map((s) => routes.get(s.routeId)?.route.profile?.tier ?? 0));
 }
 
 function defaultIdFactory(prefix: string): string {
@@ -575,6 +598,8 @@ export function routeTask(input: RouterInput): RouterResult {
         preferenceBonus: round(components.preferenceBonus),
       },
       limited: ev.limited,
+      expectedConsumption: ev.expectedTotal,
+      maxTier: planMaxTier(ev.plan, routeEvals),
     };
   });
 

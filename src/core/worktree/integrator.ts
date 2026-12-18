@@ -71,7 +71,8 @@ interface GitOutcome {
 
 async function git(ctx: GitContext, cwd: string, args: readonly string[]): Promise<GitOutcome> {
   try {
-    const result = await ctx.runner.run(ctx.gitCommand ?? 'git', args, {
+    // R10-2: `--no-replace-objects` を全 Git 呼出しへ強制し、`git replace` によるレビュー済み SHA 固定の迂回を遮断する。
+    const result = await ctx.runner.run(ctx.gitCommand ?? 'git', ['--no-replace-objects', ...args], {
       cwd,
       timeoutMs: ctx.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
       maxOutputBytes: DEFAULT_GIT_MAX_OUTPUT_BYTES,
@@ -964,24 +965,44 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
       return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('update-ref', updated) }]);
     }
 
-    // 7. R7-3 / R8-2 / R8-3: 更新後の対象 ref 一致と非チェックアウト状態を再検証。
-    // 並行切替等で異常があれば逆方向 update-ref でロールバックし、終了結果と復旧後 SHA を実測検証する。
+    // 7. R7-3 / R8-2 / R8-3 / R10-1: 更新後の対象 ref 一致と非チェックアウト状態を再検証。
+    // - チェックアウトを検知（またはチェックアウト状態を確認不能）した場合は、チェックアウト済み worktree の
+    //   index / 作業ツリーと HEAD が乖離しないよう自動ロールバックを行わず、更新済み状態と要手動確認を明示報告する。
+    // - 非チェックアウトが確認できており ref のみ不一致・検証不能な場合は、逆方向 CAS update-ref でロールバックし復旧後 SHA を実測検証する。
     const refAfter = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
     const postChecked = await isRefCheckedOut(input, repoDir, targetRef);
     const refMatched = refAfter.ok && refAfter.stdout.trim() === mergeCommitSha;
     const stillUnchecked = postChecked.ok && !postChecked.checkedOut;
     if (!refMatched || !stillUnchecked) {
+      if (!stillUnchecked) {
+        const primaryCode: IntegrationRejectionCode = postChecked.ok && postChecked.checkedOut ? 'TARGET_BRANCH_CHECKED_OUT' : 'GIT_COMMAND_FAILED';
+        return fail([
+          {
+            code: primaryCode,
+            unitId,
+            detail:
+              postChecked.ok && postChecked.checkedOut
+                ? 'targetBranch became checked out after update-ref; automatic ref rollback skipped to avoid desyncing checked-out index/worktree (manual verification required)'
+                : 'could not verify targetBranch checkout state after update-ref; automatic ref rollback skipped (manual verification required)',
+          },
+          {
+            code: 'MERGE_ABORT_FAILED',
+            unitId,
+            detail: 'automatic ref rollback was not performed because targetBranch may be checked out; inspect targetBranch ref and worktree state manually',
+          },
+        ]);
+      }
+
       const rb = await git(input, repoDir, ['update-ref', '--no-deref', targetRef, currentHead, mergeCommitSha]);
       const rbVerify = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`]);
       const rollbackVerified = rb.ok && rbVerify.ok && rbVerify.stdout.trim() === currentHead;
-      const primaryCode: IntegrationRejectionCode = postChecked.ok && postChecked.checkedOut ? 'TARGET_BRANCH_CHECKED_OUT' : 'GIT_COMMAND_FAILED';
       const failures: IntegrationRejection[] = [
         {
-          code: primaryCode,
+          code: 'GIT_COMMAND_FAILED',
           unitId,
           detail: rollbackVerified
-            ? 'targetBranch state changed concurrently after update-ref; rolled back cleanly'
-            : 'targetBranch state changed concurrently after update-ref; rollback incomplete',
+            ? 'targetBranch ref verification failed after update-ref; rolled back cleanly'
+            : 'targetBranch ref verification failed after update-ref; rollback incomplete',
         },
       ];
       if (!rollbackVerified) {
@@ -1123,7 +1144,14 @@ export async function cleanupWorktree(input: CleanupWorktreeInput): Promise<Clea
   if (!registered.slice(1).includes(target)) return cleanupResult({ code: 'NOT_A_WORKTREE', detail: 'path is not a linked worktree of the repository' });
   if (!existsSync(worktreeDir)) return cleanupResult({ code: 'WORKTREE_MISSING', detail: 'worktree directory no longer exists' });
 
-  const status = await git(input, worktreeDir, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']);
+  // R10-3: `--ignored=matching` で `.gitignore` / `.git/info/exclude` 対象のローカルファイルも検出し、誤削除せず保全する
+  const status = await git(input, worktreeDir, [
+    'status',
+    '--porcelain=v1',
+    '--untracked-files=all',
+    '--ignored=matching',
+    '--ignore-submodules=none',
+  ]);
   if (!status.ok) return cleanupResult({ code: 'GIT_COMMAND_FAILED', detail: gitFailureDetail('status', status) });
   const dirtyCount = status.stdout.split(/\r?\n/).filter((line) => line.length > 0).length;
   const detected = await detectInProgress(input, worktreeDir);

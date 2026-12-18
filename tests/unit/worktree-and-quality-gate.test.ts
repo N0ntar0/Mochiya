@@ -126,6 +126,10 @@ async function integrationBranch(fx: Fixture, name = 'integration/run-1', startP
   return name;
 }
 
+function gitSubcommand(args: readonly string[]): string | undefined {
+  return args[0] === '--no-replace-objects' ? args[1] : args[0];
+}
+
 /** 非チェックアウト統合ブランチのツリー内にファイルが存在するかを検証する（`-z` で非 ASCII パスのクォートを無効化）。 */
 async function branchHasPath(repoDir: string, branch: string, relPath: string): Promise<boolean> {
   const out = await g(repoDir, 'ls-tree', '-r', '--name-only', '-z', branch, '--', relPath);
@@ -892,7 +896,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     let mergeBaseCalls = 0;
     const flaky: ProcessRunner = {
       async run(command, args, options) {
-        if (args[0] === 'merge-base' && args.includes('--is-ancestor')) {
+        if (gitSubcommand(args) === 'merge-base' && args.includes('--is-ancestor')) {
           mergeBaseCalls += 1;
           // validateUnit の 2 回は通して、統合ループ内の既統合確認（3 回目）で 128 を返す
           if (mergeBaseCalls === 3) {
@@ -1055,10 +1059,10 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(await branchHasPath(fx.repo, targetBranch, 'app/Renamed-Index.ts'), true, '新大文字小文字パスが統合ツリーに存在する');
   });
 
-  it('R7-1 / R8-2 / R8-3: update-ref 直前・直後に targetBranch がチェックアウトされた場合は TARGET_BRANCH_CHECKED_OUT で拒否・ロールバックし、ロールバック不能時は MERGE_ABORT_FAILED を報告する', async () => {
-    // 経路 1: update-ref 直前（preChecked 前）に git switch <targetBranch> → 事前検出で TARGET_BRANCH_CHECKED_OUT、0 更新
+  it('R7-1 / R8-2 / R8-3 / R10-1: 更新前後の並行チェックアウトで index を汚染せず安全に拒否・要手動確認を報告し、非チェックアウト時のロールバック不能は MERGE_ABORT_FAILED を返す', async () => {
+    // 経路 1: preChecked 前（commit-tree 直後）に git switch <targetBranch> → 事前検出で TARGET_BRANCH_CHECKED_OUT、0 更新・index クリーン
     const fx1 = await makeRepo();
-    const wt1 = await makeWorktree(fx1, 'r82-pre');
+    const wt1 = await makeWorktree(fx1, 'r101-pre');
     write(wt1.dir, 'app/new-pre.ts', body('new-pre'));
     const sha1 = await commitAll(wt1.dir, 'add pre');
     const targetBranch = await integrationBranch(fx1);
@@ -1067,7 +1071,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const preSwitchRunner: ProcessRunner = {
       async run(command, args, opts) {
         const out = await runner.run(command, args, opts);
-        if (!switched1 && args[0] === 'commit-tree') {
+        if (!switched1 && gitSubcommand(args) === 'commit-tree') {
           switched1 = true;
           await g(fx1.repo, 'switch', '-q', targetBranch);
         }
@@ -1076,35 +1080,67 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     };
     const res1 = await integrateSequentially({ runner: preSwitchRunner, repoDir: fx1.repo, targetBranch, units: [unit('a', wt1.branch, sha1, fx1.base)] });
     assert.equal(res1.ok, false);
-    assert.equal(res1.rejections[0]?.code, 'TARGET_BRANCH_CHECKED_OUT');
+    assert.deepEqual(res1.rejections.map((r) => r.code), ['TARGET_BRANCH_CHECKED_OUT']);
     assert.equal(await g(fx1.repo, 'rev-parse', targetBranch), tipBefore1);
+    assert.equal(await g(fx1.repo, 'rev-parse', 'HEAD'), tipBefore1);
     assert.equal(await g(fx1.repo, 'status', '--porcelain'), '');
 
-    // 経路 2: preChecked 通過後・update-ref 直前に git switch <targetBranch> → update-ref 後の再検証で検知し、逆方向 update-ref でクリーンにロールバック
+    // 経路 2 (R10-1 核心): update-ref 成功直後（更新後検証前）に git switch <targetBranch>
+    // → 自動巻き戻しを行わず更新済み状態と要手動確認を明示するため、HEAD・index・作業ツリーが一致したクリーン状態を保つ
     const fx2 = await makeRepo();
-    const wt2 = await makeWorktree(fx2, 'r82-post');
+    const wt2 = await makeWorktree(fx2, 'r101-after-update');
+    await g(wt2.dir, 'rm', '-q', 'app/shared.ts');
+    await g(wt2.dir, 'mv', 'app/index.ts', 'app/renamed.ts');
     write(wt2.dir, 'app/new-post.ts', body('new-post'));
-    const sha2 = await commitAll(wt2.dir, 'add post');
+    const sha2 = await commitAll(wt2.dir, 'delete rename and add');
     const targetBranch2 = await integrationBranch(fx2);
-    const tipBefore2 = await g(fx2.repo, 'rev-parse', targetBranch2);
     let switched2 = false;
-    const postSwitchRunner: ProcessRunner = {
+    const afterUpdateSwitchRunner: ProcessRunner = {
       async run(command, args, opts) {
-        if (!switched2 && args[0] === 'update-ref') {
+        const out = await runner.run(command, args, opts);
+        if (!switched2 && gitSubcommand(args) === 'update-ref' && out.exitCode === 0) {
           switched2 = true;
           await g(fx2.repo, 'switch', '-q', targetBranch2);
+        }
+        return out;
+      },
+    };
+    const res2 = await integrateSequentially({ runner: afterUpdateSwitchRunner, repoDir: fx2.repo, targetBranch: targetBranch2, units: [unit('a', wt2.branch, sha2, fx2.base)] });
+    assert.equal(switched2, true);
+    assert.equal(res2.ok, false);
+    assert.deepEqual(res2.rejections.map((r) => r.code), ['TARGET_BRANCH_CHECKED_OUT', 'MERGE_ABORT_FAILED']);
+    assert.match(res2.rejections[0]?.detail ?? '', /manual verification required/);
+    assert.doesNotMatch(res2.rejections[0]?.detail ?? '', /rolled back cleanly/);
+    assert.equal(res2.headAfter, await g(fx2.repo, 'rev-parse', targetBranch2));
+    assert.equal(await g(fx2.repo, 'rev-parse', 'HEAD'), res2.headAfter, 'HEAD と統合先 ref が一致');
+    assert.equal(await g(fx2.repo, 'status', '--porcelain'), '', '自動巻き戻しによる index 汚染が一切ない');
+
+    // 経路 3: preChecked 通過後・update-ref 直前に git switch <targetBranch>
+    // → チェックアウト済み ref の自動巻き戻しを避け、更新済み状態（headAfter）と要手動確認を明示報告する
+    const fx2b = await makeRepo();
+    const wt2b = await makeWorktree(fx2b, 'r101-before-update');
+    write(wt2b.dir, 'app/new-before-update.ts', body('before-update'));
+    const sha2b = await commitAll(wt2b.dir, 'add before-update');
+    const targetBranch2b = await integrationBranch(fx2b);
+    let switched2b = false;
+    const beforeUpdateSwitchRunner: ProcessRunner = {
+      async run(command, args, opts) {
+        if (!switched2b && gitSubcommand(args) === 'update-ref') {
+          switched2b = true;
+          await g(fx2b.repo, 'switch', '-q', targetBranch2b);
         }
         return runner.run(command, args, opts);
       },
     };
-    const res2 = await integrateSequentially({ runner: postSwitchRunner, repoDir: fx2.repo, targetBranch: targetBranch2, units: [unit('a', wt2.branch, sha2, fx2.base)] });
-    assert.equal(res2.ok, false);
-    assert.deepEqual(res2.rejections.map((r) => r.code), ['TARGET_BRANCH_CHECKED_OUT']);
-    assert.match(res2.rejections[0]?.detail ?? '', /rolled back cleanly/);
-    assert.equal(await g(fx2.repo, 'rev-parse', targetBranch2), tipBefore2, 'ref が元の SHA にロールバックされている');
-    assert.equal(await g(fx2.repo, 'status', '--porcelain'), '', 'チェックアウト直後の作業ツリー・index は無傷');
+    const res2b = await integrateSequentially({ runner: beforeUpdateSwitchRunner, repoDir: fx2b.repo, targetBranch: targetBranch2b, units: [unit('a', wt2b.branch, sha2b, fx2b.base)] });
+    assert.equal(switched2b, true);
+    assert.equal(res2b.ok, false);
+    assert.deepEqual(res2b.rejections.map((r) => r.code), ['TARGET_BRANCH_CHECKED_OUT', 'MERGE_ABORT_FAILED']);
+    assert.match(res2b.rejections[0]?.detail ?? '', /manual verification required/);
+    assert.doesNotMatch(res2b.rejections[0]?.detail ?? '', /rolled back cleanly/);
+    assert.equal(res2b.headAfter, await g(fx2b.repo, 'rev-parse', targetBranch2b));
 
-    // 経路 3 (R8-3): ロールバック時に ref ロック競合で逆方向 update-ref が失敗したら MERGE_ABORT_FAILED を明示報告
+    // 経路 4 (R8-3): 非チェックアウト状態で更新後 rev-parse が失敗し、さらに ref ロック競合でロールバック不能な場合は MERGE_ABORT_FAILED を明示報告
     const fx3 = await makeRepo();
     const wt3 = await makeWorktree(fx3, 'r83-lock');
     write(wt3.dir, 'app/new-r83.ts', body('new-r83'));
@@ -1114,12 +1150,12 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     let updatedOnce = false;
     const lockFailRunner: ProcessRunner = {
       async run(command, args, opts) {
-        if (updatedOnce && args[0] === 'rev-parse' && args.includes(`refs/heads/${targetBranch3}^{commit}`)) {
+        if (updatedOnce && gitSubcommand(args) === 'rev-parse' && args.includes(`refs/heads/${targetBranch3}^{commit}`)) {
           writeFileSync(refLockPath, 'locked');
           return { exitCode: 128, signal: null, stdout: '', stderr: 'injected verify failure', timedOut: false, truncated: false, durationMs: 0 };
         }
         const out = await runner.run(command, args, opts);
-        if (args[0] === 'update-ref' && out.exitCode === 0) updatedOnce = true;
+        if (gitSubcommand(args) === 'update-ref' && out.exitCode === 0) updatedOnce = true;
         return out;
       },
     };
@@ -1132,6 +1168,41 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     } finally {
       rmSync(refLockPath, { force: true });
     }
+  });
+
+  it('R10-2: git replace による置換参照が存在しても --no-replace-objects で元のレビュー済み SHA 実体を検査・統合する', async () => {
+    const fx = await makeRepo();
+    const wtA = await makeWorktree(fx, 'replace-a');
+    write(wtA.dir, 'app/reviewed.ts', '// reviewed content\n');
+    const shaA = await commitAll(wtA.dir, 'reviewed commit A');
+
+    // 同じ親（fx.base）から未レビュー内容＋readOnly 改ざんを含むコミット B を作り、git replace A B を設定する
+    const wtB = await makeWorktree(fx, 'replace-b');
+    write(wtB.dir, 'app/reviewed.ts', '// UNREVIEWED TAMPERED CONTENT\n');
+    const shaB = await commitAll(wtB.dir, 'unreviewed commit B');
+    await g(fx.repo, 'replace', shaA, shaB);
+
+    // 前提: --no-replace-objects 無しの素の git show は置換先 B の内容を返す（これが迂回経路）
+    assert.equal((await g(fx.repo, 'show', `${shaA}:app/reviewed.ts`)).replace(/\r\n/g, '\n'), '// UNREVIEWED TAMPERED CONTENT');
+    assert.equal((await g(fx.repo, '--no-replace-objects', 'show', `${shaA}:app/reviewed.ts`)).replace(/\r\n/g, '\n'), '// reviewed content');
+
+    const targetBranch = await integrationBranch(fx);
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, targetBranch, units: [unit('a', wtA.branch, shaA, fx.base)] });
+    assert.equal(res.ok, true, JSON.stringify(res.rejections));
+    assert.equal(
+      (await g(fx.repo, '--no-replace-objects', 'show', `${targetBranch}:app/reviewed.ts`)).replace(/\r\n/g, '\n'),
+      '// reviewed content',
+      '統合結果は必ず元のレビュー済みコミット A の内容になる（置換先 B は混入しない）',
+    );
+
+    // 逆に、A 自身が readOnlyPaths を改ざんしており、無害な B へ git replace して隠蔽しようとしても、実体 A の違反を検出して拒否する
+    const wtEvil = await makeWorktree(fx, 'replace-evil');
+    write(wtEvil.dir, 'contracts/api.ts', '// tampered readOnly\n');
+    const shaEvil = await commitAll(wtEvil.dir, 'evil commit');
+    await g(fx.repo, 'replace', shaEvil, shaA);
+    const report = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: shaEvil, scope: SCOPE });
+    assert.equal(report.ok, false);
+    assert.ok(report.violations.some((v) => v.code === 'MODIFIED_READ_ONLY_PATH' && v.path === 'contracts/api.ts'));
   });
 
   it('R7-3: branch.<integration>.mergeOptions=--squash が設定されていても squash にならず、2 親の --no-ff コミットへ正確に更新される', async () => {
@@ -1226,6 +1297,40 @@ describe('cleanupWorktree', () => {
     assert.equal(removed.removed, true);
     assert.equal(removed.preservedDirty, false);
     assert.equal(existsSync(w.dir), false);
+  });
+
+  it('R10-3: .gitignore と .git/info/exclude による ignore ファイルが存在する連結 worktree も削除せず保全し、除去後に片付けられる', async () => {
+    for (const kind of ['gitignore', 'info-exclude'] as const) {
+      const fx = await makeRepo();
+      if (kind === 'gitignore') {
+        write(fx.repo, '.gitignore', 'ignored.local\nbuild-cache/\n*.secret.tmp\n');
+        fx.base = await commitAll(fx.repo, 'add gitignore');
+      } else {
+        const excludeFile = join(fx.repo, '.git', 'info', 'exclude');
+        writeFileSync(excludeFile, `${readFileSync(excludeFile, 'utf8')}\nignored.local\nbuild-cache/\n*.secret.tmp\n`);
+      }
+
+      const w = await makeWorktree(fx, `ignored-${kind}`);
+      write(w.dir, 'ignored.local', 'precious-ignored');
+      write(w.dir, 'build-cache/out.bin', 'cached-artifact');
+      write(w.dir, 'app/nested.secret.tmp', 'nested-ignored');
+
+      const kept = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir });
+      assert.equal(kept.removed, false, kind);
+      assert.equal(kept.preservedDirty, true, kind);
+      assert.ok(kept.dirtyCount >= 3, `${kind}: dirtyCount=${kept.dirtyCount}`);
+      assert.equal(readFileSync(join(w.dir, 'ignored.local'), 'utf8'), 'precious-ignored', kind);
+      assert.equal(readFileSync(join(w.dir, 'build-cache/out.bin'), 'utf8'), 'cached-artifact', kind);
+      assert.equal(readFileSync(join(w.dir, 'app/nested.secret.tmp'), 'utf8'), 'nested-ignored', kind);
+
+      rmSync(join(w.dir, 'ignored.local'));
+      rmSync(join(w.dir, 'build-cache'), { recursive: true });
+      rmSync(join(w.dir, 'app/nested.secret.tmp'));
+      const removed = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir });
+      assert.equal(removed.removed, true, `${kind}: ${JSON.stringify(removed)}`);
+      assert.equal(removed.preservedDirty, false, kind);
+      assert.equal(existsSync(w.dir), false, kind);
+    }
   });
 
   it('ベースリポジトリ・未登録パス・相対パスは対象にしない', async () => {

@@ -35,6 +35,7 @@ import {
 import type {
   DispatchIntentStatus,
   ExecutionEnvironment,
+  FailureKind,
   PolicyConfig,
   ReservationStatus,
   RiskLevel,
@@ -1120,6 +1121,49 @@ describe('H4: 外部実行の終了が未確認の失敗ではタスク排他を
     assert.equal(ended?.failureKind, 'code_test_failure');
     assert.equal(ended?.endedAt, NOW);
     launched(await dispatch(h, 'h4-dispatched-next'));
+    h.storage.close();
+  });
+
+  it('AO-020: evaluateFinalizedFailure は確定済みの失敗種別から分類を復元し（全種別）、終端の記録を書き換えず、同じ attempt では同じ判断と同じチェックポイントを返す', async () => {
+    // 'cancelled' は attempt が CANCELLED になるので FAILED の対象外
+    const signals: Array<[FailureKind, Record<string, unknown>]> = [
+      ['permission_or_input_required', { status: 'waiting' }],
+      ['quota_rate_limit', { errorCode: 'rate_limit_exceeded' }],
+      ['transient_infra', { errorCode: 'timeout' }],
+      ['code_test_failure', { errorCode: 'test_failure' }],
+      ['design_quality_failure', { errorCode: 'quality_gate_rejected' }],
+      ['unknown', { message: 'segfault' }],
+    ];
+    for (const [kind, signal] of signals) {
+      const h = harness();
+      const a = launched(await dispatch(h, `ao020-${kind}`));
+      const confirmed = h.controller.classifyAndRecordFailure(h.taskId, a.attempt.attemptId, signal, CONFIRMED);
+      assert.equal(confirmed.finalized, true);
+      assert.equal(confirmed.classification.kind, kind);
+      const before = h.storage.attempts.get(a.attempt.attemptId);
+      const res = h.controller.evaluateFinalizedFailure(h.taskId, a.attempt.attemptId);
+      // 通常の失敗報告と同じ分類・次の行動・上限評価（保存済みの種別から復元する）
+      assert.equal(res.classification.kind, kind);
+      assert.equal(res.classification.action, confirmed.classification.action);
+      assert.equal(res.classification.retryable, confirmed.classification.retryable);
+      assert.equal(res.nextAction, confirmed.nextAction);
+      assert.deepEqual(res.budget, confirmed.budget);
+      assert.equal(res.finalized, true);
+      assert.deepEqual(h.storage.attempts.get(a.attempt.attemptId), before, `${kind}: 終了済み attempt を書き換えない`);
+      const again = h.controller.evaluateFinalizedFailure(h.taskId, a.attempt.attemptId);
+      assert.equal(again.nextAction, res.nextAction);
+      assert.equal(again.checkpoint.checkpointId, res.checkpoint.checkpointId, `${kind}: チェックポイントを重複して作らない`);
+      h.storage.close();
+    }
+  });
+
+  it('AO-020: evaluateFinalizedFailure は未終了・成功・取消の attempt と、RECONCILED_FAILED 以外の意図を拒否する（二重の終端記録をしない）', async () => {
+    const h = harness();
+    const running = launched(await dispatch(h, 'ao020-running'));
+    assert.throws(() => h.controller.evaluateFinalizedFailure(h.taskId, running.attempt.attemptId), InvalidStateTransitionError);
+    h.controller.classifyAndRecordFailure(h.taskId, running.attempt.attemptId, { status: 'cancelled' }, CONFIRMED);
+    assert.equal(h.storage.attempts.get(running.attempt.attemptId)?.status, 'CANCELLED');
+    assert.throws(() => h.controller.evaluateFinalizedFailure(h.taskId, running.attempt.attemptId), InvalidStateTransitionError);
     h.storage.close();
   });
 

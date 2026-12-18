@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -1570,6 +1570,114 @@ describe('cleanupWorktree', () => {
       const removed = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
       assert.equal(removed.removed, true, JSON.stringify(removed));
       assert.equal(existsSync(w.dir), false);
+    }
+
+    // R15-1: 初回照合済みファイルへの FD 経由遅延書込み（FIRST）＋元パスへの新規作成（SECOND）の複合競合で
+    //        vault 側も絶対に unlink せず双方を保全して RESTORE_CONFLICT を返す
+    if (process.platform !== 'win32') {
+      const fx = await makeRepo();
+      const w = await makeWorktree(fx, 'r151-verified-conflict');
+      let stagingDir = '';
+      let openedFd: number | null = null;
+      let injectedConflict = false;
+      const r151Runner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir === '') {
+            stagingDir = args[args.length - 1] ?? '';
+          }
+          const out = await runner.run(command, args, opts);
+          if (openedFd === null && gitSubcommand(args) === 'ls-tree' && stagingDir !== '') {
+            openedFd = openSync(join(stagingDir, 'app/index.ts'), 'r+');
+          } else if (openedFd !== null && !injectedConflict && args.includes('diff-index')) {
+            injectedConflict = true;
+            writeSync(openedFd, 'FIRST_VIA_FD\n', 0, 'utf8');
+            closeSync(openedFd);
+            openedFd = null;
+            write(stagingDir, 'app/index.ts', 'SECOND_AT_PATH\n');
+          }
+          return out;
+        },
+      };
+      try {
+        const res = await cleanupWorktree({ runner: r151Runner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+        assert.equal(injectedConflict, true);
+        assert.equal(res.removed, false);
+        assert.equal(res.preservedDirty, true);
+        assert.equal(res.code, 'RESTORE_CONFLICT');
+        assert.equal(readFileSync(join(w.dir, 'app/index.ts'), 'utf8'), 'SECOND_AT_PATH\n');
+        const parentEntries = readdirSync(dirname(w.dir)).filter((n) => n.startsWith('.mochiya-cleanup-'));
+        let foundFirst = false;
+        for (const pe of parentEntries) {
+          const pDir = join(dirname(w.dir), pe);
+          for (const ve of readdirSync(pDir).filter((n) => n.startsWith('.vault-'))) {
+            const vDir = join(pDir, ve);
+            for (const f of readdirSync(vDir)) {
+              if (readFileSync(join(vDir, f), 'utf8').startsWith('FIRST_VIA_FD\n')) foundFirst = true;
+            }
+          }
+        }
+        assert.equal(foundFirst, true, '初回照合済みファイルへの遅延書込み FIRST_VIA_FD も vault 内に保全されている');
+      } finally {
+        if (openedFd !== null) closeSync(openedFd);
+      }
+    }
+
+    // R15-2: 最終 diff-index 後の競合 `git add` / `git update-index --cacheinfo` は排他 index.lock で遮断され、
+    //        外部 index.lock 既存時は安全側で保全される
+    {
+      const fx = await makeRepo();
+      const w = await makeWorktree(fx, 'r152-index-lock');
+      const blobSha = await g(w.dir, 'rev-parse', 'HEAD:app/index.ts');
+      let stagingDir = '';
+      let addExit: number | null = null;
+      let updateIndexExit: number | null = null;
+      const r152Runner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir === '') {
+            stagingDir = args[args.length - 1] ?? '';
+          }
+          const out = await runner.run(command, args, opts);
+          if (addExit === null && args.includes('diff-index') && stagingDir !== '') {
+            write(stagingDir, 'app/index.ts', 'ONLY STAGED\n');
+            const addRes = await runner.run('git', ['add', 'app/index.ts'], { cwd: stagingDir, timeoutMs: 10_000 });
+            addExit = addRes.exitCode;
+            const updRes = await runner.run('git', ['update-index', '--cacheinfo', `100755,${blobSha},app/index.ts`], { cwd: stagingDir, timeoutMs: 10_000 });
+            updateIndexExit = updRes.exitCode;
+            rmSync(join(stagingDir, 'app/index.ts'), { force: true });
+          }
+          return out;
+        },
+      };
+      const res = await cleanupWorktree({ runner: r152Runner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+      assert.notEqual(addExit, 0, '排他 index.lock により競合 git add は拒否される');
+      assert.notEqual(updateIndexExit, 0, '排他 index.lock により競合 git update-index --cacheinfo も拒否される');
+      assert.equal(res.removed, true, JSON.stringify(res));
+
+      // 外部プロセスが index.lock を保持している場合は取得失敗し、worktree も外部 lock も破壊せず保全する
+      const w2 = await makeWorktree(fx, 'r152-existing-lock');
+      const linkedGitDir = await g(w2.dir, 'rev-parse', '--absolute-git-dir');
+      const extLock = join(linkedGitDir, 'index.lock');
+      let placedExtLock = false;
+      const extLockRunner: ProcessRunner = {
+        async run(command, args, opts) {
+          const out = await runner.run(command, args, opts);
+          if (!placedExtLock && gitSubcommand(args) === 'ls-tree') {
+            placedExtLock = true;
+            writeFileSync(extLock, 'external-lock');
+          }
+          return out;
+        },
+      };
+      try {
+        const kept = await cleanupWorktree({ runner: extLockRunner, repoDir: fx.repo, worktreeDir: w2.dir, writerStopped: true });
+        assert.equal(placedExtLock, true);
+        assert.equal(kept.removed, false);
+        assert.equal(kept.preservedDirty, true);
+        assert.equal(existsSync(join(w2.dir, 'app/index.ts')), true);
+        assert.equal(readFileSync(extLock, 'utf8'), 'external-lock', '外部の index.lock は勝手に削除しない');
+      } finally {
+        rmSync(extLock, { force: true });
+      }
     }
   });
 

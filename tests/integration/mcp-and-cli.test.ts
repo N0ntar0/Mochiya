@@ -40,7 +40,8 @@ import type { RouterRoute } from '../../src/core/router/router.ts';
 import { ENFORCEMENT_NOTICE, MOCHIYA_TOOL_NAMES, MochiyaOrchestratorService, MochiyaStdioMcpServer } from '../../src/mcp/index.ts';
 import { ROUTE_MISMATCH_HALT_REASON } from '../../src/mcp/service.ts';
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../../src/mcp/index.ts';
-import type { LaunchPermission, ObservingQuotaSource, QuotaObservation } from '../../src/mcp/service.ts';
+import { createLaunchTokenIssuer } from '../../src/mcp/service.ts';
+import type { LaunchToken, LaunchTokenVerifier, ObservingQuotaSource, QuotaObservation } from '../../src/mcp/service.ts';
 import { SqliteStorage } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -2286,14 +2287,16 @@ describe('R4-1 / R4-3: 起動準備中の await をまたいで取消・停止�
   /**
    * 世代を進めない（キャッシュ再利用と同じ）観測ソース。`observe()` の n 回目に台本のフックを走らせる。世代が進まないので、
    * 起動直前の再評価（新しい観測があるときだけ走る）には頼らず、起動許可の確認だけが拒否できる状況を作る。
-   * `permissions` は起動ごとにサービスが渡した起動許可（ライブ構成の同期ガードが外部起動の直前に呼ぶもの）。
+   * `tokens` は起動ごとにサービスが発行した起動トークン（ライブ構成の同期ガードが外部起動の直前に、検証器で許可を確認するもの）。
+   * トークンはサービスに渡した発行元と対の検証器でだけ確認できる（`build()` が対を作る）。
    */
   class HookedSource implements ObservingQuotaSource {
     readonly selfThrottled = true as const;
     readonly instanceKey = POOL;
     observes = 0;
     readonly bound = new Map<string, number>();
-    readonly permissions = new Map<string, LaunchPermission>();
+    readonly tokens = new Map<string, LaunchToken>();
+    verifier: LaunchTokenVerifier | null = null;
     readonly hooks = new Map<number, () => Promise<void>>();
     readonly events: string[] = [];
     bindThrows = false;
@@ -2331,16 +2334,22 @@ describe('R4-1 / R4-3: 起動準備中の await をまたいで取消・停止�
       return this.observe().then((o) => o.snapshots);
     }
 
-    bindLaunchObservation(attemptId: string, generation: number, permission?: LaunchPermission): void {
+    /** 起動トークンの許可の確認（ライブ構成のガードが呼ぶ検証器と同じ）。許可なら null、トークンが無ければ undefined。 */
+    denial(attemptId: string): string | null | undefined {
+      const token = this.tokens.get(attemptId);
+      return token === undefined || this.verifier === null ? undefined : this.verifier.denial(token);
+    }
+
+    bindLaunchObservation(attemptId: string, generation: number, token?: LaunchToken): void {
       this.bound.set(attemptId, generation);
-      if (permission !== undefined) this.permissions.set(attemptId, permission);
+      if (token !== undefined) this.tokens.set(attemptId, token);
       this.events.push('bind');
       if (this.bindThrows) throw new Error('bind failed after partial record');
     }
 
     unbindLaunchObservation(attemptId: string): void {
       this.bound.delete(attemptId);
-      this.permissions.delete(attemptId);
+      this.tokens.delete(attemptId);
       this.events.push('unbind');
       if (this.unbindThrows) throw new Error('unbind failed');
     }
@@ -2359,8 +2368,8 @@ describe('R4-1 / R4-3: 起動準備中の await をまたいで取消・停止�
     override async launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
       if (this.beforeGuard !== null) await this.beforeGuard();
       for (const source of this.#sources) {
-        const permission = source.permissions.get(request.attemptId);
-        if (permission?.() !== null && permission !== undefined) throw new T3AdapterRejectedError('launch-revoked', true);
+        const denial = source.denial(request.attemptId);
+        if (denial !== null && denial !== undefined) throw new T3AdapterRejectedError('launch-revoked', true);
       }
       this.spawns += 1;
       return super.launch(request);
@@ -2370,6 +2379,9 @@ describe('R4-1 / R4-3: 起動準備中の await をまたいで取消・停止�
   function build(options: { sources?: HookedSource[]; behavior?: LaunchBehavior } = {}) {
     const storage = new SqliteStorage({ dbPath: join(tempDir('r41 permit'), 'state db.sqlite') });
     const sources = options.sources ?? [new HookedSource()];
+    // R6-3: 発行元はサービスだけに渡し、対の検証器をソース（ライブ構成のガードの代わり）へ渡す
+    const issuer = createLaunchTokenIssuer();
+    for (const source of sources) source.verifier = issuer.verifier;
     const runner = new GuardedRunner(sources, options.behavior ?? 'ok');
     const service = new MochiyaOrchestratorService({
       storage,
@@ -2378,6 +2390,7 @@ describe('R4-1 / R4-3: 起動準備中の await をまたいで取消・停止�
       runner,
       quotaSources: sources,
       launchQuotaSources: () => sources,
+      launchTokenIssuer: issuer.minter,
       catalog: catalogOf([routerRoute(ROUTE_A)]),
       now: () => new Date(Date.parse(T0) + 2000),
     });
@@ -2502,16 +2515,21 @@ describe('R4-1 / R4-3: 起動準備中の await をまたいで取消・停止�
     const h = build();
     const p = await planOf(h, 'task-r41-ok');
     let atLaunch: string | null | undefined;
+    let binding: unknown;
     h.runner.beforeGuard = () => {
-      const [first] = [...h.source.permissions.values()];
-      atLaunch = first?.();
+      const [attemptId] = [...h.source.tokens.keys()];
+      atLaunch = attemptId === undefined ? undefined : h.source.denial(attemptId);
+      const token = attemptId === undefined ? undefined : h.source.tokens.get(attemptId);
+      binding = token === undefined ? undefined : h.source.verifier?.binding(token);
       return Promise.resolve();
     };
     const r = await dispatchOf(h, 'task-r41-ok', p);
     assert.equal(r.launched, true, JSON.stringify(r));
     assert.equal(atLaunch, null);
+    // R6-3: トークンは、この起動の attemptId・予約・ルートに束縛されている
+    assert.deepEqual(binding, { attemptId: str(rec(r.attempt).attemptId), reservationId: str(rec(r.reservation).reservationId), routeId: str(rec(r.attempt).routeId) });
     assert.equal(h.runner.spawns, 1);
-    assert.equal(h.source.permissions.size, 0, '起動が終われば許可も破棄される');
+    assert.equal(h.source.tokens.size, 0, '起動が終われば許可も破棄される');
     h.storage.close();
   });
 

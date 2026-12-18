@@ -161,10 +161,13 @@ export interface ObservingQuotaSource extends QuotaSource {
    * 終えた直後に同期で呼ぶ。ライブ構成は、起動の最終確認（外部プロセス起動の直前）でこの世代と現在の世代を比べ、
    * 食い違えば（別の呼び出しが新しい観測を得ていれば）事前拒否する。起動ごとの値なので、並行する別の起動の観測で隠されない。
    *
-   * 第 3 引数の起動許可は**必須**（R5-2）。サービスが起動（attemptId）ごとに発行する**一度きりの起動トークン**の一部で、ソースは
-   * 許可の無い記録を受け付けず（その起動は事前拒否）、外部プロセス起動の直前のガードで原子的に消費する（同じ記録・許可で 2 回起動させない）。
+   * 第 3 引数の**起動トークン**は必須（R5-2 / R6-3）。サービスが起動（attemptId）ごとに、**構成ルート（composition root）から渡された
+   * 発行元（`LaunchTokenMinter`）だけ**で発行する、偽造できない・起動（attemptId・予約・ルート）に束縛された・一度きりのトークン。
+   * ソースはこの公開 API からトークンを発行できず、発行元と対の検証器（`LaunchTokenVerifier`）が認めたトークンだけを記録する
+   * （呼出し元が作った関数・別の起動のトークン・消費済みのトークンは記録せず、その起動は事前拒否される）。外部プロセス起動の直前の
+   * ガードで原子的に消費する（同じトークンで 2 回起動させない）。
    */
-  bindLaunchObservation?(attemptId: string, generation: number, permission: LaunchPermission): void;
+  bindLaunchObservation?(attemptId: string, generation: number, token: LaunchToken): void;
   /**
    * `bindLaunchObservation` の記録を破棄する（起動が成功・拒否・失敗のいずれで終わっても呼ぶ。記録の途中で例外が出た場合も呼ぶ）。
    * 1 つのソースの破棄が例外を投げても、サービスは残りのソースの破棄を続ける。
@@ -179,6 +182,82 @@ export interface ObservingQuotaSource extends QuotaSource {
  * または取消・不一致停止による撤回。ライブ構成は外部プロセス起動の直前（await なし）にこれを呼び、非 null なら事前拒否する。
  */
 export type LaunchPermission = () => string | null;
+
+/** 起動トークンの束縛（このトークンが許可する起動）。 */
+export interface LaunchTokenBinding {
+  readonly attemptId: string;
+  readonly reservationId: string;
+  /** `canonicalRouteId(route)`。起動直前のガードが、実際に起動するルートと照合する。 */
+  readonly routeId: string;
+}
+
+/**
+ * 起動トークン（R6-3）。**不透明**: 中身を読む・作る手段は公開しない。発行元（`createLaunchTokenIssuer` の `minter`）が作った
+ * オブジェクトだけを、対の検証器が受け付ける（モジュール内部の `WeakMap` で同一性を照合する。構造が同じ偽物は認めない）。
+ */
+export interface LaunchToken {
+  readonly kind: 'launch-token';
+}
+
+/** トークンの発行口。**サービスのコンストラクタにだけ**渡す（`createLiveRuntime` が構成する）。観測ソースの公開 API からは届かない。 */
+export interface LaunchTokenMinter {
+  mint(binding: LaunchTokenBinding, permission: LaunchPermission): LaunchToken;
+}
+
+/** トークンの検証口。ライブの観測モニターだけが持つ（対の発行元で作ったトークンだけを認める）。 */
+export interface LaunchTokenVerifier {
+  /** 発行済み・未消費のトークンの束縛。偽造・未知・消費済みは null。 */
+  binding(token: unknown): LaunchTokenBinding | null;
+  /** 起動許可の確認。許可なら null、撤回・偽造・消費済み・確認の例外は理由コード（fail-closed）。同期。 */
+  denial(token: unknown): string | null;
+  /** 原子的に消費する（同期）。発行済み・未消費のときだけ true。 */
+  consume(token: unknown): boolean;
+}
+
+/**
+ * 発行元と検証器の対を作る。状態（発行済みトークンの表）は対の間だけで共有し、外へ出さない。
+ * 別の対で作ったトークンは互いに検証できない（テストが独自の対を作っても、実行時構成の発行元の代わりにはならない）。
+ */
+export function createLaunchTokenIssuer(): { minter: LaunchTokenMinter; verifier: LaunchTokenVerifier } {
+  interface State {
+    readonly binding: LaunchTokenBinding;
+    readonly permission: LaunchPermission;
+    consumed: boolean;
+  }
+  const states = new WeakMap<object, State>();
+  const stateOf = (token: unknown): State | undefined => (typeof token === 'object' && token !== null ? states.get(token) : undefined);
+  return {
+    minter: {
+      mint(binding, permission) {
+        const token: LaunchToken = Object.freeze({ kind: 'launch-token' as const });
+        states.set(token, { binding: Object.freeze({ ...binding }), permission, consumed: false });
+        return token;
+      },
+    },
+    verifier: {
+      binding(token) {
+        const state = stateOf(token);
+        return state === undefined || state.consumed ? null : state.binding;
+      },
+      denial(token) {
+        const state = stateOf(token);
+        if (state === undefined) return 'launch-token-invalid';
+        if (state.consumed) return 'launch-token-consumed';
+        try {
+          return state.permission();
+        } catch {
+          return 'launch-permission-error';
+        }
+      },
+      consume(token) {
+        const state = stateOf(token);
+        if (state === undefined || state.consumed) return false;
+        state.consumed = true;
+        return true;
+      },
+    },
+  };
+}
 
 function isObservingSource(source: QuotaSource): source is ObservingQuotaSource {
   return (source as { selfThrottled?: unknown }).selfThrottled === true && typeof (source as { observe?: unknown }).observe === 'function';
@@ -226,6 +305,11 @@ export interface MochiyaOrchestratorServiceOptions {
    * `writer-lease-held` で拒否する（読み取りツールは動く）。未指定（既定の非ライブ・`:memory:`）は従来どおり。
    */
   writerLease?: WriterLeaseGuard;
+  /**
+   * 起動トークンの発行元（R6-3）。ライブ構成では `createLiveRuntime` が作った対の発行元を**ここにだけ**渡す。未指定なら
+   * サービス専用の発行元を作る（対の検証器を持つソースが存在しないので、トークンを求めるソースは起動を事前拒否する）。
+   */
+  launchTokenIssuer?: LaunchTokenMinter;
   now?: () => Date;
   idFactory?: (prefix: string) => string;
   minStatisticsSample?: number;
@@ -733,6 +817,7 @@ export class MochiyaOrchestratorService {
   readonly #sources: readonly QuotaSource[];
   readonly #launchSources: ((route: RouteKey) => readonly QuotaSource[]) | null;
   readonly #writerLease: WriterLeaseGuard | null;
+  readonly #tokenMinter: LaunchTokenMinter;
   readonly #now: () => Date;
   readonly #newId: (prefix: string) => string;
   readonly #minSample: number;
@@ -758,6 +843,7 @@ export class MochiyaOrchestratorService {
     this.#sources = options.quotaSources ?? [];
     this.#launchSources = options.launchQuotaSources ?? null;
     this.#writerLease = options.writerLease ?? null;
+    this.#tokenMinter = options.launchTokenIssuer ?? createLaunchTokenIssuer().minter;
     this.#now = options.now ?? (() => new Date());
     this.#newId = options.idFactory ?? defaultIdFactory;
     this.#minSample = options.minStatisticsSample ?? DEFAULT_MIN_STATISTICS_SAMPLE;
@@ -1482,6 +1568,8 @@ export class MochiyaOrchestratorService {
       revoked: null,
     };
     const permission: LaunchPermission = () => this.#launchDenied(permit, plan);
+    // R6-3: この起動（attemptId・予約・ルート）に束縛した、一度きりの起動トークン。発行元はサービスだけが持つ。
+    const token = this.#tokenMinter.mint({ attemptId, reservationId, routeId }, permission);
     this.#launchPermits.set(attemptId, permit);
     this.#inflight.add(intentId);
     // R4-3: 記録（bind）の途中で例外が出ても、記録済みの分を必ず破棄できるよう、bind を試みる前に一覧へ入れる。
@@ -1508,7 +1596,7 @@ export class MochiyaOrchestratorService {
         try {
           for (const source of (this.#launchSources(step.route) ?? []).filter(isObservingSource)) {
             boundSources.push(source);
-            source.bindLaunchObservation?.(attemptId, evaluated.get(quotaSourceKey(source)) ?? 0, permission);
+            source.bindLaunchObservation?.(attemptId, evaluated.get(quotaSourceKey(source)) ?? 0, token);
           }
         } catch {
           // 外部起動の前に確定した失敗（未起動と証明できる）。記録は finally で破棄する

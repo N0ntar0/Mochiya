@@ -33,10 +33,11 @@ import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
 import type { AgentLaunchRequest, AgentRunner, BinaryResolver, ProcessRunner, QuotaSource } from '../core/contracts/ports.ts';
 import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot, RouteKey } from '../core/contracts/schemas.ts';
 import { displayRouteId } from '../core/quota/cache.ts';
+import { canonicalRouteId } from '../core/recovery/failure-classifier.ts';
 import { billingRejectReason } from '../core/quota/reservation.ts';
 import type { RouterRoute } from '../core/router/router.ts';
-import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL } from '../mcp/service.ts';
-import type { LaunchPermission, ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
+import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL, createLaunchTokenIssuer } from '../mcp/service.ts';
+import type { LaunchToken, LaunchTokenVerifier, ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
 import { SqliteStorage, acquireWriterLease, dbNeedsWriterLease } from '../storage/index.ts';
 import type { WriterLease, WriterLeaseDenial } from '../storage/index.ts';
@@ -101,6 +102,11 @@ export interface LiveContextOptions {
    * 未指定なら `subscription-verified` にならない（`unknown`）。
    */
   authTypes?: Readonly<Record<string, string>>;
+  /**
+   * 起動トークンの検証器（R6-3）。サービスへ渡す発行元と**対**のもの（`createLaunchTokenIssuer()`）を、構成ルートが渡す。
+   * 未指定なら発行元の無い検証器を使う（どのトークンも認めない = 起動はすべて `launch-not-evaluated` で事前拒否される）。
+   */
+  launchTokenVerifier?: LaunchTokenVerifier;
 }
 
 export type CatalogLoadResult =
@@ -179,12 +185,15 @@ function outcomeSucceeded(outcome: ProbeOutcome): boolean {
   return outcome.snapshots.length > 0 && outcome.snapshots.every((snap) => snap.schemaStatus !== 'invalid');
 }
 
-/** 起動（attemptId）ごとの一度きりの起動トークン（`LiveProviderMonitor.bindLaunch` が発行し、起動直前のガードが消費する）。 */
-interface LaunchToken {
+/**
+ * 起動（attemptId）ごとの記録（`LiveProviderMonitor.bindLaunch` が作り、起動直前のガードが消費する）。起動の許可そのものは
+ * サービスが発行した**起動トークン**（`LaunchTokenVerifier` が認めたものだけ）で、ここは評価された観測の世代と組にして保持する。
+ */
+interface LaunchRecord {
   /** サービスが予約を評価した観測の世代（プローブごと）。 */
   readonly generations: Map<LiveProbe, number>;
-  /** サービスが所有する起動許可の確認（取消・停止・計画の失効などの撤回を含む）。 */
-  permission: LaunchPermission;
+  /** サービスが発行した起動トークン（束縛: attemptId・予約・ルート。許可の確認・取消・停止・計画の失効を含む）。 */
+  readonly token: LaunchToken;
 }
 
 /**
@@ -200,13 +209,21 @@ class LiveProviderMonitor {
   readonly #backoffSeconds: readonly number[];
   readonly #state = new Map<LiveProbe, ProbeState>();
   /**
-   * 起動（attemptId）ごとの**一度きりの起動トークン**（R5-2）: サービスが予約を評価した観測の世代（他の起動の観測に隠されない: R3-1）と、
-   * サービスが所有する起動許可の確認（R4-1）の組。サービスだけが発行し、外部プロセス起動の直前の同期ガードで原子的に消費される。
+   * 起動（attemptId）ごとの記録（R5-2 / R6-3）: サービスが予約を評価した観測の世代（他の起動の観測に隠されない: R3-1）と、サービスが
+   * 発行した**起動トークン**の組。トークンは `#verifier` が認めたもの（発行元はサービスだけが持つ）に限り、外部プロセス起動の直前の
+   * 同期ガードで原子的に消費される。
    */
-  readonly #launchTokens = new Map<string, LaunchToken>();
+  readonly #launchTokens = new Map<string, LaunchRecord>();
+  readonly #verifier: LaunchTokenVerifier;
 
-  constructor(probes: readonly LiveProbe[], now: () => Date, quota: Pick<PolicyConfig['quota'], 'minRefetchIntervalSeconds' | 'refetchFailureBackoffSeconds'>) {
+  constructor(
+    probes: readonly LiveProbe[],
+    now: () => Date,
+    quota: Pick<PolicyConfig['quota'], 'minRefetchIntervalSeconds' | 'refetchFailureBackoffSeconds'>,
+    verifier: LaunchTokenVerifier,
+  ) {
     this.#probes = probes;
+    this.#verifier = verifier;
     this.#now = now;
     this.#minIntervalMs = quota.minRefetchIntervalSeconds * 1000;
     this.#backoffSeconds = quota.refetchFailureBackoffSeconds;
@@ -279,34 +296,51 @@ class LiveProviderMonitor {
   }
 
   /**
-   * サービスが評価した起動を記録する（起動トークンの発行）。起動許可（`permission`）は**必須**: 渡されなければトークンは
-   * 発行されず、その起動は `launch-not-evaluated` で事前拒否される（許可の無い手動の記録を「許可あり」とみなさない: R5-2）。
+   * サービスが評価した起動を記録する。**サービスが発行した**起動トークン（`#verifier` が認める発行済み・未消費のもの）で、かつ
+   * この `attemptId` に束縛されたものだけを受け付ける。呼出し元が作った関数・構造だけが同じ偽物・別の起動のトークン・消費済みの
+   * トークンは記録せず（その起動は `launch-not-evaluated` で事前拒否される）、すでにある記録と**別の**トークンでの再記録は
+   * 記録ごと破棄する（fail-closed。トークンの差し替えで起動させない）。
    */
-  bindLaunch(attemptId: string, probe: LiveProbe, generation: number, permission: LaunchPermission | undefined): void {
-    if (permission === undefined) return;
-    const token = this.#launchTokens.get(attemptId) ?? { generations: new Map<LiveProbe, number>(), permission };
-    token.generations.set(probe, generation);
-    token.permission = permission;
-    this.#launchTokens.set(attemptId, token);
+  bindLaunch(attemptId: string, probe: LiveProbe, generation: number, token: unknown): void {
+    const binding = this.#verifier.binding(token);
+    if (binding === null || binding.attemptId !== attemptId) return;
+    const existing = this.#launchTokens.get(attemptId);
+    if (existing !== undefined && existing.token !== token) {
+      this.#launchTokens.delete(attemptId);
+      return;
+    }
+    const record: LaunchRecord = existing ?? { generations: new Map<LiveProbe, number>(), token: token as LaunchToken };
+    record.generations.set(probe, generation);
+    this.#launchTokens.set(attemptId, record);
   }
 
   unbindLaunch(attemptId: string): void {
     this.#launchTokens.delete(attemptId);
   }
 
-  /** 起動トークン（無ければ undefined）。 */
-  launchToken(attemptId: string): LaunchToken | undefined {
+  /** 起動の記録（無ければ undefined）。 */
+  launchRecord(attemptId: string): LaunchRecord | undefined {
     return this.#launchTokens.get(attemptId);
   }
 
+  /** 起動トークンの束縛（偽造・消費済みは null）。 */
+  tokenBinding(record: LaunchRecord): ReturnType<LaunchTokenVerifier['binding']> {
+    return this.#verifier.binding(record.token);
+  }
+
+  /** 起動許可の確認（許可なら null、撤回・消費済み・例外は理由コード）。 */
+  tokenDenial(record: LaunchRecord): string | null {
+    return this.#verifier.denial(record.token);
+  }
+
   /**
-   * 起動トークンを消費する（同期・原子的）。`token` が現在のトークンと同一のときだけ破棄して true を返す。すでに消費・破棄・
-   * 再発行されていれば false（同じ記録・許可で 2 回起動させない: R5-2）。
+   * 起動トークンを消費する（同期・原子的）。`record` が現在の記録と同一で、トークンが未消費のときだけ消費・破棄して true を返す。
+   * すでに消費・破棄・差し替えされていれば false（同じ記録・許可で 2 回起動させない: R5-2 / R6-3）。
    */
-  consumeLaunchToken(attemptId: string, token: LaunchToken): boolean {
-    if (this.#launchTokens.get(attemptId) !== token) return false;
+  consumeLaunchToken(attemptId: string, record: LaunchRecord): boolean {
+    if (this.#launchTokens.get(attemptId) !== record) return false;
     this.#launchTokens.delete(attemptId);
-    return true;
+    return this.#verifier.consume(record.token);
   }
 
   /** プール単位の課金根拠。未取得なら null。 */
@@ -383,8 +417,8 @@ class MonitoredQuotaSource implements ObservingQuotaSource {
     return (await this.observe()).snapshots;
   }
 
-  bindLaunchObservation(attemptId: string, generation: number, permission: LaunchPermission): void {
-    this.#monitor.bindLaunch(attemptId, this.#probe, generation, permission);
+  bindLaunchObservation(attemptId: string, generation: number, token: LaunchToken): void {
+    this.#monitor.bindLaunch(attemptId, this.#probe, generation, token);
   }
 
   unbindLaunchObservation(attemptId: string): void {
@@ -661,7 +695,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
     { runner, resolve: (binary) => resolver.resolve(binary, options.env), env: options.env, now, models, authTypes: options.authTypes ?? {} },
     kinds,
   );
-  const monitor = new LiveProviderMonitor(probes, now, policy.quota);
+  const monitor = new LiveProviderMonitor(probes, now, policy.quota, options.launchTokenVerifier ?? createLaunchTokenIssuer().verifier);
   const quotaSources = probes.map((p) => new MonitoredQuotaSource(p, monitor));
   let catalogLoad: CatalogLoadResult | null = null;
 
@@ -770,18 +804,21 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
    */
   const freezeLaunch = async (request: AgentLaunchRequest): Promise<FrozenLaunch> => {
     const route = request.route;
-    // R4-2 / R5-2: サービスが発行した起動トークン（評価した世代 + 起動許可）が無ければ、プローブも起動もせず拒否する。
-    // 起動許可は必須（許可の無い手動の記録・消費済みのトークンは `launch-not-evaluated`）。
-    const token = monitor.launchToken(request.attemptId);
-    if (token === undefined) throw new T3AdapterRejectedError('launch-not-evaluated', true);
-    const bound = token.generations;
+    // R4-2 / R5-2 / R6-3: サービスが発行した起動トークン（評価した世代 + 起動許可）が無ければ、プローブも起動もせず拒否する。
+    // トークンは構成ルートの発行元が作ったものだけを認め（偽造・消費済みは null）、この起動（attemptId・ルート）に束縛されていなければならない。
+    const record = monitor.launchRecord(request.attemptId);
+    if (record === undefined) throw new T3AdapterRejectedError('launch-not-evaluated', true);
+    const binding = monitor.tokenBinding(record);
+    if (binding === null || binding.attemptId !== request.attemptId || binding.routeId !== canonicalRouteId(route)) {
+      throw new T3AdapterRejectedError('launch-not-evaluated', true);
+    }
+    const bound = record.generations;
     // R4-1: サービスの起動許可（取消・停止・計画の失効の撤回を含む）。ここから外部プロセス起動まで await を挟まない
     // （プローブ・再取得・待機をしない）。外部プロセス起動の直前にも `assertUnchanged` で再確認する。
-    const permission = token.permission;
     /** 起動許可が撤回されているか。確認が例外を投げたら撤回扱い（fail-closed）。 */
     const revoked = (): boolean => {
       try {
-        return permission() !== null;
+        return monitor.tokenDenial(record) !== null;
       } catch {
         return true;
       }
@@ -817,6 +854,8 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
       billing,
       catalog,
       assertUnchanged: (): void => {
+        // R5-2 / R6-3: この起動の記録が消費済み・破棄・差し替えされていれば（並行する別の launch が先に消費した等）、評価済みではない
+        if (monitor.launchRecord(request.attemptId) !== record || monitor.tokenBinding(record) === null) throw new T3AdapterRejectedError('launch-not-evaluated', true);
         // R4-1: 外部プロセス起動の直前（await なし）に、サービスの起動許可が撤回されていないか確認する
         if (revoked()) throw new T3AdapterRejectedError('launch-revoked', true);
         const nowAt = now();
@@ -834,7 +873,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
         if (billingReason !== null) throw new T3AdapterRejectedError(billingReason, true);
         // R5-2: 最後に起動トークンを原子的に消費する（この直後の外部プロセス起動まで await はない）。同じ記録・許可での
         // 2 回目の起動、トークンの破棄・再発行後の起動はここで事前拒否される。
-        if (!monitor.consumeLaunchToken(request.attemptId, token)) throw new T3AdapterRejectedError('launch-not-evaluated', true);
+        if (!monitor.consumeLaunchToken(request.attemptId, record)) throw new T3AdapterRejectedError('launch-not-evaluated', true);
       },
     };
   };
@@ -949,7 +988,7 @@ export function createLiveContext(options: LiveContextOptions): LiveContext {
 // ランタイム
 // ---------------------------------------------------------------------------
 
-export interface LiveRuntimeOptions extends Omit<LiveContextOptions, 'policy' | 'models'> {
+export interface LiveRuntimeOptions extends Omit<LiveContextOptions, 'policy' | 'models' | 'launchTokenVerifier'> {
   dbPath: string;
   policyPath: string;
   modelsPath: string;
@@ -990,7 +1029,10 @@ export function createLiveRuntime(options: LiveRuntimeOptions): LiveRuntime {
   try {
     storage = new SqliteStorage({ dbPath: options.dbPath });
     const db = storage;
-    const context = createLiveContext({ ...options, policy, models });
+    // R6-3: 起動トークンの発行元と検証器の対。発行元（minter）はサービスのコンストラクタにだけ渡し、検証器だけをライブ構成へ渡す。
+    // どちらも `LiveRuntime` からは取り出せない（観測ソースの公開 API から許可を発行する手段を作らない）。
+    const issuer = createLaunchTokenIssuer();
+    const context = createLiveContext({ ...options, policy, models, launchTokenVerifier: issuer.verifier });
     const catalogLoad = options.catalogPath === undefined || options.catalogPath === null ? null : context.loadCatalogFile(options.catalogPath);
     const service = new MochiyaOrchestratorService({
       storage: db,
@@ -1000,6 +1042,7 @@ export function createLiveRuntime(options: LiveRuntimeOptions): LiveRuntime {
       runner: context.agentRunner,
       quotaSources: context.quotaSources,
       launchQuotaSources: (route) => context.launchQuotaSources(route),
+      launchTokenIssuer: issuer.minter,
       ...(guard === undefined ? {} : { writerLease: guard }),
       ...(options.now === undefined ? {} : { now: options.now }),
     });

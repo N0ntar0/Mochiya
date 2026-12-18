@@ -1342,3 +1342,39 @@ describe('横断的な性質', () => {
     assert.ok(strictAllow.decision.units.every((u) => !u.ownedPaths.includes('SRC/a')));
   });
 });
+
+describe('AO-022: complexity 由来の最低推論強度（AO-004 §3 / minEffortByComplexity）', () => {
+  const effortOf = (complexity: 1 | 2 | 3 | 4 | 5, modifier: SkillModifier = 'default', p: PolicyConfig = policy) =>
+    plan({ analysis: analysis({ complexity, load: 1 }), modifier, policy: p }).decision.units[0]?.executor.minEffort;
+
+  it('同梱の既定値: complexity 1–2 は low / 3 は medium / 4–5 は high（実行単位の executor.minEffort）', () => {
+    assert.deepEqual([1, 2, 3, 4, 5].map((c) => effortOf(c as 1 | 2 | 3 | 4 | 5)), ['low', 'low', 'medium', 'high', 'high']);
+  });
+
+  it('quality 修飾子は 1 段階引き上げるが、表の最大値（high）は超えない', () => {
+    assert.deepEqual([1, 2, 3, 4, 5].map((c) => effortOf(c as 1 | 2 | 3 | 4 | 5, 'quality')), ['medium', 'medium', 'high', 'high', 'high']);
+    const wide = mergePolicies(policy, { modePolicy: { minEffortByComplexity: { 5: 'xhigh' } } });
+    assert.equal(effortOf(5, 'quality', wide), 'xhigh', '表の最大値が xhigh なら xhigh まで（max は要求しない）');
+    assert.equal(effortOf(4, 'quality', wide), 'xhigh', 'high の 1 段上は表の最大値 xhigh');
+  });
+
+  it('economy / review は下限を変えない', () => {
+    assert.equal(effortOf(4, 'economy'), 'high');
+    assert.equal(effortOf(2, 'review'), 'low');
+  });
+
+  it('表が未設定なら minEffort は付かず（下限なし）、その complexity のキーがなくても付かない', () => {
+    const none: PolicyConfig = { ...policy, modePolicy: { ...policy.modePolicy, minEffortByComplexity: undefined } };
+    assert.equal(effortOf(5, 'default', none), undefined);
+    assert.ok(plan({ analysis: analysis({ complexity: 5, load: 1 }), policy: none }).decision.units.every((u) => !('minEffort' in u.executor)));
+    const partial: PolicyConfig = { ...policy, modePolicy: { ...policy.modePolicy, minEffortByComplexity: { '4': 'high', '5': 'high' } } };
+    assert.equal(effortOf(3, 'default', partial), undefined);
+    assert.equal(effortOf(4, 'default', partial), 'high');
+  });
+
+  it('子（Mode C/D）の実行単位・レビュー単位にも同じ下限が付く', () => {
+    const d = plan({ analysis: adapterAnalysis({ complexity: 4 }), planMetrics: EXAMPLE_METRICS }).decision;
+    assert.ok(d.units.length > 1);
+    assert.ok(d.units.every((u) => u.executor.minEffort === 'high'), JSON.stringify(d.units.map((u) => u.executor)));
+  });
+});

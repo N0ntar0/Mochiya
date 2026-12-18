@@ -10,7 +10,9 @@ import { z } from 'zod';
 import {
   ExecutionEnvironmentSchema,
   ExecutionModeDecisionSchema,
+  MIN_EFFORT_COMPLEXITY_KEYS,
   PolicyConfigSchema,
+  REASONING_EFFORT_ORDER,
   SkillModifierSchema,
   TaskAnalysisSchema,
   isDirtyBaseRepo,
@@ -26,8 +28,10 @@ import type {
   ExecutionModeDecision,
   ExecutionUnit,
   Level5,
+  MinEffortByComplexity,
   ModeCandidate,
   PolicyConfig,
+  ReasoningEffort,
   RiskLevel,
   ReviewRequirement,
   ScoredAxis,
@@ -277,10 +281,35 @@ function tierFor(complexity: number, modifier: SkillModifier): 0 | 1 | 2 | 3 | 4
   return Math.min(4, base) as 0 | 1 | 2 | 3 | 4;
 }
 
+/**
+ * complexity と修飾子から最低抽象推論強度を求める（AO-004 §3）。`modePolicy.minEffortByComplexity` が
+ * 未設定、またはその complexity に値がなければ下限なし（`undefined`）。
+ * `quality` は minTier と同様に 1 段階引き上げるが、表に定義された最大値は超えない
+ * （表にない強度を新たに要求して候補を不必要に消さないため）。
+ */
+export function minEffortFor(
+  table: MinEffortByComplexity | undefined,
+  complexity: number,
+  modifier: SkillModifier,
+): ReasoningEffort | undefined {
+  if (table === undefined) return undefined;
+  const key = String(Math.min(5, Math.max(1, complexity))) as (typeof MIN_EFFORT_COMPLEXITY_KEYS)[number];
+  const base = table[key];
+  if (base === undefined) return undefined;
+  if (modifier !== 'quality') return base;
+  const ranks = MIN_EFFORT_COMPLEXITY_KEYS.flatMap((k) => {
+    const level = table[k];
+    return level === undefined ? [] : [REASONING_EFFORT_ORDER.indexOf(level)];
+  });
+  const raised = Math.min(Math.max(...ranks), REASONING_EFFORT_ORDER.indexOf(base) + 1);
+  return REASONING_EFFORT_ORDER[raised] ?? base;
+}
+
 interface UnitContext {
   analysis: TaskAnalysis;
   modifier: SkillModifier;
   complexity: number;
+  minEffort: ReasoningEffort | undefined;
   effectiveParentReadOnly: readonly string[];
 }
 
@@ -305,7 +334,12 @@ function makeUnit(
     ownedPaths: spec.ownedPaths.map((p) => normalizeRepoRelPath(p) ?? p),
     readOnlyPaths: rawReadOnly.map((p) => normalizeRepoRelPath(p) ?? p),
     isolation: spec.isolation,
-    executor: { minTier: spec.minTier, capabilities: ctx.analysis.requiredCapabilities, modelKey: null },
+    executor: {
+      minTier: spec.minTier,
+      ...(ctx.minEffort === undefined ? {} : { minEffort: ctx.minEffort }),
+      capabilities: ctx.analysis.requiredCapabilities,
+      modelKey: null,
+    },
     packetRef: spec.packetRef,
   };
 }
@@ -596,7 +630,13 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
   }
 
   // --- 実行単位 ---
-  const ctx: UnitContext = { analysis, modifier, complexity, effectiveParentReadOnly };
+  const ctx: UnitContext = {
+    analysis,
+    modifier,
+    complexity,
+    minEffort: minEffortFor(modePolicy.minEffortByComplexity, complexity, modifier),
+    effectiveParentReadOnly,
+  };
   const allowed = effectiveAllowed;
   const implementTier = tierFor(complexity, modifier);
   const childTier = Math.min(3, implementTier) as 0 | 1 | 2 | 3 | 4;

@@ -8,12 +8,14 @@
 import { readFileSync } from 'node:fs';
 import { parse as parseYaml } from 'yaml';
 import {
+  MIN_EFFORT_COMPLEXITY_KEYS,
   ModelsConfigSchema,
   PolicyConfigBaseSchema,
   PolicyConfigSchema,
+  REASONING_EFFORT_ORDER,
   TaskPacketTemplateSchema,
 } from '../contracts/schemas.ts';
-import type { ModelsConfig, PolicyConfig, TaskPacketTemplate } from '../contracts/schemas.ts';
+import type { ModelsConfig, PolicyConfig, ReasoningEffort, TaskPacketTemplate } from '../contracts/schemas.ts';
 
 /** 型を再帰的に任意項目にする（配列は丸ごと置換するため再帰しない）。 */
 type DeepPartial<T> = T extends readonly unknown[]
@@ -129,6 +131,17 @@ function findRelaxations(current: PolicyConfig, override: unknown): string[] {
     violations.push(
       `modePolicy.maxChildConcurrency: ${modeChildren} exceeds ${Math.min(current.modePolicy.maxChildConcurrency, 3)}`,
     );
+  }
+
+  // 最低推論強度は品質下限なので、下位層は引き上げる方向にしか変えられない
+  for (const key of MIN_EFFORT_COMPLEXITY_KEYS) {
+    const value = readPath(override, ['modePolicy', 'minEffortByComplexity', key]);
+    const currentLevel = current.modePolicy.minEffortByComplexity?.[key];
+    if (typeof value !== 'string' || currentLevel === undefined) continue;
+    const next = REASONING_EFFORT_ORDER.indexOf(value as ReasoningEffort);
+    if (next !== -1 && next < REASONING_EFFORT_ORDER.indexOf(currentLevel)) {
+      violations.push(`modePolicy.minEffortByComplexity.${key}: ${value} is below ${currentLevel}`);
+    }
   }
 
   const buffer = num(['quota', 'safetyBufferPercent']);

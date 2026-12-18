@@ -22,7 +22,8 @@
  *   引数の検証・伏せ字・書込みリース（`--live` のファイル DB）はサービスと `openLiveRuntime` の既存の仕組みをそのまま使う。
  * - `stats`（AO-012）は、確定した試行の実績記録を「タスク種別 × 複雑さの帯 × ルート」へ層別した統計（母数・成功率の Wilson 区間・消費の
  *   平均/中央値/散らばり・`insufficient-sample` / `inseparable-consumption`）を出す。`--policies` はポリシー調整履歴（版・ハッシュ・変更セクション）。
- *   読み取り専用（書込みリースを取らず、ポリシー履歴も追記しない）。DB ファイルが無ければ作らずに終了コード 1。
+ *   読み取り専用（DB を読み取り専用接続で開く。書込みリースを取らず、WAL への切替え・スキーマ移行・ポリシー履歴の追記もしない）。
+ *   DB ファイルが無い、またはスキーマが未作成・古い（移行が必要）ときは、DB を変更せず固定文言で終了コード 1（書込み可能な Mochiya で一度開くと移行される）。
  * - 実行時の依存（ライブカタログ・AgentRunner・QuotaSource）は `createRuntime` で注入する。既定の構成はライブカタログを
  *   持たないため全ルートが catalog-missing となり、何も起動しない（安全側）。
  * - `--live`（明示 opt-in、AO-016）を付けたときだけ `createLiveRuntime`（`live-runtime.ts`）で、T3 `orchestrator_capabilities`
@@ -50,7 +51,7 @@ import { ENFORCEMENT_NOTICE, MochiyaOrchestratorService, ToolInputError } from '
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../mcp/service.ts';
 import { MochiyaStdioMcpServer } from '../mcp/stdio-server.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
-import { SqliteStorage } from '../storage/index.ts';
+import { SqliteStorage, StorageSchemaUnavailableError } from '../storage/index.ts';
 import { formatDoctorReport, runDoctor } from './doctor.ts';
 import type { DoctorCatalog } from './doctor.ts';
 import { createLiveRuntime } from './live-runtime.ts';
@@ -91,6 +92,10 @@ export const DB_HARDLINKED_MESSAGE =
   '別名で開いたプロセスが別の WAL で同時に書き、二重起動になるのを防ぐためです（読み取り専用で動作し、状態変更ツールは writer-lease-held で拒否されます）。' +
   'ハードリンクを解除し、実パスだけを --db に指定して起動し直してください。';
 
+/** `stats` が、スキーマ未作成・古い DB（読み取り専用では移行できない）に対して stderr へ出す固定文言。パスは出さない。 */
+export const STATS_SCHEMA_UNAVAILABLE_MESSAGE =
+  'mochiya: stats: the database schema is missing or older than this version; stats is read-only and never migrates (open the database once with a writable mochiya command, e.g. `mochiya mcp`, then retry)';
+
 export const EXIT = { ok: 0, error: 1, usage: 2, halted: 3 } as const;
 
 export interface CliWriter {
@@ -114,7 +119,10 @@ export interface CliRuntimeOptions {
   dbPath: string;
   policyPath: string;
   modelsPath: string;
-  /** 読み取り専用の利用（`stats`）。モデル設定を読まず、プール登録・ポリシー履歴の追記など DB への書込みを行わない。 */
+  /**
+   * 読み取り専用の利用（`stats`）。モデル設定を読まず、プール登録・ポリシー履歴の追記など DB への書込みを行わない。
+   * DB は読み取り専用接続で開く（ジャーナルモードの変更・スキーマ移行・リース取得をしない。古い・空のスキーマは `StorageSchemaUnavailableError`）。
+   */
   readOnly?: boolean;
 }
 
@@ -296,7 +304,8 @@ export function createDefaultRuntime(options: CliRuntimeOptions): CliRuntime {
   const policy = loadPolicyConfig(options.policyPath);
   // 読み取り専用（`stats`）はモデル設定を読まず、プール登録とポリシー履歴の追記を行わない
   const models = options.readOnly === true ? null : loadModelsConfig(options.modelsPath);
-  const storage = new SqliteStorage({ dbPath: options.dbPath });
+  // 読み取り専用（`stats`）は DB を読み取り専用接続で開き、WAL 切替え・スキーマ移行・リース取得をしない（R1-1）
+  const storage = new SqliteStorage({ dbPath: options.dbPath, ...(options.readOnly === true ? { readOnly: true } : {}) });
   const service = new MochiyaOrchestratorService({
     storage,
     policy,
@@ -767,6 +776,18 @@ async function cmdStats(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promis
     (deps.stderr ?? process.stderr).write('mochiya: stats: the database file does not exist (check --db / MOCHIYA_DB_PATH)\n');
     return EXIT.error;
   }
+  try {
+    return await cmdStatsOpened(args, deps, out);
+  } catch (error) {
+    if (error instanceof StorageSchemaUnavailableError) {
+      (deps.stderr ?? process.stderr).write(`${STATS_SCHEMA_UNAVAILABLE_MESSAGE}\n`);
+      return EXIT.error;
+    }
+    throw error;
+  }
+}
+
+async function cmdStatsOpened(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
   return withRuntime(deps, args, async (runtime) => {
     const result = await callToolForCli(runtime, 'get_model_statistics', {
       ...(args.kind === null ? {} : { kind: args.kind }),

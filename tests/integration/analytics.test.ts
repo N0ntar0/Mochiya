@@ -13,14 +13,14 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { stringify as stringifyYaml } from 'yaml';
-import { runCli } from '../../src/cli/index.ts';
+import { STATS_SCHEMA_UNAVAILABLE_MESSAGE, runCli } from '../../src/cli/index.ts';
 import type { CliRuntime, CliWriter } from '../../src/cli/index.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
 import { costMultiplier } from '../../src/core/router/cost.ts';
@@ -30,7 +30,7 @@ import { stratifyRecords } from '../../src/core/analytics/index.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 import { MochiyaOrchestratorService } from '../../src/mcp/service.ts';
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../../src/mcp/service.ts';
-import { SqliteStorage, WriterLeaseNotHeldError } from '../../src/storage/index.ts';
+import { SqliteStorage, StorageReadOnlyError, StorageSchemaUnavailableError, WriterLeaseNotHeldError } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const policyPath = join(repoRoot, 'config', 'policies.yaml');
@@ -993,5 +993,90 @@ describe('mochiya stats', () => {
     assert.deepEqual(json.strata.map((x) => `${x.kind}/${x.complexityBand}/${x.sampleSize}`), ['feature/low/1']);
     const none = JSON.parse((await cli(['stats', '--json', '--route', 'provider-z::model-z::low'], { createRuntime: runtimeFor(h) })).out) as { strata: unknown[] };
     assert.deepEqual(none.strata, []);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 独立レビュー R1 の指摘（AO-012）
+// ---------------------------------------------------------------------------
+
+/** ジャーナルモードを DELETE に戻した、現行スキーマの DB（移行済み・WAL のサイドカーなし）。 */
+function deleteModeDb(label: string): string {
+  const dbPath = join(tempDir(label), 'delete mode.sqlite');
+  new SqliteStorage({ dbPath }).close();
+  const raw = new DatabaseSync(dbPath);
+  try {
+    assert.equal(String(raw.prepare('PRAGMA journal_mode = DELETE').get()?.journal_mode), 'delete');
+  } finally {
+    raw.close();
+  }
+  return dbPath;
+}
+
+function journalModeOf(dbPath: string): string {
+  const raw = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return String(raw.prepare('PRAGMA journal_mode').get()?.journal_mode);
+  } finally {
+    raw.close();
+  }
+}
+
+describe('R1-1: stats は読み取り専用接続で開き、DB を一切変更しない（ジャーナルモード・移行・リース）', () => {
+  const cliStats = async (argv: string[]): Promise<{ code: number; out: string; err: string }> => cli(['stats', ...argv]);
+
+  it('現行スキーマの DELETE モード DB: stats / --policies の前後でファイルがバイト一致し、journal_mode は delete のまま（-wal / -shm も作らない）', async () => {
+    const dbPath = deleteModeDb('r1-1-current');
+    const before = readFileSync(dbPath);
+    for (const argv of [['--db', dbPath], ['--json', '--db', dbPath], ['--policies', '--db', dbPath]]) {
+      const r = await cliStats(argv);
+      assert.equal(r.code, 0, r.err);
+    }
+    assert.ok(readFileSync(dbPath).equals(before), 'DB ファイルがバイト一致');
+    assert.equal(journalModeOf(dbPath), 'delete');
+    assert.deepEqual(readdirSync(dirname(dbPath)).sort(), ['delete mode.sqlite']);
+  });
+
+  it('空の DB（スキーマ未作成）: 固定文言・終了コード 1 で、ファイルは 0 バイトのまま移行されない', async () => {
+    const dbPath = join(tempDir('r1-1-empty'), 'empty.sqlite');
+    new DatabaseSync(dbPath).close();
+    assert.equal(readFileSync(dbPath).length, 0);
+    const r = await cliStats(['--db', dbPath]);
+    assert.equal(r.code, 1);
+    assert.equal(r.err, `${STATS_SCHEMA_UNAVAILABLE_MESSAGE}\n`);
+    assert.ok(!r.err.includes(dbPath), 'パスを出さない');
+    assert.equal(readFileSync(dbPath).length, 0, '移行されない');
+    assert.equal(journalModeOf(dbPath), 'delete');
+    assert.deepEqual(readdirSync(dirname(dbPath)).sort(), ['empty.sqlite']);
+  });
+
+  it('古いスキーマ（適用済みの移行が足りない）の DB: 固定文言・終了コード 1 で、バイト一致・journal_mode 不変', async () => {
+    const dbPath = join(tempDir('r1-1-old'), 'old schema.sqlite');
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL) STRICT; INSERT INTO schema_migrations VALUES (1, '2026-01-01T00:00:00.000Z');");
+    raw.close();
+    const before = readFileSync(dbPath);
+    for (const argv of [['--db', dbPath], ['--json', '--db', dbPath], ['--policies', '--db', dbPath]]) {
+      const r = await cliStats(argv);
+      assert.equal(r.code, 1, argv.join(' '));
+      assert.equal(r.err, `${STATS_SCHEMA_UNAVAILABLE_MESSAGE}\n`);
+      assert.equal(r.out, '');
+    }
+    assert.ok(readFileSync(dbPath).equals(before));
+    assert.equal(journalModeOf(dbPath), 'delete');
+    assert.deepEqual(readdirSync(dirname(dbPath)).sort(), ['old schema.sqlite']);
+  });
+
+  it('SqliteStorage({ readOnly: true }): 読み取りはでき、書込みは StorageReadOnlyError。移行が要る DB は StorageSchemaUnavailableError。リースとの併用は不可', () => {
+    const dbPath = deleteModeDb('r1-1-storage');
+    const storage = new SqliteStorage({ dbPath, readOnly: true });
+    assert.deepEqual(storage.analytics.listExecutionRecords(), []);
+    assert.equal(storage.holdsWriterLease(), true, 'リースを要求しないストレージ扱い');
+    assert.throws(() => storage.analytics.recordPolicyIfChanged({ policyVersion: 1, policyHash: 'a'.repeat(64), tuningHash: null, sections: {}, recordedAt: T0 }), StorageReadOnlyError);
+    storage.close();
+    const missing = join(tempDir('r1-1-storage-old'), 'old.sqlite');
+    new DatabaseSync(missing).close();
+    assert.throws(() => new SqliteStorage({ dbPath: missing, readOnly: true }), StorageSchemaUnavailableError);
+    assert.throws(() => new SqliteStorage({ dbPath, readOnly: true, writerLease: {} }), TypeError);
   });
 });

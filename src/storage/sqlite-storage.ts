@@ -1333,6 +1333,29 @@ export interface SqliteStorageOptions {
    * ストレージは**一切書かない**（スキーマ移行も行わず、書込みは `WriterLeaseNotHeldError`）。未指定は従来どおり（リースなし・フェンスなし）。
    */
   writerLease?: WriterLeaseOptions;
+  /**
+   * 読み取り専用で開く（R1-1。ファイル DB のみ。`:memory:` は永続状態がないので対象外）。`DatabaseSync` を `readOnly: true` で開き、
+   * WAL への切替え・スキーマ移行・リース取得を一切行わない（DB ファイルのバイト列もジャーナルモードも変えない）。書込みは `StorageReadOnlyError`。
+   * スキーマが未作成・古い（適用済みの移行が足りない）ときはコンストラクタで `StorageSchemaUnavailableError`（DB は変更しない）。
+   * `writerLease` と同時には指定できない。
+   */
+  readOnly?: boolean;
+}
+
+/** 読み取り専用で開いたストレージへの書込み。メッセージに入力値を含めない。 */
+export class StorageReadOnlyError extends Error {
+  constructor() {
+    super('storage is read-only');
+    this.name = 'StorageReadOnlyError';
+  }
+}
+
+/** 読み取り専用で開いた DB のスキーマが未作成・古い（移行が必要）。読み取り専用は移行しないため、DB を変更せずに拒否する。 */
+export class StorageSchemaUnavailableError extends Error {
+  constructor() {
+    super('database schema is missing or older than this version (open it once with a writable Mochiya process to migrate)');
+    this.name = 'StorageSchemaUnavailableError';
+  }
 }
 
 export class SqliteStorage implements QuotaStorage, LaunchStageStorage, AnalyticsStorage {
@@ -1358,8 +1381,34 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
   readonly #leasedDbPath: string | null;
   /** 取得時に記録した DB 本体の同一性。以降の確認で、別のファイルへの入れ替え・`nlink > 1` を検出する。 */
   #dbIdentity: DbFileIdentity | null = null;
+  /** 読み取り専用（R1-1）。書込み・移行・WAL 切替え・リース取得をしない。 */
+  readonly #readOnly: boolean;
 
   constructor(options: SqliteStorageOptions) {
+    this.#readOnly = options.readOnly === true && options.dbPath !== ':memory:';
+    if (this.#readOnly && options.writerLease !== undefined) throw new TypeError('readOnly cannot be combined with writerLease');
+    if (this.#readOnly) {
+      // 読み取り専用: PRAGMA journal_mode / 移行 / リースのいずれも行わない（`PRAGMA busy_timeout` と `foreign_keys` は接続ローカルで DB を書かない）
+      this.#leasedDbPath = null;
+      this.#db = new DatabaseSync(options.dbPath, { readOnly: true, enableForeignKeyConstraints: true, timeout: 5000 });
+      this.#db.exec('PRAGMA busy_timeout = 5000');
+      try {
+        this.#assertSchemaCurrent();
+      } catch (error) {
+        this.#db.close();
+        throw error;
+      }
+      this.runs = this.#runRepository();
+      this.tasks = this.#taskRepository();
+      this.attempts = this.#attemptRepository();
+      this.dispatchIntents = this.#dispatchIntentRepository();
+      this.decisions = this.#decisionRepository();
+      this.checkpoints = this.#checkpointRepository();
+      this.approvals = this.#approvalRepository();
+      this.quota = this.#quotaRepository();
+      this.analytics = this.#analyticsRepository();
+      return;
+    }
     // R9-2: リース対象は、シンボリックリンクを解決した実パスで検査し、SQLite も同じ実パスで開く（実際に使われるサイドカーを検査する）
     const resolved =
       options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath) ? resolveDbRealPath(options.dbPath) : null;
@@ -1428,8 +1477,8 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
       }
     }
 
-    // リースを持たないストレージは書かないので、書込みロックを取らない（読み取りだけの `transaction` がライターを待たせない）
-    this.#db.exec(this.#lease.status === 'not-held' ? 'BEGIN' : 'BEGIN IMMEDIATE');
+    // リースを持たない・読み取り専用のストレージは書かないので、書込みロックを取らない（読み取りだけの `transaction` がライターを待たせない）
+    this.#db.exec(this.#lease.status === 'not-held' || this.#readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
     this.#depth = 1;
     try {
       const result = SqliteStorage.#ensureSync(txAsyncContext.run(ctx, fn), ctx);
@@ -1688,6 +1737,18 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
     return value;
   }
 
+  /** 読み取り専用で開いた DB が、このバージョンの全移行を適用済みか（`schema_migrations` を読むだけ）。そうでなければ `StorageSchemaUnavailableError`。 */
+  #assertSchemaCurrent(): void {
+    try {
+      const rows = this.#db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>;
+      const applied = new Set(rows.map((r) => Number(r.version)));
+      if (MIGRATIONS.every((m) => applied.has(m.version))) return;
+    } catch {
+      // 表が無い・読めない（空の DB・別形式）→ 下で拒否する
+    }
+    throw new StorageSchemaUnavailableError();
+  }
+
   #migrate(): void {
     this.#db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL) STRICT');
     for (const migration of MIGRATIONS) {
@@ -1714,6 +1775,7 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
 
   #run(sql: string, ...params: SQLInputValue[]): number {
     this.#assertNotAbortedAsync();
+    if (this.#readOnly) throw new StorageReadOnlyError();
     if (this.#lease.status === 'not-held') throw new WriterLeaseNotHeldError();
     if (this.#lease.status !== 'not-required' && !this.#fenceChecked) {
       // 単独の文（外側のトランザクションなし）も、フェンスの確認と同じトランザクションで実行する

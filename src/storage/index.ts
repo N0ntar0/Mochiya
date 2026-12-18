@@ -2,6 +2,8 @@ export {
   DOMAIN_TABLES,
   DuplicateIdempotencyKeyError,
   SqliteStorage,
+  StorageReadOnlyError,
+  StorageSchemaUnavailableError,
   StorageValidationError,
 } from './sqlite-storage.ts';
 export type { DomainTable, SqliteStorageOptions } from './sqlite-storage.ts';

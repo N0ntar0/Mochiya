@@ -307,3 +307,19 @@
 | R2-1 (MEDIUM) | 通常経路のトランザクション境界により、途中で止まると新規データが旧版の適用済みと誤認された | **採用・親が修正**。`report_result(failed)` と通常の `replan_task` を分類から最後の記録まで 1 トランザクションに。障害注入の回帰テストを追加 |
 
 - 範囲外（レビュアー裁定: 現行仕様では許容）: 停止中・終端の Run でも適用の印が書かれる件は、再開機能を追加するときに別 Issue で扱う。
+
+---
+
+## AO-023（Issue #38）CLI の report / status コマンド 委譲・検証・独立レビュー記録（2026-12-19）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 実装（Mochiya を使った開発の 4 回目） | Mochiya のルーターが選定: `claudeAgent::claude-opus-5-5::high`（Mode A） | `run --live --task` で起動。起動後の照合で実行先一致。許可パス 3 ファイルのみ変更を親が確認 | Claude Max（Mochiya の予約・精算経由） | **PASS**。完了は新しい `status` / `report` コマンド自身で確定（`SUCCEEDED`） |
+| 親（Issue 作成・確認・R1 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | 差分・全テスト再実行 | Claude Max | **PASS** |
+| 独立レビュー Round 1 | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり（`reviewIndependence: independent`） | ChatGPT Plus | **Conditional Go**（HIGH 1 / LOW 2） → 親が修正して条件を満たし **Go** |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (HIGH) | YAML の複合キー（コレクションのキー）の内容が、`toJS()` の Node 警告として stderr に出る | **採用・親が修正**。`parseDocument(..., { stringKeys: true })` で変換前にエラーとして拒否。同じ読み方の `task-input.ts`（AO-019）も修正。子プロセスで stderr を検査する回帰テスト |
+| R1-2 (LOW) | live の DB で `status` の次操作案内に `--live` がない | **採用**。`--live` と同じ `--db` 等の指定を案内 |
+| R1-3 (LOW) | 初回の品質ゲート未合格時に再報告の案内が出ない | **採用**。この attempt が検証待ちなら再報告の手順を表示 |

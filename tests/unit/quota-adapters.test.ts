@@ -16,7 +16,7 @@ import type { PoolSnapshot } from '../../src/core/contracts/schemas.ts';
 import { redactText } from '../../src/core/redaction/redact.ts';
 import * as adapters from '../../src/adapters/index.ts';
 import { AntigravityQuotaSource, classifyAntigravityBilling } from '../../src/adapters/antigravity/quota-source.ts';
-import { CodexQuotaSource, classifyCodexBilling, hashWindowIdentity } from '../../src/adapters/codex/quota-source.ts';
+import { CodexQuotaSource, classifyCodexBilling, createRateLimitsResponseDetector, hashWindowIdentity } from '../../src/adapters/codex/quota-source.ts';
 import {
   ClaudeQuotaSource,
   classifyClaudeBilling,
@@ -547,8 +547,9 @@ describe('CodexQuotaSource', () => {
     it('標準入力を閉じるのは id が一致する応答（result / error）を受け取ってからだけ（通知・id: 1・途中の行・別 id・入れ子の id では閉じない）', async () => {
       const { runner, calls } = appServerLikeRunner();
       await codexSource(runner).fetchSnapshots();
-      const closeWhen = calls[0]?.options?.closeStdinWhen;
-      assert.ok(closeWhen);
+      assert.ok(calls[0]?.options?.closeStdinWhen, 'アダプターは closeStdinWhen を渡す');
+      // 判定は「伸びていく標準出力」を前提に読んだ位置を覚えるので、無関係な文字列ごとに新しい判定を作る
+      const closeWhen = (stdout: string): boolean => createRateLimitsResponseDetector()(stdout);
       const init = JSON.stringify({ id: 1, result: {} });
       const response = JSON.stringify({ id: 2, result: { rateLimits: {} } });
       assert.equal(closeWhen(''), false);
@@ -562,6 +563,22 @@ describe('CodexQuotaSource', () => {
       assert.equal(closeWhen(`${init}\n${response}`), true, '改行なしでも完全な 1 行なら応答');
       assert.equal(closeWhen(`${init}\r\n${response}\r\n`), true, 'CRLF');
       assert.equal(closeWhen(`${init}\n${JSON.stringify({ id: 2, error: { code: -32000 } })}\n`), true, 'エラー応答でも閉じる（待ち続けない）');
+    });
+
+    it('R1-2: 伸びていく標準出力に対し、判定済みの行は読み直さず、新しい行・未完の行だけで正しく判定する', () => {
+      const detect = createRateLimitsResponseDetector();
+      const init = `${JSON.stringify({ id: 1, result: {} })}\n`;
+      const note = `${JSON.stringify({ method: 'account/updated', params: { id: 2, result: {} } })}\n`;
+      const response = JSON.stringify({ id: 2, result: { rateLimits: {} } });
+      let out = init;
+      assert.equal(detect(out), false);
+      out += note;
+      assert.equal(detect(out), false);
+      out += response.slice(0, 15);
+      assert.equal(detect(out), false, '未完の行');
+      out += response.slice(15);
+      assert.equal(detect(out), true, '改行前でも完全な行なら応答');
+      assert.equal(detect(`${out}\n`), true, '改行が付いても応答');
     });
 
     it('応答が来ない（標準入力を開けたままでもタイムアウト）なら invalid / process timed out。課金は unknown', async () => {

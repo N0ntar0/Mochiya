@@ -17,6 +17,7 @@
  */
 import { spawn } from 'node:child_process';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import type { ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../core/contracts/ports.ts';
 
 export const DEFAULT_TIMEOUT_MS = 120_000;
@@ -310,13 +311,20 @@ export class SafeProcessRunner implements ProcessRunner {
         stdin.end();
       };
       const closeWhen = options.closeStdinWhen;
+      // 判定に渡す取り込み済みの全文は、チャンクごとに差分だけを復号して伸ばす（毎回の全体連結・再復号をしない。R1-2）。
+      // マルチバイト文字がチャンク境界で分かれても StringDecoder が次のチャンクとつなぐ。
+      const decoder = new StringDecoder('utf8');
+      let stdoutText = '';
       child.stdout?.on('data', (chunk: Buffer) => {
+        const before = stdoutBytes;
         stdoutBytes = collect(stdout, stdoutBytes, chunk);
         if (closeWhen === undefined || stdinEnded) return;
-        let done = truncated;
+        if (stdoutBytes > before) stdoutText += decoder.write(stdout[stdout.length - 1] as Buffer);
+        // 出力上限に達したら（ちょうど上限の場合も含む。R1-1）、それ以上は読めないので待たずに閉じる
+        let done = truncated || stdoutBytes >= maxBytes;
         if (!done) {
           try {
-            done = closeWhen(Buffer.concat(stdout).toString('utf8'));
+            done = closeWhen(stdoutText);
           } catch {
             done = true; // 判定に失敗したら待たずに閉じる（子が終了できなくなるのを防ぐ）。
           }

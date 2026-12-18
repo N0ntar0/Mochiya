@@ -378,6 +378,22 @@ const FailureSignalSchema = z
   })
   .strict();
 
+/** `get_model_statistics` のルート絞り込みに使える正規ルート ID（`canonicalRouteId` の形）。 */
+const CANONICAL_ROUTE_ID_PATTERN = /^rt_[0-9a-f]{32}$/;
+/** ルートの表示形 `<provider>::<model>::<effort>`（許可リスト済みの識別子の文字だけ。空白・日本語・引用符などは含められない）。 */
+const ROUTE_LABEL_PATTERN = /^[A-Za-z0-9._-]{1,100}::[A-Za-z0-9._:/@+-]{1,200}::[A-Za-z0-9._-]{1,50}$/;
+
+/**
+ * ルート絞り込みの指定として受け付けられる形か（R1-5）。正規ルート ID または `<provider>::<model>::<effort>` だけで、任意の文字列
+ * （人名などの自由入力）は入力検証の時点で拒否する。拒否時のエラーは `path:code` だけで、入力値を含まない。
+ */
+export function isValidRouteFilter(text: string): boolean {
+  return CANONICAL_ROUTE_ID_PATTERN.test(text) || ROUTE_LABEL_PATTERN.test(text);
+}
+
+/** 統計の絞り込みが 1 件の記録にも一致しなかったときに、入力値のかわりに出す固定の印（R1-5）。 */
+export const STATS_FILTER_UNMATCHED = 'unmatched';
+
 export const ToolInputSchemas = {
   get_capabilities: z.object({}).strict(),
   get_quota_status: z.object({ refresh: z.boolean().optional() }).strict(),
@@ -471,7 +487,7 @@ export const ToolInputSchemas = {
       minSampleSize: z.number().int().min(1).max(1000).optional(),
       /** 実績の層別統計（`strata`）の絞り込み（AO-012）。`routeId` は正規ルート ID（`rt_…`）または `<provider>::<model>::<effort>`。 */
       kind: TaskKindSchema.optional(),
-      routeId: z.string().min(1).max(400).optional(),
+      routeId: z.string().min(1).max(400).refine(isValidRouteFilter).optional(),
       /** ポリシー調整履歴（版の降順）を結果に含める。 */
       includePolicyHistory: z.boolean().optional(),
     })
@@ -2878,6 +2894,10 @@ export class MochiyaOrchestratorService {
     const records = (analytics?.listExecutionRecords({ ...(input.kind === undefined ? {} : { kind: input.kind }), ...(input.runId === undefined ? {} : { runId: input.runId }) }) ?? []).filter(
       (r) => input.routeId === undefined || r.routeId === input.routeId || routeLabelOf(r) === input.routeId,
     );
+    // R1-5: 絞り込みの入力値はそのまま返さない。一致した記録の正規ルート ID（DB に保存された許可リスト済みの値）か、固定の `unmatched` だけを出す
+    const matchedRouteIds = [...new Set(records.map((r) => r.routeId ?? routeLabelOf(r)).filter((id): id is string => id !== null))].sort();
+    const routeFilter = input.routeId === undefined ? null : matchedRouteIds.length === 0 ? STATS_FILTER_UNMATCHED : matchedRouteIds.join(',');
+    const runFilter = input.runId === undefined ? null : runs.length === 0 ? STATS_FILTER_UNMATCHED : input.runId;
     const history = input.includePolicyHistory === true ? this.#policyHistoryView() : null;
     return this.#result('get_model_statistics', true, {
       groupBy,
@@ -2894,7 +2914,7 @@ export class MochiyaOrchestratorService {
         consumption: '窓（pool/window）ごとに、予測（期待値・上側の平均）と観測（平均・中央値・標準偏差・最小・最大）を % ポイントで併記。API 定価換算（USD）は別の項目。',
         attribution: "観測は使用枠の観測差分（aggregate-delta）で、並列・管理外の消費と分離できない。'inseparable-consumption' は集計差分を含むことを示す。",
         flags: ['insufficient-sample', 'inseparable-consumption'],
-        filters: { kind: input.kind ?? null, routeId: input.routeId ?? null, runId: input.runId ?? null },
+        filters: { kind: input.kind ?? null, routeId: routeFilter, runId: runFilter },
       },
       ...(history === null ? {} : { policyHistory: history }),
     });

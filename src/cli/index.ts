@@ -47,7 +47,7 @@ import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
 import { redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
 import type { PoolObservation, RouterRoute } from '../core/router/router.ts';
 import { isTerminalDispatchIntentStatus } from '../core/state-machine/state-machine.ts';
-import { ENFORCEMENT_NOTICE, MochiyaOrchestratorService, ToolInputError } from '../mcp/service.ts';
+import { ENFORCEMENT_NOTICE, MochiyaOrchestratorService, ToolInputError, isValidRouteFilter } from '../mcp/service.ts';
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../mcp/service.ts';
 import { MochiyaStdioMcpServer } from '../mcp/stdio-server.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
@@ -78,6 +78,7 @@ export const USAGE = `usage:
   report の --input は report_result の引数（runId / taskId / attemptId / outcome / externalTerminationConfirmed / evidence? / failure?）
   --run      status 用。get_run_status で要約する Run の ID
   stats      確定した試行の実績を、種別 × 複雑さの帯 × ルートへ層別して表示する（読み取り専用）。--policies はポリシー調整履歴
+             --route は正規ルート ID（rt_<32 hex>）か <provider>::<model>::<effort> だけ。結果の filters には一致した正規ルート ID（無ければ unmatched）を出す
 `;
 
 /** `--live` で、同じ DB の起動可能ライターのリースを別のプロセスが保持しているときに stderr へ出す案内（R6）。 */
@@ -264,6 +265,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (command === 'report' && out.input === null) throw new UsageError('missing --input <file> (report_result arguments)');
   if (command === 'status' && out.run === null) throw new UsageError('missing --run <runId>');
   if (out.kind !== null && !TaskKindSchema.safeParse(out.kind).success) throw new UsageError(`--kind must be one of: ${TaskKindSchema.options.join(', ')}`);
+  // R1-5: 自由入力は受け付けない（人名などが統計出力へ出ないようにする）。入力値はエラーにも含めない
+  if (out.route !== null && !isValidRouteFilter(out.route)) throw new UsageError('--route must be a canonical route id (rt_<32 hex>) or <provider>::<model>::<effort>');
   if (out.minSample !== null && !/^[1-9][0-9]{0,3}$/.test(out.minSample)) throw new UsageError('--min-sample must be an integer between 1 and 1000');
   if (out.minSample !== null && Number(out.minSample) > 1000) throw new UsageError('--min-sample must be an integer between 1 and 1000');
   return out;
@@ -799,7 +802,9 @@ async function cmdStatsOpened(args: ParsedArgs, deps: CliDeps, out: CliWriter): 
       emit(out, args.json, { status: 'error', result }, [`stats: error (${String(result.reason ?? 'error')})`]);
       return result.error !== undefined ? EXIT.error : EXIT.halted;
     }
-    const filters = { kind: args.kind, route: args.route };
+    // R1-5: 絞り込みの入力値ではなく、サービスが解決した値（一致した正規ルート ID / 固定の `unmatched`）を出す
+    const resolved = isRecord(result.statisticsMethod) && isRecord(result.statisticsMethod.filters) ? result.statisticsMethod.filters : {};
+    const filters = { kind: args.kind, route: args.route === null ? null : typeof resolved.routeId === 'string' ? resolved.routeId : null };
     if (args.policies) {
       const policyHistory = listOf<Record<string, unknown>>(result.policyHistory);
       emit(out, args.json, { status: 'ok', policyHistory }, policyTextLines(policyHistory));

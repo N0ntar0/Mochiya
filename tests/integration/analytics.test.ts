@@ -28,7 +28,7 @@ import type { AgentLaunchRequest, AgentLaunchResult, AgentLookupResult, AgentRun
 import type { ExecutionRecord, ModelsConfig, PolicyConfig, PoolSnapshot, QuotaWindow, RouteKey } from '../../src/core/contracts/schemas.ts';
 import { stratifyRecords } from '../../src/core/analytics/index.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
-import { MochiyaOrchestratorService } from '../../src/mcp/service.ts';
+import { MochiyaOrchestratorService, STATS_FILTER_UNMATCHED as STATS_UNMATCHED } from '../../src/mcp/service.ts';
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../../src/mcp/service.ts';
 import { SqliteStorage, StorageReadOnlyError, StorageSchemaUnavailableError, WriterLeaseNotHeldError } from '../../src/storage/index.ts';
 
@@ -1209,5 +1209,61 @@ describe('R1-4: 「一度だけの更新」はコードとトリガーの両方�
     } finally {
       raw.close();
     }
+  });
+});
+
+describe('R1-5: 統計の絞り込みの入力値（--route / routeId）を出力へ反映しない', () => {
+  const NAME = 'Hanako-Yamada';
+  const dumpOf = (value: unknown): string => JSON.stringify(value);
+
+  it('MCP: ルート指定は正規 ID または <provider>::<model>::<effort> の形だけ。自由入力は検証で拒否され、エラーにも入力値が出ない', async () => {
+    const h = harness({ dbPath: seededDb() });
+    for (const routeId of [`${NAME} san`, '山田 花子', NAME, "a::b", "x::y::z' OR '1", 'rt_short']) {
+      await assert.rejects(
+        () => h.service.callTool('get_model_statistics', { routeId }),
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : '';
+          assert.match(message, /routeId/);
+          assert.ok(!message.includes('Hanako') && !message.includes('山田') && !message.includes('OR'), message);
+          return true;
+        },
+      );
+    }
+    h.storage.close();
+  });
+
+  it('MCP: 一致した記録があれば正規ルート ID（表示形で指定しても正規 ID）を、無ければ固定の unmatched だけを filters に出す。入力値は出ない', async () => {
+    const h = harness({ dbPath: seededDb() });
+    const filtersOf = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const result = await h.service.callTool('get_model_statistics', args);
+      assert.ok(!dumpOf(result).includes('person-name'), '入力値が結果のどこにも出ない');
+      return (result.statisticsMethod as { filters: Record<string, unknown> }).filters;
+    };
+    assert.deepEqual(await filtersOf({ routeId: 'rt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }), { kind: null, routeId: 'rt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', runId: null });
+    // 表示形 `provider-a::model-a::high` は 2 つの正規 ID（rt_a…・rt_b…）の記録に一致する。出すのは正規 ID だけで、表示形（入力）ではない
+    const byLabel = await filtersOf({ routeId: display(ROUTE_A) });
+    assert.equal(byLabel.routeId, 'rt_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+    assert.deepEqual(await filtersOf({ routeId: 'person-name::model-x::low' }), { kind: null, routeId: STATS_UNMATCHED, runId: null });
+    assert.deepEqual(await filtersOf({ routeId: 'rt_cccccccccccccccccccccccccccccccc', kind: 'feature' }), { kind: 'feature', routeId: STATS_UNMATCHED, runId: null });
+    assert.deepEqual(await filtersOf({ runId: 'run-hard-0' }), { kind: null, routeId: null, runId: 'run-hard-0' });
+    assert.deepEqual(await filtersOf({ runId: 'person-name' }), { kind: null, routeId: null, runId: STATS_UNMATCHED }, '存在しない Run ID も出さない');
+    h.storage.close();
+  });
+
+  it('CLI: --route の自由入力は使い方の誤り（終了コード 2）で、入力値は stdout / stderr に出ない。形が正しいが一致しない指定は unmatched と出す', async () => {
+    const dbPath = seededDb();
+    for (const route of [`${NAME} san`, NAME, '山田花子', 'a::b']) {
+      const r = await cli(['stats', '--json', '--db', dbPath, '--route', route]);
+      assert.equal(r.code, 2, route);
+      assert.ok(!(r.out + r.err).includes('Hanako') && !(r.out + r.err).includes('山田'), r.out + r.err);
+    }
+    for (const json of [true, false]) {
+      const r = await cli(['stats', ...(json ? ['--json'] : []), '--db', dbPath, '--route', 'person-name::model-x::low']);
+      assert.equal(r.code, 0, r.err);
+      assert.ok(!r.out.includes('person-name') && !r.out.includes('model-x'));
+      if (json) assert.equal((JSON.parse(r.out) as { filters: { route: string } }).filters.route, STATS_UNMATCHED);
+    }
+    const matched = JSON.parse((await cli(['stats', '--json', '--db', dbPath, '--kind', 'bugfix', '--route', 'rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'])).out) as { filters: Record<string, string> };
+    assert.deepEqual(matched.filters, { kind: 'bugfix', route: 'rt_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' });
   });
 });

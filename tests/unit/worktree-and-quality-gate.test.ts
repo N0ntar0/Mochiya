@@ -1115,51 +1115,162 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(readFileSync(join(fxB.repo, 'app/shared.ts'), 'utf8').replace(/\r\n/g, '\n'), unreviewedEdit, '利用者のステージ済み編集は保全されている');
   });
 
-  it('R7-1: 最終ブランチ検査直後に git switch main が割り込んでも、main を一切更新せず統合 ref もロールバックして拒否する', async () => {
-    const fx = await makeRepo();
-    const wt = await makeWorktree(fx, 'r71-switch');
-    write(wt.dir, 'app/new-r71.ts', body('new-r71'));
-    const sha = await commitAll(wt.dir, 'add app/new-r71.ts');
-    await integrationBranch(fx);
-    const mainBefore = await g(fx.repo, 'rev-parse', 'main');
-    const integrationBefore = await g(fx.repo, 'rev-parse', 'integration/run-1');
+  it('R7-1 / R8-2: 反映途中に git switch main を試みても HEAD.lock で遮断され、main の ref も index も一切汚染されない', async () => {
+    // 経路 1 (R7-1): HEAD.lock 取得前（update-ref 前の commit-tree 直後）に git switch main → 事前検査で PROTECTED_BRANCH_BLOCKED
+    const fx1 = await makeRepo();
+    const wt1 = await makeWorktree(fx1, 'r71-switch');
+    write(wt1.dir, 'app/new-r71.ts', body('new-r71'));
+    const sha1 = await commitAll(wt1.dir, 'add app/new-r71.ts');
+    await integrationBranch(fx1);
+    const mainBefore1 = await g(fx1.repo, 'rev-parse', 'main');
+    const integrationBefore1 = await g(fx1.repo, 'rev-parse', 'integration/run-1');
 
-    let switched = false;
-    const switchRunner: ProcessRunner = {
+    let switched1 = false;
+    const switchBeforeLock: ProcessRunner = {
       async run(command, args, opts) {
-        if (!switched && args[0] === 'update-ref') {
-          switched = true;
-          await g(fx.repo, 'switch', '-q', 'main');
+        const out = await runner.run(command, args, opts);
+        if (!switched1 && args[0] === 'commit-tree') {
+          switched1 = true;
+          await g(fx1.repo, 'switch', '-q', 'main');
+        }
+        return out;
+      },
+    };
+    const res1 = await integrateSequentially({ runner: switchBeforeLock, repoDir: fx1.repo, units: [unit('a', wt1.branch, sha1, fx1.base)] });
+    assert.equal(res1.ok, false);
+    assert.equal(res1.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    assert.equal(await g(fx1.repo, 'rev-parse', 'main'), mainBefore1, 'main は一切更新されない');
+    assert.equal(await g(fx1.repo, 'rev-parse', 'integration/run-1'), integrationBefore1);
+    assert.equal(await g(fx1.repo, 'status', '--porcelain'), '');
+
+    // 経路 2 (R8-2): HEAD.lock 保持中（read-tree -m 直前）に git switch main を試みる
+    // → Git 自身が HEAD.lock で switch を拒否するため main の ref も index も汚染されず、統合ブランチ側のみ正常完了する
+    const fx2 = await makeRepo();
+    const wt2 = await makeWorktree(fx2, 'r82-switch');
+    write(wt2.dir, 'app/added-r82.ts', body('added-r82'));
+    const sha2 = await commitAll(wt2.dir, 'add app/added-r82.ts');
+    await integrationBranch(fx2);
+    const mainBefore2 = await g(fx2.repo, 'rev-parse', 'main');
+    let switchAttemptExit: number | null = null;
+    const switchDuringLock: ProcessRunner = {
+      async run(command, args, opts) {
+        if (switchAttemptExit === null && args[0] === 'read-tree' && !args.includes('-n')) {
+          const sw = await runner.run('git', ['switch', '-q', 'main'], { cwd: fx2.repo, timeoutMs: 10_000 });
+          switchAttemptExit = sw.exitCode;
         }
         return runner.run(command, args, opts);
       },
     };
-    const res = await integrateSequentially({ runner: switchRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-    assert.equal(res.ok, false);
-    assert.equal(res.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
-    assert.equal(await g(fx.repo, 'rev-parse', 'main'), mainBefore, 'main は 1 ナノ秒も更新されていない');
-    assert.equal(await g(fx.repo, 'rev-parse', 'integration/run-1'), integrationBefore, '統合ブランチ ref もロールバック済み');
-    assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
+    const res2 = await integrateSequentially({ runner: switchDuringLock, repoDir: fx2.repo, units: [unit('a', wt2.branch, sha2, fx2.base)] });
+    assert.notEqual(switchAttemptExit, 0, 'HEAD.lock により git switch main は拒否される');
+    assert.equal(res2.ok, true, JSON.stringify(res2.rejections));
+    assert.equal(await g(fx2.repo, 'rev-parse', 'main'), mainBefore2, 'main のコミットは不変');
+    assert.equal(await g(fx2.repo, 'symbolic-ref', '--short', 'HEAD'), 'integration/run-1');
+    assert.equal(await g(fx2.repo, 'status', '--porcelain'), '');
+    await g(fx2.repo, 'switch', '-q', 'main');
+    assert.equal(await g(fx2.repo, 'status', '--porcelain'), '', 'main の index にも一切混入なし');
+
+    // 経路 3 (R8-2): HEAD.lock 解放直後（update-ref 直前）に git switch main が割り込んでも、
+    // main の ref は不変・統合 ref と index/worktree の両方がロールバックされ main の index 汚染ゼロで拒否する
+    const fx3 = await makeRepo();
+    const wt3 = await makeWorktree(fx3, 'r82-switch-before-updateref');
+    write(wt3.dir, 'app/added-r82-3.ts', body('added-r82-3'));
+    const sha3 = await commitAll(wt3.dir, 'add app/added-r82-3.ts');
+    await integrationBranch(fx3);
+    const mainBefore3 = await g(fx3.repo, 'rev-parse', 'main');
+    const integrationBefore3 = await g(fx3.repo, 'rev-parse', 'integration/run-1');
+    let switched3 = false;
+    const switchBeforeUpdateRef: ProcessRunner = {
+      async run(command, args, opts) {
+        if (!switched3 && args[0] === 'update-ref') {
+          switched3 = true;
+          await g(fx3.repo, 'switch', '-q', 'main');
+        }
+        return runner.run(command, args, opts);
+      },
+    };
+    const res3 = await integrateSequentially({ runner: switchBeforeUpdateRef, repoDir: fx3.repo, units: [unit('a', wt3.branch, sha3, fx3.base)] });
+    assert.equal(res3.ok, false);
+    assert.equal(res3.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    assert.equal(await g(fx3.repo, 'rev-parse', 'main'), mainBefore3, 'main のコミットは不変');
+    assert.equal(await g(fx3.repo, 'rev-parse', 'integration/run-1'), integrationBefore3, '統合 ref もロールバック済み');
+    assert.equal(await g(fx3.repo, 'status', '--porcelain'), '', 'main の index・作業ツリーに一切残留なし');
+    assert.equal(existsSync(join(fx3.repo, 'app/added-r82-3.ts')), false);
   });
 
-  it('R7-2: .git/info/exclude で ignore された利用者ファイルと衝突する統合を拒否し、利用者ファイルを保全する', async () => {
+  it('R7-2 / R8-1: .git/info/exclude と .gitignore の ignore ファイルは事前存在でも書込み直前割込みでも絶対に上書きしない', async () => {
+    for (const ignoreKind of ['info-exclude', 'gitignore'] as const) {
+      for (const timing of ['before', 'race-before-checkout'] as const) {
+        const fx = await makeRepo();
+        const wt = await makeWorktree(fx, `r81-${ignoreKind}-${timing}`);
+        write(wt.dir, 'app/new-r81.ts', body('reviewed-new'));
+        const sha = await commitAll(wt.dir, 'add app/new-r81.ts');
+        await integrationBranch(fx);
+        if (ignoreKind === 'info-exclude') {
+          const excludeFile = join(fx.repo, '.git', 'info', 'exclude');
+          writeFileSync(excludeFile, `${readFileSync(excludeFile, 'utf8')}\napp/new-r81.ts\n`);
+        } else {
+          write(fx.repo, '.gitignore', 'app/new-r81.ts\n');
+          await commitAll(fx.repo, 'ignore app/new-r81.ts');
+        }
+        const head = await g(fx.repo, 'rev-parse', 'HEAD');
+        const preciousIgnored = '// mine: precious ignored file\n';
+        if (timing === 'before') write(fx.repo, 'app/new-r81.ts', preciousIgnored);
+
+        let injected = false;
+        const r81Runner: ProcessRunner = {
+          async run(command, args, opts) {
+            if (timing === 'race-before-checkout' && !injected && args[0] === 'checkout-index' && !args.includes('-f')) {
+              injected = true;
+              write(fx.repo, 'app/new-r81.ts', preciousIgnored);
+            }
+            return runner.run(command, args, opts);
+          },
+        };
+        const res = await integrateSequentially({ runner: r81Runner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+        assert.equal(res.ok, false, `${ignoreKind}/${timing}`);
+        assert.equal(res.rejections[0]?.code, 'GIT_COMMAND_FAILED', `${ignoreKind}/${timing}`);
+        assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, `${ignoreKind}/${timing}: HEAD 不変`);
+        assert.equal(
+          readFileSync(join(fx.repo, 'app/new-r81.ts'), 'utf8').replace(/\r\n/g, '\n'),
+          preciousIgnored,
+          `${ignoreKind}/${timing}: ignore ファイルが保全されている`,
+        );
+        assert.equal(await g(fx.repo, 'status', '--porcelain'), '', `${ignoreKind}/${timing}: インデックスもロールバック済み`);
+      }
+    }
+  });
+
+  it('R8-3: 反映後検証失敗時の ref ロールバックがロック競合で失敗したら MERGE_ABORT_FAILED を明示報告する', async () => {
     const fx = await makeRepo();
-    const wt = await makeWorktree(fx, 'r72-ignored');
-    write(wt.dir, 'app/new-r72.ts', body('reviewed-new'));
-    const sha = await commitAll(wt.dir, 'add app/new-r72.ts');
+    const wt = await makeWorktree(fx, 'r83-rollback-fail');
+    write(wt.dir, 'app/new-r83.ts', body('new-r83'));
+    const sha = await commitAll(wt.dir, 'add app/new-r83.ts');
     await integrationBranch(fx);
-    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+    const refLockPath = join(fx.repo, '.git', 'refs', 'heads', 'integration', 'run-1.lock');
 
-    const excludeFile = join(fx.repo, '.git', 'info', 'exclude');
-    writeFileSync(excludeFile, `${readFileSync(excludeFile, 'utf8')}\napp/new-r72.ts\n`);
-    const preciousIgnored = '// precious user ignored file\n';
-    write(fx.repo, 'app/new-r72.ts', preciousIgnored);
-
-    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-    assert.equal(res.ok, false);
-    assert.equal(res.rejections[0]?.code, 'GIT_COMMAND_FAILED');
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, 'HEAD は更新されない');
-    assert.equal(readFileSync(join(fx.repo, 'app/new-r72.ts'), 'utf8').replace(/\r\n/g, '\n'), preciousIgnored, 'ignore 対象ファイルが上書きされていない');
+    let updatedOnce = false;
+    const lockFailRunner: ProcessRunner = {
+      async run(command, args, opts) {
+        // 反映後の HEAD 検証を失敗させてロールバック経路へ入れ、同時に ref lock を置いてロールバック用 update-ref を失敗させる
+        if (updatedOnce && args[0] === 'rev-parse' && args.includes('HEAD^{commit}')) {
+          writeFileSync(refLockPath, 'locked');
+          return { exitCode: 128, signal: null, stdout: '', stderr: 'injected head verify failure', timedOut: false, truncated: false, durationMs: 0 };
+        }
+        const out = await runner.run(command, args, opts);
+        if (args[0] === 'update-ref' && out.exitCode === 0) updatedOnce = true;
+        return out;
+      },
+    };
+    try {
+      const res = await integrateSequentially({ runner: lockFailRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+      assert.equal(res.ok, false);
+      assert.ok(res.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res.rejections));
+      assert.ok(res.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res.rejections));
+      assert.match(res.rejections[0]?.detail ?? '', /rollback incomplete/);
+    } finally {
+      rmSync(refLockPath, { force: true });
+    }
   });
 
   it('R7-3: branch.<integration>.mergeOptions=--squash が設定されていても squash にならず、ref と HEAD の両方が構築済みコミット SHA へ更新される', async () => {

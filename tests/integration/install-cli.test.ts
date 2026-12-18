@@ -63,7 +63,7 @@ function spawnSpied(script: string, args: string[], opts: { home: string; cwd?: 
   const result = spawnSync(process.execPath, ['--import', spyUrl, script, ...args], {
     cwd: opts.cwd ?? repoRoot,
     encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', HOME: opts.home, USERPROFILE: opts.home, MOCHIYA_FS_SPY_LOG: log },
+    env: { ...process.env, HOME: opts.home, USERPROFILE: opts.home, MOCHIYA_FS_SPY_LOG: log },
   });
   const writes = existsSync(log) ? [...new Set(readFileSync(log, 'utf8').split('\n').filter((l) => l !== ''))] : [];
   return { code: result.status, out: result.stdout, err: result.stderr, writes };

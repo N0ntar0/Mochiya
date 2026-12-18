@@ -1314,6 +1314,46 @@ describe('R3-2: 外部（T3）が観測した provider / model / effort は、�
   });
 });
 
+describe('R6-5: 既定の --live（thread interrupt なし）では、実行中スレッドの取消は cancel-unsupported-by-cli で未解決のまま残る', () => {
+  const ROUTE = 'provider-a::model-a::high';
+  it('cancel_run は起動済みの意図を取り消せず（cancel-failed）、意図・予約・スロットを保持する。外部で終了を確認して report_result で照合すれば解決する', async () => {
+    const dir = tempDir('r65 cancel');
+    const dbPath = join(dir, 'state db.sqlite');
+    const world = new World();
+    await withMcp(world, { live: true, db: dbPath }, async (s) => {
+      await s.submit();
+      const plan = await s.plan('task-r65', { refreshQuota: true, requestedRouteId: ROUTE });
+      const dispatched = await s.dispatch(plan, 'task-r65', 'r65-key');
+      assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+      const intentId = String((dispatched.intent as { intentId: string }).intentId);
+      const attemptId = String((dispatched.attempt as { attemptId: string }).attemptId);
+      assert.equal(world.t3Calls('start').length, 1);
+
+      const cancelled = (await s.client.call('cancel_run', { runId: plan.runId })).s;
+      assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+      assert.equal(cancelled.runStatus, 'CANCELLED');
+      assert.deepEqual(cancelled.cancelledIntents, [], '実行中のスレッドは取り消せていない');
+      assert.deepEqual(cancelled.unresolvedIntents, [{ intentId, status: 'DISPATCHED', reason: 'cancel-failed' }]);
+      assert.equal((cancelled.heldSlots as unknown[]).length, 1, 'スロットは照合まで保持される');
+      assert.equal(world.t3Calls().filter((c) => c.args.includes('interrupt')).length, 0, 'CLI には中断コマンドが無く、呼び出さない');
+
+      const status = (await s.client.call('get_run_status', { runId: plan.runId })).s;
+      const intent = (status.dispatchIntents as Array<{ intentId: string; status: string }>).find((i) => i.intentId === intentId);
+      assert.equal(intent?.status, 'DISPATCHED', '意図は未解決のまま');
+      assert.equal((status.reservations as Array<{ status: string }>).filter((r) => r.status === 'active').length, 1);
+
+      // 外部（T3 側）でスレッドの終了を確認した呼び出し元が report_result で報告すれば、照合されて解決する
+      const reported = (
+        await s.client.call('report_result', { runId: plan.runId, taskId: 'task-r65', attemptId, outcome: 'cancelled', externalTerminationConfirmed: true })
+      ).s;
+      assert.equal(reported.ok, true, JSON.stringify(reported));
+      assert.equal(reported.finalized, true);
+      const after = (await s.client.call('get_run_status', { runId: plan.runId })).s;
+      assert.equal((after.activeSlots as unknown[]).length, 0, '照合でスロットが返る');
+    });
+  });
+});
+
 // ---------------------------------------------------------------------------
 // doctor --live
 // ---------------------------------------------------------------------------

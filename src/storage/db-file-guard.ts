@@ -16,7 +16,7 @@
  *   `-wal` を付けたパスを検査して、SQLite が実際に使う実体側のサイドカーを見落とすことを防ぐ。
  * - Node の `node:sqlite` は開いた接続の fd を公開しないため、fstat ではなくパスの stat で確認する（同期・1 回あたり最大 3 stat）。
  */
-import { realpathSync, statSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -47,9 +47,27 @@ function statOrNull(path: string): BigIntStats | null | 'error' {
   }
 }
 
+function isSymbolicLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * リンク先がまだ無いシンボリックリンク（dangling）か（R10-1）。SQLite は開いたときにリンク先へ新しい DB を作るので、
+ * **開く前**に判定する必要がある（開いた後はリンク先が存在して dangling でなくなる）。
+ */
+export function isDanglingSymlink(dbPath: string): boolean {
+  const absolute = resolve(dbPath);
+  return isSymbolicLink(absolute) && statOrNull(absolute) === null;
+}
+
 /**
  * DB のパスからシンボリックリンクを解決した実パスを返す（R9-2）。DB 本体がまだ無ければ、親ディレクトリの実パスとファイル名から作る。
  * 解決できない場合（親ディレクトリも無い等）は絶対パスをそのまま返し、以降の検査・SQLite の open に任せる。
+ * リンク先が無いシンボリックリンク（dangling）は解決できずに別名のまま残るので、`checkDbFiles` が拒否する（R10-1）。
  */
 export function resolveDbRealPath(dbPath: string): string {
   const absolute = resolve(dbPath);
@@ -72,7 +90,11 @@ export function resolveDbRealPath(dbPath: string): string {
 export function checkDbFiles(dbPath: string, expected: DbFileIdentity | null): DbFileCheck {
   const main = statOrNull(dbPath);
   if (main === 'error') return { ok: false, reason: 'unreadable' };
-  if (main === null) return expected === null ? { ok: true, identity: null } : { ok: false, reason: 'replaced' };
+  if (main === null) {
+    // R10-1: リンク先がまだ無いシンボリックリンク（dangling）は、SQLite がリンク先に新しい DB を作る一方で検査は別名側を見続けるので拒否する
+    if (isSymbolicLink(dbPath)) return { ok: false, reason: 'unreadable' };
+    return expected === null ? { ok: true, identity: null } : { ok: false, reason: 'replaced' };
+  }
   if (main.nlink > 1n) return { ok: false, reason: 'hardlinked' };
   if (expected !== null && (main.dev !== expected.dev || main.ino !== expected.ino)) return { ok: false, reason: 'replaced' };
   const sidecars: Partial<Record<SidecarSuffix, FileIdentity>> = { ...(expected?.sidecars ?? {}) };

@@ -285,8 +285,26 @@ function symlinkOrSkip(t: TestContext, target: string, alias: string): boolean {
   }
 }
 
+/**
+ * 使用中のファイルを rename する。Windows では SQLite が FILE_SHARE_DELETE なしで開くため OS が拒否し得る（R10-2）。
+ * その場合は入れ替え自体が起きない（= この経路の二重ライターも起きない）ので `not-run`（理由つき）にする。
+ */
+function renameOrSkip(t: TestContext, from: string, to: string): boolean {
+  try {
+    renameSync(from, to);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'unknown';
+    if (process.platform === 'win32' && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) {
+      t.skip(`not-run: the OS refuses to rename an in-use SQLite sidecar on this platform (${code}); the swap cannot happen here`);
+      return false;
+    }
+    throw error;
+  }
+}
+
 describe('R9-1: ライターが開いている間に -wal / -shm を外部で入れ替えても、二重ライター・二重起動にならない', () => {
-  it('R9-1 再現（A がライターのまま -wal / -shm を rename し、B が同じパスで開く）: 起動は 0 または 1 回。A は入れ替えを検出してライターでなくなる', async () => {
+  it('R9-1 再現（A がライターのまま -wal / -shm を rename し、B が同じパスで開く）: 起動は 0 または 1 回。A は入れ替えを検出してライターでなくなる', async (t) => {
     const dir = tempDir('sidecar-swap');
     const dbPath = join(dir, 'state db.sqlite');
     const launchLog = join(dir, 'launches.log');
@@ -299,7 +317,12 @@ describe('R9-1: ライターが開いている間に -wal / -shm を外部で入
     let swapped = 0;
     for (const suffix of ['-wal', '-shm']) {
       if (existsSync(`${dbPath}${suffix}`)) {
-        renameSync(`${dbPath}${suffix}`, `${dbPath}${suffix}.bak`);
+        if (!renameOrSkip(t, `${dbPath}${suffix}`, `${dbPath}${suffix}.bak`)) {
+          a.go();
+          await a.event('done');
+          await a.finish();
+          return;
+        }
         swapped += 1;
       }
     }
@@ -315,7 +338,7 @@ describe('R9-1: ライターが開いている間に -wal / -shm を外部で入
     assert.equal(doneA.launched, false, 'サイドカーを入れ替えられた A は起動しない');
   });
 
-  it('固定済みのサイドカーが消えた・別のファイルになったら holdsWriterLease() は false になり、書込みもフェンスで拒否される', () => {
+  it('固定済みのサイドカーが消えた・別のファイルになったら holdsWriterLease() は false になり、書込みもフェンスで拒否される', (t) => {
     const dir = tempDir('sidecar-pin');
     const dbPath = join(dir, 'state db.sqlite');
     const storage = new SqliteStorage({ dbPath, writerLease: {} });
@@ -324,7 +347,7 @@ describe('R9-1: ライターが開いている間に -wal / -shm を外部で入
       assert.equal(storage.holdsWriterLease(), true);
       const wal = `${dbPath}-wal`;
       assert.ok(existsSync(wal), '前提: WAL が存在する');
-      renameSync(wal, `${wal}.bak`);
+      if (!renameOrSkip(t, wal, `${wal}.bak`)) return;
       writeFileSync(wal, '');
       assert.equal(storage.holdsWriterLease(), false);
     } finally {
@@ -373,6 +396,37 @@ describe('R9-2: シンボリックリンクの別名で開いても、SQLite が
       assert.ok(!existsSync(`${alias}-wal`), '別名側のサイドカーは作られない');
       if (!hardlinkOrSkip(t, `${realPath}-wal`, join(dir, 'wal link'))) return;
       assert.equal(storage.holdsWriterLease(), false);
+    } finally {
+      storage.close();
+    }
+  });
+});
+
+describe('R10-1: リンク先がまだ無いシンボリックリンク（dangling）から開いたら、書込み権を取らない', () => {
+  it('R10-1 再現: alias → 未作成の DB を指すシンボリックリンクでは not-held（io-error）で、holdsWriterLease() も false', (t) => {
+    const dir = tempDir('dangling');
+    mkdirSync(join(dir, 'real'), { recursive: true });
+    const target = join(dir, 'real', 'new db.sqlite');
+    const alias = join(dir, 'alias db.sqlite');
+    if (!symlinkOrSkip(t, target, alias)) return;
+    const storage = new SqliteStorage({ dbPath: alias, writerLease: {} });
+    try {
+      assert.deepEqual(storage.writerLease, { status: 'not-held', denial: 'io-error' });
+      assert.equal(storage.holdsWriterLease(), false);
+    } finally {
+      storage.close();
+    }
+  });
+
+  it('対照: 既存の DB を指すシンボリックリンクなら、実パスに解決して書込み権を取れる', (t) => {
+    const dir = tempDir('symlink-existing');
+    const realPath = join(dir, 'real db.sqlite');
+    seedDbFile(realPath);
+    const alias = join(dir, 'alias db.sqlite');
+    if (!symlinkOrSkip(t, realPath, alias)) return;
+    const storage = new SqliteStorage({ dbPath: alias, writerLease: {} });
+    try {
+      assert.equal(storage.writerLease.status, 'held');
     } finally {
       storage.close();
     }

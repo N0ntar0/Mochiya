@@ -100,7 +100,7 @@ import {
   writeLease,
 } from './writer-lease.ts';
 import type { WriterLeaseOptions, WriterLeaseState } from './writer-lease.ts';
-import { checkDbFiles, resolveDbRealPath } from './db-file-guard.ts';
+import { checkDbFiles, isDanglingSymlink, resolveDbRealPath } from './db-file-guard.ts';
 import { IntentNotLaunchableError } from './launch-stage.ts';
 import type { IntentLaunchStage, LaunchStageStorage } from './launch-stage.ts';
 import type { DbFileIdentity } from './db-file-guard.ts';
@@ -1120,12 +1120,15 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
     // R9-2: リース対象は、シンボリックリンクを解決した実パスで検査し、SQLite も同じ実パスで開く（実際に使われるサイドカーを検査する）
     this.#leasedDbPath =
       options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath) ? resolveDbRealPath(options.dbPath) : null;
+    // R10-1: リンク先が無いシンボリックリンクは、開く前に判定する（SQLite が開くとリンク先が作られて判定できなくなる）
+    const danglingAlias = this.#leasedDbPath !== null && isDanglingSymlink(options.dbPath);
     this.#db = new DatabaseSync(this.#leasedDbPath ?? options.dbPath, { enableForeignKeyConstraints: true, timeout: 5000 });
     this.#db.exec('PRAGMA busy_timeout = 5000');
     this.#db.exec('PRAGMA foreign_keys = ON');
     if (options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath)) {
       // 取得できなかったストレージは、スキーマ移行も WAL への切替えも含め、DB を一切書かない（R7-1）
-      this.#acquireWriterLease(options.writerLease);
+      if (danglingAlias) this.#lease = { status: 'not-held', denial: 'io-error' };
+      else this.#acquireWriterLease(options.writerLease);
       if (this.#lease.status === 'held') {
         this.#db.exec('PRAGMA journal_mode = WAL');
         // SQLite は `-wal` / `-shm` を最初の読取りで作るので、固定する前に 1 回読んで実体を作らせる（固定前の入れ替えの隙を作らない）

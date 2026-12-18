@@ -7,6 +7,7 @@
  *
  * - `taskId` / 冪等キーは呼び出しごとに新しく採番する（同じタスクファイルを何度使っても既存の Run と衝突しない）。
  * - 安全判定は組み立てない。生成した値は、既存の `plan_task` / `dispatch_task` の検証へそのまま渡される。
+ * - `refreshQuota` を省略したときは `true` にする（AO-021）。明示した `false` はそのまま渡す。`--input` 経路は変えない。
  * - 使用量の見積りを省略したときは、数値を作らず、モデル設定の各プールを「不明（unknown）」として明示する
  *   （不明を残量ありと見せかけない: AO-001 MUST-2）。
  *
@@ -95,7 +96,10 @@ export const TaskFileSchema = z
       .refine((m) => m.low <= m.high, { message: 'require low <= high' })
       .optional(),
     modifier: z.enum(WRITABLE_MODIFIERS).optional(),
-    /** 初回の `--live` 実行時など、計画の前に使用量を取り直す（`plan_task` の `refreshQuota`）。 */
+    /**
+     * 計画の前に使用量を取り直す（`plan_task` の `refreshQuota`）。省略時は `true`（AO-021: 古い・空の使用量で計画しない）。
+     * 取り直しを避けたいときだけ `false` を明示する。
+     */
     refreshQuota: z.boolean().optional(),
   })
   .strict()
@@ -165,7 +169,8 @@ export interface GeneratedPlanArgs {
   modifier?: SkillModifier;
   analysis: TaskAnalysis;
   environment: ExecutionEnvironment;
-  refreshQuota?: boolean;
+  /** タスクファイルで省略したときは `true`（AO-021）。 */
+  refreshQuota: boolean;
 }
 
 /** `run --input` と同じ形（`{ plan, packet, idempotencyKey }`）。 */
@@ -187,6 +192,8 @@ export interface BuildRunInputOptions {
 
 const NO_RATIONALE = 'task file (no rationale given)';
 const DEFAULT_REPO_LABEL = 'local-repo';
+/** タスクファイルで `refreshQuota` を省略したときの既定値（AO-021）。 */
+const DEFAULT_REFRESH_QUOTA = true;
 const defaultRandom = (): string => randomBytes(4).toString('hex');
 
 /** 計画とパケットの両方へ渡す共通値。ここだけが目的・taskId・基準コミット・パス境界の出所になる。 */
@@ -321,7 +328,7 @@ export function buildRunInput(task: TaskFile, options: BuildRunInputOptions): Ge
     ...(task.modifier === undefined ? {} : { modifier: task.modifier }),
     analysis,
     environment: options.environment,
-    ...(task.refreshQuota === undefined ? {} : { refreshQuota: task.refreshQuota }),
+    refreshQuota: task.refreshQuota ?? DEFAULT_REFRESH_QUOTA,
   };
   return { plan, packet, idempotencyKey: `${shared.taskId}-${random()}` };
 }

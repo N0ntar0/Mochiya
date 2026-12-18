@@ -230,13 +230,26 @@ describe('plan / packet の組み立て', () => {
     assert.throws(() => buildRunInput(task, options()), /estimatedDemand\.0\.poolId:unknown-pool/);
   });
 
-  it('modifier と refreshQuota は計画の引数へそのまま渡り、省略時は含めない', () => {
+  it('modifier は計画の引数へそのまま渡り、省略時は含めない', () => {
     const plain = buildRunInput(parseTaskFile(minimalTask()), options()).plan;
     assert.equal('modifier' in plain, false);
-    assert.equal('refreshQuota' in plain, false);
-    const withBoth = buildRunInput(parseTaskFile(minimalTask({ modifier: 'economy', refreshQuota: true })), options()).plan;
-    assert.equal(withBoth.modifier, 'economy');
-    assert.equal(withBoth.refreshQuota, true);
+    const withModifier = buildRunInput(parseTaskFile(minimalTask({ modifier: 'economy' })), options()).plan;
+    assert.equal(withModifier.modifier, 'economy');
+  });
+
+  it('refreshQuota を省略すると true になる（AO-021）', () => {
+    const plan = buildRunInput(parseTaskFile(minimalTask()), options()).plan;
+    assert.equal(plan.refreshQuota, true);
+  });
+
+  it('refreshQuota: true はそのまま true', () => {
+    const plan = buildRunInput(parseTaskFile(minimalTask({ refreshQuota: true })), options()).plan;
+    assert.equal(plan.refreshQuota, true);
+  });
+
+  it('refreshQuota: false は明示したとおり false のまま', () => {
+    const plan = buildRunInput(parseTaskFile(minimalTask({ refreshQuota: false })), options()).plan;
+    assert.equal(plan.refreshQuota, false);
   });
 
   it('repo は論理名（省略時は固定の論理名）で、絶対パスを入れない', () => {

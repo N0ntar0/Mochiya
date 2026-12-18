@@ -8,6 +8,28 @@
 
 ---
 
+## 初回セットアップと推奨する実行順
+
+`--live` を初めて使うときは、次の順に進めてください。いずれも外部へ契約情報を送るものではなく、個人用の設定ファイルは Git に含めません。
+
+1. **個人用の `models.yaml` を用意する**: 匿名テンプレートをコピーして、自分の契約に合わせて編集します。`.mochiya/` は `.gitignore` 済みなのでコミットされません（個人の契約情報・プール ID・優先順位はここにだけ書き、リポジトリへは入れないでください）。
+   ```bash
+   mkdir -p .mochiya
+   cp config/models.example.yaml .mochiya/models.yaml
+   ```
+2. **`--models` で個人用設定を指定する**: `--live` を付けるコマンドには、毎回 `--models .mochiya/models.yaml` を渡します（省略すると匿名テンプレートが使われ、自分の契約とは一致しません）。
+3. **カタログのスナップショットを渡す**: スナップショットがないと全ルートが `catalog-missing` です（[ライブカタログの取得経路](#ライブカタログの取得経路)）。
+4. **最初に使用量を一度取得する**: スナップショットを渡しただけでは、使用量が未取得のためルートは選択されません（使用量不明は 100% とみなさない）。初回は `plan_task` の `refreshQuota: true`、または `get_quota_status` の `refresh: true` で使用量を取得してください。以降は 300 秒（`quota.maxAgeSeconds`）を超えるたびに再取得が必要です。
+5. **推奨する実行順は `doctor` → `plan --dry-run` → `run`**:
+   ```bash
+   node src/cli/index.ts doctor --live --catalog caps.json --models .mochiya/models.yaml
+   node src/cli/index.ts plan --dry-run --live --catalog caps.json --input <task.yaml> --models .mochiya/models.yaml
+   node src/cli/index.ts run --live --catalog caps.json --input <task.yaml> --models .mochiya/models.yaml
+   ```
+   `doctor` で課金区分・使用量・カタログが想定どおりかを確認し、`plan --dry-run`（エージェントを起動しない）でルート選択を確認してから、`run` で実際に起動します。`doctor` に WARN があるまま `run` へ進まないでください。
+
+---
+
 ## 1. 何が接続されるか
 
 | 部品 | `--live` での動作 |
@@ -29,7 +51,7 @@
 { "capabilities": { "providers": [ ... ] }, "capturedAt": "2026-12-18T00:00:00Z" /* 省略時は受信時刻 */ }
 ```
 
-`--catalog` のファイルは、`orchestrator_capabilities` の出力そのもの（取得時刻はファイルの更新時刻）か、`{ "capabilities": {...}, "capturedAt": "..." }` の包み形式です。
+`--catalog` のファイルは、`orchestrator_capabilities` の出力そのもの（取得時刻はファイルの更新時刻）か、`{ "capabilities": {...}, "capturedAt": "..." }` の包み形式です。どちらの形式でも、取得時刻は**ファイルの更新時刻を上限**にします（`capturedAt` を省略した包み形式は更新時刻、両方あるときは古い方）。更新時刻・`capturedAt` が未来のファイルは `captured-at-in-future` で拒否します。古いファイルを渡し直しても鮮度は延びません。
 
 スナップショットは**メモリ上にだけ**保持し、永続化しません（生の JSON も保存しません）。未知のフィールド（表示名など）は取り込み時に捨てます。
 
@@ -45,7 +67,9 @@
 | Codex | `codex login status`、`codex app-server`（`account/rateLimits/read`） | ログイン方式・使用量・課金区分 |
 | Antigravity | `agy usage --json` | 使用量・課金区分 |
 
-- プロバイダーインスタンス ID とアダプターの対応は、既定で T3 の `driverKind` と同名（`claudeAgent` / `codex` / `antigravity`）です。別名のインスタンスは `createLiveRuntime` の `providerKinds` で指定します。
+- プロバイダーインスタンス ID とアダプターの対応は、既定で T3 の `driverKind` と同名（`claudeAgent` / `codex` / `antigravity`）です。別名のインスタンスは `createLiveRuntime` の `providerKinds` で指定します。スナップショットの `driverKind` がインスタンスに結び付けたアダプター種別と一致しない（または未知の）プロバイダーは、計画時にルートから除外し、起動時にも拒否します（別ドライバーのインスタンスへ別プロバイダーの課金根拠を当てはめないため）。
+- **Codex のログイン方式**は `codex login status` の出力から判定します。確実に知られた肯定形式（`Logged in using ChatGPT`）だけをサブスクリプションと認め、API キー系の表記は従量課金側、否定・矛盾・未知の形式は `unknown`（自動委譲しない）に倒します。**この表記は実 CLI に対して未検証**なので、実機の出力は G-OPERATE で確認してください（異なる表記なら `unknown` のままになり、自動委譲されません）。
+- プラン識別子（Codex の `planType`、Claude の `subscriptionType`）は、使用量プールの「プラン変更の検出」にだけ使い、**不可逆ハッシュ（`plan_<32 桁 16 進>`）としてのみ**保持します。元の値は DB にも出力にも残りません。
 - 起動するのは、`plan_task` / `get_capabilities` / `dispatch_task` / `doctor --live` がルートを導出・検証する時点と、`refreshQuota` / `get_quota_status refresh:true` で使用量を更新する時点です。**有効なスナップショットが無いときは、ルート導出のためのプローブは起動しません**（`refreshQuota` を明示した場合を除く）。
 - コマンドの出力は、課金区分・固定の根拠ラベル・正規化した使用量だけを使い、**生の出力・メールアドレス等は保持・表示・永続化しません**。
 
@@ -56,7 +80,7 @@
 1. **鮮度内のスナップショットに存在する**: プロバイダーが有効（無効化制約なし かつ `canRunChildTask`）、モデル ID が完全一致、推論強度のオプション値がカタログに存在する。
 2. **課金が `subscription-verified`**: `unknown`・`paid-api` は常に除外。課金コマンドが失敗・未インストール・API キー環境の場合も `unknown` / `paid-api`。
 3. **使用量が確認できる**: 取得できない・古い（`policies.yaml` の `quota.maxAgeSeconds`、既定 300 秒超）窓は不明として除外し、100% とはみなさない。
-4. 起動の直前に、ゲート（カタログ再検証・課金証拠の鮮度）を `t3` 起動前に再実行する。
+4. 起動の直前に、使用量を再取得して取り込み（`dispatch_task` が予約の前に実行。最小 60 秒間隔・バックオフを守る）、その最新の観測で予約・クレーム（必須の窓・鮮度・安全バッファ・他の予約を引いた残量）を検証する。取得に失敗した・窓が解析できない・バックオフ中のときは、以前の良い値へ戻らず `QUOTA_REFRESH_FAILED` で拒否する（予約・スロットは取らない）。続けて、ゲート（スナップショットの鮮度・ルートの存在・`driverKind`・使用量観測の有効性・課金証拠の鮮度）を `t3` 起動前に再実行する。プローブ待ちの間にスナップショットが鮮度切れ・差し替えになった場合も、待機後に読み直して拒否する。
 5. 起動後に実際のプロバイダー・モデルを照合し、不一致なら以降の委譲を停止する。
 
 スナップショットの鮮度は `quota.maxAgeSeconds`（既定 300 秒）です。超過・未提出・不正なスナップショットは**エラーではなく** `catalog-missing`（安全停止）で、`plan_task` / `dispatch_task` の直前に渡し直します。

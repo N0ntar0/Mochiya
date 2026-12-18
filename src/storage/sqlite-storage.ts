@@ -13,6 +13,7 @@
  *   累積カウンタ（`internal_retry_count` / `replan_count`）の減少を拒否する（二重の防御）。
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type { z } from 'zod';
@@ -99,6 +100,8 @@ import {
   writeLease,
 } from './writer-lease.ts';
 import type { WriterLeaseOptions, WriterLeaseState } from './writer-lease.ts';
+import { checkDbFiles } from './db-file-guard.ts';
+import type { DbFileIdentity } from './db-file-guard.ts';
 
 // ---------------------------------------------------------------------------
 // エラー
@@ -1088,8 +1091,14 @@ export class SqliteStorage implements QuotaStorage {
   #leaseToken: string | null = null;
   /** 最外側のトランザクションで、リースの確認（フェンス）が済んだか。最外側が終わるたびに戻す。 */
   #fenceChecked = false;
+  /** リース対象のファイル DB の絶対パス（`:memory:`・リース不要なら null）。ハードリンク検査（R8-1）に使う。 */
+  readonly #leasedDbPath: string | null;
+  /** 取得時に記録した DB 本体の同一性。以降の確認で、別のファイルへの入れ替え・`nlink > 1` を検出する。 */
+  #dbIdentity: DbFileIdentity | null = null;
 
   constructor(options: SqliteStorageOptions) {
+    this.#leasedDbPath =
+      options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath) ? resolve(options.dbPath) : null;
     this.#db = new DatabaseSync(options.dbPath, { enableForeignKeyConstraints: true, timeout: 5000 });
     this.#db.exec('PRAGMA busy_timeout = 5000');
     this.#db.exec('PRAGMA foreign_keys = ON');
@@ -1166,10 +1175,13 @@ export class SqliteStorage implements QuotaStorage {
   /**
    * いまもこのストレージが DB の起動可能ライターか（DB の行が自分のトークンと epoch のまま）。同期。読めなければ false（fail-closed）。
    * リースを要求していない（`not-required`）ストレージは true。書込みの安全性はこの確認ではなく、書込みごとのフェンスが保証する。
+   * ファイル DB では、本体・`-wal`・`-shm` が `nlink > 1`（ハードリンク）でなく、取得時と同じファイルであることも確認する（R8-1。同期）。
    */
   holdsWriterLease(): boolean {
     if (this.#lease.status === 'not-required') return true;
     if (this.#lease.status !== 'held' || this.#leaseToken === null || !this.#db.isOpen) return false;
+    // R8-1: DB ファイルがハードリンクされた（別のパスから別の WAL で同じ DB 本体を開ける）・入れ替えられたら保持していない扱い
+    if (!this.#dbFilesIntact()) return false;
     try {
       return leaseMatches(this.#db, this.#leaseToken, this.#lease.epoch);
     } catch {
@@ -1186,8 +1198,16 @@ export class SqliteStorage implements QuotaStorage {
   #fence(): void {
     if (this.#lease.status === 'not-required' || this.#fenceChecked) return;
     if (this.#lease.status === 'not-held' || this.#leaseToken === null) throw new WriterLeaseNotHeldError();
+    // R8-1: ハードリンクされた DB では、別のプロセスが別の WAL で書ける。以降の書込みはリースを失ったものとして拒否する
+    if (!this.#dbFilesIntact()) throw new WriterLeaseLostError();
     if (!leaseMatches(this.#db, this.#leaseToken, this.#lease.epoch)) throw new WriterLeaseLostError();
     this.#fenceChecked = true;
+  }
+
+  /** リース対象のファイル DB が、取得時と同じファイルのままハードリンクされていないか（R8-1）。対象外（`:memory:` 等）は true。 */
+  #dbFilesIntact(): boolean {
+    if (this.#leasedDbPath === null) return true;
+    return checkDbFiles(this.#leasedDbPath, this.#dbIdentity).ok;
   }
 
   /**
@@ -1195,6 +1215,14 @@ export class SqliteStorage implements QuotaStorage {
    * 一括で行う。負けたときは何も書かない。別のライターが長く書込みロックを持っていて待ちきれない場合も取得失敗（`io-error`）。
    */
   #acquireWriterLease(options: WriterLeaseOptions): void {
+    // R8-1: ハードリンクされた DB は、別のパス（別の WAL）から別のプロセスが同時にライターになれるので、何も書かずに取得を拒否する
+    if (this.#leasedDbPath !== null) {
+      const pre = checkDbFiles(this.#leasedDbPath, null);
+      if (!pre.ok) {
+        this.#lease = { status: 'not-held', denial: pre.reason === 'hardlinked' ? 'db-hardlinked' : 'io-error' };
+        return;
+      }
+    }
     try {
       this.transaction(() => {
         const decision = decideLease(this.#db, options);
@@ -1206,6 +1234,23 @@ export class SqliteStorage implements QuotaStorage {
         this.#leaseToken = writeLease(this.#db, decision.epoch, options);
         this.#lease = { status: 'held', epoch: decision.epoch };
       });
+      if (this.#lease.status === 'held' && this.#leasedDbPath !== null) {
+        // 取得後に本体の同一性を記録する。この間にハードリンクされていたら（競合）、取ったリースを返して拒否する
+        const post = checkDbFiles(this.#leasedDbPath, null);
+        if (post.ok && post.identity !== null) {
+          this.#dbIdentity = post.identity;
+        } else {
+          if (this.#leaseToken !== null) {
+            try {
+              deleteLease(this.#db, this.#leaseToken);
+            } catch {
+              // 消せなければ、古いリースとして次の起動が（pid 不在を証明して）引き継ぐ
+            }
+          }
+          this.#leaseToken = null;
+          this.#lease = { status: 'not-held', denial: !post.ok && post.reason === 'hardlinked' ? 'db-hardlinked' : 'io-error' };
+        }
+      }
     } catch (error) {
       if (/locked|busy/i.test(error instanceof Error ? error.message : '')) {
         this.#leaseToken = null;

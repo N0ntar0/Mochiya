@@ -937,7 +937,7 @@ describe('R7-2: DB パスの別名（シンボリックリンク・ハードリ�
     s1.release();
   });
 
-  it('ハードリンクの別名: WAL モードの SQLite 自体が開くのを拒否するか、開けてもライターにならない（二重ライターにならない）。ハードリンクを作れない環境では not-run', (t) => {
+  it('ハードリンクの別名: 2 つ目はライターにならない（R8-1: SQLite は開くのを拒否せず別の WAL を使うので、ファイルシステムの nlink で拒否する）。ハードリンクを作れない環境では not-run', (t) => {
     const dbPath = join(tempDir('r7-2-hard'), 'state db.sqlite');
     const s1 = node(dbPath);
     const hard = `${dbPath}.hard`;
@@ -948,15 +948,11 @@ describe('R7-2: DB パスの別名（シンボリックリンク・ハードリ�
       t.skip(`not-run: hard links cannot be created on this platform/filesystem (${(error as NodeJS.ErrnoException).code ?? 'unknown'})`);
       return;
     }
-    let second: Node | null = null;
-    let openError: unknown = null;
-    try {
-      second = node(hard);
-    } catch (error) {
-      openError = error;
-    }
-    assert.ok(openError !== null || second?.isWriter === false, 'ハードリンク経由で 2 つ目のライターが生まれた');
-    second?.release();
+    const second = node(hard);
+    assert.equal(second.isWriter, false, 'ハードリンク経由で 2 つ目のライターが生まれた');
+    assert.deepEqual(second.storage.writerLease, { status: 'not-held', denial: 'db-hardlinked' });
+    assert.equal(s1.storage.holdsWriterLease(), false, '別名ができた後は、先に取った S1 も（外部起動直前のガードで）保持していない扱い');
+    second.release();
     s1.release();
   });
 });

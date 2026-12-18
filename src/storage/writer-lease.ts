@@ -3,7 +3,8 @@
  *
  * 1 つの SQLite DB に対して「外部プロセスを起動できる（launch-capable）サービス」は同時に 1 つだけにする。リースは**DB ファイル自身の
  * 1 行**（`writer_lease`）で表す。ロックファイルのようにパスで識別しないので、シンボリックリンクなど同じ DB を指す別名はすべて同じ
- * リースを見る（R7-2。ハードリンクは WAL モードの SQLite 自体が開くのを拒否する）。
+ * リースを見る（R7-2）。**ハードリンクだけは別の WAL になり行で排他できない**ので、DB 本体・`-wal`・`-shm` の `nlink > 1` を
+ * ファイルシステム側で拒否する（R8-1、`db-file-guard.ts`）。
  *
  * - 取得は `BEGIN IMMEDIATE` の中で行う。行が無ければ `epoch = 1` で作る。行があり、その所有者が**この**ホストで存在しないと
  *   証明できる（`process.kill(pid, 0)` が `ESRCH`）ときだけ、新しい所有者トークンと `epoch = epoch + 1` で引き継ぐ。それ以外
@@ -19,7 +20,7 @@ import { hostname as osHostname } from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 
 /** リースの取得に失敗した理由（診断用の固定語彙。入力値を含めない）。 */
-export type WriterLeaseDenial = 'held-by-live-process' | 'held-by-other-host' | 'record-unreadable' | 'io-error';
+export type WriterLeaseDenial = 'held-by-live-process' | 'held-by-other-host' | 'record-unreadable' | 'io-error' | 'db-hardlinked';
 
 /** リースを保持しない（取得できなかった）ストレージで書込みを試みた。固定の拒否コード。 */
 export const WRITER_LEASE_HELD_CODE = 'writer-lease-held';

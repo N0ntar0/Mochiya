@@ -57,6 +57,12 @@ export const WRITER_LEASE_NOT_HELD_MESSAGE =
   'plan_task / dispatch_task / cancel_run / replan_task / report_result 等の状態変更ツールは writer-lease-held で拒否されます）。' +
   '別の --db を指定するか、もう一方のプロセスを停止してから起動し直してください。';
 
+/** `--live` で、DB ファイル（または `-wal` / `-shm`）がハードリンクされていて書込み権を取れないときに stderr へ出す案内（R8-1）。 */
+export const DB_HARDLINKED_MESSAGE =
+  'mochiya: この DB ファイル（または -wal / -shm）がハードリンクされている（nlink > 1）ため、書込み権（起動可能ライターのリース）を取得できません。' +
+  '別名で開いたプロセスが別の WAL で同時に書き、二重起動になるのを防ぐためです（読み取り専用で動作し、状態変更ツールは writer-lease-held で拒否されます）。' +
+  'ハードリンクを解除し、実パスだけを --db に指定して起動し直してください。';
+
 export const EXIT = { ok: 0, error: 1, usage: 2, halted: 3 } as const;
 
 export interface CliWriter {
@@ -265,7 +271,8 @@ async function openLiveRuntime(
     (deps.stderr ?? process.stderr).write(`mochiya: --catalog was not loaded (${runtime.catalogLoad.reason}); all routes are catalog-missing\n`);
   }
   if (runtime.writerLease?.status === 'not-held') {
-    (deps.stderr ?? process.stderr).write(`${WRITER_LEASE_NOT_HELD_MESSAGE}（理由: ${runtime.writerLease.denial}）\n`);
+    const message = runtime.writerLease.denial === 'db-hardlinked' ? DB_HARDLINKED_MESSAGE : WRITER_LEASE_NOT_HELD_MESSAGE;
+    (deps.stderr ?? process.stderr).write(`${message}（理由: ${runtime.writerLease.denial}）\n`);
   }
   return runtime;
 }

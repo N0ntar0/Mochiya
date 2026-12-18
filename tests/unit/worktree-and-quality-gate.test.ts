@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -1398,67 +1398,40 @@ describe('cleanupWorktree', () => {
     assert.equal(readFileSync(join(w.dir, 'x.local'), 'utf8'), 'precious-before-move');
     rmSync(join(w.dir, 'x.local'));
 
-    // 3. R12-2 & R13-2 核心（POSIX 実 cwd 保持プロセス）:
-    //    退避後の再検査・ls-files -s -z 完了直後に、cwd 保持プロセスが
-    //    (a) ignore ファイル late.local を新規作成、または (b) 追跡ファイル app/index.ts を遅延上書きしても
-    //    vault 隔離＋blob SHA 照合＋非再帰 rmdir(2) により両方とも 100% 無傷保全される
-    if (process.platform !== 'win32') {
-      for (const lateKind of ['ignored-file', 'tracked-edit'] as const) {
-        const targetRel = lateKind === 'ignored-file' ? 'late.local' : 'app/index.ts';
-        const expectedContent = lateKind === 'ignored-file' ? 'precious-late' : 'precious-tracked-late\n';
-        const childScript = `
-          const fs = require('node:fs');
-          process.stdin.setEncoding('utf8');
-          process.stdout.write('READY\\n');
-          process.stdin.once('data', () => {
-            fs.writeFileSync(${JSON.stringify(targetRel)}, ${JSON.stringify(expectedContent)});
-            process.stdout.write('WRITTEN\\n');
-            process.exit(0);
-          });
-        `;
-        const holder = spawn(process.execPath, ['-e', childScript], { cwd: w.dir, stdio: ['pipe', 'pipe', 'ignore'] });
-        const waitLine = (expected: string): Promise<void> =>
-          new Promise((res, rej) => {
-            let buf = '';
-            const onData = (chunk: Buffer) => {
-              buf += chunk.toString('utf8');
-              if (buf.includes(expected)) {
-                holder.stdout.off('data', onData);
-                res();
-              }
-            };
-            holder.stdout.on('data', onData);
-            holder.once('error', rej);
-          });
-        await waitLine('READY');
-
-        let lateInjected = false;
-        const lateRunner: ProcessRunner = {
-          async run(command, args, opts) {
-            const out = await runner.run(command, args, opts);
-            // 退避先での追跡ファイル列挙（`ls-files -s -z`）直後に cwd 保持プロセスへ書かせる
-            if (!lateInjected && gitSubcommand(args) === 'ls-files' && args.includes('-s') && args.includes('-z')) {
-              lateInjected = true;
-              holder.stdin.write('go\n');
-              await waitLine('WRITTEN');
-            }
-            return out;
-          },
-        };
-        const keptLate = await cleanupWorktree({ runner: lateRunner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
-        assert.equal(lateInjected, true, lateKind);
-        assert.equal(keptLate.removed, false, lateKind);
-        assert.equal(keptLate.preservedDirty, true, lateKind);
-        assert.equal(
-          readFileSync(join(w.dir, targetRel), 'utf8'),
-          expectedContent,
-          `${lateKind}: 退避後再検査の直後に書かれた ${targetRel} も絶対に消失しない`,
-        );
-        if (lateKind === 'ignored-file') {
-          rmSync(join(w.dir, 'late.local'));
-        } else {
-          await g(w.dir, 'checkout', '-q', '--', 'app/index.ts');
-        }
+    // 3. R12-2 & R13-2 核心（退避後・ls-tree 完了直後の遅延書込み）:
+    //    退避先 stagingDir へ (a) ignore ファイル late.local 新規作成、(b) 追跡ファイル app/index.ts 遅延上書きが起きても
+    //    vault 隔離＋不変 HEAD blob SHA 照合＋非再帰 rmdir(2) により両方とも 100% 無傷保全される
+    for (const lateKind of ['ignored-file', 'tracked-edit'] as const) {
+      const targetRel = lateKind === 'ignored-file' ? 'late.local' : 'app/index.ts';
+      const expectedContent = lateKind === 'ignored-file' ? 'precious-late' : 'precious-tracked-late\n';
+      let capturedStagingDir = '';
+      let lateInjected = false;
+      const lateRunner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && capturedStagingDir === '') {
+            capturedStagingDir = args[args.length - 1] ?? '';
+          }
+          const out = await runner.run(command, args, opts);
+          if (!lateInjected && gitSubcommand(args) === 'ls-tree' && capturedStagingDir !== '') {
+            lateInjected = true;
+            write(capturedStagingDir, targetRel, expectedContent);
+          }
+          return out;
+        },
+      };
+      const keptLate = await cleanupWorktree({ runner: lateRunner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+      assert.equal(lateInjected, true, lateKind);
+      assert.equal(keptLate.removed, false, lateKind);
+      assert.equal(keptLate.preservedDirty, true, lateKind);
+      assert.equal(
+        readFileSync(join(w.dir, targetRel), 'utf8'),
+        expectedContent,
+        `${lateKind}: 退避後再検査の直後に書かれた ${targetRel} も絶対に消失しない`,
+      );
+      if (lateKind === 'ignored-file') {
+        rmSync(join(w.dir, 'late.local'));
+      } else {
+        await g(w.dir, 'checkout', '-q', '--', 'app/index.ts');
       }
     }
 
@@ -1466,6 +1439,138 @@ describe('cleanupWorktree', () => {
     const removed = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
     assert.equal(removed.removed, true, JSON.stringify(removed));
     assert.equal(existsSync(w.dir), false);
+  });
+
+  it('R14-1〜R14-5: 退避後のステージ変更・復元競合時の未照合保持・オープン FD/cwd 検知・chmod 755 変更・.gitattributes CRLF をすべて正確に処理する', async () => {
+    // R14-1: 退避後の clean 検査完了後、ls-tree 前に app/index.ts を変更して git add しても、不変 HEAD ツリー基準で検知・保全する
+    {
+      const fx = await makeRepo();
+      const w = await makeWorktree(fx, 'r141-staged');
+      let stagingDir = '';
+      let staged = false;
+      const r141Runner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir === '') {
+            stagingDir = args[args.length - 1] ?? '';
+          }
+          if (!staged && gitSubcommand(args) === 'ls-tree' && stagingDir !== '') {
+            staged = true;
+            write(stagingDir, 'app/index.ts', 'STAGED LATE CHANGE\n');
+            await g(stagingDir, 'add', 'app/index.ts');
+          }
+          return runner.run(command, args, opts);
+        },
+      };
+      const res = await cleanupWorktree({ runner: r141Runner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+      assert.equal(staged, true);
+      assert.equal(res.removed, false);
+      assert.equal(res.preservedDirty, true);
+      assert.equal(readFileSync(join(w.dir, 'app/index.ts'), 'utf8'), 'STAGED LATE CHANGE\n');
+      assert.match(await g(w.dir, 'status', '--porcelain=v1'), /M\s+app\/index\.ts/);
+    }
+
+    // R14-2: vault 退避中に未照合変更ファイル（FIRST）の元パスへ別ファイル（SECOND）が競合しても、FIRST も SECOND も削除せず両方保全する
+    {
+      const fx = await makeRepo();
+      const w = await makeWorktree(fx, 'r142-conflict');
+      let stagingDir = '';
+      let injectedFirst = false;
+      let injectedSecond = false;
+      const r142Runner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir === '') {
+            stagingDir = args[args.length - 1] ?? '';
+          }
+          const out = await runner.run(command, args, opts);
+          if (!injectedFirst && gitSubcommand(args) === 'ls-tree' && stagingDir !== '') {
+            injectedFirst = true;
+            write(stagingDir, 'app/index.ts', 'FIRST_PRECIOUS\n');
+          } else if (injectedFirst && !injectedSecond && gitSubcommand(args) === 'hash-object' && args.some((a) => a.includes('app/index.ts'))) {
+            injectedSecond = true;
+            write(stagingDir, 'app/index.ts', 'SECOND_PRECIOUS\n');
+          }
+          return out;
+        },
+      };
+      const res = await cleanupWorktree({ runner: r142Runner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+      assert.equal(injectedFirst, true);
+      assert.equal(injectedSecond, true);
+      assert.equal(res.removed, false);
+      assert.equal(res.preservedDirty, true);
+      assert.equal(res.code, 'RESTORE_CONFLICT');
+      assert.equal(readFileSync(join(w.dir, 'app/index.ts'), 'utf8'), 'SECOND_PRECIOUS\n', 'SECOND が元パスに保全されている');
+      // FIRST は vault 側に未削除で残っていることを実ファイル探索で検証
+      const parentEntries = readdirSync(dirname(w.dir)).filter((n) => n.startsWith('.mochiya-cleanup-'));
+      let foundFirst = false;
+      for (const pe of parentEntries) {
+        const pDir = join(dirname(w.dir), pe);
+        for (const ve of readdirSync(pDir).filter((n) => n.startsWith('.vault-'))) {
+          const vDir = join(pDir, ve);
+          for (const f of readdirSync(vDir)) {
+            if (readFileSync(join(vDir, f), 'utf8') === 'FIRST_PRECIOUS\n') foundFirst = true;
+          }
+        }
+      }
+      assert.equal(foundFirst, true, '未照合の変更ファイル FIRST も vault 内にリンク数 >= 1 で保全されている');
+    }
+
+    // R14-3: 開いたままの r+ FD および cwd 保持子プロセスが存在する worktree は削除せず即座に保全する（Linux / Windows NTFS）
+    if (process.platform === 'linux') {
+      const fx = await makeRepo();
+      const w = await makeWorktree(fx, 'r143-open-fd');
+      const fd = openSync(join(w.dir, 'app/index.ts'), 'r+');
+      try {
+        const res = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+        assert.equal(res.removed, false);
+        assert.equal(res.preservedDirty, true);
+        assert.equal(res.code, 'WRITER_NOT_CONFIRMED_STOPPED');
+        assert.equal(existsSync(join(w.dir, 'app/index.ts')), true);
+      } finally {
+        closeSync(fd);
+      }
+      // FD を閉じればクリーンに削除できる
+      const removed = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+      assert.equal(removed.removed, true, JSON.stringify(removed));
+    }
+
+    // R14-4: 実行権限だけの変更（chmod 755）も退避後に検出して保全する（POSIX）
+    if (process.platform !== 'win32') {
+      const fx = await makeRepo();
+      const w = await makeWorktree(fx, 'r144-chmod');
+      let stagingDir = '';
+      let chmodded = false;
+      const r144Runner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir === '') {
+            stagingDir = args[args.length - 1] ?? '';
+          }
+          const out = await runner.run(command, args, opts);
+          if (!chmodded && gitSubcommand(args) === 'ls-tree' && stagingDir !== '') {
+            chmodded = true;
+            chmodSync(join(stagingDir, 'app/index.ts'), 0o755);
+          }
+          return out;
+        },
+      };
+      const res = await cleanupWorktree({ runner: r144Runner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+      assert.equal(chmodded, true);
+      assert.equal(res.removed, false);
+      assert.equal(res.preservedDirty, true);
+      assert.notEqual(lstatSync(join(w.dir, 'app/index.ts')).mode & 0o100, 0, '実行権限変更が保全されている');
+    }
+
+    // R14-5: .gitattributes に `app/shared.ts text eol=crlf` が設定された clean worktree が誤判定せず正しく削除できる
+    {
+      const fx = await makeRepo();
+      write(fx.repo, '.gitattributes', 'app/shared.ts text eol=crlf\n');
+      fx.base = await commitAll(fx.repo, 'add gitattributes eol=crlf');
+      const w = await makeWorktree(fx, 'r145-gitattributes-crlf');
+      // worktree 上で app/shared.ts が実際に CRLF でチェックアウトされていることを確認
+      assert.ok(readFileSync(join(w.dir, 'app/shared.ts'), 'utf8').includes('\r\n'), 'app/shared.ts は CRLF でチェックアウトされている');
+      const removed = await cleanupWorktree({ ...ctx, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+      assert.equal(removed.removed, true, JSON.stringify(removed));
+      assert.equal(existsSync(w.dir), false);
+    }
   });
 
   it('ベースリポジトリ・未登録パス・相対パスは対象にしない', async () => {

@@ -11,6 +11,7 @@
  * 実行: node --test tests/unit/distribution-hygiene.test.ts
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { describe, it } from 'node:test';
@@ -19,7 +20,27 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKIP_DIRS = new Set(['node_modules', '.git']);
 
+/**
+ * git 管理下なら、追跡中のファイルと未追跡かつ `.gitignore` で除外されていないファイル（コミットされ得るもの）を返す。
+ * 開発者の手元にある無視済みの個人ファイル（`LOCAL_RUN.md`・`.mochiya/` 等）は配布物ではないため対象外。
+ * git が使えない場合は null（ディレクトリ走査にフォールバックする）。
+ */
+function committableFiles(): string[] | null {
+  try {
+    const out = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out.split('\0').filter((rel) => rel !== '' && existsSync(join(repoRoot, rel)));
+  } catch {
+    return null;
+  }
+}
+
 function walk(dir: string, filter: (rel: string) => boolean = () => true): string[] {
+  const tracked = dir === repoRoot ? committableFiles() : null;
+  if (tracked !== null) return tracked.filter(filter).sort();
   const out: string[] = [];
   const visit = (current: string): void => {
     for (const entry of readdirSync(current, { withFileTypes: true })) {

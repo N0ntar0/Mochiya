@@ -1917,3 +1917,122 @@ describe('Round 1 独立レビュー回帰（R1-2 / R1-3 / R1-4 / R1-11 / R1-12 
     assert.equal(reads, 0, 'hostile getter must never be invoked');
   });
 });
+
+// ===========================================================================
+// AO-016 R3-1: 凍結カタログと起動直前の同期確認（beforeSpawn / freezeLaunch）
+// ===========================================================================
+
+describe('AO-016 R3-1: start の frozenCatalog / beforeSpawn と T3AgentRunner.freezeLaunch', () => {
+  it('beforeSpawn はバイナリ解決の後・runner.run の直前に同期で呼ばれる（間に await が無い）', async () => {
+    const events: string[] = [];
+    const fake = new FakeT3();
+    const adapter = new T3ThreadAdapter({
+      runner: {
+        run: (command, args, options) => {
+          events.push('run');
+          return fake.run(command, args, options);
+        },
+      },
+      resolver: {
+        resolve: () => {
+          events.push('resolve');
+          return '/opt/test/bin/t3';
+        },
+      },
+      catalogSource: () => CATALOG,
+      policy: POLICY,
+      now: () => NOW,
+    });
+    await adapter.start({
+      project: 'proj',
+      prompt: 'do it',
+      ...BASE,
+      wait: false,
+      beforeSpawn: () => {
+        events.push('check');
+        void Promise.resolve().then(() => events.push('microtask'));
+      },
+    });
+    const start = events.slice(0, events.indexOf('microtask') + 1);
+    assert.deepEqual(start, ['resolve', 'check', 'run', 'microtask'], 'check の直後に run が同期で呼ばれ、マイクロタスクはその後');
+  });
+
+  it('beforeSpawn が事前拒否を投げたら runner.run は呼ばれず、事前拒否（preLaunchRejected）として伝わる', async () => {
+    const { fake, adapter } = build();
+    await assert.rejects(
+      adapter.start({
+        project: 'proj',
+        prompt: 'do it',
+        ...BASE,
+        beforeSpawn: () => {
+          throw new T3AdapterRejectedError('quota-observation-stale', true);
+        },
+      }),
+      (e: unknown) => {
+        assert.ok(e instanceof T3AdapterRejectedError);
+        assert.deepEqual([e.reason, e.preLaunchRejected], ['quota-observation-stale', true]);
+        return true;
+      },
+    );
+    assert.equal(fake.calls.length, 0);
+  });
+
+  it('frozenCatalog を渡すと catalogSource を呼ばず（副作用なし）、凍結カタログだけで照合する', async () => {
+    let sourceCalls = 0;
+    const { fake, adapter } = build({
+      catalog: () => {
+        sourceCalls += 1;
+        return CATALOG;
+      },
+    });
+    const started = await adapter.start({ project: 'proj', prompt: 'do it', ...BASE, wait: false, frozenCatalog: CATALOG });
+    assert.equal(sourceCalls, 0);
+    assert.equal(fake.calls[0]?.[1], 'start');
+    assert.ok(started.threadId.length > 0);
+
+    // 凍結カタログにルートが無ければ（catalogSource が通る内容でも）拒否する
+    const narrowed = { providers: [] };
+    await assertRejected(adapter.start({ project: 'proj', prompt: 'do it', ...BASE, frozenCatalog: narrowed }), 'provider-missing');
+    assert.equal(sourceCalls, 0);
+    assert.equal(fake.calls.filter((c) => c[1] === 'start').length, 1);
+  });
+
+  it('T3AgentRunner: freezeLaunch の凍結値（課金・カタログ）で起動し、billingProvider は呼ばない。beforeSpawn が拒否すれば t3 を起動しない', async () => {
+    const fake = new FakeT3();
+    let sourceCalls = 0;
+    let billingCalls = 0;
+    const adapter = new T3ThreadAdapter({
+      runner: fake,
+      resolver: FOUND_RESOLVER,
+      catalogSource: () => {
+        sourceCalls += 1;
+        return CATALOG;
+      },
+      policy: POLICY,
+      now: () => NOW,
+    });
+    let reject = false;
+    const runner = new T3AgentRunner({
+      adapter,
+      project: 'proj',
+      billingProvider: () => {
+        billingCalls += 1;
+        return SUBSCRIPTION;
+      },
+      freezeLaunch: () => ({
+        billing: SUBSCRIPTION,
+        catalog: CATALOG,
+        assertUnchanged: () => {
+          if (reject) throw new T3AdapterRejectedError('catalog-changed', true);
+        },
+      }),
+    });
+    const H = hashIdempotencyKey('run-1:task-1:1');
+    await runner.launch(launchRequest(H));
+    assert.deepEqual([sourceCalls, billingCalls], [0, 0]);
+    reject = true;
+    await assert.rejects(runner.launch(launchRequest(hashIdempotencyKey('run-1:task-1:2'))), (e: unknown) => e instanceof T3AdapterRejectedError && e.reason === 'catalog-changed' && e.preLaunchRejected);
+    assert.equal(fake.calls.filter((c) => c[1] === 'start').length, 1, '拒否された起動は t3 start を呼ばない');
+    assert.throws(() => new T3AgentRunner({ adapter, project: 'proj' }), /billingProvider or freezeLaunch/);
+  });
+});

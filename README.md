@@ -22,7 +22,7 @@
 | **Phase 3〜5** | 任意 Workflows・統計・配布整備（AO-011〜014） | **未実装** | 任意 Workflows 連携、実績統計・自動最適化、インストーラー・汎用化 |
 | **非対応** | 通常チャット送信前の自動モデル切替 | **`unsupported`** | T3 Code 公開 API 非対応のため対象外（明示起動・外部オーケストレーションで対応） |
 
-> **現在の利用上の注意**: Controller（Phase 2〜3）のコードはマージ済みですが、既定の実行構成にはライブモデルカタログ・エージェント起動（AgentRunner）・実使用枠取得がまだ接続されていません。そのため `mochiya run` や MCP の `dispatch_task` は全経路を `catalog-missing` として安全側に停止し、何も起動しません。日常の開発で実用できるのは、`$mochiya` Skill（Phase 1・**明示起動・助言モード**）と、CLI の `doctor` / `plan --dry-run`（判断の記録のみ・外部起動なし）です。予算予約・並列上限・書込みスコープ・再委譲禁止のプログラム強制は、実行時の接続が入るまで実運用では有効になりません。
+> **現在の利用上の注意**: Controller（Phase 2〜3）のコードはマージ済みですが、既定の実行構成にはライブモデルカタログ・エージェント起動（AgentRunner）・実使用枠取得がまだ接続されていません。そのため `mochiya run` や MCP の `dispatch_task` は全経路を `catalog-missing` として安全側に停止し、何も起動しません。日常の開発で実用できるのは、`$mochiya` Skill（Phase 1・**明示起動・助言モード**）と、CLI の `doctor` / `plan --dry-run`（判断の記録のみ・外部起動なし）です。予算予約・並列上限・書込みスコープ・再委譲禁止のプログラム強制は、実行時の接続が入るまで実運用では有効になりません。明示 opt-in の `--live`（[クイックスタート 4](#4-実行時の接続live明示-opt-in)）でライブカタログ・課金/使用量確認・T3 起動を接続できます（既定は変わりません）。
 
 ---
 
@@ -69,10 +69,27 @@ node src/cli/index.ts doctor
 node src/cli/index.ts doctor --models .mochiya/models.yaml
 
 # 判断だけを記録する（外部起動なし）
-node src/cli/index.ts plan --dry-run --input <task.yaml> --models .mochiya/models.yaml
+node src/cli/index.ts plan --dry-run --input plan.yaml --models .mochiya/models.yaml
 ```
 
 個人用設定は [config/models.example.yaml](config/models.example.yaml) をコピーし、T3 Code の `orchestrator_capabilities` で確認した実在のモデル ID だけを書きます。
+
+### 4. 実行時の接続（`--live`、明示 opt-in）
+
+既定の構成は何も起動しません。T3 のライブカタログ・0 トークンの課金/使用量確認・`T3AgentRunner` を接続するには、`--live` を付けます（`plan` / `run` / `mcp` / `doctor`）。カタログは T3 の `orchestrator_capabilities` の出力を MCP の `submit_catalog_snapshot` か `--catalog <file>` で渡します（`--catalog` は `--live` 専用）。有効なスナップショットが無ければ全ルート `catalog-missing` で安全停止します。
+
+```bash
+# 接続状態の診断（カタログ・課金区分・プール別の使用量）
+node src/cli/index.ts doctor --live --catalog caps.json
+
+# 管理実行（unknown / paid-api の課金・不明な使用量・古いカタログは自動委譲しない）
+node src/cli/index.ts run --live --catalog caps.json --input run.yaml --models .mochiya/models.yaml
+
+# MCP サーバー（--live のときだけ submit_catalog_snapshot ツールを公開）
+node src/cli/index.ts mcp --live --models .mochiya/models.yaml
+```
+
+`plan.yaml`（`plan_task` の引数）と `run.yaml`（`{ plan, packet, ... }`）は形式が異なります。入力例と `refreshQuota: true` の位置は、[実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md)を参照してください。
 
 ---
 
@@ -89,8 +106,8 @@ node src/cli/index.ts plan --dry-run --input <task.yaml> --models .mochiya/model
 
 | 領域 | ドキュメント |
 |---|---|
-| 仕様正本（GitHub Issues） | [ISSUE_BACKLOG.md（AO-001〜AO-015 索引・ロードマップ）](ISSUE_BACKLOG.md) |
-| 利用マニュアル | [Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md) |
+| 仕様正本（GitHub Issues） | [ISSUE_BACKLOG.md（AO-001〜AO-016 索引・ロードマップ）](ISSUE_BACKLOG.md) |
+| 利用マニュアル | [Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md) / [実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md) |
 | 技術仕様 | [AO-001 全体設計原則（確定）](docs/specs/AO-001-design-principles.md) / [AO-004 タスク分析・実行モード](docs/specs/AO-004-task-analysis-and-modes.md) / [AO-005 ルーティング・使用枠管理](docs/specs/AO-005-routing-and-quota.md) |
 | アーキテクチャ決定 | [ADR-001 T3 Code 統合方式](docs/adr/001-t3-integration.md) |
 | 開発ガイド | [AGENTS.md](AGENTS.md) |

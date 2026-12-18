@@ -138,6 +138,17 @@ export interface AdmittedRoute {
 
 /** CLI 引数・スレッド ID に使う識別子の許可文字（先頭 `-` 禁止でオプション注入を防ぐ）。 */
 const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
+/**
+ * T3 のスレッド ID（`t3 thread start` が返す `threadId`。Mochiya の `externalRunId`）の許可形式。
+ *
+ * **検査は文字種・長さだけ**（先頭は英数字・以降は英数字と `._:-`・128 文字以内）で、CLI 引数への注入を防ぐ目的に限る。
+ * 実際の T3 のスレッド ID の形式は未検証のため、これ以上は絞っていない（AO-016 R4-4）。この検査は値が秘密でないことを保証しない。
+ *
+ * **信頼境界の例外**: スレッド ID は、再起動後の照合・取消（`show` / `configure` / `cancel` の引数）で同じスレッドを指す
+ * 照合キーなので、意図の外部実行 ID として DB・応答に**平文のまま**保持する（ハッシュ化すると照合できない）。秘密値ではなく、
+ * **T3 が発行した識別子だけ**を前提とする（ユーザー入力や他ツールの出力から作った値を渡さない）。同じ流れで T3 が観測する
+ * 他の値（実 provider / model / 権限モード等）は保持せず、サービス境界で許可リスト・不可逆ハッシュに置き換わる。
+ */
 const SAFE_THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ProviderOptionsSchema = z.record(z.string(), z.union([z.string(), z.boolean()]));
 
@@ -270,6 +281,17 @@ export interface StartThreadInput extends RouteRequest {
   wait?: boolean;
   /** 権限モードの要求。CLI では適用・事前検証できないため、指定すると拒否される。 */
   runtimeMode?: string;
+  /**
+   * 凍結済みのライブカタログ（AO-016 R3-1）。指定すると `catalogSource` を呼ばず（＝カタログ取得に伴うプローブ等の
+   * 副作用を起こさず）この値だけで照合する。起動直前の最終検証を通したスナップショットを渡すために使う。
+   */
+  frozenCatalog?: unknown;
+  /**
+   * 外部プロセス（`t3 thread start`）を起動する**直前**に、await を挟まず同期で呼ぶ最終確認（AO-016 R3-1）。
+   * 事前拒否（`T3AdapterRejectedError`、`preLaunchRejected: true`）を投げれば `t3` は起動しない。
+   * バイナリ解決の後・`ProcessRunner.run` 呼出しの直前に実行するので、それまでの待機・時計の進みを取り込める。
+   */
+  beforeSpawn?: () => void;
 }
 
 export interface ThreadRunResult extends RouteObservation {
@@ -364,6 +386,10 @@ function positional(text: string): string {
   return text.startsWith('-') ? `\n${text}` : text;
 }
 
+/**
+ * スレッド ID の文字種・長さの検査（`SAFE_THREAD_ID`）。秘密でないことの検査ではない: スレッド ID は T3 が発行した
+ * 照合キーとして平文で保持する前提の値だけを通す（信頼境界の例外。理由は `SAFE_THREAD_ID` の説明を参照）。
+ */
 function assertSafeThreadId(threadId: unknown): string {
   if (typeof threadId !== 'string' || !SAFE_THREAD_ID.test(threadId)) return reject('unsafe-argument');
   return threadId;
@@ -416,7 +442,7 @@ export class T3ThreadAdapter {
    * 起動後に実ルートを観測して `observedRoute` / `routeMatched` を返す。
    */
   async start(input: StartThreadInput): Promise<ThreadRunResult> {
-    const { route, providerOptions } = await this.admit(input);
+    const { route, providerOptions } = await this.admit(input, input.frozenCatalog === undefined ? undefined : () => input.frozenCatalog);
     if (input.runtimeMode !== undefined || this.policy.maxRuntimeMode !== undefined) reject('runtime-mode-requires-mcp');
     const project = assertSafeProject(input.project);
     const prompt = assertSafeText(input.prompt, 'message-required');
@@ -430,7 +456,7 @@ export class T3ThreadAdapter {
     if (wait) args.push('--wait');
     args.push('--json', project, positional(prompt));
 
-    const result = await this.exec(args);
+    const result = await this.exec(args, input.beforeSpawn);
     const parsed = this.parseRun(result, wait);
     const observation = await this.locks.run(parsed.threadId, () => this.observe(parsed.threadId, route, providerOptions));
     return { ...parsed, ...observation, startedAt };
@@ -541,11 +567,11 @@ export class T3ThreadAdapter {
 
   // ---- 内部 -----------------------------------------------------------------
 
-  private admit(request: Partial<RouteRequest> | undefined): Promise<AdmittedRoute> {
+  private admit(request: Partial<RouteRequest> | undefined, catalogSource: CatalogSource = this.catalogSource): Promise<AdmittedRoute> {
     return admitRoute(request, {
       policy: this.policy,
       now: this.now,
-      catalogSource: this.catalogSource,
+      catalogSource,
       effortOptionIds: this.effortOptionIds,
     });
   }
@@ -671,8 +697,13 @@ export class T3ThreadAdapter {
     return bin;
   }
 
-  private async exec(args: readonly string[]): Promise<ProcessRunResult> {
+  /**
+   * `t3` を実行する。`beforeSpawn` は、バイナリ解決の後・`runner.run` の呼出しの直前に同期で実行する（間に await はない）。
+   * 起動を止めたいときは `beforeSpawn` が事前拒否を投げる（`runner.run` は呼ばれない）。
+   */
+  private async exec(args: readonly string[], beforeSpawn?: () => void): Promise<ProcessRunResult> {
     const bin = this.resolveBinary();
+    beforeSpawn?.();
     let result: ProcessRunResult;
     try {
       result = await this.runner.run(bin, args, { timeoutMs: this.timeoutMs, maxOutputBytes: this.maxOutputBytes });
@@ -741,13 +772,28 @@ export interface T3AgentRunnerOptions {
   adapter: T3ThreadAdapter;
   /** 照合・既定起動先の T3 プロジェクト（ID またはパス）。 */
   project: string;
-  /** ルートごとの課金証拠（`AgentLaunchRequest` は課金証拠を持たないため注入する）。 */
-  billingProvider: (route: RouteKey) => BillingEvidence | Promise<BillingEvidence>;
+  /** ルートごとの課金証拠（`AgentLaunchRequest` は課金証拠を持たないため注入する）。`freezeLaunch` 未指定のときに使う。 */
+  billingProvider?: (route: RouteKey) => BillingEvidence | Promise<BillingEvidence>;
+  /**
+   * 凍結した起動コンテキストを作る（AO-016 R3-1）。指定すると `billingProvider` の代わりに使い、ここが**最後の**検証・
+   * 観測の場になる。ここを通った後の `admitRoute` / カタログ照合 / バイナリ解決 / 起動は、返した凍結値だけを読み、
+   * プローブや再取得をしない。`assertUnchanged` は外部プロセス起動の直前（await なし）に同期で呼ばれる。
+   */
+  freezeLaunch?: (request: AgentLaunchRequest) => FrozenLaunch | Promise<FrozenLaunch>;
   /** `workspaceRef` から T3 プロジェクトを決める（未指定なら `project` を使う）。 */
   resolveProject?: (workspaceRef: string | null) => string;
   promptBuilder?: (packet: TaskPacket) => string;
   interrupt?: T3InterruptPort;
   now?: () => Date;
+}
+
+/** 起動直前の最終検証を通した時点の凍結済みコンテキスト（AO-016 R3-1）。 */
+export interface FrozenLaunch {
+  billing: BillingEvidence;
+  /** 凍結済みのライブカタログ。起動の照合はこれだけを読む。 */
+  catalog: unknown;
+  /** 起動の直前に同期で呼ぶ最終確認。凍結後に観測・スナップショットが変わった／鮮度が切れた／サービスの起動許可が撤回されたなら事前拒否を投げる。 */
+  assertUnchanged: () => void;
 }
 
 /** 既定のプロンプト。タスクパケット（JSON）をそのまま渡す。 */
@@ -787,6 +833,7 @@ export class T3AgentRunner implements AgentRunner {
   private readonly adapter: T3ThreadAdapter;
   private readonly project: string;
   private readonly billingProvider: T3AgentRunnerOptions['billingProvider'];
+  private readonly freezeLaunch: T3AgentRunnerOptions['freezeLaunch'];
   private readonly resolveProject: (workspaceRef: string | null) => string;
   private readonly promptBuilder: ((packet: TaskPacket) => string) | undefined;
   private readonly interrupt: T3InterruptPort | undefined;
@@ -796,6 +843,8 @@ export class T3AgentRunner implements AgentRunner {
     this.adapter = options.adapter;
     this.project = options.project;
     this.billingProvider = options.billingProvider;
+    this.freezeLaunch = options.freezeLaunch;
+    if (options.billingProvider === undefined && options.freezeLaunch === undefined) throw new Error('T3AgentRunner requires billingProvider or freezeLaunch');
     this.resolveProject = options.resolveProject ?? (() => options.project);
     this.promptBuilder = options.promptBuilder;
     this.interrupt = options.interrupt;
@@ -804,7 +853,8 @@ export class T3AgentRunner implements AgentRunner {
 
   async launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
     const title = mochiyaTitleTag(request.idempotencyKeyHash);
-    const billing = await this.billingProvider(request.route);
+    const frozen: Partial<FrozenLaunch> & { billing: BillingEvidence } =
+      this.freezeLaunch !== undefined ? await this.freezeLaunch(request) : { billing: await (this.billingProvider as NonNullable<typeof this.billingProvider>)(request.route) };
     const resolvedBin = this.adapter.peekResolvedBinary();
     const prompt =
       this.promptBuilder !== undefined
@@ -817,12 +867,15 @@ export class T3AgentRunner implements AgentRunner {
       prompt,
       route: request.route,
       providerOptions: request.providerOptions,
-      billing,
+      billing: frozen.billing,
       title,
       wait: false,
+      ...(frozen.catalog === undefined ? {} : { frozenCatalog: frozen.catalog }),
+      ...(frozen.assertUnchanged === undefined ? {} : { beforeSpawn: frozen.assertUnchanged }),
       ...(request.runtimeMode === undefined ? {} : { runtimeMode: request.runtimeMode }),
     });
     return {
+      // T3 が発行したスレッド ID。照合キーとして平文で保持される信頼境界の例外（`SAFE_THREAD_ID` の説明を参照）
       externalRunId: started.threadId,
       observedRoute: started.observedRoute,
       observedModel: started.observed === null ? null : { providerInstanceId: started.observed.providerInstanceId, modelId: started.observed.model },

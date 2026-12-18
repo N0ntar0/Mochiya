@@ -276,7 +276,8 @@ const ROUTE: RouteKey = { providerInstanceId: 'provider-a', modelId: 'model-a', 
 
 describe('全永続テーブルの秘密値非残留（ホワイトリスト保存 + 伏せ字化 + 冪等キーのハッシュ化）', async () => {
   const dbPath = join(tempDir, 'secrets state.sqlite');
-  const storage = new SqliteStorage({ dbPath });
+  // writer_lease にも 1 行入れる（全テーブル走査の対象）。すべての書込みが（フェンス付きの）リース経路を通る
+  const storage = new SqliteStorage({ dbPath, writerLease: {} });
   const runner = new SecretEchoRunner();
   const controller = new ControllerCore({ storage, policy, runner, now: () => new Date(NOW) });
   const rawIdempotencyKeys: string[] = [];
@@ -401,6 +402,8 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     rawKeyInsertError = error;
   }
   storage.dispatchIntents.insert(withUnlisted({ ...directIntent, idempotencyKeyHash: hashIdempotencyKey(idemKey3) }, 'intent'));
+  // --- dispatch_launch_stages（R8-2: 外部起動の段階マーカー。識別子・整数・時刻だけを保存する）------------------
+  storage.recordIntentStage('intent-direct', NOW);
 
   // --- decisions ------------------------------------------------------------
   const dry = controller.planDryRun({

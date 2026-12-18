@@ -10,9 +10,12 @@
  * - 失敗時は例外を投げず `schemaStatus: 'invalid'` / `windows: []` / `completeness: 'partial'`。
  * - `usedPercent` が範囲外・非有限・型不正ならスナップショット全体を invalid にする（クランプしない）。
  * - `primary: null` は「不明」であり 0% 使用ではない。`remainingPercent: null` / `confidence: 'unknown'` の窓にする。
- * - `errors` は固定文言を `redactText()` に通したものだけ。生 stderr・応答の断片は含めない。
+ * - `errors` は固定文言を `redactText()` に通したものだけ。生 stderr・応答の断片・応答由来のキー名は含めない。
+ * - 応答由来の識別子（`rateLimitsByLimitId` のキー = 追加 `limitId`）は、そのまま `windowId` へ入れず、
+ *   固定プレフィックス付き SHA-256 の不可逆ハッシュ（`win_<32 hex>`）へ写す。同じ入力は常に同じ値（追跡は安定）で、
+ *   英数字だけの秘密値様のキーが永続化・出力へ残らない（AO-016 R2-2）。設定（`limitModelIds`）は生の `limitId` で引く。
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
@@ -37,6 +40,14 @@ export const DEFAULT_CODEX_API_KEY_ENV_NAMES: readonly string[] = ['OPENAI_API_K
 export const DEFAULT_CODEX_SUBSCRIPTION_AUTH_METHODS: readonly string[] = ['chatgpt', 'oauth'];
 
 const PAID_AUTH_METHOD = /api|key/i;
+
+/**
+ * 応答由来の識別子を、永続化できる不可逆の窓 ID（`win_<32 hex>`）へ写す。固定プレフィックス付き SHA-256 の
+ * 先頭 128 bit。同じ入力は常に同じ出力（プロセスをまたいで安定）。生の値は復元できない。
+ */
+export function hashWindowIdentity(value: string): string {
+  return `win_${createHash('sha256').update(`mochiya:window-identity:v1\0${value}`, 'utf8').digest('hex').slice(0, 32)}`;
+}
 
 /** `limitId` / `planType` に許す文字（永続化する識別子として安全な範囲）。 */
 const SAFE_IDENTIFIER = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -240,14 +251,15 @@ export class CodexQuotaSource implements QuotaSource {
     for (const [limitId, limit] of Object.entries(result.rateLimitsByLimitId ?? {})) {
       if (mainLimitId !== null && limitId === mainLimitId) continue;
       if (!SAFE_IDENTIFIER.test(limitId)) return this.#failParsed(observedAt, 'unsafe limit identifier');
-      const rawModels = this.#options.limitModelIds?.[limitId];
+      const limitModelIds = this.#options.limitModelIds;
+      const rawModels = limitModelIds !== undefined && Object.hasOwn(limitModelIds, limitId) ? limitModelIds[limitId] : undefined;
       const models = rawModels?.filter((model) => model.trim() !== '');
       for (const { slot, fallbackKind } of SLOTS) {
         const extra = limit[slot];
         if (extra === null) continue; // 追加枠の未報告は「その枠なし」。不明窓は作らない。
         const built = buildWindow(extra, {
           ...ctx,
-          windowId: `${limitId}:${slot}`,
+          windowId: hashWindowIdentity(`${limitId}:${slot}`),
           fallbackKind,
           scope: 'model',
           required: false,
@@ -439,12 +451,33 @@ function launchErrorCode(error: unknown): string {
   return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? ` (${code})` : '';
 }
 
-/** Zod の指摘をパスとコードだけに要約する（受け取った値は含めない）。 */
+/** 応答スキーマが定義する固定のフィールド名。ここに無いパス要素（応答由来のレコードキーなど）は `*` に伏せる。 */
+const SCHEMA_FIELD_NAMES: ReadonlySet<string> = new Set([
+  'rateLimits',
+  'rateLimitsByLimitId',
+  'ordinaryUsageAllowed',
+  'limitId',
+  'primary',
+  'secondary',
+  'credits',
+  'planType',
+  'usedPercent',
+  'windowDurationMins',
+  'resetsAt',
+  'hasCredits',
+  'unlimited',
+  'balance',
+]);
+
+/**
+ * Zod の指摘をパスとコードだけに要約する（受け取った値は含めない）。パス要素は、固定のフィールド名と配列添字だけを残し、
+ * 応答由来のレコードキー（追加 `limitId` など）は `*` に伏せる（`errors` は永続化されるため）。
+ */
 function describeIssues(error: z.ZodError): string {
   return error.issues
     .slice(0, 3)
     .map((issue) => {
-      const path = issue.path.map((segment) => String(segment).replace(/[^A-Za-z0-9_.-]/g, '?').slice(0, 32)).join('.');
+      const path = issue.path.map((segment) => (typeof segment === 'number' ? String(segment) : SCHEMA_FIELD_NAMES.has(segment) ? segment : '*')).join('.');
       return `${path === '' ? '<root>' : path}:${issue.code}`;
     })
     .join(', ');

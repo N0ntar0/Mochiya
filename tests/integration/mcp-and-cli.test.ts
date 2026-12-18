@@ -17,7 +17,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PlatformBinaryResolver, T3AgentRunner, T3ThreadAdapter } from '../../src/adapters/index.ts';
+import { PlatformBinaryResolver, T3AdapterRejectedError, T3AgentRunner, T3ThreadAdapter } from '../../src/adapters/index.ts';
 import type { LiveCatalog } from '../../src/adapters/index.ts';
 import { createPathBinaryResolver, runDoctor } from '../../src/cli/doctor.ts';
 import type { DoctorReport } from '../../src/cli/doctor.ts';
@@ -38,7 +38,10 @@ import type { ExecutionEnvironment, ModelsConfig, PolicyConfig, PoolSnapshot, Qu
 import { level5 } from '../../src/core/mode-planner/planner.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 import { ENFORCEMENT_NOTICE, MOCHIYA_TOOL_NAMES, MochiyaOrchestratorService, MochiyaStdioMcpServer } from '../../src/mcp/index.ts';
+import { ROUTE_MISMATCH_HALT_REASON } from '../../src/mcp/service.ts';
 import type { MochiyaToolResult, RouteCatalogSnapshot } from '../../src/mcp/index.ts';
+import { createLaunchTokenIssuer } from '../../src/mcp/service.ts';
+import type { LaunchToken, LaunchTokenVerifier, ObservingQuotaSource, QuotaObservation } from '../../src/mcp/service.ts';
 import { SqliteStorage } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1966,5 +1969,1291 @@ describe('Round 1 独立レビュー回帰（R1-1〜R1-11 結合テスト）', (
     assert.deepEqual(recov2.haltedRuns, [str(planned2.runId)], 'missing expectation checkpoint must fail-closed on unverifiable partial model');
     h.storage.close();
     h2.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-016 R2-1: 起動直前の再検証（観測ソースが自前で観測・世代を管理するライブ構成）
+// ---------------------------------------------------------------------------
+
+describe('R2-1: dispatch_task は起動直前に、予約に使った観測より新しい観測を取り込み、予約を再評価する', () => {
+  interface Entry {
+    generation: number;
+    session: number;
+    weekly: number;
+    observedAt?: string;
+    fail?: boolean;
+  }
+
+  /** 呼び出し順に台本どおりの観測を返す `ObservingQuotaSource`（0: plan の refreshQuota / 1: dispatch の再取得 / 2: 起動直前の再検証）。 */
+  class ScriptedObservingSource implements ObservingQuotaSource {
+    readonly selfThrottled = true as const;
+    readonly sourceId = 'synthetic-observing';
+    readonly instanceKey = POOL;
+    observes = 0;
+    readonly #script: readonly Entry[];
+    constructor(script: readonly Entry[]) {
+      this.#script = script;
+    }
+
+    observe(): Promise<QuotaObservation> {
+      const entry = this.#script[Math.min(this.observes, this.#script.length - 1)];
+      this.observes += 1;
+      if (entry === undefined || entry.fail === true) return Promise.reject(new Error('synthetic probe failure'));
+      const observedAt = entry.observedAt ?? T0;
+      const windowOf = (windowId: string, remaining: number, kind: QuotaWindow['kind']): QuotaWindow => ({ ...win(windowId, remaining, kind), observedAt });
+      return Promise.resolve({
+        generation: entry.generation,
+        snapshots: [
+          {
+            snapshotId: `snap-obs-${this.observes}`,
+            poolId: POOL,
+            planEpoch: 0,
+            observedPlanIdentity: null,
+            observedAt,
+            source: 'synthetic-source',
+            completeness: 'full',
+            schemaStatus: 'ok',
+            windows: [windowOf('session', entry.session, 'session'), windowOf('weekly_all', entry.weekly, 'weekly')],
+            errors: [],
+          },
+        ],
+      });
+    }
+
+    fetchSnapshots(): Promise<PoolSnapshot[]> {
+      return this.observe().then((o) => o.snapshots);
+    }
+  }
+
+  const NOW = new Date(Date.parse(T0) + 2000);
+  const G1: Entry = { generation: 1, session: 80, weekly: 90 };
+  /** 残量が中程度（40%）の初回観測。次の観測で 8% まで下がる（急落閾値 40 ポイント未満）と安全バッファ不足になる。 */
+  const G1_MID: Entry = { generation: 1, session: 40, weekly: 40 };
+  const later = (): string => new Date(NOW.getTime() - 1000).toISOString();
+
+  function observingHarness(script: readonly Entry[]) {
+    const dbPath = join(tempDir('r21 observing'), 'state db.sqlite');
+    const storage = new SqliteStorage({ dbPath });
+    const runner = new MockRunner();
+    const source = new ScriptedObservingSource(script);
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      runner,
+      quotaSources: [source],
+      launchQuotaSources: () => [source],
+      catalog: catalogOf([routerRoute(ROUTE_A)]),
+      now: () => NOW,
+    });
+    return { storage, runner, source, service };
+  }
+
+  async function planAndDispatch(h: ReturnType<typeof observingHarness>, taskId: string): Promise<MochiyaToolResult> {
+    const planned = await h.service.callTool('plan_task', planArgs(taskId, { refreshQuota: true }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    assert.equal(h.source.observes, 1, 'plan_task(refreshQuota) の観測');
+    return h.service.callTool('dispatch_task', { runId: str(planned.runId), taskId, planId: str(planned.planId), idempotencyKey: `${taskId}-key`, packet: packet(taskId) });
+  }
+
+  const nothingHeld = (h: ReturnType<typeof observingHarness>): void => {
+    assert.deepEqual(h.storage.quota.listReservationsByStatus(['held', 'claimed', 'active', 'unknown_outcome']), []);
+    assert.deepEqual(h.storage.quota.listSlots('held'), []);
+  };
+
+  it('対照: 新しい観測が無ければ（キャッシュ再利用）そのまま起動する', async () => {
+    const h = observingHarness([G1]);
+    const r = await planAndDispatch(h, 'task-r21-ctl');
+    assert.equal(r.launched, true, JSON.stringify(r));
+    assert.equal(h.runner.launches.length, 1);
+    assert.equal(h.source.observes, 3, 'plan / dispatch の再取得 / 起動直前の再検証');
+    h.storage.close();
+  });
+
+  it('新しい観測があっても残量が十分なら（再評価を満たすので）起動する', async () => {
+    const h = observingHarness([G1, G1, { generation: 2, session: 70, weekly: 85, observedAt: later() }]);
+    const r = await planAndDispatch(h, 'task-r21-ok');
+    assert.equal(r.launched, true, JSON.stringify(r));
+    assert.equal(h.runner.launches.length, 1);
+    h.storage.close();
+  });
+
+  it('再現: 予約後・起動前に得た新しい観測（残量 8%）は取り込み、予約を再評価して起動前に拒否し、予約・スロットを残さない', async () => {
+    const h = observingHarness([G1_MID, G1_MID, { generation: 2, session: 8, weekly: 40, observedAt: later() }]);
+    const r = await planAndDispatch(h, 'task-r21-low');
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED');
+    assert.equal(r.launched, false);
+    assert.equal(rec(r.error).name, 'QuotaRevalidationFailed');
+    assert.match(str(rec(r.error).message), /(insufficient|band-stop):session/);
+    assert.equal(h.runner.launches.length, 0, '外部プロセスは起動されない');
+    nothingHeld(h);
+    h.storage.close();
+  });
+
+  it('全ての必須窓を再評価する: 一方の窓（weekly_all）だけが不足する新しい観測でも拒否する', async () => {
+    const h = observingHarness([G1_MID, G1_MID, { generation: 2, session: 40, weekly: 8, observedAt: later() }]);
+    const r = await planAndDispatch(h, 'task-r21-weekly');
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.match(str(rec(r.error).message), /(insufficient|band-stop):weekly_all/);
+    assert.equal(h.runner.launches.length, 0);
+    nothingHeld(h);
+    h.storage.close();
+  });
+
+  it('急落（80% → 5%）はプラン変更の疑いとしてプールが保留になり、再評価できないので起動前に拒否する', async () => {
+    const h = observingHarness([G1, G1, { generation: 2, session: 5, weekly: 90, observedAt: later() }]);
+    const r = await planAndDispatch(h, 'task-r21-drop');
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.match(str(rec(r.error).message), /pool-plan-change-pending/);
+    assert.equal(h.runner.launches.length, 0);
+    nothingHeld(h);
+    h.storage.close();
+  });
+
+  it('再評価できない（起動直前の再観測が失敗）なら起動前に拒否し、予約・スロットを解放する（fail-closed）', async () => {
+    const h = observingHarness([G1, G1, { generation: 2, session: 80, weekly: 90, fail: true }]);
+    const r = await planAndDispatch(h, 'task-r21-fail');
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.match(str(rec(r.error).message), /quota-refresh-failed/);
+    assert.equal(h.runner.launches.length, 0);
+    nothingHeld(h);
+    h.storage.close();
+  });
+
+  it('実際の観測時刻が最小再取得間隔（60 秒）より古いキャッシュは、再取得できていても予約に使わず拒否する', async () => {
+    const stale = new Date(NOW.getTime() - (policy.quota.minRefetchIntervalSeconds + 5) * 1000).toISOString();
+    const h = observingHarness([{ ...G1, observedAt: stale }]);
+    const planned = await h.service.callTool('plan_task', planArgs('task-r21-stale', { refreshQuota: true }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    const r = await h.service.callTool('dispatch_task', { runId: str(planned.runId), taskId: 'task-r21-stale', planId: str(planned.planId), idempotencyKey: 'stale-key', packet: packet('task-r21-stale') });
+    assert.equal(r.reason, 'QUOTA_REFRESH_FAILED', JSON.stringify(r));
+    assert.deepEqual(r.reasons, ['quota-observation-stale']);
+    assert.equal(h.runner.launches.length, 0);
+    nothingHeld(h);
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-016 R3-1: 起動（attemptId）ごとに、予約を評価した観測の世代を観測ソースへ記録する
+// ---------------------------------------------------------------------------
+
+describe('R3-1: dispatch_task は予約を評価した観測の世代を起動ごとにソースへ記録し、起動の終了で必ず破棄する', () => {
+  /** 呼ぶたびに世代が 1 ずつ進む `ObservingQuotaSource`（残量は十分）。起動ごとの記録の出し入れを残す。 */
+  class RecordingObservingSource implements ObservingQuotaSource {
+    readonly selfThrottled = true as const;
+    readonly sourceId = 'synthetic-recording';
+    readonly instanceKey = POOL;
+    generation = 0;
+    readonly bound = new Map<string, number>();
+    readonly events: string[] = [];
+
+    observe(): Promise<QuotaObservation> {
+      this.generation += 1;
+      const observedAt = T0;
+      const windowOf = (windowId: string, kind: QuotaWindow['kind']): QuotaWindow => ({ ...win(windowId, 90, kind), observedAt });
+      return Promise.resolve({
+        generation: this.generation,
+        snapshots: [
+          {
+            snapshotId: `snap-rec-${this.generation}`,
+            poolId: POOL,
+            planEpoch: 0,
+            observedPlanIdentity: null,
+            observedAt,
+            source: 'synthetic-source',
+            completeness: 'full',
+            schemaStatus: 'ok',
+            windows: [windowOf('session', 'session'), windowOf('weekly_all', 'weekly')],
+            errors: [],
+          },
+        ],
+      });
+    }
+
+    fetchSnapshots(): Promise<PoolSnapshot[]> {
+      return this.observe().then((o) => o.snapshots);
+    }
+
+    bindLaunchObservation(attemptId: string, generation: number): void {
+      this.bound.set(attemptId, generation);
+      this.events.push(`bind:${generation}`);
+    }
+
+    unbindLaunchObservation(attemptId: string): void {
+      this.bound.delete(attemptId);
+      this.events.push('unbind');
+    }
+  }
+
+  /** 起動の時点（`launch` の中）で、その attemptId の記録を読み取る。 */
+  class ProbingRunner extends MockRunner {
+    readonly boundAtLaunch = new Map<string, number | undefined>();
+    readonly #source: RecordingObservingSource;
+    constructor(source: RecordingObservingSource, behavior: LaunchBehavior = 'ok') {
+      super(behavior);
+      this.#source = source;
+    }
+
+    override launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+      this.boundAtLaunch.set(request.attemptId, this.#source.bound.get(request.attemptId));
+      return super.launch(request);
+    }
+  }
+
+  function build(behavior: LaunchBehavior = 'ok') {
+    const storage = new SqliteStorage({ dbPath: join(tempDir('r31 bind'), 'state db.sqlite') });
+    const source = new RecordingObservingSource();
+    const runner = new ProbingRunner(source, behavior);
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      runner,
+      quotaSources: [source],
+      launchQuotaSources: () => [source],
+      catalog: catalogOf([routerRoute(ROUTE_A)]),
+      now: () => new Date(Date.parse(T0) + 2000),
+    });
+    return { storage, source, runner, service };
+  }
+
+  async function dispatchOf(h: ReturnType<typeof build>, taskId: string, runId?: string): Promise<MochiyaToolResult> {
+    const planned = await h.service.callTool('plan_task', planArgs(taskId, { refreshQuota: true, ...(runId === undefined ? {} : { runId }) }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    return h.service.callTool('dispatch_task', { runId: str(planned.runId), taskId, planId: str(planned.planId), idempotencyKey: `${taskId}-key`, packet: packet(taskId) });
+  }
+
+  it('起動の時点では、予約の再評価に使った最新の世代が記録されており、起動が終わったら破棄される', async () => {
+    const h = build();
+    const r = await dispatchOf(h, 'task-r31-bind');
+    assert.equal(r.launched, true, JSON.stringify(r));
+    const attemptId = str(rec(r.attempt).attemptId);
+    // plan(1) → dispatch の再取得(2) → 起動直前の再検証(3)。評価した世代は 3
+    assert.equal(h.runner.boundAtLaunch.get(attemptId), 3);
+    assert.deepEqual(h.source.events, ['bind:3', 'unbind']);
+    assert.equal(h.source.bound.size, 0);
+    h.storage.close();
+  });
+
+  it('起動が例外で終わっても（応答喪失）記録は破棄される。起動前に拒否された場合は記録しない', async () => {
+    const h = build('throw');
+    const lost = await dispatchOf(h, 'task-r31-throw');
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    assert.equal(h.source.bound.size, 0);
+    assert.deepEqual(h.source.events, ['bind:3', 'unbind']);
+    h.storage.close();
+
+    const rejected = build();
+    const planned = await rejected.service.callTool('plan_task', planArgs('task-r31-none', { refreshQuota: true }));
+    // 計画を失効させ、起動前（PLAN_INVALIDATED）に拒否させる
+    await rejected.service.cancelRun({ runId: str(planned.runId) });
+    const r = await rejected.service.callTool('dispatch_task', { runId: str(planned.runId), taskId: 'task-r31-none', planId: str(planned.planId), idempotencyKey: 'none-key', packet: packet('task-r31-none') });
+    assert.equal(r.ok, false);
+    assert.deepEqual(rejected.source.events, [], '起動前に拒否された起動は記録しない');
+    rejected.storage.close();
+  });
+
+  it('並行する 2 つの起動は、それぞれの attemptId で別々に記録され、互いの記録を消さない', async () => {
+    const h = build();
+    const p1 = await h.service.callTool('plan_task', planArgs('task-r31-a', { refreshQuota: true }));
+    const p2 = await h.service.callTool('plan_task', planArgs('task-r31-b', { refreshQuota: true, runId: str(p1.runId) }));
+    assert.equal(p1.outcome, 'selected');
+    assert.equal(p2.outcome, 'selected', JSON.stringify(p2));
+    const [ra, rb] = await Promise.all([
+      h.service.callTool('dispatch_task', { runId: str(p1.runId), taskId: 'task-r31-a', planId: str(p1.planId), idempotencyKey: 'a-key', packet: packet('task-r31-a') }),
+      h.service.callTool('dispatch_task', { runId: str(p2.runId), taskId: 'task-r31-b', planId: str(p2.planId), idempotencyKey: 'b-key', packet: packet('task-r31-b') }),
+    ]);
+    assert.equal(ra?.launched, true, JSON.stringify(ra));
+    assert.equal(rb?.launched, true, JSON.stringify(rb));
+    const attemptA = str(rec(ra?.attempt).attemptId);
+    const attemptB = str(rec(rb?.attempt).attemptId);
+    assert.notEqual(attemptA, attemptB);
+    const a = h.runner.boundAtLaunch.get(attemptA);
+    const b = h.runner.boundAtLaunch.get(attemptB);
+    assert.ok(a !== undefined && b !== undefined, `各起動が自分の記録を持つ: ${String(a)} / ${String(b)}`);
+    assert.equal(h.source.bound.size, 0);
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-016 R4-1 / R4-3: 起動許可（取消・不一致停止・プール plan 変更の撤回）と、記録（bind）の例外安全
+// ---------------------------------------------------------------------------
+
+describe('R4-1 / R4-3: 起動準備中の await をまたいで取消・停止・plan 変更が起きたら外部起動せず、予約・スロット・意図を残さない', () => {
+  /**
+   * 世代を進めない（キャッシュ再利用と同じ）観測ソース。`observe()` の n 回目に台本のフックを走らせる。世代が進まないので、
+   * 起動直前の再評価（新しい観測があるときだけ走る）には頼らず、起動許可の確認だけが拒否できる状況を作る。
+   * `tokens` は起動ごとにサービスが発行した起動トークン（ライブ構成の同期ガードが外部起動の直前に、検証器で許可を確認するもの）。
+   * トークンはサービスに渡した発行元と対の検証器でだけ確認できる（`build()` が対を作る）。
+   */
+  class HookedSource implements ObservingQuotaSource {
+    readonly selfThrottled = true as const;
+    readonly instanceKey = POOL;
+    observes = 0;
+    readonly bound = new Map<string, number>();
+    readonly tokens = new Map<string, LaunchToken>();
+    verifier: LaunchTokenVerifier | null = null;
+    readonly hooks = new Map<number, () => Promise<void>>();
+    readonly events: string[] = [];
+    bindThrows = false;
+    unbindThrows = false;
+    readonly sourceId: string;
+    constructor(sourceId: string = 'synthetic-hooked') {
+      this.sourceId = sourceId;
+    }
+
+    async observe(): Promise<QuotaObservation> {
+      this.observes += 1;
+      const hook = this.hooks.get(this.observes);
+      if (hook !== undefined) await hook();
+      const windowOf = (windowId: string, kind: QuotaWindow['kind']): QuotaWindow => ({ ...win(windowId, 90, kind), observedAt: T0 });
+      return {
+        generation: 1,
+        snapshots: [
+          {
+            snapshotId: `snap-${this.sourceId}-${this.observes}`,
+            poolId: POOL,
+            planEpoch: 0,
+            observedPlanIdentity: null,
+            observedAt: T0,
+            source: 'synthetic-source',
+            completeness: 'full',
+            schemaStatus: 'ok',
+            windows: [windowOf('session', 'session'), windowOf('weekly_all', 'weekly')],
+            errors: [],
+          },
+        ],
+      };
+    }
+
+    fetchSnapshots(): Promise<PoolSnapshot[]> {
+      return this.observe().then((o) => o.snapshots);
+    }
+
+    /** 起動トークンの許可の確認（ライブ構成のガードが呼ぶ検証器と同じ）。許可なら null、トークンが無ければ undefined。 */
+    denial(attemptId: string): string | null | undefined {
+      const token = this.tokens.get(attemptId);
+      return token === undefined || this.verifier === null ? undefined : this.verifier.denial(token);
+    }
+
+    bindLaunchObservation(attemptId: string, generation: number, token?: LaunchToken): void {
+      this.bound.set(attemptId, generation);
+      if (token !== undefined) this.tokens.set(attemptId, token);
+      this.events.push('bind');
+      if (this.bindThrows) throw new Error('bind failed after partial record');
+    }
+
+    unbindLaunchObservation(attemptId: string): void {
+      this.bound.delete(attemptId);
+      this.tokens.delete(attemptId);
+      this.events.push('unbind');
+      if (this.unbindThrows) throw new Error('unbind failed');
+    }
+  }
+
+  /** ライブ構成の同期ガードと同じ位置（外部起動の直前）で、サービスが渡した起動許可を確認するランナー。 */
+  class GuardedRunner extends MockRunner {
+    spawns = 0;
+    beforeGuard: (() => Promise<void>) | null = null;
+    readonly #sources: HookedSource[];
+    constructor(sources: HookedSource[], behavior: LaunchBehavior = 'ok') {
+      super(behavior);
+      this.#sources = sources;
+    }
+
+    override async launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+      if (this.beforeGuard !== null) await this.beforeGuard();
+      for (const source of this.#sources) {
+        const denial = source.denial(request.attemptId);
+        if (denial !== null && denial !== undefined) throw new T3AdapterRejectedError('launch-revoked', true);
+      }
+      this.spawns += 1;
+      return super.launch(request);
+    }
+  }
+
+  function build(options: { sources?: HookedSource[]; behavior?: LaunchBehavior } = {}) {
+    const storage = new SqliteStorage({ dbPath: join(tempDir('r41 permit'), 'state db.sqlite') });
+    const sources = options.sources ?? [new HookedSource()];
+    // R6-3: 発行元はサービスだけに渡し、対の検証器をソース（ライブ構成のガードの代わり）へ渡す
+    const issuer = createLaunchTokenIssuer();
+    for (const source of sources) source.verifier = issuer.verifier;
+    const runner = new GuardedRunner(sources, options.behavior ?? 'ok');
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      runner,
+      quotaSources: sources,
+      launchQuotaSources: () => sources,
+      launchTokenIssuer: issuer.minter,
+      catalog: catalogOf([routerRoute(ROUTE_A)]),
+      now: () => new Date(Date.parse(T0) + 2000),
+    });
+    return { storage, sources, source: sources[0] as HookedSource, runner, service };
+  }
+  type Built = ReturnType<typeof build>;
+
+  const planOf = async (h: Built, taskId: string, runId?: string): Promise<{ runId: string; planId: string }> => {
+    const planned = await h.service.callTool('plan_task', planArgs(taskId, { refreshQuota: true, ...(runId === undefined ? {} : { runId }) }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    return { runId: str(planned.runId), planId: str(planned.planId) };
+  };
+  const dispatchOf = (h: Built, taskId: string, p: { runId: string; planId: string }): Promise<MochiyaToolResult> =>
+    h.service.callTool('dispatch_task', { runId: p.runId, taskId, planId: p.planId, idempotencyKey: `${taskId}-key`, packet: packet(taskId) });
+
+  /** 予約・スロット・意図が残っていない（`taskId` の起動は終端）。 */
+  const assertNothingLeaked = (h: Built, ...taskIds: string[]): void => {
+    for (const taskId of taskIds) {
+      const attempts = h.storage.attempts.listByTask(taskId);
+      assert.ok(attempts.length > 0 && attempts.every((a) => a.endedAt !== null && a.reservationStatus === 'released'), `${taskId}: ${JSON.stringify(attempts)}`);
+    }
+    assert.deepEqual(h.storage.quota.listReservationsByStatus(['held', 'claimed', 'active', 'unknown_outcome']), []);
+    assert.deepEqual(h.storage.quota.listSlots('held'), []);
+    for (const status of ['INTENT_RECORDED', 'DISPATCHED', 'UNKNOWN_OUTCOME'] as const) assert.deepEqual(h.storage.dispatchIntents.listByStatus(status), [], status);
+  };
+
+  it('R4-1 防御: 起動直前の再検証の await 中に、ロックの外（別プロセスが共有する DB）で Run が取り消されても外部起動しない。拒否は事前確定で意図・予約・スロットを残さない', async () => {
+    // R5: 同じプロセスの cancel_run は dispatch の完了を待つ（Run ロック）ので、await の最中の取消は起こらない。起動許可の確認が
+    // 現在の永続状態から判定することは、ロックの外の変更（別プロセスなど）に対する多重防御として残す（その状況を DB への直接書込みで作る）。
+    const h = build();
+    const p = await planOf(h, 'task-r41-cancel');
+    // plan(1) → dispatch の再取得(2) → 起動直前の再検証(3)。3 回目の観測の最中に Run が（ロックの外で）取り消される
+    h.source.hooks.set(3, () => {
+      h.storage.runs.updateStatus(p.runId, 'CANCELLED', T0);
+      return Promise.resolve();
+    });
+    const r = await dispatchOf(h, 'task-r41-cancel', p);
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED');
+    assert.equal(r.launched, false);
+    assert.deepEqual([rec(r.error).name, rec(r.error).message], ['LaunchPermissionRevoked', 'run-not-dispatchable:CANCELLED']);
+    assert.equal(h.runner.launches.length, 0, 'MockRunner.launch は呼ばれない');
+    assert.equal(h.runner.spawns, 0);
+    assert.equal(rec(r.intent).status, 'CANCELLED');
+    assert.equal(rec(r.reservation).status, 'released');
+    assertNothingLeaked(h, 'task-r41-cancel');
+    assert.deepEqual(h.source.events, [], '記録（bind）の前に拒否した');
+    h.storage.close();
+  });
+
+  it('R5（旧 R4-1 再現の同一プロセス版）: 起動直前の再検証の await 中に同じ Run の cancel_run を始めても、cancel は dispatch の完了を待つ。起動は取消の前に完了し、取消は起動済みの意図を取り消して整合する', async () => {
+    const h = build();
+    h.runner.lookup = (): Promise<AgentLookupResult> => Promise.resolve({ found: true, externalRunId: 'ext-1', state: 'running', observedRoute: ROUTE_A });
+    const p = await planOf(h, 'task-r41-cancel-wait');
+    let cancelPending: Promise<MochiyaToolResult> | null = null;
+    let launchesWhenCancelStarted = -1;
+    h.source.hooks.set(3, () => {
+      launchesWhenCancelStarted = h.runner.launches.length;
+      cancelPending = h.service.callTool('cancel_run', { runId: p.runId });
+      return Promise.resolve();
+    });
+    const r = await dispatchOf(h, 'task-r41-cancel-wait', p);
+    assert.equal(launchesWhenCancelStarted, 0);
+    assert.equal(r.launched, true, JSON.stringify(r));
+    assert.equal(h.runner.spawns, 1);
+    assert.ok(cancelPending !== null);
+    const c = await (cancelPending as Promise<MochiyaToolResult>);
+    assert.equal(c.ok, true, JSON.stringify(c));
+    assert.deepEqual(c.cancelledIntents, [str(rec(r.intent).intentId)]);
+    assert.deepEqual(c.unresolvedIntents, []);
+    assert.deepEqual(c.heldSlots, []);
+    assert.deepEqual(h.runner.cancels, ['ext-1']);
+    assert.equal(h.storage.runs.get(p.runId)?.status, 'CANCELLED');
+    assert.deepEqual(h.storage.quota.listReservationsByStatus(['held', 'claimed', 'active', 'unknown_outcome']), []);
+    assert.deepEqual(h.storage.quota.listSlots('held'), []);
+    h.storage.close();
+  });
+
+  it('R4-1 防御: 記録（bind）の後・外部起動の直前（ランナーの内側のガード）に、ロックの外で Run が取り消されても、サービスの起動許可が拒否して起動しない', async () => {
+    // R5: 同じプロセスの cancel_run はロックで待たされるため、ガードの時点の取消は ロックの外の変更（直接の DB 書込み）で作る。
+    const h = build();
+    const p = await planOf(h, 'task-r41-guard');
+    h.runner.beforeGuard = () => {
+      h.storage.runs.updateStatus(p.runId, 'CANCELLED', T0);
+      return Promise.resolve();
+    };
+    const r = await dispatchOf(h, 'task-r41-guard', p);
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.equal(rec(r.error).name, 'T3AdapterRejectedError');
+    assert.equal(h.runner.spawns, 0, '同期ガードが起動を止める');
+    assert.equal(h.runner.launches.length, 0);
+    // 事前拒否の確定で、意図は取消・予約とスロットは解放される
+    assert.equal(rec(r.intent).status, 'CANCELLED');
+    assertNothingLeaked(h, 'task-r41-guard');
+    assert.equal(h.source.bound.size, 0, '記録は破棄される');
+    h.storage.close();
+  });
+
+  it('R5（旧 R4-1 の同一プロセス版）: ランナーの呼出し中（launching）に同じ Run の cancel_run を始めても、cancel は dispatch の完了を待つ（起動は 1 回・取消の結果は起動済みの意図に対して整合する）', async () => {
+    const h = build();
+    h.runner.lookup = (): Promise<AgentLookupResult> => Promise.resolve({ found: true, externalRunId: 'ext-1', state: 'running', observedRoute: ROUTE_A });
+    const p = await planOf(h, 'task-r41-launching');
+    let cancelPending: Promise<MochiyaToolResult> | null = null;
+    h.runner.beforeGuard = () => {
+      cancelPending = h.service.callTool('cancel_run', { runId: p.runId });
+      return Promise.resolve();
+    };
+    const r = await dispatchOf(h, 'task-r41-launching', p);
+    assert.equal(r.launched, true, JSON.stringify(r));
+    assert.equal(h.runner.spawns, 1);
+    assert.ok(cancelPending !== null);
+    const c = await (cancelPending as Promise<MochiyaToolResult>);
+    assert.deepEqual(c.unresolvedIntents, [], '起動の完了後に取消が走るので、launch-in-flight の未確定は残らない');
+    assert.deepEqual(c.cancelledIntents, [str(rec(r.intent).intentId)]);
+    assert.deepEqual(h.runner.cancels, ['ext-1']);
+    assert.deepEqual(h.storage.quota.listSlots('held'), []);
+    assert.equal(h.source.bound.size, 0, '記録は破棄される');
+    h.storage.close();
+  });
+
+  it('R4-1 対照: 取消がなければ起動許可は通り、起動の時点では許可（null）が渡されている', async () => {
+    const h = build();
+    const p = await planOf(h, 'task-r41-ok');
+    let atLaunch: string | null | undefined;
+    let binding: unknown;
+    h.runner.beforeGuard = () => {
+      const [attemptId] = [...h.source.tokens.keys()];
+      atLaunch = attemptId === undefined ? undefined : h.source.denial(attemptId);
+      const token = attemptId === undefined ? undefined : h.source.tokens.get(attemptId);
+      binding = token === undefined ? undefined : h.source.verifier?.binding(token);
+      return Promise.resolve();
+    };
+    const r = await dispatchOf(h, 'task-r41-ok', p);
+    assert.equal(r.launched, true, JSON.stringify(r));
+    assert.equal(atLaunch, null);
+    // R6-3: トークンは、この起動の attemptId・予約・ルートに束縛されている
+    assert.deepEqual(binding, { attemptId: str(rec(r.attempt).attemptId), reservationId: str(rec(r.reservation).reservationId), routeId: str(rec(r.attempt).routeId) });
+    assert.equal(h.runner.spawns, 1);
+    assert.equal(h.source.tokens.size, 0, '起動が終われば許可も破棄される');
+    h.storage.close();
+  });
+
+  it('R5（旧 R4-1 再現）: 再検証中の dispatch B の await の間に同じ Run の別の dispatch A を始めても、A は B の完了を待つ。B が実行先不一致で Run を停止した後の A は外部起動せず、予約・スロット・意図を残さない', async () => {
+    const h = build({ behavior: 'mismatch' });
+    const pa = await planOf(h, 'task-r41-halt-a');
+    const pb = await planOf(h, 'task-r41-halt-b', pa.runId);
+    let dispatchA: Promise<MochiyaToolResult> | null = null;
+    // plan A(1) / plan B(2) / B の再取得(3) / B の起動直前の再検証(4)。4 回目の観測の最中に A を始める（A は B のロック待ちになる）
+    h.source.hooks.set(4, () => {
+      dispatchA = dispatchOf(h, 'task-r41-halt-a', pa);
+      return Promise.resolve();
+    });
+    const b = await dispatchOf(h, 'task-r41-halt-b', pb);
+    assert.equal(b.halted, true, JSON.stringify(b));
+    assert.ok(dispatchA !== null);
+    const a = await (dispatchA as Promise<MochiyaToolResult>);
+    assert.equal(h.runner.launches.length, 1, '起動したのは B だけ（A は停止後に外部起動しない）');
+    assert.equal(h.runner.spawns, 1);
+    assert.equal(a.reason, 'RUN_HALTED_ROUTE_MISMATCH', JSON.stringify(a));
+    assert.equal(a.launched, false);
+    // A の予約・スロット・意図は作られない（B の起動は進行中として保持される）
+    assert.deepEqual(h.storage.attempts.listByTask('task-r41-halt-a'), []);
+    assert.deepEqual(h.storage.quota.listSlots('held').map((s) => s.taskId), ['task-r41-halt-b']);
+    assert.deepEqual(h.storage.dispatchIntents.listByStatus('INTENT_RECORDED'), []);
+    assert.equal(h.storage.runs.get(pa.runId)?.status, 'PAUSED');
+    h.storage.close();
+  });
+
+  it('R4-1 防御: 再検証の await 中に、ロックの外で Run の停止（実行先不一致の記録）が永続化されたら、外部起動せず、予約・スロット・意図を残さない', async () => {
+    const h = build();
+    const p = await planOf(h, 'task-r41-halt-ext');
+    h.source.hooks.set(3, () => {
+      h.storage.checkpoints.insert({
+        checkpointId: 'checkpoint-external-halt',
+        runId: p.runId,
+        taskId: 'task-r41-halt-ext',
+        reason: ROUTE_MISMATCH_HALT_REASON,
+        fromMode: null,
+        toMode: null,
+        summary: 'requested=a executed=b attempt=external; further delegation halted',
+        createdAt: T0,
+      });
+      return Promise.resolve();
+    });
+    const r = await dispatchOf(h, 'task-r41-halt-ext', p);
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.deepEqual([rec(r.error).name, rec(r.error).message], ['LaunchPermissionRevoked', 'run-halted']);
+    assert.equal(h.runner.launches.length, 0);
+    assertNothingLeaked(h, 'task-r41-halt-ext');
+    h.storage.close();
+  });
+
+  it('R4-1 再現: 起動直前の再検証の await 中にプールの plan が変わったら（planEpoch / lifecycle が不一致）外部起動せず、予約・スロット・意図を残さない', async () => {
+    const h = build();
+    const p = await planOf(h, 'task-r41-epoch');
+    h.source.hooks.set(3, () => {
+      h.service.quotaManager.reportPlanChange(POOL, { newPlanIdentity: 'plan-small' });
+      return Promise.resolve();
+    });
+    const r = await dispatchOf(h, 'task-r41-epoch', p);
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.deepEqual([rec(r.error).name, rec(r.error).message], ['LaunchPermissionRevoked', 'pool-plan-change-pending']);
+    assert.equal(h.runner.launches.length, 0);
+    assert.equal(h.runner.spawns, 0);
+    assertNothingLeaked(h, 'task-r41-epoch');
+    h.storage.close();
+  });
+
+  it('R4-3 再現: bind が記録の途中で例外を投げても、記録を破棄し（bound が残らない）、起動前確定拒否として予約・スロット・意図を解放する', async () => {
+    const h = build();
+    h.source.bindThrows = true;
+    const p = await planOf(h, 'task-r43-bind');
+    const r = await dispatchOf(h, 'task-r43-bind', p);
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.deepEqual([rec(r.error).name, rec(r.error).message], ['LaunchBindingFailed', 'launch-binding-failed']);
+    assert.equal(h.runner.launches.length, 0);
+    assert.equal(h.source.bound.size, 0, '部分的に記録された分も破棄される');
+    assert.deepEqual(h.source.events, ['bind', 'unbind']);
+    assertNothingLeaked(h, 'task-r43-bind');
+    // 起動中の印が残っていない: 同じタスクを（記録が成功する構成で）再び dispatch できる
+    h.source.bindThrows = false;
+    const again = await h.service.callTool('dispatch_task', { runId: p.runId, taskId: 'task-r43-bind', planId: p.planId, idempotencyKey: 'task-r43-bind-key-2', packet: packet('task-r43-bind') });
+    assert.equal(again.launched, true, JSON.stringify(again));
+    h.storage.close();
+  });
+
+  it('R4-3: 1 つのソースの破棄（unbind）が例外を投げても、残りのソースの破棄を続ける', async () => {
+    const first = new HookedSource('synthetic-hooked-1');
+    const second = new HookedSource('synthetic-hooked-2');
+    first.unbindThrows = true;
+    second.bindThrows = true;
+    const h = build({ sources: [first, second] });
+    const p = await planOf(h, 'task-r43-unbind');
+    const r = await dispatchOf(h, 'task-r43-unbind', p);
+    assert.equal(r.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(r));
+    assert.equal(rec(r.error).name, 'LaunchBindingFailed');
+    assert.deepEqual(first.events, ['bind', 'unbind'], '先のソースの破棄が例外でも');
+    assert.deepEqual(second.events, ['bind', 'unbind'], '後のソースの破棄は続く');
+    assert.equal(first.bound.size + second.bound.size, 0);
+    assert.equal(h.runner.launches.length, 0);
+    assertNothingLeaked(h, 'task-r43-unbind');
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-016 R4-4: T3 のスレッド ID（externalRunId）は照合キーとして平文で保持する（信頼境界の例外）
+// ---------------------------------------------------------------------------
+
+describe('R4-4: externalRunId（T3 のスレッド ID）は照合キーとして生のまま保持するが、同じ流れの他の観測値は保持しない', () => {
+  const THREAD_ID = 'mcp:thread-0123abcd';
+  const M_PROVIDER = 'THREADOBSPROVIDERMARKER99abcdef01';
+  const M_MODEL = 'THREADOBSMODELMARKER99abcdef012345';
+  const M_MODE = 'THREADOBSMODEMARKER99abcdef0123456';
+  const MARKERS = [M_PROVIDER, M_MODEL, M_MODE];
+
+  class ThreadRunner extends MockRunner {
+    override launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+      return super.launch(request).then((base) => ({
+        ...base,
+        externalRunId: THREAD_ID,
+        observedRoute: { providerInstanceId: M_PROVIDER, modelId: M_MODEL, reasoningEffort: 'high' } as RouteKey,
+        observedModel: { providerInstanceId: M_PROVIDER, modelId: M_MODEL },
+        routeCheck: 'mismatched',
+        observedRuntimeMode: M_MODE,
+      }));
+    }
+  }
+
+  it('threadId は意図の外部実行 ID として DB に平文で残り応答にも返る（照合キー）。実ルート・モデル・権限モードのマーカーはどこにも残らない', async () => {
+    const h = harness({ runner: new ThreadRunner(), routes: [routerRoute(ROUTE_A)] });
+    const planned = await h.service.callTool('plan_task', planArgs('task-r44-thread', { task: { runtimeMode: 'full-access' } }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    const dispatched = await dispatch(h, str(planned.runId), 'task-r44-thread', str(planned.planId), 'r44-thread-key');
+    assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+    assert.equal(dispatched.halted, true, '不一致は検知され Run は停止する（観測値は検証にだけ使う）');
+    assert.equal(dispatched.externalRunId, THREAD_ID);
+    assert.equal(rec(dispatched.intent).externalRunId, THREAD_ID);
+    assert.equal(h.storage.dispatchIntents.getByIdempotencyKeyHash(str(rec(dispatched.intent).idempotencyKeyHash))?.externalRunId, THREAD_ID);
+
+    const status = h.service.getRunStatus({ runId: planned.runId });
+    const openDb = dbBytes(h.dbPath);
+    assert.ok(openDb.includes(THREAD_ID), 'threadId は照合キーとして平文で保持される（秘密値ではない）');
+    for (const marker of MARKERS) {
+      assert.ok(!openDb.includes(marker), `db leaked ${marker}`);
+      assert.ok(!JSON.stringify(dispatched).includes(marker), `dispatch leaked ${marker}`);
+      assert.ok(!JSON.stringify(status).includes(marker), `status leaked ${marker}`);
+    }
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-016 R3-2: 外部観測値（実ルート・部分観測・権限モード）の共通サニタイズ（サービス境界）
+// ---------------------------------------------------------------------------
+
+describe('R3-2: サービスは外部観測値（実ルート・部分観測モデル・権限モード・不正な推論強度）を生のまま返さず永続化しない', () => {
+  const M_PROVIDER = 'OBSERVEDPROVIDERMARKER88abcdef01';
+  const M_MODEL = 'OBSERVEDMODELMARKER88abcdef012345';
+  const M_EFFORT = 'OBSERVEDEFFORTMARKER88abcdef0123';
+  const M_MODE = 'OBSERVEDMODEMARKER88abcdef012345';
+  const MARKERS = [M_PROVIDER, M_MODEL, M_EFFORT, M_MODE];
+
+  /** 実行ごとに台本どおりの外部観測を返すランナー。 */
+  class ObservedRunner extends MockRunner {
+    result: Partial<AgentLaunchResult> = {};
+    override launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+      return super.launch(request).then((base) => ({ ...base, ...this.result }));
+    }
+  }
+
+  function assertClean(label: string, text: string): void {
+    for (const marker of MARKERS) assert.ok(!text.includes(marker), `${label} leaked ${marker}`);
+  }
+
+  const mismatchRoute = (extra: Record<string, unknown> = {}): RouteKey => ({ providerInstanceId: M_PROVIDER, modelId: M_MODEL, reasoningEffort: 'high', ...extra }) as RouteKey;
+
+  async function runCase(result: Partial<AgentLaunchResult>, runtimeMode?: string): Promise<{ h: Harness; dispatched: MochiyaToolResult; status: MochiyaToolResult }> {
+    const runner = new ObservedRunner();
+    runner.result = result;
+    const h = harness({ runner, routes: [routerRoute(ROUTE_A)] });
+    const planned = await h.service.callTool('plan_task', planArgs('task-r32-svc', runtimeMode === undefined ? {} : { task: { runtimeMode } }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    const dispatched = await dispatch(h, str(planned.runId), 'task-r32-svc', str(planned.planId), 'r32-svc-key');
+    const status = h.service.getRunStatus({ runId: planned.runId });
+    return { h, dispatched, status };
+  }
+
+  it('完全な実ルート（provider・model がマーカー）: ラベルはハッシュ、検知・停止は働き、応答・全テーブル・WAL に残らない', async () => {
+    const { h, dispatched, status } = await runCase({ observedRoute: mismatchRoute() });
+    assert.equal(dispatched.halted, true);
+    assert.equal(dispatched.reason, 'ROUTE_MISMATCH_HALTED');
+    assert.match(JSON.stringify(status.decisions), /"routeId":"obs_[0-9a-f]{32}::obs_[0-9a-f]{32}::high"/);
+    assert.match(JSON.stringify(status.checkpoints), /executed=obs_[0-9a-f]{32}::obs_[0-9a-f]{32}::high/);
+    assertClean('dispatch', JSON.stringify(dispatched));
+    assertClean('status', JSON.stringify(status));
+    assertClean('db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+    assertClean('db (closed)', dbBytes(h.dbPath));
+  });
+
+  it('推論強度がマーカー（スキーマ違反の観測ルート）: invalid-observed-route として不一致扱い。値はどこにも残らない', async () => {
+    const { h, dispatched, status } = await runCase({ observedRoute: mismatchRoute({ providerInstanceId: 'provider-a', modelId: 'model-a', reasoningEffort: M_EFFORT }) });
+    assert.equal(dispatched.halted, true, JSON.stringify(dispatched));
+    assert.match(JSON.stringify(status.checkpoints), /executed=invalid-observed-route/);
+    assertClean('dispatch', JSON.stringify(dispatched));
+    assertClean('status', JSON.stringify(status));
+    assertClean('db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+  });
+
+  it('部分観測（observedModel のみ）: ラベル provider::model::unobserved も許可リスト外はハッシュ', async () => {
+    const { h, dispatched, status } = await runCase({ observedRoute: null, observedModel: { providerInstanceId: M_PROVIDER, modelId: 'model-a' }, routeCheck: 'mismatched' });
+    assert.equal(dispatched.halted, true);
+    assert.match(JSON.stringify(status.checkpoints), /executed=obs_[0-9a-f]{32}::model-a::unobserved/);
+    assertClean('status', JSON.stringify(status));
+    assertClean('db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+  });
+
+  it('権限モードがマーカー: 未知の権限モードとして停止し（runtime-mode-unknown）、値は残らない', async () => {
+    const { h, dispatched, status } = await runCase({ observedRoute: ROUTE_A, observedRuntimeMode: M_MODE }, 'full-access');
+    assert.equal(dispatched.halted, true, JSON.stringify(dispatched));
+    assert.match(JSON.stringify(status.checkpoints), /runtimeMode=runtime-mode-unknown/);
+    assertClean('dispatch', JSON.stringify(dispatched));
+    assertClean('status', JSON.stringify(status));
+    assertClean('db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+  });
+
+  it('再起動後の照合の応答（reconciliations）: 観測した provider / model / 権限モードのマーカーを返さず、不一致は検知して停止する', async () => {
+    const runner = new MockRunner('throw');
+    const h = harness({ runner, routes: [routerRoute(ROUTE_A)] });
+    const planned = await h.service.planTask(planArgs('task-r32-rec'));
+    const lost = await h.service.dispatchTask({ runId: planned.runId, taskId: 'task-r32-rec', planId: planned.planId, idempotencyKey: 'r32-rec-key', packet: packet('task-r32-rec') });
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    const keyHash = str(rec(lost.intent).idempotencyKeyHash);
+    runner.lookupResults.set(keyHash, {
+      found: true,
+      externalRunId: 'ext-r32',
+      state: 'running',
+      observedRoute: mismatchRoute(),
+      observedModel: { providerInstanceId: M_PROVIDER, modelId: M_MODEL },
+      routeCheck: 'mismatched',
+      observedRuntimeMode: M_MODE,
+    });
+    const recov = await h.service.recoverOnRestart();
+    assert.deepEqual(recov.haltedRuns, [str(planned.runId)]);
+    const text = JSON.stringify(recov);
+    assertClean('recovery response', text);
+    assert.match(text, /obs_[0-9a-f]{32}/);
+    const status = h.service.getRunStatus({ runId: planned.runId });
+    assertClean('recovery status', JSON.stringify(status));
+    assertClean('recovery db (open, incl. WAL)', dbBytes(h.dbPath));
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-016 R5: Run 単位の直列化（同じ Run の状態変更ツールは互いに割り込まない）と再起動照合の全体排他
+// ---------------------------------------------------------------------------
+
+describe('R5: 同じ Run の dispatch / cancel / replan / report は直列化され、異なる Run は並行に進み、再起動照合は進行中の操作と交わらない', () => {
+  interface Deferred {
+    promise: Promise<void>;
+    resolve: () => void;
+  }
+  const deferred = (): Deferred => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+  /** 保留中の操作が（ロック待ちのまま）進まないことを確かめるため、マクロタスクを何度か回す。 */
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 25; i += 1) await new Promise<void>((r) => setImmediate(r));
+  };
+  /** 完了したかを後から観測できる Promise（完了までは `done === false`）。 */
+  const tracked = <T>(promise: Promise<T>): { promise: Promise<T>; done: () => boolean } => {
+    let finished = false;
+    const wrapped = promise.finally(() => void (finished = true));
+    wrapped.catch(() => undefined);
+    return { promise: wrapped, done: () => finished };
+  };
+
+  /** 世代を進めない観測ソース。`observe()` の n 回目（通算）に台本のフックを走らせる（待機・失敗を作る）。 */
+  class R5Source implements ObservingQuotaSource {
+    readonly selfThrottled = true as const;
+    readonly sourceId = 'synthetic-r5';
+    readonly instanceKey = POOL;
+    observes = 0;
+    readonly hooks = new Map<number, () => Promise<void>>();
+    async observe(): Promise<QuotaObservation> {
+      this.observes += 1;
+      const hook = this.hooks.get(this.observes);
+      if (hook !== undefined) await hook();
+      const windowOf = (windowId: string, kind: QuotaWindow['kind']): QuotaWindow => ({ ...win(windowId, 90, kind), observedAt: T0 });
+      return {
+        generation: 1,
+        snapshots: [
+          {
+            snapshotId: `snap-r5-${this.observes}`,
+            poolId: POOL,
+            planEpoch: 0,
+            observedPlanIdentity: null,
+            observedAt: T0,
+            source: 'synthetic-source',
+            completeness: 'full',
+            schemaStatus: 'ok',
+            windows: [windowOf('session', 'session'), windowOf('weekly_all', 'weekly')],
+            errors: [],
+          },
+        ],
+      };
+    }
+
+    fetchSnapshots(): Promise<PoolSnapshot[]> {
+      return this.observe().then((o) => o.snapshots);
+    }
+
+    bindLaunchObservation(): void {}
+    unbindLaunchObservation(): void {}
+  }
+
+  /** 起動・照合を台本で止められるランナー。起動済みのスレッドは `lookup` で（実在するランナーと同様に）見つかる。 */
+  class R5Runner extends MockRunner {
+    spawns = 0;
+    lookupCalls = 0;
+    launchGates = new Map<string, Promise<void>>();
+    lookupGate: Promise<void> | null = null;
+    lookupThrows = false;
+    readonly externalByHash = new Map<string, string>();
+
+    override async launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+      this.spawns += 1;
+      const gate = this.launchGates.get(request.taskId);
+      if (gate !== undefined) await gate;
+      const result = await super.launch(request);
+      this.externalByHash.set(request.idempotencyKeyHash, result.externalRunId);
+      return result;
+    }
+
+    override async lookup(idempotencyKeyHash: string): Promise<AgentLookupResult> {
+      this.lookupCalls += 1;
+      if (this.lookupGate !== null) await this.lookupGate;
+      if (this.lookupThrows) throw new Error('lookup failed');
+      const externalRunId = this.externalByHash.get(idempotencyKeyHash);
+      return externalRunId === undefined
+        ? { found: false, externalRunId: null, state: 'unknown', observedRoute: null }
+        : { found: true, externalRunId, state: 'running', observedRoute: ROUTE_A };
+    }
+  }
+
+  function build(options: { behavior?: LaunchBehavior } = {}) {
+    const storage = new SqliteStorage({ dbPath: join(tempDir('r5 serialize'), 'state db.sqlite') });
+    const source = new R5Source();
+    const runner = new R5Runner(options.behavior ?? 'ok');
+    const flags = { throwSources: false };
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      runner,
+      quotaSources: [source],
+      launchQuotaSources: () => {
+        if (flags.throwSources) throw new Error('launch source resolution failed');
+        return [source];
+      },
+      catalog: catalogOf([routerRoute(ROUTE_A)]),
+      now: () => new Date(Date.parse(T0) + 2000),
+    });
+    return { storage, source, runner, flags, service };
+  }
+  type Built = ReturnType<typeof build>;
+
+  const planOf = async (h: Built, taskId: string, runId?: string): Promise<{ runId: string; planId: string }> => {
+    const planned = await h.service.callTool('plan_task', planArgs(taskId, { refreshQuota: true, ...(runId === undefined ? {} : { runId }) }));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    return { runId: str(planned.runId), planId: str(planned.planId) };
+  };
+  const dispatchOf = (h: Built, taskId: string, p: { runId: string; planId: string }, key = `${taskId}-key`): Promise<MochiyaToolResult> =>
+    h.service.callTool('dispatch_task', { runId: p.runId, taskId, planId: p.planId, idempotencyKey: key, packet: packet(taskId) });
+  const cancelOf = (h: Built, runId: string): Promise<MochiyaToolResult> => h.service.callTool('cancel_run', { runId });
+  const reportOf = (h: Built, runId: string, taskId: string, attemptId: string, outcome: 'completed' | 'failed' = 'completed'): Promise<MochiyaToolResult> =>
+    h.service.callTool('report_result', {
+      runId,
+      taskId,
+      attemptId,
+      outcome,
+      externalTerminationConfirmed: true,
+      ...(outcome === 'completed' ? { evidence: { checks: [{ name: 'unit', result: 'pass' }] } } : { failure: { status: 'failed' } }),
+    });
+  const attemptIdOf = (r: MochiyaToolResult): string => str(rec(r.attempt).attemptId);
+  const openReservations = (h: Built) => h.storage.quota.listReservationsByStatus(['held', 'claimed', 'active', 'unknown_outcome']);
+
+  it('R5-1 再現（B が先）: 取消の開始前に B が再取得中なら、取消は B の完了を待ち、B は取消の前に完全に起動する。取消は A・B の両方を取り消し、スロットを残さない', async () => {
+    const h = build();
+    const pa = await planOf(h, 'task-a');
+    const pb = await planOf(h, 'task-b', pa.runId);
+    const a = await dispatchOf(h, 'task-a', pa);
+    assert.equal(a.launched, true, JSON.stringify(a));
+
+    // B は予約の前の再取得で止まる
+    const gateB = deferred();
+    h.source.hooks.set(h.source.observes + 1, () => gateB.promise);
+    const observesBefore = h.source.observes;
+    const bP = tracked(dispatchOf(h, 'task-b', pb));
+    await settle();
+    assert.equal(h.source.observes, observesBefore + 1, 'B は再取得の途中');
+
+    // 取消を開始する（A の照合も止める）。取消は B のロック待ちで、A の照合にはまだ入っていない
+    const lookupGate = deferred();
+    h.runner.lookupGate = lookupGate.promise;
+    const cancelP = tracked(cancelOf(h, pa.runId));
+    await settle();
+    assert.equal(h.runner.lookupCalls, 0, '取消は B の完了を待っている（A の照合へ入っていない）');
+    assert.equal(cancelP.done(), false);
+
+    gateB.resolve();
+    const b = await bP.promise;
+    assert.equal(b.launched, true, '取消の開始前に始まっていた B は、取消の前に完全に起動する');
+    assert.equal(h.runner.spawns, 2);
+    await settle();
+    assert.ok(h.runner.lookupCalls >= 1, '取消は B の完了後に A の照合へ入る');
+    assert.equal(cancelP.done(), false);
+    lookupGate.resolve();
+    const c = await cancelP.promise;
+
+    assert.equal(c.ok, true, JSON.stringify(c));
+    assert.equal(c.runStatus, 'CANCELLED');
+    assert.equal(rec(c).unresolvedIntents instanceof Array && (c.unresolvedIntents as unknown[]).length, 0, JSON.stringify(c));
+    assert.deepEqual([...(c.cancelledIntents as string[])].sort(), [str(rec(a.intent).intentId), str(rec(b.intent).intentId)].sort());
+    assert.deepEqual(c.heldSlots, []);
+    assert.deepEqual([...h.runner.cancels].sort(), ['ext-1', 'ext-2']);
+    assert.deepEqual(openReservations(h), []);
+    assert.deepEqual(h.storage.quota.listSlots('held'), []);
+    assert.equal(h.storage.runs.get(pa.runId)?.status, 'CANCELLED');
+    h.storage.close();
+  });
+
+  it('R5-1 再現（取消が先）: 取消が A の照合で止まっている間に始まった B は、再取得にも入らずに待ち、取消の後は事前に拒否される（取消の開始後に起動しない・スロットを残さない）', async () => {
+    const h = build();
+    const pa = await planOf(h, 'task-a');
+    const pb = await planOf(h, 'task-b', pa.runId);
+    const a = await dispatchOf(h, 'task-a', pa);
+    assert.equal(a.launched, true, JSON.stringify(a));
+
+    const lookupGate = deferred();
+    h.runner.lookupGate = lookupGate.promise;
+    const cancelP = tracked(cancelOf(h, pa.runId));
+    await settle();
+    assert.equal(h.runner.lookupCalls, 1, '取消は A の照合で止まっている');
+
+    const observesBefore = h.source.observes;
+    const bP = tracked(dispatchOf(h, 'task-b', pb));
+    await settle();
+    assert.equal(bP.done(), false, 'B は取消の完了を待つ');
+    assert.equal(h.source.observes, observesBefore, 'B は再取得・予約・クレームのどれにも入っていない（ロック待ちは予約もスロットも持たない）');
+    assert.deepEqual(h.storage.attempts.listByTask('task-b'), []);
+
+    lookupGate.resolve();
+    const c = await cancelP.promise;
+    const b = await bP.promise;
+    assert.equal(c.ok, true, JSON.stringify(c));
+    assert.equal(c.runStatus, 'CANCELLED');
+    assert.deepEqual(c.cancelledIntents, [str(rec(a.intent).intentId)]);
+    assert.deepEqual(c.unresolvedIntents, []);
+    assert.deepEqual(c.heldSlots, []);
+    assert.equal(b.launched, false);
+    assert.equal(b.reason, 'PLAN_INVALIDATED', JSON.stringify(b));
+    assert.equal(h.runner.spawns, 1, '取消の開始後に外部起動しない');
+    assert.deepEqual(h.storage.attempts.listByTask('task-b'), []);
+    assert.deepEqual(openReservations(h), []);
+    assert.deepEqual(h.storage.quota.listSlots('held'), []);
+    h.storage.close();
+  });
+
+  it('同じ Run の report_result は、起動の途中（ランナー呼出し中）の dispatch が終わるまで待ち、その後に確定する', async () => {
+    const h = build();
+    const pa = await planOf(h, 'task-a');
+    const pb = await planOf(h, 'task-b', pa.runId);
+    const a = await dispatchOf(h, 'task-a', pa);
+    assert.equal(a.launched, true, JSON.stringify(a));
+    const order: string[] = [];
+
+    const gateB = deferred();
+    h.runner.launchGates.set('task-b', gateB.promise);
+    const bP = tracked(dispatchOf(h, 'task-b', pb).then((r) => (order.push('dispatch-b'), r)));
+    await settle();
+    assert.equal(h.runner.spawns, 2, 'B はランナー呼出し中');
+    const reportP = tracked(reportOf(h, pa.runId, 'task-a', attemptIdOf(a)).then((r) => (order.push('report-a'), r)));
+    await settle();
+    assert.equal(reportP.done(), false, 'report_result は B の起動が終わるまで待つ');
+
+    gateB.resolve();
+    const [b, report] = await Promise.all([bP.promise, reportP.promise]);
+    assert.deepEqual(order, ['dispatch-b', 'report-a']);
+    assert.equal(b.launched, true, JSON.stringify(b));
+    assert.equal(report.ok, true, JSON.stringify(report));
+    assert.equal(report.finalized, true);
+    assert.equal(rec(report.intent).status, 'RECONCILED_COMPLETED');
+    assert.equal(rec(b.intent).status, 'DISPATCHED');
+    assert.equal(h.storage.runs.get(pa.runId)?.status, 'RUNNING', 'B が実行中なので Run はまだ完了しない');
+    h.storage.close();
+  });
+
+  it('同じ Run の replan_task は、起動の途中の dispatch が終わるまで待つ。replan による計画の失効（plan-invalidated）は、その後の dispatch を PLAN_INVALIDATED で拒否する（待っていた dispatch も同様）', async () => {
+    const h = build();
+    // T1 は計画を 2 つ持つ（最初の計画で起動し、再計画後の再試行に 2 つ目を使う）。T2 は別のタスク
+    const p1 = await planOf(h, 'task-t1');
+    const p1b = await planOf(h, 'task-t1', p1.runId);
+    const p2 = await planOf(h, 'task-t2', p1.runId);
+    const first = await dispatchOf(h, 'task-t1', p1);
+    assert.equal(first.launched, true, JSON.stringify(first));
+
+    const gate2 = deferred();
+    h.runner.launchGates.set('task-t2', gate2.promise);
+    const order: string[] = [];
+    const t2 = tracked(dispatchOf(h, 'task-t2', p2).then((r) => (order.push('dispatch-t2'), r)));
+    await settle();
+    assert.equal(h.runner.spawns, 2);
+    // キュー: [T2 の起動（保持中）, T1 の replan, T1 の再試行（2 つ目の計画）]
+    const replanP = tracked(
+      h.service.callTool('replan_task', { runId: p1.runId, taskId: 'task-t1', attemptId: attemptIdOf(first), signal: { errorCode: 'rate_limit_exceeded' }, externalTerminationConfirmed: true }).then((r) => (order.push('replan-t1'), r)),
+    );
+    const retry = tracked(dispatchOf(h, 'task-t1', p1b, 'task-t1-retry-key').then((r) => (order.push('dispatch-t1-retry'), r)));
+    await settle();
+    assert.equal(replanP.done(), false, 'replan_task は T2 の起動が終わるまで待つ');
+    assert.equal(retry.done(), false);
+
+    gate2.resolve();
+    const [t2r, replan, retried] = await Promise.all([t2.promise, replanP.promise, retry.promise]);
+    assert.deepEqual(order, ['dispatch-t2', 'replan-t1', 'dispatch-t1-retry'], 'FIFO');
+    assert.equal(t2r.launched, true, JSON.stringify(t2r));
+    assert.equal(replan.ok, true, JSON.stringify(replan));
+    assert.equal(replan.runTransition, 'REPLAN', JSON.stringify(replan));
+    assert.equal(retried.launched, false);
+    assert.equal(retried.reason, 'PLAN_INVALIDATED', JSON.stringify(retried));
+    assert.match(str(retried.invalidatedReason), /^replan:/);
+    assert.equal(h.runner.spawns, 2, '再試行は外部起動しない');
+    h.storage.close();
+  });
+
+  it('plan_task（dryRun でない・既存の Run）は同じ Run のロックの下で実行され、dryRun は待たない', async () => {
+    const h = build();
+    const pa = await planOf(h, 'task-a');
+    const gate = deferred();
+    h.runner.launchGates.set('task-a', gate.promise);
+    const aP = tracked(dispatchOf(h, 'task-a', pa));
+    await settle();
+    assert.equal(h.runner.spawns, 1);
+
+    const dry = await h.service.callTool('plan_task', planArgs('task-dry', { runId: pa.runId, dryRun: true }));
+    assert.equal(dry.ok, true, 'dryRun は DB を変更しないのでロックを待たない');
+    const planP = tracked(h.service.callTool('plan_task', planArgs('task-c', { runId: pa.runId })));
+    await settle();
+    assert.equal(planP.done(), false, 'Run を変更する plan_task は起動の途中の dispatch が終わるまで待つ');
+    assert.equal(h.storage.tasks.get('task-c'), null);
+
+    gate.resolve();
+    const [a, planned] = await Promise.all([aP.promise, planP.promise]);
+    assert.equal(a.launched, true, JSON.stringify(a));
+    assert.equal(planned.outcome, 'selected', JSON.stringify(planned));
+    assert.notEqual(h.storage.tasks.get('task-c'), null);
+    h.storage.close();
+  });
+
+  it('異なる Run の dispatch は並行に進む（全体の直列化はしない）: Run 1 がランナー呼出しで止まっていても Run 2 は起動を完了する', async () => {
+    const h = build();
+    const p1 = await planOf(h, 'task-run1');
+    const p2 = await planOf(h, 'task-run2');
+    assert.notEqual(p1.runId, p2.runId);
+    const gate = deferred();
+    h.runner.launchGates.set('task-run1', gate.promise);
+    const d1 = tracked(dispatchOf(h, 'task-run1', p1));
+    await settle();
+    assert.equal(h.runner.spawns, 1);
+    assert.equal(d1.done(), false);
+
+    const r2 = await dispatchOf(h, 'task-run2', p2);
+    assert.equal(r2.launched, true, JSON.stringify(r2));
+    assert.equal(d1.done(), false, 'Run 1 はまだ止まっている');
+    assert.equal(h.runner.spawns, 2);
+
+    gate.resolve();
+    const r1 = await d1.promise;
+    assert.equal(r1.launched, true, JSON.stringify(r1));
+    h.storage.close();
+  });
+
+  it('R5-3 再現（dispatch が先）: 起動前の再検証の最中に recoverOnRestart を始めても、照合は dispatch の完了を待つ。意図は照合に触られず、dispatch は起動を完了し、タスクは詰まらない', async () => {
+    const h = build();
+    const p = await planOf(h, 'task-r53');
+    // plan(1) の後: dispatch の再取得(2) → 起動直前の再検証(3)。3 回目で止める（クレーム済みの意図 INTENT_RECORDED がある）
+    const gate = deferred();
+    h.source.hooks.set(h.source.observes + 2, () => gate.promise);
+    const dP = tracked(dispatchOf(h, 'task-r53', p));
+    await settle();
+    assert.equal(h.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 1, '前提: 起動途中の意図がある');
+
+    const recoverP = tracked(h.service.recoverOnRestart());
+    await settle();
+    assert.equal(recoverP.done(), false, '照合は進行中の dispatch の完了を待つ');
+    assert.equal(h.runner.lookupCalls, 0, '起動途中の意図を照合（lookup）しない');
+
+    gate.resolve();
+    const d = await dP.promise;
+    const report = await recoverP.promise;
+    assert.equal(d.launched, true, JSON.stringify(d));
+    assert.equal(h.runner.spawns, 1);
+    assert.equal(rec(d.intent).status, 'DISPATCHED');
+    assert.equal(report.relaunched, 0);
+    // 詰まっていない: 照合後も意図は DISPATCHED のまま、結果の報告でタスクを確定できる
+    assert.equal(h.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 0);
+    const done = await reportOf(h, p.runId, 'task-r53', attemptIdOf(d));
+    assert.equal(done.finalized, true, JSON.stringify(done));
+    assert.equal(h.storage.runs.get(p.runId)?.status, 'SUCCEEDED');
+    h.storage.close();
+  });
+
+  it('R5-3（dispatch が事前拒否で終わる場合）: 再検証が失敗して拒否された後に照合が走っても、意図は取消のまま残り、同じタスクを再び dispatch できる（詰まらない）', async () => {
+    const h = build();
+    const p = await planOf(h, 'task-r53-reject');
+    const gate = deferred();
+    h.source.hooks.set(h.source.observes + 2, async () => {
+      await gate.promise;
+      throw new Error('probe failed during revalidation');
+    });
+    const dP = tracked(dispatchOf(h, 'task-r53-reject', p));
+    await settle();
+    const recoverP = tracked(h.service.recoverOnRestart());
+    await settle();
+    assert.equal(recoverP.done(), false);
+    assert.equal(h.runner.lookupCalls, 0);
+
+    gate.resolve();
+    const d = await dP.promise;
+    const report = await recoverP.promise;
+    assert.equal(d.reason, 'PRE_LAUNCH_REJECTED', JSON.stringify(d));
+    assert.equal(rec(d.intent).status, 'CANCELLED');
+    assert.equal(report.inspected, 0, '照合が見る未解決の意図はない');
+    assert.equal(h.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 0);
+    const attempts = h.storage.attempts.listByTask('task-r53-reject');
+    assert.ok(attempts.every((a) => a.endedAt !== null), JSON.stringify(attempts));
+    assert.deepEqual(openReservations(h), []);
+    // 同じタスクを（別の冪等キーで）再び起動できる
+    const again = await dispatchOf(h, 'task-r53-reject', p, 'task-r53-reject-key-2');
+    assert.equal(again.launched, true, JSON.stringify(again));
+    h.storage.close();
+  });
+
+  it('再起動照合が先: 照合が実行中の間に始まった dispatch は、照合の完了まで再取得・予約・外部起動のどれにも入らず、完了後に通常どおり起動する', async () => {
+    const h = build({ behavior: 'throw' });
+    const pu = await planOf(h, 'task-unknown');
+    const lost = await dispatchOf(h, 'task-unknown', pu);
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN', JSON.stringify(lost));
+    h.runner.behavior = 'ok';
+    const py = await planOf(h, 'task-y');
+
+    const lookupGate = deferred();
+    h.runner.lookupGate = lookupGate.promise;
+    const recoverP = tracked(h.service.recoverOnRestart());
+    await settle();
+    assert.equal(h.runner.lookupCalls, 1, '照合は未解決の意図の照合で止まっている');
+
+    const observesBefore = h.source.observes;
+    const spawnsBefore = h.runner.spawns;
+    const dP = tracked(dispatchOf(h, 'task-y', py));
+    await settle();
+    assert.equal(dP.done(), false, 'dispatch は照合の完了を待つ');
+    assert.equal(h.source.observes, observesBefore);
+    assert.equal(h.runner.spawns, spawnsBefore);
+    assert.deepEqual(h.storage.attempts.listByTask('task-y'), []);
+
+    lookupGate.resolve();
+    const report = await recoverP.promise;
+    const d = await dP.promise;
+    assert.equal(report.inspected, 1);
+    assert.equal(d.launched, true, JSON.stringify(d));
+    assert.equal(h.runner.spawns, spawnsBefore + 1);
+    h.storage.close();
+  });
+
+  it('ロックは例外でも解放される: 外へ例外が出た dispatch の後も、同じ Run の（すでに待っていた）操作・新しい操作・再起動照合が進む', async () => {
+    const h = build();
+    const pa = await planOf(h, 'task-ex-a');
+    const pb = await planOf(h, 'task-ex-b', pa.runId);
+
+    // 使用量ソースの解決（プローブの用意）が例外を投げる: dispatch の本体から外へ出る
+    h.flags.throwSources = true;
+    await assert.rejects(h.service.dispatchTask({ runId: pa.runId, taskId: 'task-ex-a', planId: pa.planId, idempotencyKey: 'task-ex-a-key', packet: packet('task-ex-a') }), /launch source resolution failed/);
+    h.flags.throwSources = false;
+
+    // 例外になる dispatch と、それを待つ別の操作を同じ tick で始める
+    h.flags.throwSources = true;
+    const failing = dispatchOf(h, 'task-ex-b', pb, 'task-ex-b-key');
+    const waiting = cancelOf(h, 'run-does-not-exist');
+    const failed = await failing;
+    h.flags.throwSources = false;
+    assert.equal(failed.ok, false);
+    assert.equal(rec(failed.error).message, 'launch source resolution failed');
+    assert.equal((await waiting).reason, 'RUN_NOT_FOUND');
+
+    // 同じ Run は使える（ロックが残っていない）
+    const ok = await dispatchOf(h, 'task-ex-a', pa, 'task-ex-a-key-2');
+    assert.equal(ok.launched, true, JSON.stringify(ok));
+
+    // 同じ Run の取消（A の起動を取り消して枠を空ける）
+    const cancelled = await cancelOf(h, pa.runId);
+    assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+
+    // ランナーの応答喪失・照合の例外でも後続の操作は進む
+    h.runner.behavior = 'throw';
+    const pc = await planOf(h, 'task-ex-c');
+    const lost = await dispatchOf(h, 'task-ex-c', pc);
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN', JSON.stringify(lost));
+    h.runner.lookupThrows = true;
+    await h.service.recoverOnRestart().catch(() => undefined);
+    // 照合の後も（全体ロックが解放され）別の Run を計画・起動できる
+    h.runner.behavior = 'ok';
+    h.runner.lookupThrows = false;
+    const pz = await planOf(h, 'task-ex-z');
+    const z = await dispatchOf(h, 'task-ex-z', pz);
+    assert.equal(z.launched, true, JSON.stringify(z));
+    h.storage.close();
   });
 });

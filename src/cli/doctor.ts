@@ -21,7 +21,7 @@ import { detectDuplicatePoolRisk } from '../core/router/router.ts';
 import type { PoolObservation } from '../core/router/router.ts';
 
 export type DoctorStatus = 'ok' | 'warn' | 'fail' | 'skip';
-export type DoctorCheckId = 'binary' | 'config' | 'skills' | 'billing' | 'catalog' | 'duplicatePools';
+export type DoctorCheckId = 'binary' | 'config' | 'skills' | 'billing' | 'catalog' | 'duplicatePools' | 'liveCatalog' | 'liveQuota';
 
 export interface DoctorCheck {
   id: DoctorCheckId;
@@ -43,6 +43,19 @@ export interface DoctorCatalog {
   models: ReadonlyArray<{ providerInstanceId: string; modelId: string }>;
 }
 
+/**
+ * `--live` の診断入力（AO-016）。値はすべて呼び出し側が正規化済みの区分・固定の理由コードだけで、
+ * コマンドの生出力・個人識別子を含まない。
+ */
+export interface DoctorLiveInput {
+  /** 提出済みスナップショットの状態。 */
+  catalog:
+    | { status: 'fresh'; capturedAt: string; ageSeconds: number; providerCount: number; enabledProviderCount: number }
+    | { status: 'stale' | 'missing'; reason: string };
+  /** プールごとの使用量の鮮度（`fresh` = 鮮度内の検証済みスナップショットあり）。 */
+  quota: ReadonlyArray<{ poolId: string; status: 'fresh' | 'unknown'; reason: string }>;
+}
+
 export interface DoctorOptions {
   repoRoot: string;
   platform?: NodeJS.Platform;
@@ -56,6 +69,8 @@ export interface DoctorOptions {
   billingEvidence?: ReadonlyArray<{ routeId: string; billing: unknown }> | null;
   /** 重複プール検査用の観測。未指定ならスキップ。 */
   quotaSnapshots?: readonly PoolObservation[] | null;
+  /** `--live` の診断入力。指定時だけ `liveCatalog` / `liveQuota` を追加する（未指定の出力は変わらない）。 */
+  live?: DoctorLiveInput | null;
   policyConfigPath?: string;
   modelsConfigPath?: string;
   templateConfigPath?: string;
@@ -318,6 +333,30 @@ function checkDuplicatePools(options: DoctorOptions): DoctorCheck {
   );
 }
 
+function checkLiveCatalog(live: DoctorLiveInput): DoctorCheck {
+  const c = live.catalog;
+  if (c.status === 'fresh') {
+    return check('liveCatalog', 'ok', `live catalog snapshot is fresh (captured ${c.capturedAt}, age ${c.ageSeconds}s)`, [
+      `providers=${c.providerCount} enabled=${c.enabledProviderCount}`,
+    ]);
+  }
+  return check('liveCatalog', 'warn', `live catalog snapshot ${c.status} (all routes are treated as catalog-missing)`, [
+    `reason: ${c.reason}`,
+    'T3 の orchestrator_capabilities の出力を submit_catalog_snapshot（MCP）または --catalog <file> で渡してください。',
+  ]);
+}
+
+function checkLiveQuota(live: DoctorLiveInput): DoctorCheck {
+  if (live.quota.length === 0) return check('liveQuota', 'skip', 'no usage pools configured');
+  const unknown = live.quota.filter((q) => q.status !== 'fresh');
+  return check(
+    'liveQuota',
+    unknown.length > 0 ? 'warn' : 'ok',
+    unknown.length > 0 ? `${unknown.length} usage pool(s) have unknown or stale quota (excluded from auto-dispatch)` : 'all usage pools have fresh quota observations',
+    live.quota.map((q) => `${q.poolId}: ${q.status} (${q.reason})`),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // 実行
 // ---------------------------------------------------------------------------
@@ -335,6 +374,7 @@ export function runDoctor(options: DoctorOptions): DoctorReport {
     checkBilling(options, config.loaded.policy, now),
     checkCatalog(options, config.loaded.models),
     checkDuplicatePools(options),
+    ...(options.live == null ? [] : [checkLiveCatalog(options.live), checkLiveQuota(options.live)]),
   ];
   const counts: Record<DoctorStatus, number> = { ok: 0, warn: 0, fail: 0, skip: 0 };
   for (const c of checks) counts[c.status] += 1;

@@ -16,7 +16,7 @@ import type { PoolSnapshot } from '../../src/core/contracts/schemas.ts';
 import { redactText } from '../../src/core/redaction/redact.ts';
 import * as adapters from '../../src/adapters/index.ts';
 import { AntigravityQuotaSource, classifyAntigravityBilling } from '../../src/adapters/antigravity/quota-source.ts';
-import { CodexQuotaSource, classifyCodexBilling } from '../../src/adapters/codex/quota-source.ts';
+import { CodexQuotaSource, classifyCodexBilling, hashWindowIdentity } from '../../src/adapters/codex/quota-source.ts';
 import {
   ClaudeQuotaSource,
   classifyClaudeBilling,
@@ -155,6 +155,20 @@ const AGY_BINDINGS = [
 function agySource(runner: ProcessRunner, overrides: Partial<ConstructorParameters<typeof AntigravityQuotaSource>[0]> = {}) {
   return new AntigravityQuotaSource({ runner, groups: AGY_BINDINGS, now, env: {}, ...overrides });
 }
+
+describe('R2-2 監査: Antigravity の応答由来の文字列（グループ名・バケット ID・窓ラベル・説明）は永続化対象のスナップショットへ載らない', () => {
+  const MARK = 'agyExternalMarker74abcdef';
+
+  it('未知のグループ・未知の窓ラベル・形の崩れたバケットでも、スナップショット全体（窓 ID・errors）にマーカーを含めない', async () => {
+    const unknownWindow = { name: 'Group Alpha', buckets: [{ id: MARK, window: MARK, remaining_fraction: 0.5, description: MARK }] };
+    const broken = { name: 'Group Beta', buckets: [{ id: MARK, window: '5h', remaining_fraction: MARK }] };
+    for (const groups of [[unknownWindow, broken], [{ name: MARK, buckets: [] }], [GROUP_ALPHA, { name: MARK, buckets: [{ window: MARK, remaining_fraction: 'nope' }] }]]) {
+      const { runner } = scriptedRunner(stdoutOf(agyFixture(groups, { [MARK]: MARK })));
+      const snapshots = await agySource(runner).fetchSnapshots();
+      assert.ok(!JSON.stringify(snapshots).includes(MARK), JSON.stringify(snapshots.map((s) => s.errors)));
+    }
+  });
+});
 
 describe('AntigravityQuotaSource', () => {
   it('2 グループを独立した PoolSnapshot へ正規化する（fraction×100・window 対応・resetsAt）', async () => {
@@ -464,8 +478,9 @@ describe('CodexQuotaSource', () => {
     });
     const snapshot = only(await codexSource(runner, { limitModelIds: { extra_limit: ['model-x'] } }).fetchSnapshots());
     assertValid(snapshot);
-    assert.equal(snapshot.windows.length, 3, 'primary, secondary, extra_limit:primary（null の追加枠 secondary は作らない）');
-    const scoped = windowOf(snapshot, 'extra_limit:primary');
+    assert.equal(snapshot.windows.length, 3, 'primary, secondary, 追加枠の primary（null の追加枠 secondary は作らない）');
+    // 応答由来の limitId は不可逆ハッシュへ写す（AO-016 R2-2）。設定（limitModelIds）は生の limitId で引く
+    const scoped = windowOf(snapshot, hashWindowIdentity('extra_limit:primary'));
     assert.equal(scoped.scope, 'model');
     assert.equal(scoped.remainingPercent, 60);
     assert.deepEqual(scoped.appliesToModels, ['model-x']);
@@ -479,7 +494,7 @@ describe('CodexQuotaSource', () => {
       stdout: codexStdout({ ordinaryUsageAllowed: true, rateLimits: main, rateLimitsByLimitId: { main_limit: main, extra_limit: extra } }),
     });
     const snapshot = only(await codexSource(runner).fetchSnapshots());
-    assert.equal(windowOf(snapshot, 'extra_limit:primary').appliesToModels, undefined);
+    assert.equal(windowOf(snapshot, hashWindowIdentity('extra_limit:primary')).appliesToModels, undefined);
   });
 
   it('範囲外・型不正の usedPercent はスナップショット全体を invalid にする（クランプしない）', async () => {
@@ -507,6 +522,34 @@ describe('CodexQuotaSource', () => {
       const { runner } = scriptedRunner({ stdout: codexStdout(readResult) });
       assertInvalid(only(await codexSource(runner).fetchSnapshots()));
     }
+  });
+
+  it('R2-2: 応答由来の追加 limitId（英数字だけの秘密値様のキーを含む）は窓 ID・errors のどちらにも生で残らない。ハッシュは安定で、設定の対応モデルは引ける', async () => {
+    const KEY = 'planMarkerSecret74';
+    const extra = codexLimit({ limitId: KEY, primary: { usedPercent: 40, windowDurationMins: 300, resetsAt: EPOCH_PRIMARY }, secondary: null });
+    const main = codexLimit();
+    const stdout = codexStdout({ ordinaryUsageAllowed: true, rateLimits: main, rateLimitsByLimitId: { main_limit: main, [KEY]: extra } });
+    const first = only(await codexSource(scriptedRunner({ stdout }).runner, { limitModelIds: { [KEY]: ['model-x'] } }).fetchSnapshots());
+    const second = only(await codexSource(scriptedRunner({ stdout }).runner).fetchSnapshots());
+    assertValid(first);
+    assert.ok(!JSON.stringify([first, second]).includes(KEY), '生のキーが窓 ID に残っている');
+    const id = hashWindowIdentity(`${KEY}:primary`);
+    assert.match(id, /^win_[0-9a-f]{32}$/);
+    assert.deepEqual(windowOf(first, id).appliesToModels, ['model-x'], '設定（生の limitId）で対応モデルを引ける');
+    assert.ok(second.windows.some((w) => w.windowId === id), '同じ入力は同じ窓 ID（呼出しをまたいで安定）');
+    assert.notEqual(hashWindowIdentity(`${KEY}:secondary`), id, '枠ごとに別の窓 ID');
+    assert.notEqual(hashWindowIdentity('otherKey:primary'), id, '値ごとに別の窓 ID');
+  });
+
+  it('R2-2: 追加 limitId を含むスキーマ違反の errors にも応答由来のキーを載せない（パス要素は固定フィールド名だけ）', async () => {
+    const KEY = 'planMarkerSecret75';
+    const main = codexLimit();
+    const stdout = codexStdout({ ordinaryUsageAllowed: true, rateLimits: main, rateLimitsByLimitId: { main_limit: main, [KEY]: { primary: 'nope', secondary: null } } });
+    const snapshot = only(await codexSource(scriptedRunner({ stdout }).runner).fetchSnapshots());
+    assertInvalid(snapshot);
+    assert.ok(snapshot.errors.some((e) => e.startsWith('unexpected response shape')), snapshot.errors.join('|'));
+    assert.ok(!JSON.stringify(snapshot).includes(KEY), snapshot.errors.join('|'));
+    assert.match(snapshot.errors.join('|'), /rateLimitsByLimitId\.\*\.primary/);
   });
 
   it('危険な limitId（記号・長すぎる値）を窓 ID に採用せず invalid にする', async () => {

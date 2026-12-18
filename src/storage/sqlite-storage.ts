@@ -13,6 +13,7 @@
  *   累積カウンタ（`internal_retry_count` / `replan_count`）の減少を拒否する（二重の防御）。
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type { z } from 'zod';
@@ -89,6 +90,20 @@ import {
   assertRunTransition,
   assertTaskTransition,
 } from '../core/state-machine/state-machine.ts';
+import {
+  WriterLeaseLostError,
+  WriterLeaseNotHeldError,
+  dbNeedsWriterLease,
+  decideLease,
+  deleteLease,
+  leaseMatches,
+  writeLease,
+} from './writer-lease.ts';
+import type { WriterLeaseOptions, WriterLeaseState } from './writer-lease.ts';
+import { checkDbFiles, resolveDbRealPath } from './db-file-guard.ts';
+import { IntentNotLaunchableError } from './launch-stage.ts';
+import type { IntentLaunchStage, LaunchStageStorage } from './launch-stage.ts';
+import type { DbFileIdentity } from './db-file-guard.ts';
 
 // ---------------------------------------------------------------------------
 // エラー
@@ -567,6 +582,37 @@ WHEN NEW.status = 'held' AND (
 BEGIN SELECT RAISE(ABORT, 'execution slot limit exceeded'); END;
 `;
 
+/**
+ * v8（AO-016 R7）: 起動可能ライターの DB 内リース。1 行（`id = 1`）だけを持ち、所有者トークン・世代（epoch）・pid・ホストのハッシュを記録する。
+ * 引き継ぎは epoch を進める。ライターは書込みトランザクションごとに、同じトランザクション内で自分のトークンと epoch を確認する（フェンス）。
+ */
+const SCHEMA_V8 = `
+CREATE TABLE IF NOT EXISTS writer_lease (
+  id          INTEGER PRIMARY KEY CHECK (id = 1),
+  owner_token TEXT NOT NULL,
+  epoch       INTEGER NOT NULL CHECK (epoch >= 1),
+  pid         INTEGER NOT NULL,
+  host_hash   TEXT NOT NULL,
+  acquired_at TEXT NOT NULL
+) STRICT;
+`;
+
+/**
+ * v9（AO-016 R8-2）: 外部起動の段階マーカー。意図ごとに、記録したライター（epoch とトークンのハッシュ）と、外部起動の直前に書く
+ * 起動開始マーカー（`launch_started_at`）を持つ。新しいライターは、マーカーが無く記録したライターが自分でない `INTENT_RECORDED` を
+ * 「起動されていない」と証明できる（旧ライターはリースを失った後はマーカーを書けない）。段階の行が無い意図（旧スキーマ・
+ * Controller 直経路）は証明できないので従来どおり保守的に照合する。保存するのは識別子・整数・時刻だけ（自由文なし）。
+ */
+const SCHEMA_V9 = `
+CREATE TABLE IF NOT EXISTS dispatch_launch_stages (
+  intent_id         TEXT PRIMARY KEY REFERENCES dispatch_intents(intent_id),
+  writer_epoch      INTEGER NOT NULL CHECK (writer_epoch >= 0),
+  writer_ref        TEXT NOT NULL,
+  recorded_at       TEXT NOT NULL,
+  launch_started_at TEXT
+) STRICT;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
@@ -575,6 +621,8 @@ const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 5, sql: SCHEMA_V5 },
   { version: 6, sql: SCHEMA_V6 },
   { version: 7, sql: SCHEMA_V7 },
+  { version: 8, sql: SCHEMA_V8 },
+  { version: 9, sql: SCHEMA_V9 },
 ];
 
 interface TransactionAsyncContext {
@@ -603,6 +651,8 @@ export const DOMAIN_TABLES = [
   'quota_reflection_ledger',
   'unattributed_drift',
   'slot_policy',
+  'writer_lease',
+  'dispatch_launch_stages',
 ] as const;
 export type DomainTable = (typeof DOMAIN_TABLES)[number];
 
@@ -1035,9 +1085,15 @@ function placeholders(count: number): string {
 export interface SqliteStorageOptions {
   /** DB ファイルのパス、または `:memory:`。空白を含むパスもそのまま扱う。 */
   dbPath: string;
+  /**
+   * 指定すると（ファイル DB のみ。`:memory:` は対象外）、起動可能ライターの DB 内リースを取りに行く（R7）。
+   * 取得できたストレージは、書込みトランザクションごとに同じトランザクション内でリースを確認する（フェンス）。取得できなかった
+   * ストレージは**一切書かない**（スキーマ移行も行わず、書込みは `WriterLeaseNotHeldError`）。未指定は従来どおり（リースなし・フェンスなし）。
+   */
+  writerLease?: WriterLeaseOptions;
 }
 
-export class SqliteStorage implements QuotaStorage {
+export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
   readonly runs: RunRepository;
   readonly tasks: TaskRepository;
   readonly attempts: AttemptRepository;
@@ -1050,13 +1106,43 @@ export class SqliteStorage implements QuotaStorage {
   readonly #db: DatabaseSync;
   #depth = 0;
   #savepointSeq = 0;
+  /** リースの状態（R7）。`not-required` の間は従来どおり（フェンスなし）。 */
+  #lease: WriterLeaseState = { status: 'not-required' };
+  #leaseToken: string | null = null;
+  /** 最外側のトランザクションで、リースの確認（フェンス）が済んだか。最外側が終わるたびに戻す。 */
+  #fenceChecked = false;
+  /** リース対象のファイル DB の絶対パス（`:memory:`・リース不要なら null）。ハードリンク検査（R8-1）に使う。 */
+  readonly #leasedDbPath: string | null;
+  /** 取得時に記録した DB 本体の同一性。以降の確認で、別のファイルへの入れ替え・`nlink > 1` を検出する。 */
+  #dbIdentity: DbFileIdentity | null = null;
 
   constructor(options: SqliteStorageOptions) {
-    this.#db = new DatabaseSync(options.dbPath, { enableForeignKeyConstraints: true, timeout: 5000 });
+    // R9-2: リース対象は、シンボリックリンクを解決した実パスで検査し、SQLite も同じ実パスで開く（実際に使われるサイドカーを検査する）
+    const resolved =
+      options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath) ? resolveDbRealPath(options.dbPath) : null;
+    this.#leasedDbPath = resolved?.path ?? null;
+    // R10-1 / R11-1: 実パスに解決できなかったシンボリックリンクは、解決に失敗した時点の判定で（開く前に）リースを取らないと決める
+    const danglingAlias = resolved?.unresolvedSymlink === true;
+    this.#db = new DatabaseSync(this.#leasedDbPath ?? options.dbPath, { enableForeignKeyConstraints: true, timeout: 5000 });
     this.#db.exec('PRAGMA busy_timeout = 5000');
     this.#db.exec('PRAGMA foreign_keys = ON');
-    if (options.dbPath !== ':memory:') this.#db.exec('PRAGMA journal_mode = WAL');
-    this.#migrate();
+    if (options.writerLease !== undefined && dbNeedsWriterLease(options.dbPath)) {
+      // 取得できなかったストレージは、スキーマ移行も WAL への切替えも含め、DB を一切書かない（R7-1）
+      if (danglingAlias) this.#lease = { status: 'not-held', denial: 'io-error' };
+      else this.#acquireWriterLease(options.writerLease);
+      if (this.#lease.status === 'held') {
+        this.#db.exec('PRAGMA journal_mode = WAL');
+        // SQLite は `-wal` / `-shm` を最初の読取りで作るので、固定する前に 1 回読んで実体を作らせる（固定前の入れ替えの隙を作らない）
+        this.#db.prepare('SELECT COUNT(*) AS n FROM writer_lease').get();
+        // R9-1: WAL へ切り替えて作られた `-wal` / `-shm` の同一性をここで固定する（以降、消えた・入れ替わったら保持していない扱い）
+        const check = this.#leasedDbPath === null ? null : checkDbFiles(this.#leasedDbPath, this.#dbIdentity);
+        if (check !== null && check.ok && check.identity !== null) this.#dbIdentity = check.identity;
+        else if (check !== null) this.#releaseAfterFileDenial(!check.ok && check.reason === 'hardlinked' ? 'db-hardlinked' : 'io-error');
+      }
+    } else {
+      if (options.dbPath !== ':memory:') this.#db.exec('PRAGMA journal_mode = WAL');
+      this.#migrate();
+    }
 
     this.runs = this.#runRepository();
     this.tasks = this.#taskRepository();
@@ -1098,7 +1184,8 @@ export class SqliteStorage implements QuotaStorage {
       }
     }
 
-    this.#db.exec('BEGIN IMMEDIATE');
+    // リースを持たないストレージは書かないので、書込みロックを取らない（読み取りだけの `transaction` がライターを待たせない）
+    this.#db.exec(this.#lease.status === 'not-held' ? 'BEGIN' : 'BEGIN IMMEDIATE');
     this.#depth = 1;
     try {
       const result = SqliteStorage.#ensureSync(txAsyncContext.run(ctx, fn), ctx);
@@ -1109,7 +1196,173 @@ export class SqliteStorage implements QuotaStorage {
       throw error;
     } finally {
       this.#depth = 0;
+      this.#fenceChecked = false;
     }
+  }
+
+  /** リースの状態（取得時に決まる）。`held` でも、いまも保持しているかは `holdsWriterLease()` で確認する。 */
+  get writerLease(): WriterLeaseState {
+    return this.#lease;
+  }
+
+  /**
+   * いまもこのストレージが DB の起動可能ライターか（DB の行が自分のトークンと epoch のまま）。同期。読めなければ false（fail-closed）。
+   * リースを要求していない（`not-required`）ストレージは true。書込みの安全性はこの確認ではなく、書込みごとのフェンスが保証する。
+   * ファイル DB では、本体・`-wal`・`-shm` が `nlink > 1`（ハードリンク）でなく、取得時と同じファイルであることも確認する（R8-1。同期）。
+   */
+  holdsWriterLease(): boolean {
+    if (this.#lease.status === 'not-required') return true;
+    if (this.#lease.status !== 'held' || this.#leaseToken === null || !this.#db.isOpen) return false;
+    // R8-1: DB ファイルがハードリンクされた（別のパスから別の WAL で同じ DB 本体を開ける）・入れ替えられたら保持していない扱い
+    if (!this.#dbFilesIntact()) return false;
+    try {
+      return leaseMatches(this.#db, this.#leaseToken, this.#lease.epoch);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * フェンス（R7）。リースを要求したストレージの書込みの直前に呼ぶ。保持しない（取得できなかった）ストレージは `WriterLeaseNotHeldError`、
+   * 失った（引き継がれた・行が消えた）ストレージは `WriterLeaseLostError`。最外側のトランザクションの最初の書込みで確認する
+   * （最外側は `BEGIN IMMEDIATE` で書込みロックを持つので、確認から COMMIT まで他者はリースを変えられない）。
+   * 失敗はトランザクション全体を巻き戻す（部分書込みなし）。
+   */
+  #fence(): void {
+    if (this.#lease.status === 'not-required' || this.#fenceChecked) return;
+    if (this.#lease.status === 'not-held' || this.#leaseToken === null) throw new WriterLeaseNotHeldError();
+    // R8-1: ハードリンクされた DB では、別のプロセスが別の WAL で書ける。以降の書込みはリースを失ったものとして拒否する
+    if (!this.#dbFilesIntact()) throw new WriterLeaseLostError();
+    if (!leaseMatches(this.#db, this.#leaseToken, this.#lease.epoch)) throw new WriterLeaseLostError();
+    this.#fenceChecked = true;
+  }
+
+  /** リース対象のファイル DB が、取得時と同じファイルのままハードリンクされていないか（R8-1）。対象外（`:memory:` 等）は true。 */
+  #dbFilesIntact(): boolean {
+    if (this.#leasedDbPath === null) return true;
+    const check = checkDbFiles(this.#leasedDbPath, this.#dbIdentity);
+    // 初めて観測したサイドカーを固定し直す（R9-1）。失敗時は固定を変えない
+    if (check.ok && check.identity !== null && this.#dbIdentity !== null) this.#dbIdentity = check.identity;
+    return check.ok;
+  }
+
+  /** WAL 切替え直後の検査で失敗したとき、取ったリースを返して取得失敗にする（R9-1）。 */
+  #releaseAfterFileDenial(denial: 'db-hardlinked' | 'io-error'): void {
+    if (this.#leaseToken !== null) {
+      try {
+        deleteLease(this.#db, this.#leaseToken);
+      } catch {
+        // 消せなければ、古いリースとして次の起動が（pid 不在を証明して）引き継ぐ
+      }
+    }
+    this.#leaseToken = null;
+    this.#lease = { status: 'not-held', denial };
+  }
+
+  /**
+   * リースの取得（コンストラクタ専用）。`BEGIN IMMEDIATE` の中で、判定 → 勝てた場合だけ未適用のスキーマ移行 → リース行の書込みを
+   * 一括で行う。負けたときは何も書かない。別のライターが長く書込みロックを持っていて待ちきれない場合も取得失敗（`io-error`）。
+   */
+  #acquireWriterLease(options: WriterLeaseOptions): void {
+    // R8-1: ハードリンクされた DB は、別のパス（別の WAL）から別のプロセスが同時にライターになれるので、何も書かずに取得を拒否する
+    if (this.#leasedDbPath !== null) {
+      const pre = checkDbFiles(this.#leasedDbPath, null);
+      if (!pre.ok) {
+        this.#lease = { status: 'not-held', denial: pre.reason === 'hardlinked' ? 'db-hardlinked' : 'io-error' };
+        return;
+      }
+    }
+    try {
+      this.transaction(() => {
+        const decision = decideLease(this.#db, options);
+        if (!decision.ok) {
+          this.#lease = { status: 'not-held', denial: decision.denial };
+          return;
+        }
+        this.#migrate();
+        this.#leaseToken = writeLease(this.#db, decision.epoch, options);
+        this.#lease = { status: 'held', epoch: decision.epoch };
+      });
+      if (this.#lease.status === 'held' && this.#leasedDbPath !== null) {
+        // 取得後に本体の同一性を記録する。この間にハードリンクされていたら（競合）、取ったリースを返して拒否する
+        const post = checkDbFiles(this.#leasedDbPath, null);
+        if (post.ok && post.identity !== null) {
+          this.#dbIdentity = post.identity;
+        } else {
+          if (this.#leaseToken !== null) {
+            try {
+              deleteLease(this.#db, this.#leaseToken);
+            } catch {
+              // 消せなければ、古いリースとして次の起動が（pid 不在を証明して）引き継ぐ
+            }
+          }
+          this.#leaseToken = null;
+          this.#lease = { status: 'not-held', denial: !post.ok && post.reason === 'hardlinked' ? 'db-hardlinked' : 'io-error' };
+        }
+      }
+    } catch (error) {
+      if (/locked|busy/i.test(error instanceof Error ? error.message : '')) {
+        this.#leaseToken = null;
+        this.#lease = { status: 'not-held', denial: 'io-error' };
+        return;
+      }
+      throw error;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 外部起動の段階マーカー（R8-2）
+  // -------------------------------------------------------------------------
+
+  /** 自分（このストレージの現在のライター）の識別。リースを持たない場合は epoch 0・ref `none`（記録したライターを証明できない）。 */
+  #writerIdentity(): { epoch: number; ref: string } {
+    if (this.#lease.status === 'held' && this.#leaseToken !== null) {
+      return { epoch: this.#lease.epoch, ref: createHash('sha256').update(this.#leaseToken).digest('hex').slice(0, 16) };
+    }
+    return { epoch: 0, ref: 'none' };
+  }
+
+  recordIntentStage(intentId: string, at: string): void {
+    const id = safeId(intentId, 'intentId');
+    const recordedAt = validate(DispatchIntentRecordSchema.shape.updatedAt, at, 'recordedAt');
+    const writer = this.#writerIdentity();
+    this.#run(
+      'INSERT INTO dispatch_launch_stages (intent_id, writer_epoch, writer_ref, recorded_at, launch_started_at) VALUES (?, ?, ?, ?, NULL)',
+      id,
+      writer.epoch,
+      writer.ref,
+      recordedAt,
+    );
+  }
+
+  markLaunchStarted(intentId: string, at: string): void {
+    const id = safeId(intentId, 'intentId');
+    const startedAt = validate(DispatchIntentRecordSchema.shape.updatedAt, at, 'launchStartedAt');
+    this.transaction(() => {
+      this.#fence(); // リースを失っていれば、意図の状態より先にこれで拒否する（何も書かない）
+      // 起動してよいのは、意図がまだ `INTENT_RECORDED` のときだけ（別のライターの照合が取消した意図に起動マーカーを付けない）
+      const intent = this.#get('SELECT status FROM dispatch_intents WHERE intent_id = ?', id);
+      if (intent === undefined || str(intent, 'status') !== 'INTENT_RECORDED') throw new IntentNotLaunchableError();
+      const stage = this.#get('SELECT launch_started_at FROM dispatch_launch_stages WHERE intent_id = ?', id);
+      if (stage === undefined) throw new IntentNotLaunchableError();
+      if (strOrNull(stage, 'launch_started_at') !== null) return;
+      this.#requireChanged(
+        this.#run('UPDATE dispatch_launch_stages SET launch_started_at = ? WHERE intent_id = ? AND launch_started_at IS NULL', startedAt, id),
+        'launch stage',
+      );
+    });
+  }
+
+  classifyIntentLaunchStage(intentId: string): IntentLaunchStage {
+    const row = this.#get('SELECT writer_epoch, writer_ref, launch_started_at FROM dispatch_launch_stages WHERE intent_id = ?', intentId);
+    if (row === undefined) return 'unknown';
+    if (strOrNull(row, 'launch_started_at') !== null) return 'launch-started';
+    // 「起動されていない」と証明できるのは、リースを保持する（フェンスで旧ライターを締め出せる）いまのライターだけ
+    if (this.#lease.status !== 'held' || !this.holdsWriterLease()) return 'unknown';
+    // リースなしで記録された意図（epoch 0）は、記録したライターが生きていてもフェンスされないので証明できない
+    if (num(row, 'writer_epoch') < 1) return 'unknown';
+    const self = this.#writerIdentity();
+    return num(row, 'writer_epoch') === self.epoch && str(row, 'writer_ref') === self.ref ? 'unknown' : 'prior-writer-no-launch';
   }
 
   isInTransaction(): boolean {
@@ -1131,7 +1384,16 @@ export class SqliteStorage implements QuotaStorage {
   }
 
   close(): void {
-    if (this.#db.isOpen) this.#db.close();
+    if (this.#db.isOpen) {
+      if (this.#lease.status === 'held' && this.#leaseToken !== null) {
+        try {
+          deleteLease(this.#db, this.#leaseToken);
+        } catch {
+          // 消せなければ、古いリースとして次の起動が（pid 不在を証明して）引き継ぐ
+        }
+      }
+      this.#db.close();
+    }
   }
 
   /**
@@ -1188,6 +1450,8 @@ export class SqliteStorage implements QuotaStorage {
       const applied = this.#db.prepare('SELECT version FROM schema_migrations WHERE version = ?').get(migration.version);
       if (applied !== undefined) continue;
       this.transaction(() => {
+        // 確認から書込みロックを取るまでの間に別の接続が適用した移行を、二重に流さない
+        if (this.#db.prepare('SELECT version FROM schema_migrations WHERE version = ?').get(migration.version) !== undefined) return;
         this.#db.exec(migration.sql);
         this.#db
           .prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
@@ -1206,6 +1470,12 @@ export class SqliteStorage implements QuotaStorage {
 
   #run(sql: string, ...params: SQLInputValue[]): number {
     this.#assertNotAbortedAsync();
+    if (this.#lease.status === 'not-held') throw new WriterLeaseNotHeldError();
+    if (this.#lease.status !== 'not-required' && !this.#fenceChecked) {
+      // 単独の文（外側のトランザクションなし）も、フェンスの確認と同じトランザクションで実行する
+      if (this.#depth === 0) return this.transaction(() => this.#run(sql, ...params));
+      this.#fence();
+    }
     return Number(this.#db.prepare(sql).run(...params).changes);
   }
 

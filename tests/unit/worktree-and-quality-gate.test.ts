@@ -848,7 +848,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(cleaned.removed, true, JSON.stringify(cleaned));
   });
 
-  it('R2-2: merge 直後の状態取得（rev-parse --absolute-git-dir）が失敗しても「既統合」とみなさず GIT_COMMAND_FAILED で失敗し、マージ状態を残さない', async () => {
+  it('R2-2: マージ計算後の状態取得（rev-parse --absolute-git-dir）が失敗しても「既統合」とみなさず GIT_COMMAND_FAILED で失敗し、マージ状態を残さない', async () => {
     for (const mode of ['once', 'always'] as const) {
       const fx = await makeRepo();
       const wt = await makeWorktree(fx, `statefail-${mode}`);
@@ -857,17 +857,17 @@ describe('RG-HIGH-7 integrateSequentially', () => {
       await integrationBranch(fx);
       const head = await g(fx.repo, 'rev-parse', 'HEAD');
 
-      let merged = false;
+      let mergedTree = false;
       let failures = 0;
       const flaky: ProcessRunner = {
         async run(command, args, options) {
           const result = await runner.run(command, args, options);
-          if (args[0] === 'merge' && args.includes('--no-commit')) {
-            merged = true;
+          if (args[0] === 'merge-tree') {
+            mergedTree = true;
             return result;
           }
           const isStateProbe = args[0] === 'rev-parse' && (args.includes('--absolute-git-dir') || args.includes('--git-dir'));
-          if (merged && isStateProbe && (mode === 'always' || failures === 0)) {
+          if (mergedTree && isStateProbe && (mode === 'always' || failures === 0)) {
             failures += 1;
             return { ...result, exitCode: 128, stdout: '' };
           }
@@ -967,118 +967,152 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(await g(fx.repo, 'ls-tree', 'HEAD', 'contracts/sub'), '', 'gitlink は混入していない');
   });
 
-  it('R3-3 / R5-1: MERGE_HEAD 消失時（merge --quit 等）やステージ済み並行編集がある場合は自動 reset せず変更を保全し MERGE_ABORT_FAILED を返す', async () => {
-    // ケース 1 (R3-3): merge --no-commit 直後に git merge --quit で MERGE_HEAD を消す → 自動 reset せず MERGE_ABORT_FAILED を返す
-    const fx1 = await makeRepo();
-    const wt1 = await makeWorktree(fx1, 'quit-case');
-    write(wt1.dir, 'app/new-r3.ts', body('new-r3'));
-    const sha1 = await commitAll(wt1.dir, 'add app/new-r3.ts');
-    await integrationBranch(fx1);
-    const head1 = await g(fx1.repo, 'rev-parse', 'HEAD');
+  it('R4-1 / R5-1 / R6-1: 隔離 merge-tree 統合では、マージ計算中や反映直前の並行編集（ステージ済み既存/新規・未ステージ）を一切消去しない', async () => {
+    // ケース 1 (R6-1 / R5-1): スコープ違反や状態取得失敗と同時に、利用者が既存ファイルと新規ファイルを編集・git add しても両方保全される
+    for (const scenario of ['state-fail', 'scope-violation'] as const) {
+      const fx = await makeRepo();
+      const wt = await makeWorktree(fx, `r61-${scenario}`);
+      if (scenario === 'scope-violation') {
+        write(wt.dir, 'app/index.ts', `${body('app-index')}// child edit\n`);
+        const sha = await commitAll(wt.dir, 'child edits app/index.ts');
+        await integrationBranch(fx);
+        await g(fx.repo, 'mv', 'app/index.ts', 'contracts/moved.ts');
+        const head = await commitAll(fx.repo, 'move to contracts');
 
-    const quitRunner: Parameters<typeof integrateSequentially>[0]['runner'] = {
-      async run(command, args, opts) {
-        const out = await runner.run(command, args, opts);
-        if (args[0] === 'merge' && args.includes('--no-commit') && out.exitCode === 0) {
-          await runner.run(command, ['merge', '--quit'], opts);
-        }
-        return out;
-      },
-    };
-    const res1 = await integrateSequentially({ runner: quitRunner, repoDir: fx1.repo, units: [unit('a', wt1.branch, sha1, fx1.base)] });
-    assert.equal(res1.ok, false);
-    assert.ok(res1.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res1.rejections));
-    assert.ok(res1.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res1.rejections));
-    assert.equal(await g(fx1.repo, 'rev-parse', 'HEAD'), head1);
+        const existingUserEdit = `${body('docs-readme')}// staged existing edit\n`;
+        const newUserEdit = '// staged brand new user file\n';
+        let injected = false;
+        const r61Runner: ProcessRunner = {
+          async run(command, args, opts) {
+            const out = await runner.run(command, args, opts);
+            if (!injected && args[0] === 'merge-tree') {
+              injected = true;
+              write(fx.repo, 'docs/readme.md', existingUserEdit);
+              write(fx.repo, 'docs/user-new.md', newUserEdit);
+              await g(fx.repo, 'add', 'docs/readme.md', 'docs/user-new.md');
+            }
+            return out;
+          },
+        };
+        const res = await integrateSequentially({ runner: r61Runner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+        assert.equal(res.ok, false);
+        assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
+        assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+        assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
+        assert.equal(readFileSync(join(fx.repo, 'docs/readme.md'), 'utf8').replace(/\r\n/g, '\n'), existingUserEdit, '既存ステージ編集が保全されている');
+        assert.equal(readFileSync(join(fx.repo, 'docs/user-new.md'), 'utf8').replace(/\r\n/g, '\n'), newUserEdit, '新規ステージファイルが保全されている');
+      } else {
+        write(wt.dir, 'app/new-r61.ts', body('new-r61'));
+        const sha = await commitAll(wt.dir, 'add app/new-r61.ts');
+        await integrationBranch(fx);
+        const head = await g(fx.repo, 'rev-parse', 'HEAD');
 
-    // ケース 2 (R5-1 経路 1): マージ直前に利用者が編集・git add → merge exit 2 → 最初の状態取得のみ失敗
-    // → reset --merge せず利用者のステージ済み編集を保全し、MERGE_ABORT_FAILED を返す
+        const existingUserEdit = `${body('docs-readme')}// staged during state fail\n`;
+        const newUserEdit = '// new staged during state fail\n';
+        let injected = false;
+        let failedOnce = false;
+        const r61Runner: ProcessRunner = {
+          async run(command, args, opts) {
+            if (injected && !failedOnce && args[0] === 'rev-parse' && args.includes('--absolute-git-dir')) {
+              failedOnce = true;
+              return { exitCode: 128, signal: null, stdout: '', stderr: 'injected', timedOut: false, truncated: false, durationMs: 0 };
+            }
+            const out = await runner.run(command, args, opts);
+            if (!injected && args[0] === 'merge-tree') {
+              injected = true;
+              write(fx.repo, 'docs/readme.md', existingUserEdit);
+              write(fx.repo, 'docs/user-new.md', newUserEdit);
+              await g(fx.repo, 'add', 'docs/readme.md', 'docs/user-new.md');
+            }
+            return out;
+          },
+        };
+        const res = await integrateSequentially({ runner: r61Runner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+        assert.equal(res.ok, false);
+        assert.equal(res.rejections[0]?.code, 'GIT_COMMAND_FAILED');
+        assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+        assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
+        assert.equal(readFileSync(join(fx.repo, 'docs/readme.md'), 'utf8').replace(/\r\n/g, '\n'), existingUserEdit);
+        assert.equal(readFileSync(join(fx.repo, 'docs/user-new.md'), 'utf8').replace(/\r\n/g, '\n'), newUserEdit);
+      }
+    }
+
+    // ケース 2 (R4-1): merge --ff-only 実行直前に利用者が衝突する未コミット編集を加えても、編集を消去せず失敗する
     const fx2 = await makeRepo();
-    const wt2 = await makeWorktree(fx2, 'r5-staged-before-merge');
+    const wt2 = await makeWorktree(fx2, 'r4-user-edit');
     write(wt2.dir, 'app/index.ts', `${body('app-index')}// child change\n`);
     const sha2 = await commitAll(wt2.dir, 'child edits app/index.ts');
     await integrationBranch(fx2);
     const head2 = await g(fx2.repo, 'rev-parse', 'HEAD');
-    const stagedUserContent = `${body('app-index')}// precious staged user edit\n`;
-    let injectedStaged = false;
-    let failedStateOnce = false;
-    const r5Path1Runner: Parameters<typeof integrateSequentially>[0]['runner'] = {
+    const userContent = `${body('app-index')}// precious uncommitted user edit\n`;
+    let injectedBeforeFf = false;
+    const raceRunner: ProcessRunner = {
       async run(command, args, opts) {
-        if (!injectedStaged && args[0] === 'merge' && args.includes('--no-commit')) {
-          injectedStaged = true;
-          write(fx2.repo, 'app/index.ts', stagedUserContent);
-          await g(fx2.repo, 'add', 'app/index.ts');
-        }
-        if (injectedStaged && !failedStateOnce && args[0] === 'rev-parse' && args.includes('--absolute-git-dir')) {
-          failedStateOnce = true;
-          return { exitCode: 128, signal: null, stdout: '', stderr: 'injected state probe failure', timedOut: false, truncated: false, durationMs: 0 };
+        if (!injectedBeforeFf && args[0] === 'merge' && args.includes('--ff-only')) {
+          injectedBeforeFf = true;
+          write(fx2.repo, 'app/index.ts', userContent);
         }
         return runner.run(command, args, opts);
       },
     };
-    const res2 = await integrateSequentially({ runner: r5Path1Runner, repoDir: fx2.repo, units: [unit('a', wt2.branch, sha2, fx2.base)] });
+    const res2 = await integrateSequentially({ runner: raceRunner, repoDir: fx2.repo, units: [unit('a', wt2.branch, sha2, fx2.base)] });
     assert.equal(res2.ok, false);
-    assert.ok(res2.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res2.rejections));
-    assert.ok(res2.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res2.rejections));
+    assert.equal(res2.rejections[0]?.code, 'GIT_COMMAND_FAILED');
     assert.equal(await g(fx2.repo, 'rev-parse', 'HEAD'), head2);
-    assert.equal(readFileSync(join(fx2.repo, 'app/index.ts'), 'utf8').replace(/\r\n/g, '\n'), stagedUserContent, '利用者のステージ済み編集が保全されている');
-    assert.match(await g(fx2.repo, 'status', '--porcelain'), /M\s+app\/index\.ts/);
+    assert.equal(readFileSync(join(fx2.repo, 'app/index.ts'), 'utf8').replace(/\r\n/g, '\n'), userContent, '利用者の未コミット編集が破壊されていない');
+  });
 
-    // ケース 3 (R5-1 経路 2): マージ成功 → merge --quit → 利用者が別ファイルを編集・git add
-    // → reset --merge せず利用者のステージ済み編集を保全し、MERGE_ABORT_FAILED を返す
-    const fx3 = await makeRepo();
-    const wt3 = await makeWorktree(fx3, 'r5-staged-after-quit');
-    write(wt3.dir, 'app/new-r5.ts', body('new-r5'));
-    const sha3 = await commitAll(wt3.dir, 'add app/new-r5.ts');
-    await integrationBranch(fx3);
-    const head3 = await g(fx3.repo, 'rev-parse', 'HEAD');
-    const otherUserContent = '// precious user staged doc\n';
-    const r5Path2Runner: Parameters<typeof integrateSequentially>[0]['runner'] = {
+  it('R6-2: 統合処理中に利用者が許可範囲内ファイル（app/shared.ts）をステージしても、未レビュー変更は統合コミットへ絶対に混入しない', async () => {
+    // 経路 A: merge-tree 直後にステージ → 反映前検査で DIRTY_BASE_REPO 拒否、0 コミット、利用者編集保全
+    const fxA = await makeRepo();
+    const wtA = await makeWorktree(fxA, 'r62-a');
+    write(wtA.dir, 'app/new-a.ts', body('new-a'));
+    const shaA = await commitAll(wtA.dir, 'add app/new-a.ts');
+    await integrationBranch(fxA);
+    const headA = await g(fxA.repo, 'rev-parse', 'HEAD');
+    const unreviewedEdit = `${body('app-shared')}// UNREVIEWED USER EDIT\n`;
+    let injectedA = false;
+    const runnerA: ProcessRunner = {
       async run(command, args, opts) {
         const out = await runner.run(command, args, opts);
-        if (args[0] === 'merge' && args.includes('--no-commit') && out.exitCode === 0) {
-          await runner.run(command, ['merge', '--quit'], opts);
-          write(fx3.repo, 'docs/user-staged.md', otherUserContent);
-          await g(fx3.repo, 'add', 'docs/user-staged.md');
+        if (!injectedA && args[0] === 'merge-tree') {
+          injectedA = true;
+          write(fxA.repo, 'app/shared.ts', unreviewedEdit);
+          await g(fxA.repo, 'add', 'app/shared.ts');
         }
         return out;
       },
     };
-    const res3 = await integrateSequentially({ runner: r5Path2Runner, repoDir: fx3.repo, units: [unit('a', wt3.branch, sha3, fx3.base)] });
-    assert.equal(res3.ok, false);
-    assert.ok(res3.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res3.rejections));
-    assert.ok(res3.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res3.rejections));
-    assert.equal(await g(fx3.repo, 'rev-parse', 'HEAD'), head3);
-    assert.equal(readFileSync(join(fx3.repo, 'docs/user-staged.md'), 'utf8').replace(/\r\n/g, '\n'), otherUserContent, '利用者の別ファイルステージ済み編集が保全されている');
-  });
+    const resA = await integrateSequentially({ runner: runnerA, repoDir: fxA.repo, units: [unit('a', wtA.branch, shaA, fxA.base)] });
+    assert.equal(resA.ok, false);
+    assert.equal(resA.rejections[0]?.code, 'DIRTY_BASE_REPO');
+    assert.equal(await g(fxA.repo, 'rev-parse', 'HEAD'), headA);
+    assert.equal(readFileSync(join(fxA.repo, 'app/shared.ts'), 'utf8').replace(/\r\n/g, '\n'), unreviewedEdit);
 
-  it('R4-1: 事前検査後・マージ直前に利用者が未コミット編集を加えた場合、編集を消去せず保全したまま MERGE_ABORT_FAILED を報告する', async () => {
-    const fx = await makeRepo();
-    const wt = await makeWorktree(fx, 'r4-user-edit');
-    write(wt.dir, 'app/index.ts', `${body('app-index')}// child change\n`);
-    const sha = await commitAll(wt.dir, 'child edits app/index.ts');
-    await integrationBranch(fx);
-    const head = await g(fx.repo, 'rev-parse', 'HEAD');
-
-    const userContent = `${body('app-index')}// precious uncommitted user edit\n`;
-    let injected = false;
-    const raceRunner: Parameters<typeof integrateSequentially>[0]['runner'] = {
+    // 経路 B: 反映前検査を通過した直後（merge --ff-only 直前）にステージされても、commit-tree は隔離ツリーのみをコミットするため
+    // 統合コミットに app/shared.ts は混入せず、利用者のステージ済み編集も保全される
+    const fxB = await makeRepo();
+    const wtB = await makeWorktree(fxB, 'r62-b');
+    write(wtB.dir, 'app/new-b.ts', body('new-b'));
+    const shaB = await commitAll(wtB.dir, 'add app/new-b.ts');
+    await integrationBranch(fxB);
+    const headB = await g(fxB.repo, 'rev-parse', 'HEAD');
+    let injectedB = false;
+    const runnerB: ProcessRunner = {
       async run(command, args, opts) {
-        if (!injected && args[0] === 'merge' && args.includes('--no-commit')) {
-          injected = true;
-          write(fx.repo, 'app/index.ts', userContent);
+        if (!injectedB && args[0] === 'merge' && args.includes('--ff-only')) {
+          injectedB = true;
+          write(fxB.repo, 'app/shared.ts', unreviewedEdit);
+          await g(fxB.repo, 'add', 'app/shared.ts');
         }
         return runner.run(command, args, opts);
       },
     };
-    const res = await integrateSequentially({ runner: raceRunner, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
-    assert.equal(res.ok, false);
-    assert.ok(res.rejections.some((r) => r.code === 'GIT_COMMAND_FAILED'), JSON.stringify(res.rejections));
-    assert.ok(res.rejections.some((r) => r.code === 'MERGE_ABORT_FAILED'), JSON.stringify(res.rejections));
-    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
-    assert.equal(readFileSync(join(fx.repo, 'app/index.ts'), 'utf8').replace(/\r\n/g, '\n'), userContent, '利用者の未コミット編集が破壊されていない');
-    // 後片付け
-    await g(fx.repo, 'checkout', '-q', '--', 'app/index.ts');
+    const resB = await integrateSequentially({ runner: runnerB, repoDir: fxB.repo, units: [unit('a', wtB.branch, shaB, fxB.base)] });
+    assert.equal(resB.ok, true, JSON.stringify(resB.rejections));
+    const committedFiles = (await g(fxB.repo, 'diff', '--name-only', `${headB}..HEAD`)).split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(committedFiles, ['app/new-b.ts'], '未レビューの app/shared.ts は統合コミットに混入しない');
+    assert.equal(readFileSync(join(fxB.repo, 'app/shared.ts'), 'utf8').replace(/\r\n/g, '\n'), unreviewedEdit, '利用者のステージ済み編集は保全されている');
   });
 
   it('マージ衝突時は git merge --abort でベースをクリーンに戻して失敗を返す', async () => {

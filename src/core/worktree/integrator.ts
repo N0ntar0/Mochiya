@@ -836,45 +836,41 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
     .filter((v) => v.report.lockfileChanges.length > 0)
     .map((v) => ({ unitId: v.unit.unitId, paths: v.report.lockfileChanges }));
 
-  // --- 順次統合（コミット前に統合結果ツリーへスコープ検証を行う） ---
+  // --- 順次統合（隔離マージツリー上でマージ・スコープ検証・コミット構築を完結させ、利用者の index を共有しない: R6-1・R6-2） ---
+  let currentHead = state.headSha;
   const integrated: string[] = [];
   for (const { unit } of validated) {
     const unitId = redactText(unit.unitId);
-    /** 統合を中断して失敗を返す。`git merge --abort` のみで非破壊的に後始末し、残存があれば MERGE_ABORT_FAILED を報告する（R3-3・R4-1・R5-1）。 */
     const fail = async (failures: IntegrationRejection[]): Promise<IntegrateSequentiallyResult> => {
-      const aborted = await abortMergeIfInProgress(input, repoDir);
       const after = await inspectBaseRepo(input, repoDir);
-      if (!aborted || !after.isGitRepo || !after.inProgress.ok || after.inProgress.op !== null || after.dirtyLines.length > 0) {
-        failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'base repository could not be restored automatically' });
-      }
       return rejected(failures, { integrationBranch, integrated, headBefore: state.headSha, headAfter: after.headSha, lockfileChanges });
     };
 
-    const merged = await git(input, repoDir, ['merge', '--no-commit', '--no-ff', unit.reviewedCommitSha]);
-    const detected = await detectInProgress(input, repoDir);
-    if (!merged.ok) {
-      // MERGE_HEAD があり終了コード 1 のときだけ衝突。それ以外（exit 128 / exit 2 等・状態取得失敗）は Git 異常として分類する。
-      const conflict = detected.ok && detected.op === 'merge' && merged.exitCode === 1;
-      return fail([{ code: conflict ? 'MERGE_CONFLICT' : 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('merge', merged) }]);
-    }
-    // R2-2: 状態が取得できないとき、「進行中なし＝既統合」と誤認して成功扱いにしない。
-    if (!detected.ok) return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: detected.detail }]);
-    if (detected.op !== 'merge') {
-      // MERGE_HEAD が無い。既統合（Already up to date）と断定できるのは、レビュー済み SHA が HEAD の祖先で、
-      // かつステージ済み差分が空のときだけ。それ以外は想定外の状態として失敗にする。
-      const ancestor = await git(input, repoDir, ['merge-base', '--is-ancestor', unit.reviewedCommitSha, 'HEAD']);
-      const staged = await git(input, repoDir, ['diff', '--cached', ...NAME_STATUS_DIFF_FLAGS, 'HEAD', '--']);
-      if (detected.op !== null || !ancestor.ok || ancestor.exitCode !== 0 || !staged.ok || staged.stdout !== '') {
-        return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'merge produced no merge state but the reviewed commit is not verifiably integrated' }]);
-      }
+    // 1. 既統合（Already up to date）確認: レビュー済み SHA が既に currentHead の祖先なら新規コミット不要
+    const already = await git(input, repoDir, ['merge-base', '--is-ancestor', unit.reviewedCommitSha, currentHead]);
+    if (already.ok) {
       integrated.push(unitId);
       continue;
     }
+    if (already.exitCode !== 1) {
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('merge-base --is-ancestor', already) }]);
+    }
 
-    // R1-2: 子の `baseCommit..reviewedCommitSha` ではなく、統合先 HEAD に対する実際のマージ結果を検査する
-    // （統合先側の rename 等で、子の編集が `readOnlyPaths` / `allowedPaths` 外へ着地する迂回を遮断する）。
-    const result = await git(input, repoDir, ['diff', '--cached', ...NAME_STATUS_DIFF_FLAGS, 'HEAD', '--']);
-    if (!result.ok) return fail([{ code: 'DIFF_FAILED', unitId, detail: gitFailureDetail('diff --cached', result) }]);
+    // 2. 作業ツリー・インデックスに一切触れずに、オブジェクトストア上で 3-way マージツリーを計算する
+    const mergedTree = await git(input, repoDir, ['merge-tree', '--write-tree', '--no-messages', currentHead, unit.reviewedCommitSha]);
+    if (!mergedTree.ok) {
+      const conflict = mergedTree.exitCode === 1;
+      return fail([{ code: conflict ? 'MERGE_CONFLICT' : 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('merge-tree', mergedTree) }]);
+    }
+    const treeSha = mergedTree.stdout.split(/\r?\n/)[0]?.trim() ?? '';
+    if (!isFullCommitSha(treeSha)) {
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'merge-tree did not produce a valid tree SHA' }]);
+    }
+
+    // 3. R1-2 / R3-1 / R6-2: 統合直前 HEAD と不変の隔離マージツリーの差分へスコープ検証を適用する
+    // （利用者の index を一切共有しないため、並行ステージされた未レビュー変更が検査やコミットに混入しない）
+    const result = await git(input, repoDir, ['diff', ...NAME_STATUS_DIFF_FLAGS, currentHead, treeSha, '--']);
+    if (!result.ok) return fail([{ code: 'DIFF_FAILED', unitId, detail: gitFailureDetail('diff', result) }]);
     let resultEntries: NameStatusEntry[];
     try {
       resultEntries = parseNameStatusZ(result.stdout);
@@ -890,8 +886,32 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
       return fail([{ code: 'SCOPE_VIOLATION', unitId, detail: redactText(`merge result has ${resultEvaluation.violations.length} scope violation(s): ${summary}`) }]);
     }
 
-    const committed = await git(input, repoDir, ['commit', '--no-edit']);
-    if (!committed.ok) return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('commit', committed) }]);
+    // 4. 検証済みの不変マージツリーだけから --no-ff マージコミットを構築する（利用者の index は参照しない: R6-2）
+    const safeUnitLabel = unitId.replace(/[\r\n]+/g, ' ');
+    const commitMsg = `Merge unit ${safeUnitLabel} (${unit.reviewedCommitSha.slice(0, 12)})`;
+    const created = await git(input, repoDir, ['commit-tree', treeSha, '-p', currentHead, '-p', unit.reviewedCommitSha, '-m', commitMsg]);
+    if (!created.ok) return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('commit-tree', created) }]);
+    const mergeCommitSha = created.stdout.trim();
+    if (!isFullCommitSha(mergeCommitSha)) {
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'commit-tree did not produce a valid commit SHA' }]);
+    }
+
+    // 5. 反映直前にブランチ・HEAD・クリーン状態・進行中操作を再検証（並行編集や状態取得不能時は書込みせず保全: R2-2・R4-1・R5-1・R6-1）
+    const preApply = await inspectBaseRepo(input, repoDir);
+    const preBranch = await git(input, repoDir, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    if (!preApply.isGitRepo || !preApply.inProgress.ok || preApply.headSha !== currentHead || !preBranch.ok || preBranch.stdout.trim() !== integrationBranch) {
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: 'base repository state changed or became unreadable before applying merge' }]);
+    }
+    if (preApply.dirtyLines.length > 0 || preApply.inProgress.op !== null) {
+      return fail([{ code: 'DIRTY_BASE_REPO', unitId, detail: 'base repository became dirty before applying merge; concurrent edits preserved' }]);
+    }
+
+    // 6. 構築済みマージコミットを --ff-only で反映する（MERGE_HEAD を作らず、競合する並行編集があれば非破壊で失敗）
+    const applied = await git(input, repoDir, ['merge', '--ff-only', mergeCommitSha]);
+    if (!applied.ok) {
+      return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('merge --ff-only', applied) }]);
+    }
+    currentHead = mergeCommitSha;
     integrated.push(unitId);
   }
 
@@ -905,21 +925,6 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
     lockfileChanges,
     rejections: [],
   };
-}
-
-/**
- * 進行中のマージを `git merge --abort` で安全に中止し、ベースリポジトリが実際にクリーン
- * （進行中操作なし・未コミット/未追跡ゼロ）であることを検証して返す（R3-3・R4-1・R5-1）。
- * `MERGE_HEAD` が無い状態（開始前拒否・`merge --quit` 後等）では `git merge --abort` は何も書き換えずに終了し、
- * `git reset --merge` / `--hard` は使わないため、利用者のステージ済み・未ステージ編集を一切破壊しない。
- */
-async function abortMergeIfInProgress(ctx: GitContext, repoDir: string): Promise<boolean> {
-  const isClean = (s: BaseRepoState): boolean =>
-    s.isGitRepo && s.inProgress.ok && s.inProgress.op === null && s.dirtyLines.length === 0;
-
-  await git(ctx, repoDir, ['merge', '--abort']);
-  const after = await inspectBaseRepo(ctx, repoDir);
-  return isClean(after);
 }
 
 /** 単位 1 件を検証し、拒否理由を `rejections` へ追加する。検査に通れば差分レポートを返す。 */

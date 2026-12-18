@@ -60,7 +60,11 @@ const BEARER = 'SYNTHETICBEARER0123456789abcdef';
 const BAD_INPUT = 'BADSNAPSHOTINPUTMARKER0123456789';
 /** プラン識別子（許可文字のみの値）。生の値は永続化・出力されず、ハッシュだけが残る（R1-6）。 */
 const PLAN_MARKER = 'fixturePrivateValue74';
-const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT, PLAN_MARKER] as const;
+/** 外部由来の識別子（Codex の追加 limitId のキー / Claude のモデル固有枠の表示名）。英数字だけで、伏せ字化では検出できない（R2-2）。 */
+const LIMIT_KEY_MARKER = 'LIMITKEYMARKER74abcdef0123';
+const SCOPE_LABEL_MARKER = 'SCOPELABELMARKER75abcdef0123';
+const MALFORMED_KEY_MARKER = 'MALFORMEDKEYMARKER76abcdef0123';
+const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT, PLAN_MARKER, LIMIT_KEY_MARKER, SCOPE_LABEL_MARKER, MALFORMED_KEY_MARKER] as const;
 
 // ---------------------------------------------------------------------------
 // 設定・fixture
@@ -210,12 +214,21 @@ interface Behavior {
   codexPlan?: string;
   /** `codex login status` の出力（既定: stdout が既知の成功行 `Logged in using ChatGPT`、stderr は空）。 */
   codexLogin?: { stdout: string; stderr: string };
+  /** Codex `rateLimitsByLimitId` に追加する枠のキー（外部由来の識別子）。 */
+  codexExtraLimitKey?: string;
+  /** Codex `rateLimitsByLimitId` に追加する、スキーマ違反の枠のキー（スナップショット全体が invalid になる）。 */
+  codexMalformedKey?: string;
+  /** Claude `/usage` に追加するモデル固有枠の表示名（外部由来の識別子）。 */
+  claudeScopedLabel?: string;
 }
 
-function usageStdout(used: { session: number; weekly: number } = { session: 2, weekly: 11 }): string {
+function usageStdout(used: { session: number; weekly: number } = { session: 2, weekly: 11 }, scopedLabel?: string): string {
   const limits = [
     { kind: 'session', group: 'session', percent: used.session, resets_at: '2026-12-18T03:00:00+00:00', scope: null },
     { kind: 'weekly_all', group: 'weekly', percent: used.weekly, resets_at: '2026-12-19T22:00:00+00:00', scope: null },
+    ...(scopedLabel === undefined
+      ? []
+      : [{ kind: 'weekly_scoped', group: 'weekly', percent: used.weekly, resets_at: '2026-12-19T22:00:00+00:00', scope: { model: { display_name: scopedLabel } } }]),
   ];
   const events = [
     { type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' },
@@ -228,7 +241,7 @@ function usageStdout(used: { session: number; weekly: number } = { session: 2, w
   return events.map((e) => JSON.stringify(e)).join('\n') + '\n';
 }
 
-function codexStdout(planType = 'plus'): string {
+function codexStdout(planType = 'plus', extra: { limitKey?: string; malformedKey?: string } = {}): string {
   const limit = {
     limitId: 'main_limit',
     primary: { usedPercent: 32, windowDurationMins: 300, resetsAt: 1797562800 },
@@ -238,7 +251,18 @@ function codexStdout(planType = 'plus'): string {
   };
   return [
     JSON.stringify({ id: 1, result: { userAgent: 'synthetic/0.0.0' } }),
-    JSON.stringify({ id: 2, result: { ordinaryUsageAllowed: true, rateLimits: limit, rateLimitsByLimitId: { main_limit: limit } } }),
+    JSON.stringify({
+      id: 2,
+      result: {
+        ordinaryUsageAllowed: true,
+        rateLimits: limit,
+        rateLimitsByLimitId: {
+          main_limit: limit,
+          ...(extra.limitKey === undefined ? {} : { [extra.limitKey]: { ...limit, limitId: extra.limitKey, primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1797562800 }, secondary: null } }),
+          ...(extra.malformedKey === undefined ? {} : { [extra.malformedKey]: { primary: 'not-an-object', secondary: null } }),
+        },
+      },
+    }),
   ].join('\n') + '\n';
 }
 
@@ -285,7 +309,7 @@ class World {
       if (args.includes('/usage')) {
         const mode = this.behavior.claudeUsage ?? 'ok';
         if (mode === 'fail') return this.#reply({ exitCode: 1, stderr: `usage failed ${EMAIL}` });
-        const stdout = mode === 'broken' ? `${JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' })}\n` : usageStdout(this.behavior.claudeUsed);
+        const stdout = mode === 'broken' ? `${JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' })}\n` : usageStdout(this.behavior.claudeUsed, this.behavior.claudeScopedLabel);
         return this.#reply({ stdout, stderr: `Authorization: Bearer ${BEARER}` });
       }
       if (args[0] === 'auth') {
@@ -301,7 +325,7 @@ class World {
         const login = this.behavior.codexLogin ?? { stdout: 'Logged in using ChatGPT', stderr: '' };
         return this.#reply({ stdout: login.stdout, stderr: login.stderr });
       }
-      if (args[0] === 'app-server') return this.#reply({ stdout: codexStdout(this.behavior.codexPlan) });
+      if (args[0] === 'app-server') return this.#reply({ stdout: codexStdout(this.behavior.codexPlan, { ...(this.behavior.codexExtraLimitKey === undefined ? {} : { limitKey: this.behavior.codexExtraLimitKey }), ...(this.behavior.codexMalformedKey === undefined ? {} : { malformedKey: this.behavior.codexMalformedKey }) }) });
     }
     if (command.endsWith('/t3')) return this.#handleT3(args);
     return this.#reply({ exitCode: 1, stderr: `unsupported ${EMAIL}` });
@@ -1007,7 +1031,14 @@ describe('秘密値非残留: 課金確認コマンドの出力（メール・�
     const dir = tempDir('residue');
     const dbPath = join(dir, 'state db.sqlite');
     // プラン識別子（許可文字のみの秘密値様の文字列）を Claude / Codex の両方に混ぜる（R1-6）
-    const world = new World({ claudePlan: PLAN_MARKER, codexPlan: PLAN_MARKER, claudeUsed: { session: 2, weekly: 11 } });
+    // 外部由来の識別子（Codex の追加 limitId のキー・Claude のモデル固有枠の表示名）も混ぜる（R2-2）
+    const world = new World({
+      claudePlan: PLAN_MARKER,
+      codexPlan: PLAN_MARKER,
+      claudeUsed: { session: 2, weekly: 11 },
+      codexExtraLimitKey: LIMIT_KEY_MARKER,
+      claudeScopedLabel: SCOPE_LABEL_MARKER,
+    });
     const transcript: string[] = [];
 
     const client = new McpClient();
@@ -1072,5 +1103,37 @@ describe('秘密値非残留: 課金確認コマンドの出力（メール・�
     // プラン識別子はハッシュ（`plan_<32 hex>`）としてだけ残る
     const identities = dbQuery(dbPath, 'SELECT observed_plan_identity AS id FROM quota_pools WHERE observed_plan_identity IS NOT NULL').map((r) => String(r.id));
     assert.ok(identities.length >= 2 && identities.every((id) => /^plan_[0-9a-f]{32}$/.test(id)), identities.join(','));
+    // R2-2: 外部由来の窓 ID は不可逆ハッシュとしてだけ残る（追加 limitId / モデル固有枠は実際に窓として取り込まれている）
+    const windowIds = dbQuery(dbPath, 'SELECT DISTINCT window_id AS id FROM quota_windows').map((r) => String(r.id));
+    assert.ok(windowIds.some((id) => /^win_[0-9a-f]{32}$/.test(id)), `Codex の追加枠が win_ ハッシュで取り込まれていない: ${windowIds.join(',')}`);
+    assert.ok(windowIds.some((id) => /^weekly_scoped:h[0-9a-f]{16}$/.test(id)), `Claude のモデル固有枠がハッシュで取り込まれていない: ${windowIds.join(',')}`);
+    assert.ok(windowIds.every((id) => ['session', 'weekly_all', 'primary', 'secondary'].includes(id) || /^(?:win_[0-9a-f]{32}|weekly_scoped:h[0-9a-f]{16})$/.test(id)), windowIds.join(','));
+  });
+
+  it('R2-2: スキーマ違反の追加 limitId のキー（errors_json 経由）も、応答・全テーブル・開いたままの WAL のどこにも残らない', async () => {
+    const dir = tempDir('residue malformed');
+    const dbPath = join(dir, 'state db.sqlite');
+    const world = new World({ codexMalformedKey: MALFORMED_KEY_MARKER });
+    const client = new McpClient();
+    const stderr = new Sink();
+    const stdout = new Sink();
+    const done = runCli(['mcp', '--live', '--db', dbPath, ...COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr, stdout }));
+    await client.request('initialize', {});
+    await client.call('submit_catalog_snapshot', { capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() });
+    const quota = await client.call('get_quota_status', { refresh: true });
+    const text = JSON.stringify(quota.s);
+    assert.ok(world.calls.some((c) => c.command.endsWith('/codex') && c.args[0] === 'app-server'), 'codex のプローブが実行された');
+    assert.match(text, /QuotaSnapshotInvalid|failed/, '不正な応答は取得失敗として扱われる');
+    assertNoSecrets('malformed responses', client.raw + text);
+    const walPath = `${dbPath}-wal`;
+    assert.ok(existsSync(walPath) && readFileSync(walPath).length > 0, 'WAL が存在し空でない');
+    assertNoSecrets('malformed sqlite bytes (open, incl. WAL)', dbBytes(dbPath));
+    assertNoSecrets('malformed wal (open)', readFileSync(walPath).toString('latin1'));
+    const errorsJson = dbQuery(dbPath, 'SELECT errors_json AS e FROM quota_snapshots').map((r) => String(r.e)).join('\n');
+    assert.match(errorsJson, /rateLimitsByLimitId\.\*\.primary/, 'errors にはマスクされたパスだけが残る');
+    client.input.end();
+    assert.equal(await done, 0);
+    assertNoSecrets('malformed cli', stdout.text + stderr.text);
+    assertNoSecrets('malformed sqlite bytes (closed)', dbBytes(dbPath));
   });
 });

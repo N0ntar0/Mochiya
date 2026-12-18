@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { AntigravityQuotaSource, ANTIGRAVITY_SOURCE_ID } from '../adapters/antigravity/quota-source.ts';
 import { ClaudeQuotaSource, CLAUDE_USAGE_SOURCE_ID } from '../adapters/claude/quota-source.ts';
-import { CodexQuotaSource, CODEX_SOURCE_ID } from '../adapters/codex/quota-source.ts';
+import { CodexQuotaSource, CODEX_SOURCE_ID, hashWindowIdentity } from '../adapters/codex/quota-source.ts';
 import { PlatformBinaryResolver } from '../adapters/platform/binary-resolver.ts';
 import { SafeProcessRunner } from '../adapters/platform/process-runner.ts';
 import { CatalogSnapshotStore, isSnapshotFresh, isSubscriptionVerified, snapshotToLiveCatalog, submitCatalogSnapshot } from '../adapters/t3/capabilities-snapshot.ts';
@@ -356,9 +356,35 @@ export function hashPlanIdentity(value: string): string {
   return `plan_${createHash('sha256').update(`mochiya:plan-identity:v1\0${value}`, 'utf8').digest('hex').slice(0, 32)}`;
 }
 
-/** 使用量スナップショットの `observedPlanIdentity` をハッシュへ置き換える（それ以外は変更しない）。 */
-function withHashedPlanIdentity(snapshots: PoolSnapshot[]): PoolSnapshot[] {
-  return snapshots.map((snap) => (snap.observedPlanIdentity === null ? snap : { ...snap, observedPlanIdentity: hashPlanIdentity(snap.observedPlanIdentity) }));
+/**
+ * アダプターが固定で付ける窓 ID（外部入力ではない）。Claude: `session` / `weekly_all`、Codex: `primary` / `secondary`、
+ * Antigravity: `five_hour` / `weekly`。
+ */
+const ADAPTER_FIXED_WINDOW_IDS: readonly string[] = ['session', 'weekly_all', 'primary', 'secondary', 'five_hour', 'weekly'];
+/** 既にアダプターが不可逆ハッシュへ写した窓 ID（Codex 追加枠 `win_<32 hex>` / Claude 未登録のモデル固有枠 `weekly_scoped:h<16 hex>`）。 */
+const HASHED_WINDOW_ID = /^(?:win_[0-9a-f]{32}|weekly_scoped:h[0-9a-f]{16})$/;
+
+/** 永続化してよい窓 ID の許可リスト: 設定（必須窓・スコープ別名）とアダプター固定の ID。それ以外は不可逆ハッシュへ写す。 */
+export function allowedWindowIds(models: ModelsConfig): ReadonlySet<string> {
+  const ids = new Set<string>(ADAPTER_FIXED_WINDOW_IDS);
+  for (const pool of models.pools) for (const id of pool.requiredWindowIds) ids.add(id);
+  for (const alias of models.scopeAliases) ids.add(`weekly_scoped:${alias.scopeDisplayName.trim().toLowerCase()}`);
+  return ids;
+}
+
+/**
+ * プローブ出力を永続化境界の手前で無害化する（AO-016 R1-6 / R2-2）。
+ * - `observedPlanIdentity`（外部のプラン種別）は不可逆ハッシュへ置き換える。
+ * - 窓 ID は、設定・アダプター固定の許可リストか既に不可逆なハッシュ形式のものだけをそのまま通し、それ以外（外部由来の
+ *   可能性がある値）は `win_<32 hex>` へ写す。ハッシュは決定的なので同じ窓は同じ ID で追跡できる。
+ * それ以外のフィールド（`poolId` / `appliesToModels` は設定由来、`errors` は各アダプターが固定文言だけを返す）は変更しない。
+ */
+export function sanitizeSnapshots(snapshots: PoolSnapshot[], allowed: ReadonlySet<string>): PoolSnapshot[] {
+  return snapshots.map((snap) => ({
+    ...snap,
+    observedPlanIdentity: snap.observedPlanIdentity === null ? null : hashPlanIdentity(snap.observedPlanIdentity),
+    windows: snap.windows.map((w) => (allowed.has(w.windowId) || HASHED_WINDOW_ID.test(w.windowId) ? w : { ...w, windowId: hashWindowIdentity(w.windowId) })),
+  }));
 }
 
 interface ProbeFactoryContext {
@@ -378,6 +404,7 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
     const list = byProvider.get(binding.match.providerInstanceId) ?? [];
     byProvider.set(binding.match.providerInstanceId, [...list, binding]);
   }
+  const windowAllowList = allowedWindowIds(ctx.models);
   const missingBinary = (poolIds: readonly string[]): ProbeOutcome => {
     const now = ctx.now();
     return { snapshots: [], billing: new Map(poolIds.map((poolId) => [poolId, unknownBilling(now, 'binary-not-found')] as const)) };
@@ -415,7 +442,7 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
             now: ctx.now,
             ...(ctx.env === undefined ? {} : { env: ctx.env }),
           });
-          const snapshots = withHashedPlanIdentity(await source.fetchSnapshots());
+          const snapshots = sanitizeSnapshots(await source.fetchSnapshots(), windowAllowList);
           const now = ctx.now();
           return {
             snapshots,
@@ -448,7 +475,7 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
               now: ctx.now,
               ...(ctx.env === undefined ? {} : { env: ctx.env }),
             });
-            const snapshots = withHashedPlanIdentity(await source.fetchSnapshots());
+            const snapshots = sanitizeSnapshots(await source.fetchSnapshots(), windowAllowList);
             return { snapshots, billing: new Map([[poolId, source.getBillingEvidence() ?? unknownBilling(ctx.now(), 'billing-not-observed')]]) };
           },
         });
@@ -467,7 +494,7 @@ function buildProbes(ctx: ProbeFactoryContext, kinds: Readonly<Record<string, Li
               now: ctx.now,
               ...(ctx.env === undefined ? {} : { env: ctx.env }),
             });
-            const snapshots = withHashedPlanIdentity(await source.fetchSnapshots());
+            const snapshots = sanitizeSnapshots(await source.fetchSnapshots(), windowAllowList);
             return { snapshots, billing: new Map([[poolId, source.getBillingEvidence() ?? unknownBilling(ctx.now(), 'billing-not-observed')]]) };
           },
         });

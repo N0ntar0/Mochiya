@@ -26,13 +26,13 @@ import {
 } from '../../src/adapters/t3/capabilities-snapshot.ts';
 import { validateRouteAgainstCatalog } from '../../src/adapters/t3/catalog.ts';
 import { T3AdapterRejectedError } from '../../src/adapters/t3/thread-adapter.ts';
-import { createLiveContext, hashPlanIdentity, LIVE_PROBE_MIN_INTERVAL_SECONDS, parseCodexAuthMethod } from '../../src/cli/live-runtime.ts';
+import { allowedWindowIds, createLiveContext, hashPlanIdentity, LIVE_PROBE_MIN_INTERVAL_SECONDS, parseCodexAuthMethod, sanitizeSnapshots } from '../../src/cli/live-runtime.ts';
 import type { LiveContext } from '../../src/cli/live-runtime.ts';
 import { offlineCatalog, parseArgs } from '../../src/cli/index.ts';
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
 import { isPreLaunchRejection } from '../../src/core/contracts/ports.ts';
 import type { AgentLaunchRequest, BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
-import type { BillingEvidence, ModelsConfig, PolicyConfig } from '../../src/core/contracts/schemas.ts';
+import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot } from '../../src/core/contracts/schemas.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -751,6 +751,66 @@ describe('R1-3 / R2-3: codex 認証方式の判定は出力全体に対する厳
     // 使用量の取得自体は成功しても、課金は subscription-verified にならない
     const diag = await ctx.diagnose();
     assert.notEqual(diag.billingEvidence.find((e) => e.routeId === 'provider-b')?.billing.class, 'subscription-verified');
+  });
+});
+
+describe('R2-2: 永続化境界の手前で、外部由来になり得る窓 ID・プラン識別子を不可逆ハッシュへ写す（多層防御）', () => {
+  const EXTERNAL = 'externalWindowMarker74';
+  const window = (windowId: string): PoolSnapshot['windows'][number] => ({
+    poolId: 'pool-a',
+    windowId,
+    kind: 'weekly',
+    scope: 'model',
+    remainingPercent: 50,
+    resetsAt: '2026-12-19T00:00:00.000Z',
+    observedAt: T0.toISOString(),
+    source: 'synthetic',
+    confidence: 'verified',
+    required: false,
+    planEpoch: 0,
+  });
+  const snapshot = (windowIds: string[], identity: string | null = null): PoolSnapshot => ({
+    snapshotId: 'snap-1',
+    poolId: 'pool-a',
+    planEpoch: 0,
+    observedPlanIdentity: identity,
+    observedAt: T0.toISOString(),
+    source: 'synthetic',
+    completeness: 'full',
+    schemaStatus: 'ok',
+    windows: windowIds.map(window),
+    errors: [],
+  });
+  const config: ModelsConfig = {
+    pools: [{ id: 'pool-a', requiredWindowIds: ['session', 'custom_required'] }],
+    bindings: [],
+    scopeAliases: [{ providerInstanceId: 'provider-a', scopeDisplayName: ' Alias Name ', modelIds: ['model-a'] }],
+    routes: { defaults: { allowedInvocations: ['interactive'] } },
+    profiles: [],
+    estimatePriors: { byImplementationLoad: {} },
+    preferences: { prefer: [] },
+  };
+
+  it('設定（必須窓・スコープ別名）とアダプター固定の窓 ID、既に不可逆な形式の ID はそのまま通す', () => {
+    const ids = ['session', 'weekly_all', 'primary', 'secondary', 'five_hour', 'weekly', 'custom_required', 'weekly_scoped:alias name', 'win_0123456789abcdef0123456789abcdef', 'weekly_scoped:h0123456789abcdef'];
+    const [out] = sanitizeSnapshots([snapshot(ids)], allowedWindowIds(config));
+    assert.deepEqual(out?.windows.map((w) => w.windowId), ids);
+  });
+
+  it('それ以外（外部由来の可能性がある値）は決定的な win_<32 hex> へ写し、元の値を含めない。プラン識別子もハッシュにする', () => {
+    const allowed = allowedWindowIds(config);
+    const [a] = sanitizeSnapshots([snapshot([EXTERNAL, `${EXTERNAL}:primary`], 'plan-x')], allowed);
+    const [b] = sanitizeSnapshots([snapshot([EXTERNAL])], allowed);
+    const ids = a?.windows.map((w) => w.windowId) ?? [];
+    assert.ok(ids.every((id) => /^win_[0-9a-f]{32}$/.test(id)), ids.join(','));
+    assert.notEqual(ids[0], ids[1]);
+    assert.equal(ids[0], b?.windows[0]?.windowId, '同じ入力は同じ窓 ID（追跡は安定）');
+    assert.ok(!JSON.stringify(a).includes(EXTERNAL));
+    assert.equal(a?.observedPlanIdentity, hashPlanIdentity('plan-x'));
+    // 入力は変更しない
+    const input = snapshot([EXTERNAL]);
+    sanitizeSnapshots([input], allowed);
+    assert.equal(input.windows[0]?.windowId, EXTERNAL);
   });
 });
 

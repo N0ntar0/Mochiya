@@ -585,3 +585,33 @@ describe('--live: 書込みリースを別プロセスが保持している DB',
     assert.ok(done.out.includes(`task: ${s.taskId} SUCCEEDED`), done.out);
   });
 });
+
+describe('AO-023 R1-1: YAML の複合キー（コレクションのキー）の内容を stderr に漏らさない（実 CLI を子プロセスで実行）', () => {
+  it('report と task show は、コレクションのキーを含む入力を固定文言で拒否し、プロセス終了までの stdout / stderr にキーの内容を出さない', () => {
+    const marker = 'LEAKMARKER_R11_COLLECTION_KEY';
+    const dir = mkdtempSync(join(tmpdir(), 'mochiya ao023 yaml key '));
+    try {
+      const file = join(dir, 'input.yaml');
+      writeFileSync(file, `? [${marker}]\n: value\n`);
+      const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'cli', 'index.ts');
+      for (const argv of [['report', '--input', file], ['task', 'show', file]]) {
+        let stdout = '';
+        let stderr = '';
+        let status: number | null = 0;
+        try {
+          stdout = execFileSync(process.execPath, [cliPath, ...argv], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch (error) {
+          const e = error as { status: number | null; stdout?: string; stderr?: string };
+          status = e.status;
+          stdout = e.stdout ?? '';
+          stderr = e.stderr ?? '';
+        }
+        assert.equal(status, 2, argv[0]);
+        assert.ok(!stdout.includes(marker) && !stderr.includes(marker), `${argv[0]}: key content must not appear`);
+        assert.ok(!/Warning: Keys with collection values/.test(stderr), `${argv[0]}: no raw yaml warning`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

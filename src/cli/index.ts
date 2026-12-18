@@ -514,7 +514,7 @@ function readReportInput(path: string): Record<string, unknown> {
   }
   let raw: unknown;
   try {
-    const doc = parseDocument(text);
+    const doc = parseDocument(text, { stringKeys: true });
     if (doc.errors.length > 0 || doc.warnings.length > 0) throw new Error('yaml issues');
     raw = doc.toJS();
   } catch {
@@ -591,7 +591,10 @@ async function cmdReport(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promi
       ...(attempt === null ? [] : [`attempt: ${String(attempt.attemptId)} ${String(attempt.status)}`]),
       ...(task === null ? [] : [`task: ${task.taskId} ${task.status}`]),
       ...(run === null ? [] : [`run: ${String(run.runId)} ${String(run.status)}`]),
-      ...(result.awaitingVerification === true ? ['awaitingVerification: yes (report again with outcome: completed and all checks passing)'] : []),
+      // 初回の報告で品質ゲートを通らなかった場合も、この attempt が検証待ちなら再報告の手順を示す（R1-3）
+      ...(result.awaitingVerification === true || (after?.awaitingVerification ?? []).some((w) => w.attemptId === input.attemptId)
+        ? ['awaitingVerification: yes (report again with outcome: completed and all checks passing)']
+        : []),
       ...(result.nextAction === undefined ? [] : [`nextAction: ${String(result.nextAction)}`]),
       `notice: ${ENFORCEMENT_NOTICE}`,
     ]);
@@ -627,7 +630,10 @@ async function cmdStatus(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promi
       ...summary.awaitingVerification.map((w) => `  - task ${w.taskId} attempt ${w.attemptId}`),
       ...(summary.awaitingVerification.length === 0
         ? []
-        : ['next: mochiya report --input <file> (outcome: completed, externalTerminationConfirmed: true, evidence.checks all pass)']),
+        : [
+            // live の DB は live のプロセスだけが書く（書込みリース）。案内にも --live と同じ --db を付ける（R1-2）
+            `next: mochiya report${args.live ? ' --live' : ''} --input <file>${args.live ? ' (same --db / --models / --catalog as this command)' : ''} (outcome: completed, externalTerminationConfirmed: true, evidence.checks all pass)`,
+          ]),
     ]);
     return EXIT.ok;
   });

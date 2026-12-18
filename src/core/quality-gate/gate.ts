@@ -72,7 +72,10 @@ export interface QualityGateInput {
   baselineFailures?: readonly string[];
   review?: ReviewEvidence | null;
   approvals?: readonly ApprovalRecord[];
-  /** 既定は `critical` のとき `['G-RESULT']`、それ以外は空。 */
+  /**
+   * 追加で要求する承認ゲート。リスク別の既定必須ゲート（`high`: `G-RESULT`、`critical`: `G-PLAN` + `G-RESULT`、AO-004 I9）との
+   * 和集合で評価し、空配列を渡しても既定を緩和できない。
+   */
   requiredApprovalGates?: readonly ApprovalGateId[];
   implementerModels: readonly ModelIdentity[];
   designerModels?: readonly ModelIdentity[];
@@ -110,7 +113,7 @@ function norm(value: string | undefined): string | null {
 /**
  * レビュアーが実装・設計の関与者から独立しているかを判定する。
  * - レビュー未実施（`null` / 未完了）→ `unreviewed`
- * - 関与者が不明（空）、レビュアーの識別が空、`modelId` の重複、両側に設定された `modelFamilyKey` の重複、
+ * - 実装者が不明（`implementerModels` が空。設計者だけでは独立性を証明できない）、レビュアーの識別が空、`modelId` の重複、両側に設定された `modelFamilyKey` の重複、
  *   同一スレッド ID → `non-independent`（不明は独立とみなさない）
  * - それ以外 → `independent`
  */
@@ -122,7 +125,8 @@ export function assessReviewIndependence(
   if (review === null || review === undefined || !review.completed) return 'unreviewed';
   const involved = [...implementerModels, ...designerModels];
   const reviewerModel = norm(review.reviewer.modelId);
-  if (involved.length === 0 || reviewerModel === null) return 'non-independent';
+  // 実装者が不明なら、設計者だけが判明していても独立とは認めない（不明は独立とみなさない）。
+  if (implementerModels.length === 0 || reviewerModel === null) return 'non-independent';
 
   const reviewerFamily = norm(review.reviewer.modelFamilyKey);
   const reviewerThread = norm(review.reviewer.threadId);
@@ -151,21 +155,54 @@ function requiredCategoryGroups(risk: RiskLevel): QualityCheckCategory[][] {
   return groups;
 }
 
-/** 指定ゲートの最新承認記録を返す（タイムゾーン差を吸収し、新しい `pending` 要求があれば旧 `approved` を無効化する）。 */
-function latestApprovalForGate(approvals: readonly ApprovalRecord[], gate: ApprovalGateId): ApprovalRecord | null {
+/** 2 つの ISO 時刻を時刻順に比較する（有効な epoch ms 同士なら数値比較、どちらかが不正なときだけ文字列比較）。 */
+function compareTimestamps(a: string, b: string): number {
+  const ma = Date.parse(a);
+  const mb = Date.parse(b);
+  if (Number.isFinite(ma) && Number.isFinite(mb)) return ma === mb ? 0 : ma < mb ? -1 : 1;
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+/** `decidedAt`（`null` は未決定）の比較。未決定は決定済みより古い扱い。 */
+function compareDecidedAt(a: string | null, b: string | null): number {
+  if (a === null || b === null) return a === b ? 0 : a === null ? -1 : 1;
+  return compareTimestamps(a, b);
+}
+
+/** 承認記録の新しさの全順序（正なら `a` が新しい）。 */
+function compareApprovalRecency(a: ApprovalRecord, b: ApprovalRecord): number {
+  const requested = compareTimestamps(a.requestedAt, b.requestedAt);
+  if (requested !== 0) return requested;
+  const decided = compareDecidedAt(a.decidedAt, b.decidedAt);
+  if (decided !== 0) return decided;
+  const byId = a.approvalId.localeCompare(b.approvalId, 'en');
+  if (byId !== 0) return byId;
+  return a.approvalId === b.approvalId ? 0 : a.approvalId < b.approvalId ? -1 : 1;
+}
+
+/**
+ * 指定ゲートの最新の承認記録を決定的に選ぶ（入力配列順・タイムゾーン表記に依存しない）。
+ *
+ * 1. 第一キー `requestedAt`（時刻順）: 新しい `pending` 再要求は、古い要求への遅延 `approved` より常に優先される。
+ * 2. 第二キー `decidedAt`（同時刻の `requestedAt` のタイブレーク。決定済みが未決定より新しい）。
+ * 3. 第三キー `approvalId`（完全同時刻の決定的タイブレーク）。
+ *
+ * 対象ゲートの記録が無ければ `null`。
+ */
+export function selectLatestApproval(approvals: readonly ApprovalRecord[], gate: ApprovalGateId): ApprovalRecord | null {
   let latest: ApprovalRecord | null = null;
-  let latestMs = Number.NEGATIVE_INFINITY;
   for (const approval of approvals) {
     if (approval.gate !== gate) continue;
-    const at = approval.decidedAt ?? approval.requestedAt;
-    const ms = Date.parse(at);
-    const effectiveMs = Number.isFinite(ms) ? ms : 0;
-    if (latest === null || effectiveMs >= latestMs) {
-      latest = approval;
-      latestMs = effectiveMs;
-    }
+    if (latest === null || compareApprovalRecency(approval, latest) > 0) latest = approval;
   }
   return latest;
+}
+
+/** AO-004 I9: リスク別の既定必須承認ゲート（`requiredApprovalGates` で緩和できない）。 */
+function defaultApprovalGates(risk: RiskLevel): readonly ApprovalGateId[] {
+  if (risk === 'critical') return ['G-PLAN', 'G-RESULT'];
+  if (risk === 'high') return ['G-RESULT'];
+  return [];
 }
 
 /** リスク・UI 変更・チェック結果・独立レビュー・承認から、品質ゲートの合否を決定的に判定する。 */
@@ -230,16 +267,13 @@ export function evaluateQualityGate(input: QualityGateInput): QualityGateResult 
     failures.push({ code: 'REVIEW_BLOCKING_FINDINGS', detail: `${input.review.blockingFindings} unresolved blocking review finding(s)` });
   }
 
-  // 承認ゲート（critical は requiredApprovalGates が空配列で渡されても G-RESULT を省略できない）
+  // 承認ゲート（high / critical は requiredApprovalGates が空配列で渡されても既定の必須ゲートを省略できない: AO-004 I9）
   const requiredGates: ApprovalGateId[] = [
-    ...new Set<ApprovalGateId>([
-      ...(input.requiredApprovalGates ?? []),
-      ...(input.risk === 'critical' ? (['G-RESULT'] as const) : []),
-    ]),
+    ...new Set<ApprovalGateId>([...defaultApprovalGates(input.risk), ...(input.requiredApprovalGates ?? [])]),
   ];
   const missingGates: ApprovalGateId[] = [];
   for (const gate of requiredGates) {
-    const latest = latestApprovalForGate(input.approvals ?? [], gate);
+    const latest = selectLatestApproval(input.approvals ?? [], gate);
     if (latest === null || latest.status === 'pending') {
       missingGates.push(gate);
       failures.push({ code: 'APPROVAL_MISSING', detail: `approval gate ${gate} has not been approved` });

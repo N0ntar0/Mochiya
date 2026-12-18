@@ -16,15 +16,18 @@ import { SafeProcessRunner } from '../../src/adapters/platform/process-runner.ts
 import { loadPolicyConfig } from '../../src/core/config/loader.ts';
 import type { ApprovalRecord } from '../../src/core/contracts/schemas.ts';
 import { ControllerCore } from '../../src/core/controller.ts';
-import { auditChildDelegation, assessReviewIndependence, evaluateQualityGate } from '../../src/core/quality-gate/gate.ts';
+import { auditChildDelegation, assessReviewIndependence, evaluateQualityGate, selectLatestApproval } from '../../src/core/quality-gate/gate.ts';
 import type { ModelIdentity, QualityCheckResult, QualityGateInput } from '../../src/core/quality-gate/gate.ts';
 import {
   checkWorktreeEligibility,
+  classifyGitPath,
   cleanupWorktree,
   createIsolatedWorktree,
+  evaluateDiffEntries,
   inspectWorktreeDiff,
   integrateSequentially,
   isSafeRefName,
+  DEFAULT_PROTECTED_BRANCHES,
   matchesProtectedBranch,
   NameStatusParseError,
   parseNameStatusZ,
@@ -85,6 +88,10 @@ async function makeRepo(): Promise<Fixture> {
   const repo = join(dir, 'base repo');
   mkdirSync(repo, { recursive: true });
   await g(repo, 'init', '-q', '-b', 'main');
+  // R1-13: integrateSequentially が内部で実行する `git commit` はグローバル設定に依存しないよう、ローカル設定を持たせる
+  await g(repo, 'config', 'user.name', 'Mochiya Test');
+  await g(repo, 'config', 'user.email', 'test@example.invalid');
+  await g(repo, 'config', 'commit.gpgsign', 'false');
   write(repo, 'contracts/api.ts', body('contract'));
   write(repo, 'secrets/config.ts', body('secret-config'));
   write(repo, 'app/index.ts', body('app-index'));
@@ -150,6 +157,46 @@ describe('parseNameStatusZ / 安全性ヘルパー', () => {
     assert.throws(() => parseNameStatusZ('Z\0a\0'), NameStatusParseError);
     assert.throws(() => parseNameStatusZ('R100\0only-old\0'), NameStatusParseError);
     assert.throws(() => parseNameStatusZ('M\0\0'), NameStatusParseError);
+  });
+
+  it('R1-4: Git パスの `\\` は `/` へ読み替えず曖昧として拒否する（全 OS で動く純粋関数テスト）', () => {
+    // parseNameStatusZ は Git の実パスをそのまま保持する
+    assert.equal(parseNameStatusZ(['A', 'ok\\outside.ts', ''].join('\0'))[0]?.newPath, 'ok\\outside.ts');
+
+    assert.deepEqual(classifyGitPath('ok/inner.ts'), { ok: true, path: 'ok/inner.ts' });
+    assert.deepEqual(classifyGitPath('ok\\outside.ts'), { ok: false, code: 'AMBIGUOUS_PATH' });
+    assert.deepEqual(classifyGitPath('..\\escape'), { ok: false, code: 'AMBIGUOUS_PATH' });
+    assert.deepEqual(classifyGitPath(' padded'), { ok: false, code: 'INVALID_PATH' });
+    assert.deepEqual(classifyGitPath('/abs'), { ok: false, code: 'INVALID_PATH' });
+
+    const scope: DiffScope = { allowedPaths: ['ok'], readOnlyPaths: [], excludedPaths: [] };
+    // allowedPaths: ['ok'] に対し、`ok\outside`（POSIX の実ファイル名）は `ok/outside` 扱いにならず拒否される
+    const bs = evaluateDiffEntries([{ status: 'A', score: null, oldPath: null, newPath: 'ok\\outside' }], scope);
+    assert.deepEqual(bs.violations.map((v) => v.code), ['AMBIGUOUS_PATH']);
+    // R / C のどちらの端にあっても拒否する
+    const rename = evaluateDiffEntries([{ status: 'R', score: 100, oldPath: 'ok/a', newPath: 'ok\\b' }], scope);
+    assert.deepEqual(rename.violations.map((v) => `${v.code}:${v.path}`), ['AMBIGUOUS_PATH:ok\\b']);
+    const copy = evaluateDiffEntries([{ status: 'C', score: 100, oldPath: 'ok\\a', newPath: 'ok/b' }], scope);
+    assert.deepEqual(copy.violations.map((v) => v.code), ['AMBIGUOUS_PATH']);
+    // 入力側（スコープ）の `\` は従来どおり正規化され、Git パスの検証とは別経路
+    const winScope = evaluateDiffEntries([{ status: 'A', score: null, oldPath: null, newPath: 'ok/x' }], { ...scope, allowedPaths: ['ok\\'] });
+    assert.deepEqual(winScope.violations, []);
+  });
+
+  it('R1-1: C（コピー）は両端を allowedPaths / readOnlyPaths / excludedPaths に照合する（全 OS で動く純粋関数テスト）', () => {
+    const scope: DiffScope = { allowedPaths: ['ok'], readOnlyPaths: ['ro'], excludedPaths: ['ex'] };
+    const copy = (oldPath: string, newPath: string) => evaluateDiffEntries([{ status: 'C', score: 100, oldPath, newPath }], scope);
+    assert.deepEqual(copy('ok/a', 'ok/copy').violations, []);
+    assert.deepEqual(copy('outside/a', 'ok/copy').violations.map((v) => `${v.code}:${v.path}`), ['OUTSIDE_ALLOWED_PATHS:outside/a']);
+    const fromRo = copy('ro/a', 'ok/copy').violations.map((v) => v.code);
+    assert.equal(fromRo[0], 'MODIFIED_READ_ONLY_PATH');
+    const fromEx = copy('ex/a', 'ok/copy').violations.map((v) => v.code);
+    assert.equal(fromEx[0], 'TOUCHED_EXCLUDED_PATH');
+    assert.deepEqual(copy('ok/a', 'outside/copy').violations.map((v) => `${v.code}:${v.path}`), ['OUTSIDE_ALLOWED_PATHS:outside/copy']);
+  });
+
+  it('R1-3: 既定の保護ブランチに production を含む', () => {
+    assert.equal(matchesProtectedBranch('production', DEFAULT_PROTECTED_BRANCHES), true);
   });
 
   it('ref 名の先頭 `-` や `..`・制御文字を拒否し、保護ブランチは大文字小文字不問・ワイルドカード対応', () => {
@@ -344,24 +391,71 @@ describe('RG-HIGH-7 差分検証', () => {
     assert.equal(report.ok, false);
   });
 
-  it('許可範囲内の無関係なコピー元（docs → app）は誤拒否せず、範囲外への新規書込みは拒否する（大文字小文字は厳密）', async () => {
+  it('R1-1: 許可範囲内のコピー元（app → app）は許可し、allowedPaths 外からのコピー（docs → app）と範囲外への新規書込みは拒否する（大文字小文字は厳密）', async () => {
     const fx = await makeRepo();
     const wt = await makeWorktree(fx, 'scope');
-    writeFileSync(join(wt.dir, 'app/readme.md'), readFileSync(join(fx.repo, 'docs/readme.md')));
-    const okSha = await commitAll(wt.dir, 'copy docs into app');
+    writeFileSync(join(wt.dir, 'app/copy.ts'), readFileSync(join(fx.repo, 'app/index.ts')));
+    const okSha = await commitAll(wt.dir, 'copy within app');
     const okReport = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: okSha, scope: SCOPE });
     assert.equal(okReport.entries[0]?.status, 'C');
+    assert.equal(okReport.entries[0]?.oldPath, 'app/index.ts');
     assert.equal(okReport.ok, true, JSON.stringify(okReport.violations));
+
+    // R1-1 独自再現: allowedPaths 外（docs）→ allowedPaths 内（app）へのコピーは、コピー元側が OUTSIDE_ALLOWED_PATHS で拒否される
+    writeFileSync(join(wt.dir, 'app/readme.md'), readFileSync(join(fx.repo, 'docs/readme.md')));
+    const outsideSha = await commitAll(wt.dir, 'copy docs into app');
+    const outside = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: okSha, reviewedCommitSha: outsideSha, scope: SCOPE });
+    assert.equal(outside.entries[0]?.status, 'C');
+    assert.equal(outside.entries[0]?.oldPath, 'docs/readme.md');
+    assert.equal(outside.ok, false);
+    assert.deepEqual(outside.violations.map((x) => `${x.code}:${x.path}`), ['OUTSIDE_ALLOWED_PATHS:docs/readme.md']);
 
     write(wt.dir, 'APP/new.ts', body('upper'));
     write(wt.dir, 'other/new.ts', body('other'));
     const badSha = await commitAll(wt.dir, 'outside');
-    const bad = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: okSha, reviewedCommitSha: badSha, scope: SCOPE });
+    const bad = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: outsideSha, reviewedCommitSha: badSha, scope: SCOPE });
     assert.deepEqual(
       bad.violations.map((x) => `${x.code}:${x.path}`).sort(),
       ['OUTSIDE_ALLOWED_PATHS:APP/new.ts', 'OUTSIDE_ALLOWED_PATHS:other/new.ts'],
     );
   });
+
+  it('R1-1: integrateSequentially も allowedPaths 外からのコピー（outside → ok/copy）を SCOPE_VIOLATION で拒否する', async () => {
+    const fx = await makeRepo();
+    const wt = await makeWorktree(fx, 'copy-outside');
+    writeFileSync(join(wt.dir, 'app/copy.md'), readFileSync(join(fx.repo, 'docs/readme.md')));
+    const sha = await commitAll(wt.dir, 'copy docs into app');
+    await integrationBranch(fx);
+    const head = await g(fx.repo, 'rev-parse', 'HEAD');
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base)] });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
+    assert.ok(res.rejections[0]?.detail.includes('OUTSIDE_ALLOWED_PATHS:docs/readme.md'), res.rejections[0]?.detail);
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+  });
+
+  it(
+    'R1-4: POSIX の実ファイル名 `app\\outside.ts`（バックスラッシュ入り）は allowedPaths: [app] をすり抜けず拒否する',
+    { skip: process.platform === 'win32' ? 'Windows ではファイル名に `\\` を作れない（純粋関数テストで代替）' : false },
+    async () => {
+      const fx = await makeRepo();
+      const wt = await makeWorktree(fx, 'backslash');
+      write(wt.dir, 'app\\outside.ts', body('backslash'));
+      const sha = await commitAll(wt.dir, 'backslash file');
+      const scope: DiffScope = { allowedPaths: ['app'], readOnlyPaths: [], excludedPaths: [] };
+      const report = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope });
+      assert.equal(report.ok, false);
+      assert.deepEqual(report.violations.map((x) => x.code), ['AMBIGUOUS_PATH']);
+      assert.equal(report.entries[0]?.newPath, 'app\\outside.ts');
+
+      await integrationBranch(fx);
+      const head = await g(fx.repo, 'rev-parse', 'HEAD');
+      const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', wt.branch, sha, fx.base, { scope })] });
+      assert.equal(res.ok, false);
+      assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
+      assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+    },
+  );
 
   it('readOnly / excluded の削除・変更も拒否し、共有 lockfile の変更を抽出する', async () => {
     const fx = await makeRepo();
@@ -458,7 +552,7 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), before, '1 コミットも統合しない');
   });
 
-  it('ベクタ4: 保護ブランチ（main / release/1.0 / detached HEAD）での直接統合を拒否する', async () => {
+  it('ベクタ4 / R1-3: 保護ブランチ（main / release/1.0 / detached HEAD）での直接統合を拒否し、既定保護は解除できない', async () => {
     const fx = await makeRepo();
     const a = await makeWorktree(fx, 'prot');
     write(a.dir, 'app/p.ts', body('p'));
@@ -478,10 +572,27 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const detached = await integrateSequentially({ ...ctx, repoDir: fx.repo, units });
     assert.equal(detached.rejections[0]?.code, 'DETACHED_HEAD');
 
-    // 既定を上書きした保護リストでも機能し、非保護ブランチなら統合できる
+    // R1-3: protectedBranches は追加のみ。既定保護（main / release/*）は呼出し側から解除できない
     await g(fx.repo, 'checkout', '-q', 'release/1.0');
-    const custom = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['trunk'] });
-    assert.equal(custom.ok, true, JSON.stringify(custom.rejections));
+    const releaseOverride = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['trunk'] });
+    assert.equal(releaseOverride.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    await g(fx.repo, 'checkout', '-q', 'main');
+    const mainOverride = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['prod'] });
+    assert.equal(mainOverride.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base);
+
+    // 追加指定したブランチ（prod）も保護される。指定が無ければ prod は既定保護の対象外
+    await g(fx.repo, 'checkout', '-q', '-b', 'prod');
+    const prodExtra = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['prod'] });
+    assert.equal(prodExtra.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+    await g(fx.repo, 'checkout', '-q', '-b', 'production');
+    const production = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: [] });
+    assert.equal(production.rejections[0]?.code, 'PROTECTED_BRANCH_BLOCKED');
+
+    // 保護対象外のブランチなら（追加リストがあっても）統合できる
+    await g(fx.repo, 'checkout', '-q', '-b', 'integration/free');
+    const free = await integrateSequentially({ ...ctx, repoDir: fx.repo, units, protectedBranches: ['trunk'] });
+    assert.equal(free.ok, true, JSON.stringify(free.rejections));
     assert.equal(await g(fx.repo, 'rev-parse', 'main'), fx.base);
   });
 
@@ -566,6 +677,64 @@ describe('RG-HIGH-7 integrateSequentially', () => {
     const dirty = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [goodUnit] });
     assert.equal(dirty.rejections[0]?.code, 'DIRTY_BASE_REPO');
     assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head);
+  });
+
+  it('R1-2: 統合先側の rename（app/index.ts → contracts/moved.ts）で子の編集が readOnlyPaths へ着地するマージ結果を SCOPE_VIOLATION で拒否し、統合先を無傷に保つ', async () => {
+    const fx = await makeRepo();
+    const child = await makeWorktree(fx, 'rename-target');
+    write(child.dir, 'app/index.ts', `${body('app-index')}// child edit\n`);
+    const sha = await commitAll(child.dir, 'child edits app/index.ts');
+
+    // 統合先ブランチ側で app/index.ts を readOnlyPaths（contracts）へ移動しておく
+    await integrationBranch(fx);
+    await g(fx.repo, 'mv', 'app/index.ts', 'contracts/moved.ts');
+    const head = await commitAll(fx.repo, 'integration moves index into contracts');
+    const movedContent = readFileSync(join(fx.repo, 'contracts/moved.ts'), 'utf8');
+
+    // 子の base..reviewed 差分だけを見れば app/index.ts の変更に過ぎず、スコープ内に見える
+    const childOnly = await inspectWorktreeDiff({ ...ctx, repoDir: fx.repo, baseCommit: fx.base, reviewedCommitSha: sha, scope: SCOPE });
+    assert.equal(childOnly.ok, true, JSON.stringify(childOnly.violations));
+
+    const res = await integrateSequentially({ ...ctx, repoDir: fx.repo, units: [unit('a', child.branch, sha, fx.base)] });
+    assert.equal(res.ok, false);
+    assert.equal(res.rejections[0]?.code, 'SCOPE_VIOLATION');
+    assert.ok(res.rejections[0]?.detail.includes('MODIFIED_READ_ONLY_PATH:contracts/moved.ts'), res.rejections[0]?.detail);
+    assert.deepEqual(res.integrated, []);
+    assert.equal(res.headAfter, head);
+    assert.equal(await g(fx.repo, 'rev-parse', 'HEAD'), head, '統合先 HEAD は元のまま');
+    assert.equal(readFileSync(join(fx.repo, 'contracts/moved.ts'), 'utf8'), movedContent, 'contracts/moved.ts は無傷');
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '', '作業ツリー・インデックスはクリーン');
+    assert.equal(existsSync(join(fx.repo, '.git', 'MERGE_HEAD')), false);
+  });
+
+  it('R1-13: グローバル Git 設定の無い空の HOME でも integrateSequentially（内部の git commit）が成功する', async () => {
+    const fx = await makeRepo();
+    const a = await makeWorktree(fx, 'nohome');
+    write(a.dir, 'app/nohome.ts', body('nohome'));
+    const sha = await commitAll(a.dir, 'nohome');
+    await integrationBranch(fx);
+
+    const emptyHome = join(fx.dir, 'empty home');
+    mkdirSync(emptyHome, { recursive: true });
+    const baseEnv: Record<string, string | undefined> = {
+      PATH: process.env.PATH,
+      SYSTEMROOT: process.env.SYSTEMROOT,
+      HOME: emptyHome,
+      USERPROFILE: emptyHome,
+      XDG_CONFIG_HOME: join(emptyHome, '.config'),
+      GIT_CONFIG_GLOBAL: join(emptyHome, 'no-such-gitconfig'),
+      GIT_CONFIG_NOSYSTEM: '1',
+    };
+    const isolated = new SafeProcessRunner({ baseEnv, envAllowlist: Object.keys(baseEnv) });
+    // 前提: この環境ではグローバル設定から identity が引けない（ローカル設定は makeRepo が書いたもの）
+    const globalName = await isolated.run('git', ['config', '--global', '--get', 'user.name'], { cwd: emptyHome, timeoutMs: 30_000 });
+    assert.notEqual(globalName.exitCode, 0);
+
+    const res = await integrateSequentially({ runner: isolated, repoDir: fx.repo, units: [unit('a', a.branch, sha, fx.base)] });
+    assert.equal(res.ok, true, JSON.stringify(res.rejections));
+    assert.deepEqual(res.integrated, ['a']);
+    assert.equal(await g(fx.repo, 'log', '-1', '--format=%an'), 'Mochiya Test');
+    assert.equal(await g(fx.repo, 'status', '--porcelain'), '');
   });
 
   it('ベースの子孫でないコミットは BASE_NOT_ANCESTOR で拒否する', async () => {
@@ -745,7 +914,7 @@ describe('evaluateQualityGate', () => {
     assert.equal(unreviewed.passed, false);
     assert.equal(unreviewed.reviewIndependence, 'unreviewed');
     assert.ok(unreviewed.failures.some((f) => f.code === 'REVIEW_REQUIRED'));
-    const ok = gate({ risk: 'high', checks: HIGH_CHECKS, review: INDEPENDENT });
+    const ok = gate({ risk: 'high', checks: HIGH_CHECKS, review: INDEPENDENT, approvals: [approval('G-RESULT', 'approved')] });
     assert.equal(ok.passed, true);
     assert.equal(ok.reviewIndependence, 'independent');
     const incomplete = gate({ risk: 'high', checks: HIGH_CHECKS, review: { ...INDEPENDENT, completed: false } });
@@ -786,37 +955,39 @@ describe('evaluateQualityGate', () => {
     assert.ok(r.failures.some((f) => f.code === 'REVIEW_BLOCKING_FINDINGS'));
   });
 
-  it('critical は必須承認ゲート（既定 G-RESULT）の approved を要求する。最新の判断が優先される', () => {
+  it('critical は必須承認ゲート（既定 G-PLAN + G-RESULT）の approved を要求する。最新の判断が優先される', () => {
     const base = { risk: 'critical' as const, checks: HIGH_CHECKS, review: INDEPENDENT };
+    const both = [approval('G-PLAN', 'approved'), approval('G-RESULT', 'approved')];
     const none = gate(base);
     assert.equal(none.passed, false);
-    assert.deepEqual(none.approvals, { required: ['G-RESULT'], missing: ['G-RESULT'] });
+    assert.deepEqual(none.approvals, { required: ['G-PLAN', 'G-RESULT'], missing: ['G-PLAN', 'G-RESULT'] });
     assert.ok(none.failures.some((f) => f.code === 'APPROVAL_MISSING'));
 
-    assert.equal(gate({ ...base, approvals: [approval('G-RESULT', 'pending')] }).passed, false);
+    assert.equal(gate({ ...base, approvals: [approval('G-PLAN', 'approved'), approval('G-RESULT', 'pending')] }).passed, false);
     assert.equal(gate({ ...base, approvals: [approval('G-PLAN', 'approved')] }).passed, false);
-    const rejected = gate({ ...base, approvals: [approval('G-RESULT', 'rejected')] });
+    const rejected = gate({ ...base, approvals: [approval('G-PLAN', 'approved'), approval('G-RESULT', 'rejected')] });
     assert.ok(rejected.failures.some((f) => f.code === 'APPROVAL_REJECTED'));
-    assert.equal(gate({ ...base, approvals: [approval('G-RESULT', 'approved')] }).passed, true);
+    assert.equal(gate({ ...base, approvals: both }).passed, true);
     // 却下の後に承認が出ていれば最新（承認）を採用する
     assert.equal(
-      gate({ ...base, approvals: [approval('G-RESULT', 'rejected', '2026-12-18T00:00:00.000Z'), approval('G-RESULT', 'approved', '2026-12-18T01:00:00.000Z')] }).passed,
+      gate({ ...base, approvals: [approval('G-PLAN', 'approved'), approval('G-RESULT', 'rejected', '2026-12-18T00:00:00.000Z'), approval('G-RESULT', 'approved', '2026-12-18T01:00:00.000Z')] }).passed,
       true,
     );
     // 追加の必須ゲート
-    const two = gate({ ...base, requiredApprovalGates: ['G-RESULT', 'G-OPERATE'], approvals: [approval('G-RESULT', 'approved')] });
+    const two = gate({ ...base, requiredApprovalGates: ['G-RESULT', 'G-OPERATE'], approvals: both });
     assert.deepEqual(two.approvals.missing, ['G-OPERATE']);
     assert.equal(two.passed, false);
 
-    // critical では requiredApprovalGates: [] を渡しても G-RESULT は緩和されない
+    // critical では requiredApprovalGates: [] を渡しても G-PLAN / G-RESULT は緩和されない
     const emptyGates = gate({ ...base, requiredApprovalGates: [] });
     assert.equal(emptyGates.passed, false);
-    assert.deepEqual(emptyGates.approvals, { required: ['G-RESULT'], missing: ['G-RESULT'] });
+    assert.deepEqual(emptyGates.approvals, { required: ['G-PLAN', 'G-RESULT'], missing: ['G-PLAN', 'G-RESULT'] });
 
     // 古い approved より新しい pending（再承認要求）が優先され、タイムゾーン付き ISO でも時刻順比較する
     const reRequested = gate({
       ...base,
       approvals: [
+        approval('G-PLAN', 'approved'),
         { approvalId: 'g-old', runId: 'run-1', gate: 'G-RESULT', status: 'approved', requestedAt: '2026-12-18T09:00:00+09:00', decidedAt: '2026-12-18T09:05:00+09:00', note: null },
         { approvalId: 'g-new', runId: 'run-1', gate: 'G-RESULT', status: 'pending', requestedAt: '2026-12-18T00:10:00.000Z', decidedAt: null, note: null },
       ],
@@ -824,6 +995,53 @@ describe('evaluateQualityGate', () => {
     assert.equal(reRequested.passed, false);
     assert.deepEqual(reRequested.approvals.missing, ['G-RESULT']);
     assert.ok(reRequested.failures.some((f) => f.code === 'APPROVAL_MISSING'));
+  });
+
+  it('R1-5: high は G-RESULT、critical は G-PLAN + G-RESULT を既定で要求し、requiredApprovalGates: [] でも緩和できない（AO-004 I9）', () => {
+    // low / normal は既定では承認不要。明示指定があればそれを要求する
+    assert.deepEqual(gate({ risk: 'low', checks: LOW_CHECKS }).approvals, { required: [], missing: [] });
+    assert.deepEqual(gate({ risk: 'normal', checks: NORMAL_CHECKS }).approvals, { required: [], missing: [] });
+    const explicit = gate({ risk: 'normal', checks: NORMAL_CHECKS, requiredApprovalGates: ['G-OPERATE'] });
+    assert.equal(explicit.passed, false);
+    assert.deepEqual(explicit.approvals, { required: ['G-OPERATE'], missing: ['G-OPERATE'] });
+
+    const high = { risk: 'high' as const, checks: HIGH_CHECKS, review: INDEPENDENT };
+    for (const requiredApprovalGates of [undefined, []] as const) {
+      const extra = requiredApprovalGates === undefined ? {} : { requiredApprovalGates };
+      const none = gate({ ...high, ...extra });
+      assert.equal(none.passed, false, '承認ゼロの high は不合格');
+      assert.deepEqual(none.approvals, { required: ['G-RESULT'], missing: ['G-RESULT'] });
+      assert.equal(gate({ ...high, ...extra, approvals: [approval('G-RESULT', 'approved')] }).passed, true);
+    }
+    // 追加指定との和集合
+    const union = gate({ ...high, requiredApprovalGates: ['G-OPERATE'], approvals: [approval('G-RESULT', 'approved')] });
+    assert.deepEqual(union.approvals, { required: ['G-RESULT', 'G-OPERATE'], missing: ['G-OPERATE'] });
+
+    const critical = { risk: 'critical' as const, checks: HIGH_CHECKS, review: INDEPENDENT, requiredApprovalGates: [] as const };
+    const onlyResult = gate({ ...critical, approvals: [approval('G-RESULT', 'approved')] });
+    assert.equal(onlyResult.passed, false, 'G-RESULT だけでは critical は不合格');
+    assert.deepEqual(onlyResult.approvals.missing, ['G-PLAN']);
+    assert.equal(gate({ ...critical, approvals: [approval('G-PLAN', 'approved'), approval('G-RESULT', 'approved')] }).passed, true);
+  });
+
+  it('R1-8: 実装者情報が空（implementerModels: []）なら、設計者が判明していても独立レビューを認めない', () => {
+    const review = { reviewer: { modelId: 'another-model' }, completed: true } as const;
+    assert.equal(assessReviewIndependence([], [DESIGNER], review), 'non-independent');
+    const res = evaluateQualityGate({
+      risk: 'high',
+      checks: HIGH_CHECKS,
+      implementerModels: [],
+      designerModels: [DESIGNER],
+      review,
+      approvals: [approval('G-RESULT', 'approved')],
+    });
+    assert.equal(res.reviewIndependence, 'non-independent');
+    assert.equal(res.passed, false);
+    assert.ok(res.failures.some((f) => f.code === 'REVIEW_NOT_INDEPENDENT'));
+    // 実装者が判明していれば（別モデルなので）独立と認める
+    assert.equal(assessReviewIndependence([IMPL], [DESIGNER], review), 'independent');
+    // 未実施は従来どおり unreviewed
+    assert.equal(assessReviewIndependence([], [DESIGNER], null), 'unreviewed');
   });
 
   it('UI 変更は ui 検証の pass を要求する（欠落・not-run・fail は UI_VERIFICATION_MISSING）', () => {
@@ -835,6 +1053,71 @@ describe('evaluateQualityGate', () => {
     assert.equal(failed.passed, false);
     assert.equal(gate({ risk: 'low', checks: [...LOW_CHECKS, pass('browser', 'ui')], hasUiChange: true }).passed, true);
     assert.equal(gate({ risk: 'low', checks: LOW_CHECKS, hasUiChange: false }).passed, true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 承認の最新判定（R1-11）
+// ---------------------------------------------------------------------------
+
+describe('selectLatestApproval', () => {
+  const rec = (approvalId: string, status: ApprovalRecord['status'], requestedAt: string, decidedAt: string | null, gateId: ApprovalRecord['gate'] = 'G-RESULT'): ApprovalRecord => ({
+    approvalId,
+    runId: 'run-1',
+    gate: gateId,
+    status,
+    requestedAt,
+    decidedAt,
+    note: null,
+  });
+  const permutations = <T>(items: readonly T[]): T[][] =>
+    items.length <= 1 ? [[...items]] : items.flatMap((item, i) => permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]));
+
+  it('対象ゲートの記録が無ければ null。他ゲートの記録は無視する', () => {
+    assert.equal(selectLatestApproval([], 'G-RESULT'), null);
+    assert.equal(selectLatestApproval([rec('a', 'approved', '2026-12-18T00:00:00Z', '2026-12-18T00:01:00Z', 'G-PLAN')], 'G-RESULT'), null);
+  });
+
+  it('遅延承認（古い requestedAt への新しい decidedAt）は新しい pending 要求を上書きしない。入力順を変えても同一結果', () => {
+    const oldApproved = rec('old', 'approved', '2026-12-18T00:00:00.000Z', '2026-12-18T05:00:00.000Z');
+    const newPending = rec('new', 'pending', '2026-12-18T01:00:00.000Z', null);
+    for (const order of permutations([oldApproved, newPending])) {
+      assert.equal(selectLatestApproval(order, 'G-RESULT')?.approvalId, 'new');
+      const res = evaluateQualityGate({
+        risk: 'high',
+        checks: HIGH_CHECKS,
+        implementerModels: [IMPL],
+        review: INDEPENDENT,
+        approvals: order,
+      });
+      assert.equal(res.passed, false);
+      assert.deepEqual(res.approvals.missing, ['G-RESULT']);
+    }
+  });
+
+  it('タイムゾーン表記（+09:00 と Z）の差を吸収して時刻順に比較する', () => {
+    // 09:00+09:00 == 00:00Z。+09:00 の方が実時刻では古い（00:00Z < 00:10Z）
+    const a = rec('a', 'approved', '2026-12-18T09:00:00+09:00', '2026-12-18T09:05:00+09:00');
+    const b = rec('b', 'pending', '2026-12-18T00:10:00.000Z', null);
+    for (const order of permutations([a, b])) assert.equal(selectLatestApproval(order, 'G-RESULT')?.approvalId, 'b');
+  });
+
+  it('同時刻の requestedAt（+09:00 と Z）は decidedAt、さらに同時刻なら approvalId で決定的に決まる', () => {
+    const rejected = rec('r', 'rejected', '2026-12-18T09:00:00+09:00', '2026-12-18T09:01:00+09:00');
+    const approved = rec('a', 'approved', '2026-12-18T00:00:00.000Z', '2026-12-18T00:02:00.000Z');
+    const pending = rec('p', 'pending', '2026-12-18T00:00:00.000Z', null);
+    for (const order of permutations([rejected, approved, pending])) assert.equal(selectLatestApproval(order, 'G-RESULT')?.approvalId, 'a');
+
+    // decidedAt も同時刻（+09:00 と Z）なら approvalId の大きい方
+    const x = rec('id-x', 'rejected', '2026-12-18T09:00:00+09:00', '2026-12-18T09:03:00+09:00');
+    const y = rec('id-y', 'approved', '2026-12-18T00:00:00.000Z', '2026-12-18T00:03:00.000Z');
+    for (const order of permutations([x, y])) assert.equal(selectLatestApproval(order, 'G-RESULT')?.approvalId, 'id-y');
+  });
+
+  it('時刻が不正なときだけ文字列比較にフォールバックする（入力順に依存しない）', () => {
+    const a = rec('a', 'approved', 'not-a-date-1', 'not-a-date-2');
+    const b = rec('b', 'pending', 'not-a-date-3', null);
+    for (const order of permutations([a, b])) assert.equal(selectLatestApproval(order, 'G-RESULT')?.approvalId, 'b');
   });
 });
 

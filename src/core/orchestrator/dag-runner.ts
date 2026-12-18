@@ -29,6 +29,7 @@ import type {
 import type { ControllerCore, FailureRecordResult, RecoveryReport } from '../controller.ts';
 import { handleQuotaFailover } from '../failover/failover.ts';
 import type { QuotaFailoverDependencies, QuotaFailoverResult, QuotaFailoverRouting } from '../failover/failover.ts';
+import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
@@ -174,9 +175,12 @@ function pauseRunIfPossible(controller: ControllerCore, storage: Storage, runId:
 // ---------------------------------------------------------------------------
 
 export interface PortableHandoffPromptOptions {
-  /** プロンプト全体の上限文字数（既定 12,000。Portable Handoff 16k 制約の内側に収める）。 */
+  /**
+   * プロンプト全体の上限文字数（既定 12,000。Portable Handoff 16k 制約の内側に収める）。
+   * 12,000 はハード上限で、それより大きい値は 12,000 に丸める。有限の正数以外は `RangeError`。
+   */
   maxChars?: number;
-  /** 1 項目の上限文字数（既定 600）。 */
+  /** 1 項目の上限文字数（既定 600。有限の正数以外は `RangeError`）。 */
   maxItemChars?: number;
   objective?: string;
 }
@@ -187,16 +191,24 @@ export interface PortableHandoffPrompt {
   omitted: { decisions: number; unresolved: number; testResults: number; changedFiles: number };
 }
 
+/** 文字数オプションを検証する（未指定は既定値。NaN・Infinity・0 以下は拒否）。 */
+function positiveCharLimit(name: string, value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value) || value <= 0) throw new RangeError(`${name} must be a finite positive number`);
+  return Math.trunc(value);
+}
+
 const TEST_RESULT_PRIORITY: Readonly<Record<Handoff['testResults'][number]['result'], number>> = { fail: 0, 'not-run': 1, pass: 2 };
 
 /**
  * 切替先モデルへ再提示する構造化ハンドオフを作る。重要決定 → 未解決事項 → テスト結果（失敗・未実行を優先）→
  * 変更ファイルの優先順に上限内へ詰め、収まらない項目は件数だけを示す。全項目を伏せ字化し、未実行テストは
- * `NOT-RUN` と明示して PASS と混同させない。
+ * `NOT-RUN` と明示して PASS と混同させない。出力は呼出し側の指定にかかわらず 12,000 文字を超えない。
  */
 export function buildPortableHandoffPrompt(handoff: Handoff, options: PortableHandoffPromptOptions = {}): PortableHandoffPrompt {
-  const maxChars = Math.max(500, Math.trunc(options.maxChars ?? DEFAULT_HANDOFF_PROMPT_MAX_CHARS));
-  const maxItem = Math.max(40, Math.trunc(options.maxItemChars ?? 600));
+  const requestedMax = positiveCharLimit('maxChars', options.maxChars, DEFAULT_HANDOFF_PROMPT_MAX_CHARS);
+  const maxChars = Math.min(DEFAULT_HANDOFF_PROMPT_MAX_CHARS, Math.max(500, requestedMax));
+  const maxItem = Math.max(40, positiveCharLimit('maxItemChars', options.maxItemChars, 600));
 
   const header: string[] = ['# Portable Handoff（親モデル切替後の再提示）'];
   if (options.objective !== undefined) header.push(`目的: ${clip(options.objective, 1000)}`);
@@ -276,6 +288,7 @@ export interface SwitchParentModelInput {
 }
 
 export type SwitchParentModelRejectReason =
+  | 'SWITCH_IN_PROGRESS'
   | 'RUN_NOT_SWITCHABLE'
   | 'MODEL_SWITCH_LIMIT_EXCEEDED'
   | 'THREAD_STATE_UNAVAILABLE'
@@ -306,6 +319,14 @@ export type SwitchParentModelResult =
       error?: { name: string; message: string };
     };
 
+/**
+ * 進行中の親モデル切替（プロセス内排他）。同一 `runId` / 同一 `threadId` の切替は同時に 1 件だけ進め、
+ * 2 件目は `show` を呼ぶ前に `SWITCH_IN_PROGRESS` で即拒否する。件数取得と切替前チェックポイント記録の間に
+ * 非同期の `show()` を挟むため、排他なしでは並行呼出しが同じ件数を読んで上限超過・二重送信になる。
+ */
+const switchingRunIds = new Set<string>();
+const switchingThreadIds = new Set<string>();
+
 /** 厳格アイドル: 実行中ターンなし・保留中リクエストなし・`running` でない。 */
 export function isParentThreadIdle(state: ParentThreadState): boolean {
   return state.activeRunId === null && state.pendingRequestCount === 0 && state.status !== 'running';
@@ -314,8 +335,35 @@ export function isParentThreadIdle(state: ParentThreadState): boolean {
 /**
  * 親スレッドのモデルを外部 Controller から切り替える。非アイドルなら待たずに即拒否する（自己待機デッドロック防止）。
  * 累積切替回数は `parent-model-switch` チェックポイントの件数（永続化済み）で数え、`maxModelSwitches` 以上なら事前拒否する。
+ * 同一 `runId` / `threadId` で切替が進行中なら、ポートを一切呼ばずに `SWITCH_IN_PROGRESS` で即拒否する。
  */
 export async function switchParentModel(input: SwitchParentModelInput): Promise<SwitchParentModelResult> {
+  const { runId, threadId } = input;
+  // 排他の確認と取得は await より前に同期で行う（並行呼出しの割り込みを許さない）
+  if (switchingRunIds.has(runId) || switchingThreadIds.has(threadId)) {
+    const switchCount = input.storage.checkpoints.listByRun(runId).filter((c) => c.reason === PARENT_MODEL_SWITCH_REASON).length;
+    return {
+      ok: false,
+      reason: 'SWITCH_IN_PROGRESS',
+      stage: 'precheck',
+      checkpoint: null,
+      haltCheckpoint: null,
+      runStatus: input.storage.runs.get(runId)?.status ?? null,
+      switchCount,
+    };
+  }
+  switchingRunIds.add(runId);
+  switchingThreadIds.add(threadId);
+  try {
+    return await switchParentModelExclusive(input);
+  } finally {
+    switchingRunIds.delete(runId);
+    switchingThreadIds.delete(threadId);
+  }
+}
+
+/** 排他取得済みの切替本体。 */
+async function switchParentModelExclusive(input: SwitchParentModelInput): Promise<SwitchParentModelResult> {
   const { controller, storage, runId, threadId } = input;
   const priorSwitches = storage.checkpoints.listByRun(runId).filter((c) => c.reason === PARENT_MODEL_SWITCH_REASON).length;
   const reject = (
@@ -338,6 +386,11 @@ export async function switchParentModel(input: SwitchParentModelInput): Promise<
   if (run === null) throw new Error('run not found');
   if (isTerminalRunStatus(run.status)) return reject('RUN_NOT_SWITCHABLE', 'precheck');
   if (priorSwitches >= input.policy.maxModelSwitches) return reject('MODEL_SWITCH_LIMIT_EXCEEDED', 'precheck');
+  // 再提示プロンプトは純粋計算なので先に作る（不正な上限指定はポートを呼ぶ前に RangeError）
+  const handoffPrompt = buildPortableHandoffPrompt(input.handoff, {
+    ...(input.maxPromptChars === undefined ? {} : { maxChars: input.maxPromptChars }),
+    ...(input.objective === undefined ? {} : { objective: input.objective }),
+  });
 
   // 1. 厳格アイドル確認（待機しない）
   let state: ParentThreadState;
@@ -349,10 +402,6 @@ export async function switchParentModel(input: SwitchParentModelInput): Promise<
   if (!isParentThreadIdle(state)) return reject('THREAD_NOT_IDLE', 'precheck');
 
   // 2. 切替前チェックポイント（伏せ字化済みハンドオフ要約）
-  const handoffPrompt = buildPortableHandoffPrompt(input.handoff, {
-    ...(input.maxPromptChars === undefined ? {} : { maxChars: input.maxPromptChars }),
-    ...(input.objective === undefined ? {} : { objective: input.objective }),
-  });
   const target = displayRouteId(input.targetRoute);
   const tests = input.handoff.testResults;
   const checkpoint = controller.recordCheckpoint({
@@ -727,7 +776,7 @@ export class AutonomousDagRunner {
           };
           running.set(
             step.stepId,
-            this.#executor.execute(step, context).then(
+            this.#invokeExecutor(step, context).then(
               (outcome): Settled => ({ stepId: step.stepId, ok: true, outcome }),
               (error: unknown): Settled => ({ stepId: step.stepId, ok: false, error: summarizeError(error) }),
             ),
@@ -744,9 +793,22 @@ export class AutonomousDagRunner {
       else if (disposition.kind === 'halt' && halt === null) halt = disposition.result;
     }
 
-    if (halt !== null) return halt;
+    // 停止後も実行中だったステップの終了・監査を待ってから、完了済み一覧を最新値で確定する
+    if (halt !== null) return { ...halt, completedStepIds: [...state.completed] };
     if (state.completed.size < order.length) return this.#halt(state, 'STEP_FAILED', ['dag-stalled']);
     return null;
+  }
+
+  /**
+   * エグゼキューターを呼ぶ。Promise を返す前の同期例外も rejection に揃え、結果不明（`STEP_OUTCOME_UNKNOWN`）の
+   * 停止経路へ流す（未処理例外で Run が `RUNNING` のまま残らないようにする）。
+   */
+  #invokeExecutor(step: DagStep, context: StepExecutionContext): Promise<StepExecutionOutcome> {
+    try {
+      return Promise.resolve(this.#executor.execute(step, context));
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   /** 終了したステップを処理する。`alreadyHalted` なら記録だけを行い、Run の状態は変えない。 */
@@ -963,16 +1025,9 @@ export class AutonomousDagRunner {
     return false;
   }
 
-  /** 最新の承認記録で判定する（approved のみ通過）。タイムゾーン表記差に左右されない時刻順比較。 */
+  /** 最新の承認記録（品質ゲートと共通の `selectLatestApproval` で判定。approved のみ通過）。 */
   #latestApproval(runId: string, gate: ApprovalGateId): ApprovalRecord | null {
-    const records = this.#storage.approvals.listByRun(runId).filter((a) => a.gate === gate);
-    records.sort((a, b) => {
-      const ta = Date.parse(a.requestedAt);
-      const tb = Date.parse(b.requestedAt);
-      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
-      return a.requestedAt.localeCompare(b.requestedAt);
-    });
-    return records.at(-1) ?? null;
+    return selectLatestApproval(this.#storage.approvals.listByRun(runId), gate);
   }
 
   #isApproved(runId: string, gate: ApprovalGateId): boolean {

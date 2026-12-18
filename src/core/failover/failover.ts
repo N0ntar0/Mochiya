@@ -5,6 +5,7 @@
  *   フェイルオーバーしない（Run を `PAUSED` にして調査を待つ）。
  * - 外部実行の終了が未確認なら attempt・予約・タスク排他を終端化せず `await_termination` を返す。
  * - `quota_rate_limit` では実枠を再取得し、該当プールを一時除外（`providerBlocked`）してから再ルーティングする。
+ *   除外の記録に失敗しても該当プールはルーター除外（HF-7）に必ず含め、同一プールへ再ルーティングしない。
  *   選定された代替計画は、全ステップが `subscription-verified`（または明示許可済みの `paid-api`）かつ
  *   `billingRejectReason === null` であることを二重確認する。`paid-api`（未許可）・`unknown` 課金へは自動退避せず、
  *   作業保全チェックポイントを残して Run を `PAUSED` にする。
@@ -259,15 +260,17 @@ export async function handleQuotaFailover(input: QuotaFailoverInput): Promise<Qu
   // 4a. 実枠の強制再取得（ブロック記録より前に行い、遅延観測でブロックが解除されないようにする）
   const refreshes = await refreshQuota(input);
 
-  // 4b. 該当プールの一時除外
+  // 4b. 該当プールの一時除外。記録（providerBlocked）に失敗しても再ルーティングからは必ず除外し、
+  //     同一プールへ戻る経路を残さない（`blockedPoolId` は記録できたときだけ設定する）
   let blockedPoolId: string | null = null;
   const details: string[] = [];
+  const excludedPoolIds = input.affectedPoolId === null ? [] : [input.affectedPoolId];
   if (input.affectedPoolId !== null) {
     try {
       input.quotaManager.reportProviderBlocked(input.affectedPoolId, classification.retryAfter);
       blockedPoolId = input.affectedPoolId;
     } catch {
-      details.push('affected-pool-unregistered');
+      details.push('affected-pool-block-record-failed');
     }
   }
 
@@ -309,7 +312,7 @@ export async function handleQuotaFailover(input: QuotaFailoverInput): Promise<Qu
     activeSlots: input.quotaManager.activeSlotCount(),
     failureExclusions: {
       routeIds: excludedRouteIds,
-      poolIds: blockedPoolId === null ? [] : [blockedPoolId],
+      poolIds: excludedPoolIds,
     },
     retryBudget: { switchesExhausted: precheck.counts.modelSwitches >= policy.maxModelSwitches },
     ...(input.weightPreset === undefined ? {} : { weightPreset: input.weightPreset }),

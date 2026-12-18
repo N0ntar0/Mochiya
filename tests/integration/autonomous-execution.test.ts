@@ -341,6 +341,17 @@ describe('AO-010 フルスタック統合 E2E', () => {
               ],
               implementerModels: [implModel],
               review: { reviewer: reviewerModel, completed: true, blockingFindings: 0 },
+              approvals: [
+                {
+                  approvalId: 'ap-e2e-g-result',
+                  runId: run.runId,
+                  gate: 'G-RESULT',
+                  status: 'approved',
+                  requestedAt: iso(0),
+                  decidedAt: iso(1),
+                  note: null,
+                },
+              ],
             });
             return { passed: verdict.passed, reasons: verdict.failures.map((f) => f.code) };
           },

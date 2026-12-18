@@ -40,8 +40,11 @@ export const SHARED_LOCKFILE_NAMES: readonly string[] = [
 
 const LOCKFILE_NAME_SET: ReadonlySet<string> = new Set(SHARED_LOCKFILE_NAMES.map((n) => n.toLowerCase()));
 
-/** 直接統合を拒否する既定の保護ブランチ。`*` は任意文字列（`/` を含む）に一致する。 */
-export const DEFAULT_PROTECTED_BRANCHES: readonly string[] = ['main', 'master', 'release/*'];
+/**
+ * 直接統合を拒否する既定の保護ブランチ。`*` は任意文字列（`/` を含む）に一致する。
+ * 呼出し側の `protectedBranches` は追加のみで、この既定保護を解除できない。
+ */
+export const DEFAULT_PROTECTED_BRANCHES: readonly string[] = ['main', 'master', 'release/*', 'production'];
 
 const DEFAULT_GIT_TIMEOUT_MS = 60_000;
 const DEFAULT_GIT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -449,7 +452,13 @@ export interface DiffScope {
   excludedPaths: readonly string[];
 }
 
-export type DiffViolationCode = 'MODIFIED_READ_ONLY_PATH' | 'TOUCHED_EXCLUDED_PATH' | 'OUTSIDE_ALLOWED_PATHS' | 'INVALID_PATH';
+export type DiffViolationCode =
+  | 'MODIFIED_READ_ONLY_PATH'
+  | 'TOUCHED_EXCLUDED_PATH'
+  | 'OUTSIDE_ALLOWED_PATHS'
+  | 'INVALID_PATH'
+  /** Git のパス名に `\` を含む（POSIX の実ファイル名か Windows 区切りか曖昧で、スコープ照合を迂回し得る）。 */
+  | 'AMBIGUOUS_PATH';
 
 export interface DiffViolation {
   code: DiffViolationCode;
@@ -487,37 +496,30 @@ function failedReport(code: DiffErrorCode, detail: string): WorktreeDiffReport {
 }
 
 /**
- * `baseCommit..reviewedCommitSha` の差分を検査する。
- * rename / copy は両端のパスを検証し、`readOnlyPaths` / `excludedPaths` → `allowedPaths` への迂回を遮断する。
- * 許可範囲（`allowedPaths`）は、書込みが起きるパス（`R` は両端、`C` は新パスのみ）に対して大文字小文字を厳密に区別して判定する。
+ * Git の `-z` 出力に含まれる 1 パスを検証・正規化する（入力側スコープの正規化とは別経路）。
+ * Git のパス区切りは OS を問わず `/` であり、`\` は POSIX では通常のファイル名文字である。
+ * `\` を `/` へ読み替えると `ok\outside` が `ok/outside` に化けて許可範囲をすり抜けるため、`\` を含むパスは
+ * 曖昧として拒否する。前後空白・不正パスは `INVALID_PATH`。
  */
-export async function inspectWorktreeDiff(input: InspectWorktreeDiffInput): Promise<WorktreeDiffReport> {
-  const { repoDir, baseCommit, reviewedCommitSha, scope } = input;
-  if (!isHexCommitId(baseCommit)) return failedReport('INVALID_BASE_COMMIT', 'baseCommit must be a lowercase hex commit id');
-  if (!isFullCommitSha(reviewedCommitSha)) return failedReport('INVALID_REVIEWED_SHA', 'reviewedCommitSha must be a full 40/64-digit hex SHA');
+export function classifyGitPath(raw: string): { ok: true; path: string } | { ok: false; code: 'AMBIGUOUS_PATH' | 'INVALID_PATH' } {
+  if (raw.includes('\\')) return { ok: false, code: 'AMBIGUOUS_PATH' };
+  const normalized = raw === raw.trim() ? normalizeRepoRelPath(raw) : null;
+  return normalized === null ? { ok: false, code: 'INVALID_PATH' } : { ok: true, path: normalized };
+}
 
-  const diff = await git(input, repoDir, [
-    'diff',
-    '--no-ext-diff',
-    '--name-status',
-    '-z',
-    '-M',
-    '-C',
-    '--find-copies-harder',
-    // 大量の変更でも rename / copy 検出を打ち切らせない（打ち切りは迂回経路になる）
-    '-l0',
-    `${baseCommit}..${reviewedCommitSha}`,
-    '--',
-  ]);
-  if (!diff.ok) return failedReport('GIT_COMMAND_FAILED', gitFailureDetail('diff', diff));
+export interface DiffEvaluation {
+  violations: DiffViolation[];
+  /** 変更に関与した正規化済みパス（`R` / `C` は両端、重複なし）。 */
+  touchedPaths: string[];
+  lockfileChanges: string[];
+}
 
-  let entries: NameStatusEntry[];
-  try {
-    entries = parseNameStatusZ(diff.stdout);
-  } catch {
-    return failedReport('DIFF_PARSE_ERROR', 'git diff output could not be parsed');
-  }
-
+/**
+ * パース済みの name-status エントリをスコープに照合する（純粋関数）。
+ * `R` / `C` はともに両端を `allowedPaths` / `readOnlyPaths` / `excludedPaths` に照合する（コピー元の範囲外参照も拒否）。
+ * 許可範囲（`allowedPaths`）は大文字小文字を厳密に区別し、`readOnlyPaths` / `excludedPaths` は大文字小文字不問で判定する。
+ */
+export function evaluateDiffEntries(entries: readonly NameStatusEntry[], scope: DiffScope): DiffEvaluation {
   const violations: DiffViolation[] = [];
   const touched = new Map<string, string>();
   const lockfiles = new Set<string>();
@@ -527,19 +529,19 @@ export async function inspectWorktreeDiff(input: InspectWorktreeDiffInput): Prom
     const normalizedEnds: string[] = [];
     let invalid = false;
     for (const raw of rawEnds) {
-      const normalized = raw === raw.trim() ? normalizeRepoRelPath(raw) : null;
-      if (normalized === null) {
+      const classified = classifyGitPath(raw);
+      if (!classified.ok) {
         invalid = true;
         violations.push({
-          code: 'INVALID_PATH',
+          code: classified.code,
           status: entry.status,
           path: redactText(raw),
           counterpartPath: rawEnds.length === 2 ? redactText(raw === rawEnds[0] ? (rawEnds[1] as string) : (rawEnds[0] as string)) : null,
         });
       } else {
-        normalizedEnds.push(normalized);
-        touched.set(pathKey(normalized), normalized);
-        if (isSharedLockfilePath(normalized)) lockfiles.add(normalized);
+        normalizedEnds.push(classified.path);
+        touched.set(pathKey(classified.path), classified.path);
+        if (isSharedLockfilePath(classified.path)) lockfiles.add(classified.path);
       }
     }
     if (invalid) continue;
@@ -547,29 +549,53 @@ export async function inspectWorktreeDiff(input: InspectWorktreeDiffInput): Prom
     const [first, second] = normalizedEnds;
     const oldNorm = entry.oldPath === null ? null : (first as string);
     const newNorm = entry.oldPath === null ? (first as string) : (second as string);
-    // 書込みが起きるパス: R は両端（旧パスは削除）、C は新パスのみ（コピー元は変更されない）
-    const writtenPaths = entry.status === 'C' ? [newNorm] : normalizedEnds;
 
     const pushViolation = (code: DiffViolationCode, path: string): void => {
       const counterpart = path === newNorm ? oldNorm : newNorm;
       violations.push({ code, status: entry.status, path: redactText(path), counterpartPath: oldNorm === null || counterpart === null ? null : redactText(counterpart) });
     };
 
+    // 両端（`R` の旧パス・`C` のコピー元を含む）をすべて照合する
     for (const path of normalizedEnds) {
       if (scope.readOnlyPaths.some((ro) => isPathWithinInsensitive(path, ro))) pushViolation('MODIFIED_READ_ONLY_PATH', path);
       if (scope.excludedPaths.some((ex) => isPathWithinInsensitive(path, ex))) pushViolation('TOUCHED_EXCLUDED_PATH', path);
-    }
-    for (const path of writtenPaths) {
       if (!scope.allowedPaths.some((allowed) => isPathWithin(path, allowed))) pushViolation('OUTSIDE_ALLOWED_PATHS', path);
     }
   }
 
+  return { violations, touchedPaths: [...touched.values()], lockfileChanges: [...lockfiles] };
+}
+
+/** `git diff --name-status -z` の共通オプション。大量の変更でも rename / copy 検出を打ち切らせない（打ち切りは迂回経路になる）。 */
+const NAME_STATUS_DIFF_FLAGS: readonly string[] = ['--no-ext-diff', '--name-status', '-z', '-M', '-C', '--find-copies-harder', '-l0'];
+
+/**
+ * `baseCommit..reviewedCommitSha` の差分を検査する。
+ * rename / copy は両端のパスを検証し、`readOnlyPaths` / `excludedPaths` → `allowedPaths` への迂回と、
+ * `allowedPaths` 外からのコピーを遮断する。
+ */
+export async function inspectWorktreeDiff(input: InspectWorktreeDiffInput): Promise<WorktreeDiffReport> {
+  const { repoDir, baseCommit, reviewedCommitSha, scope } = input;
+  if (!isHexCommitId(baseCommit)) return failedReport('INVALID_BASE_COMMIT', 'baseCommit must be a lowercase hex commit id');
+  if (!isFullCommitSha(reviewedCommitSha)) return failedReport('INVALID_REVIEWED_SHA', 'reviewedCommitSha must be a full 40/64-digit hex SHA');
+
+  const diff = await git(input, repoDir, ['diff', ...NAME_STATUS_DIFF_FLAGS, `${baseCommit}..${reviewedCommitSha}`, '--']);
+  if (!diff.ok) return failedReport('GIT_COMMAND_FAILED', gitFailureDetail('diff', diff));
+
+  let entries: NameStatusEntry[];
+  try {
+    entries = parseNameStatusZ(diff.stdout);
+  } catch {
+    return failedReport('DIFF_PARSE_ERROR', 'git diff output could not be parsed');
+  }
+
+  const evaluation = evaluateDiffEntries(entries, scope);
   return {
-    ok: violations.length === 0,
+    ok: evaluation.violations.length === 0,
     entries,
-    touchedPaths: [...touched.values()],
-    lockfileChanges: [...lockfiles],
-    violations,
+    touchedPaths: evaluation.touchedPaths,
+    lockfileChanges: evaluation.lockfileChanges,
+    violations: evaluation.violations,
     error: null,
   };
 }
@@ -621,7 +647,7 @@ export interface IntegrationRejection {
 export interface IntegrateSequentiallyInput extends GitContext {
   repoDir: string;
   units: readonly IntegrationUnit[];
-  /** 既定は `main` / `master` / `release/*`。 */
+  /** 追加で保護するブランチ。`DEFAULT_PROTECTED_BRANCHES`（`main` / `master` / `release/*` / `production`）との和集合で評価し、既定は解除できない。 */
   protectedBranches?: readonly string[];
 }
 
@@ -658,7 +684,9 @@ interface ValidatedUnit {
  * - 各単位が `completed`、レビュー済み SHA が完全 SHA で、ブランチ先頭と完全一致、ベースの子孫
  * - 差分がスコープ内（rename / copy の両端検証）、単位間で同一ファイル・共有 lockfile が衝突しない
  *
- * マージが衝突したら `git merge --abort` でベースを元に戻し、以降は統合しない。push・force は行わない。
+ * 各単位は `git merge --no-commit --no-ff` で統合先 HEAD へ実際にマージし、ステージ済みのマージ結果にもスコープ
+ * （`R` / `C` は両端）を適用してから `git commit` で確定する。衝突・スコープ違反時は `git merge --abort` で
+ * ベースを元に戻し、以降は統合しない。push・force は行わない。
  */
 export async function integrateSequentially(input: IntegrateSequentiallyInput): Promise<IntegrateSequentiallyResult> {
   const { repoDir } = input;
@@ -675,7 +703,7 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
     return rejected([{ code: 'DETACHED_HEAD', unitId: null, detail: 'HEAD is detached; refusing to integrate' }], { headBefore: state.headSha });
   }
   const integrationBranch = headRef.slice('refs/heads/'.length);
-  if (matchesProtectedBranch(integrationBranch, input.protectedBranches ?? DEFAULT_PROTECTED_BRANCHES)) {
+  if (matchesProtectedBranch(integrationBranch, [...DEFAULT_PROTECTED_BRANCHES, ...(input.protectedBranches ?? [])])) {
     return rejected(
       [{ code: 'PROTECTED_BRANCH_BLOCKED', unitId: null, detail: `refusing to integrate directly into protected branch ${redactText(integrationBranch)}` }],
       { integrationBranch, headBefore: state.headSha },
@@ -712,23 +740,55 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
     .filter((v) => v.report.lockfileChanges.length > 0)
     .map((v) => ({ unitId: v.unit.unitId, paths: v.report.lockfileChanges }));
 
-  // --- 順次統合 ---
+  // --- 順次統合（コミット前に統合結果ツリーへスコープ検証を行う） ---
   const integrated: string[] = [];
   for (const { unit } of validated) {
-    const merged = await git(input, repoDir, ['merge', '--no-ff', '--no-edit', unit.reviewedCommitSha]);
-    if (!merged.ok) {
-      const aborted = await git(input, repoDir, ['merge', '--abort']);
+    const unitId = redactText(unit.unitId);
+    /** 統合を中断して失敗を返す。進行中のマージがあれば中止して統合先をクリーンに戻す。 */
+    const fail = async (failures: IntegrationRejection[]): Promise<IntegrateSequentiallyResult> => {
+      const aborted = await abortMergeIfInProgress(input, repoDir);
       const after = await inspectBaseRepo(input, repoDir);
-      const clean = after.dirtyLines.length === 0 && after.inProgress === null;
-      const failures: IntegrationRejection[] = [
-        { code: 'MERGE_CONFLICT', unitId: redactText(unit.unitId), detail: gitFailureDetail('merge', merged) },
-      ];
-      if (!aborted.ok && !clean) {
-        failures.push({ code: 'MERGE_ABORT_FAILED', unitId: redactText(unit.unitId), detail: 'base repository could not be restored automatically' });
+      if (!aborted && (after.dirtyLines.length > 0 || after.inProgress !== null)) {
+        failures.push({ code: 'MERGE_ABORT_FAILED', unitId, detail: 'base repository could not be restored automatically' });
       }
       return rejected(failures, { integrationBranch, integrated, headBefore: state.headSha, headAfter: after.headSha, lockfileChanges });
+    };
+
+    const merged = await git(input, repoDir, ['merge', '--no-commit', '--no-ff', unit.reviewedCommitSha]);
+    const mergeInProgress = (await detectInProgress(input, repoDir)) === 'merge';
+    if (!merged.ok) {
+      // MERGE_HEAD があり終了コード 1 のときだけ衝突。それ以外（exit 128 等）は Git 自体の異常として分類する。
+      const conflict = mergeInProgress && merged.exitCode === 1;
+      return fail([{ code: conflict ? 'MERGE_CONFLICT' : 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('merge', merged) }]);
     }
-    integrated.push(redactText(unit.unitId));
+    if (!mergeInProgress) {
+      // 既に取り込み済み（Already up to date）。新たなコミットは作らない。
+      integrated.push(unitId);
+      continue;
+    }
+
+    // R1-2: 子の `baseCommit..reviewedCommitSha` ではなく、統合先 HEAD に対する実際のマージ結果を検査する
+    // （統合先側の rename 等で、子の編集が `readOnlyPaths` / `allowedPaths` 外へ着地する迂回を遮断する）。
+    const result = await git(input, repoDir, ['diff', '--cached', ...NAME_STATUS_DIFF_FLAGS, 'HEAD', '--']);
+    if (!result.ok) return fail([{ code: 'DIFF_FAILED', unitId, detail: gitFailureDetail('diff --cached', result) }]);
+    let resultEntries: NameStatusEntry[];
+    try {
+      resultEntries = parseNameStatusZ(result.stdout);
+    } catch {
+      return fail([{ code: 'DIFF_FAILED', unitId, detail: 'merge result diff could not be parsed' }]);
+    }
+    const resultEvaluation = evaluateDiffEntries(resultEntries, unit.scope);
+    if (resultEvaluation.violations.length > 0) {
+      const summary = resultEvaluation.violations
+        .slice(0, 5)
+        .map((v) => `${v.code}:${v.path}`)
+        .join(', ');
+      return fail([{ code: 'SCOPE_VIOLATION', unitId, detail: redactText(`merge result has ${resultEvaluation.violations.length} scope violation(s): ${summary}`) }]);
+    }
+
+    const committed = await git(input, repoDir, ['commit', '--no-edit']);
+    if (!committed.ok) return fail([{ code: 'GIT_COMMAND_FAILED', unitId, detail: gitFailureDetail('commit', committed) }]);
+    integrated.push(unitId);
   }
 
   const final = await git(input, repoDir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
@@ -741,6 +801,16 @@ export async function integrateSequentially(input: IntegrateSequentiallyInput): 
     lockfileChanges,
     rejections: [],
   };
+}
+
+/** 進行中のマージがあれば `git merge --abort` で統合先を元に戻す。戻せた（または進行中でない）なら true。 */
+async function abortMergeIfInProgress(ctx: GitContext, repoDir: string): Promise<boolean> {
+  if ((await detectInProgress(ctx, repoDir)) !== 'merge') return true;
+  const aborted = await git(ctx, repoDir, ['merge', '--abort']);
+  if (aborted.ok) return true;
+  // 中止に失敗したら、マージ状態を残さないよう HEAD へ戻す（統合先ブランチ自身のコミットは変えない）。
+  const reset = await git(ctx, repoDir, ['reset', '--merge']);
+  return reset.ok && (await detectInProgress(ctx, repoDir)) === null;
 }
 
 /** 単位 1 件を検証し、拒否理由を `rejections` へ追加する。検査に通れば差分レポートを返す。 */

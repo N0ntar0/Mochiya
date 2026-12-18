@@ -1002,3 +1002,213 @@ describe('AutonomousDagRunner: 再起動復旧', () => {
     storage.close();
   });
 });
+
+// ---------------------------------------------------------------------------
+// 独立レビュー Round 1 回帰（R1-6 / R1-7 / R1-9 / R1-10 / R1-11 / R1-12）
+// ---------------------------------------------------------------------------
+
+describe('AO-010 独立レビュー Round 1 回帰', () => {
+  function parentSwitchInput(h: Harness, threadControl: ParentThreadControlPort, extra: { runId?: string; threadId?: string; maxPromptChars?: number } = {}) {
+    return {
+      runId: extra.runId ?? h.runId,
+      threadId: extra.threadId ?? 'thread-parent',
+      targetRoute: keyOf(R_B),
+      providerOptions: { effort: 'high' },
+      handoff: HANDOFF,
+      controller: h.controller,
+      storage: h.storage,
+      policy: h.policy,
+      threadControl,
+      ...(extra.maxPromptChars === undefined ? {} : { maxPromptChars: extra.maxPromptChars }),
+    };
+  }
+
+  it('R1-6: プール除外の記録に失敗しても影響プールは再ルーティングから除外され、同一プールの別モデルへ戻らない', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+    const attemptId = await dispatch(h, task.taskId, R_A);
+    h.quotaManager.reportProviderBlocked = () => {
+      throw new Error(`pool store down token=${SECRET}`);
+    };
+    const R_A_OTHER = route('prov-a2', 'model-a2', 'pool-a');
+    const routes = [R_A, R_A_OTHER];
+    const res = await handleQuotaFailover(failoverInput(h, task.taskId, attemptId, { routes, plans: routes.map(plan) }));
+
+    assert.equal(res.action, 'paused', JSON.stringify(res));
+    if (res.action !== 'paused') return;
+    assert.equal(res.reason, 'NO_SAFE_SUBSCRIPTION_POOL');
+    assert.equal(res.blockedPoolId, null, '記録できていないプールを blocked と報告しない');
+    assert.ok(res.details.includes('affected-pool-block-record-failed'), res.details.join(','));
+    assert.ok(res.exclusions.some((e) => e.routeId === R_A_OTHER.routeId && e.filter === 'HF-7'), JSON.stringify(res.exclusions));
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.ok(!h.storage.checkpoints.listByRun(h.runId).some((c) => c.reason === 'quota-failover-reroute'));
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    assert.ok(!JSON.stringify(res).includes(SECRET));
+    h.storage.close();
+  });
+
+  it('R1-7: 同一 runId・threadId への Promise.all 同時切替は 1 件だけ成功し、configure / send は各 1 回、以後は上限超過で拒否する', async () => {
+    const h = harness({ runStatus: 'RUNNING', policy: { ...policy, maxModelSwitches: 1 } });
+    const tc = new FakeThreadControl();
+    const results = await Promise.all([switchParentModel(parentSwitchInput(h, tc)), switchParentModel(parentSwitchInput(h, tc))]);
+
+    assert.equal(results.filter((r) => r.ok).length, 1, JSON.stringify(results));
+    const rejected = results.find((r) => !r.ok);
+    assert.ok(rejected !== undefined && !rejected.ok);
+    assert.equal(rejected.reason, 'SWITCH_IN_PROGRESS');
+    assert.equal(rejected.stage, 'precheck');
+    assert.equal(rejected.checkpoint, null);
+    assert.deepEqual(tc.calls, ['show', 'configure', 'send']);
+    assert.equal(h.storage.checkpoints.listByRun(h.runId).filter((c) => c.reason === PARENT_MODEL_SWITCH_REASON).length, 1);
+
+    // ロック解放後の呼出しは永続チェックポイント件数で上限超過を検出する（ポートを呼ばない）
+    const after = await switchParentModel(parentSwitchInput(h, tc));
+    assert.equal(after.ok, false);
+    if (!after.ok) assert.equal(after.reason, 'MODEL_SWITCH_LIMIT_EXCEEDED');
+    assert.equal(tc.calls.length, 3);
+    h.storage.close();
+  });
+
+  it('R1-7: 同一 runId（別スレッド）・同一 threadId（別 Run）の並行切替も即拒否し、例外時もロックを解放する', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const other = harness({ runStatus: 'RUNNING' });
+    const tc = new FakeThreadControl();
+    const sameRun = await Promise.all([
+      switchParentModel(parentSwitchInput(h, tc, { threadId: 'thread-x' })),
+      switchParentModel(parentSwitchInput(h, tc, { threadId: 'thread-y' })),
+    ]);
+    assert.deepEqual(sameRun.map((r) => (r.ok ? 'ok' : r.reason)), ['ok', 'SWITCH_IN_PROGRESS']);
+    const otherTc = new FakeThreadControl();
+    const sameThread = await Promise.all([
+      switchParentModel(parentSwitchInput(other, otherTc, { threadId: 'thread-z' })),
+      switchParentModel(parentSwitchInput(h, otherTc, { threadId: 'thread-z' })),
+    ]);
+    assert.deepEqual(sameThread.map((r) => (r.ok ? 'ok' : r.reason)), ['ok', 'SWITCH_IN_PROGRESS']);
+    assert.deepEqual(otherTc.calls, ['show', 'configure', 'send']);
+
+    // 例外（Run 不明・不正な上限指定）でもロックはリークしない
+    await assert.rejects(switchParentModel(parentSwitchInput(h, tc, { runId: 'run-missing', threadId: 'thread-leak' })), /run not found/);
+    await assert.rejects(switchParentModel(parentSwitchInput(other, tc, { threadId: 'thread-leak', maxPromptChars: Number.NaN })), RangeError);
+    const callsBefore = tc.calls.length;
+    const retry = await switchParentModel(parentSwitchInput(other, tc, { threadId: 'thread-leak' }));
+    assert.equal(retry.ok, true, JSON.stringify(retry));
+    assert.deepEqual(tc.calls.slice(callsBefore), ['show', 'configure', 'send']);
+    h.storage.close();
+    other.storage.close();
+  });
+
+  it('R1-9: 並列停止後に終了・監査通過したステップも completedStepIds に含める', async () => {
+    const h = dagHarness();
+    h.audit.violateOn.add('s1');
+    h.executor.handler = async (step) => {
+      if (step.stepId === 's2') await new Promise((r) => setTimeout(r, 30));
+      return { status: 'succeeded' };
+    };
+    const res = await h.dag.run({ runId: h.runId, mode: 'D', steps: independentSteps(h, 2) });
+    assert.equal(res.reason, 'DELEGATION_AUDIT_VIOLATION');
+    assert.equal(res.stepId, 's1');
+    assert.deepEqual(h.audit.audited, ['s1', 's2']);
+    assert.deepEqual([...res.completedStepIds].sort(), ['s1', 's2']);
+    h.storage.close();
+  });
+
+  it('R1-10: executor.execute() の同期例外も STEP_OUTCOME_UNKNOWN で PAUSED にし、秘密値を残さない', async () => {
+    const h = dagHarness();
+    let invoked = 0;
+    h.executor.execute = () => {
+      invoked += 1;
+      throw new Error(`sync boom Authorization: Bearer ${SECRET}`);
+    };
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 2) });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.reason, 'STEP_OUTCOME_UNKNOWN');
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    assert.equal(invoked, 1, '結果不明のステップを再実行しない');
+    assert.ok(!JSON.stringify(res).includes(SECRET));
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    h.storage.close();
+  });
+
+  it('R1-10: 品質ゲート・再委譲監査・worktree 事前検査の同期例外も安全側で捕捉する', async () => {
+    const g = dagHarness();
+    g.gate.evaluate = () => {
+      throw new Error(`gate boom ${SECRET}`);
+    };
+    const gr = await g.dag.run({ runId: g.runId, mode: 'C', steps: chain(g, 1) });
+    assert.equal(gr.reason, 'QUALITY_GATE_FAILED');
+    assert.ok(!JSON.stringify(gr).includes(SECRET));
+    g.storage.close();
+
+    const a = dagHarness();
+    a.audit.audit = () => {
+      throw new Error(`audit boom ${SECRET}`);
+    };
+    const ar = await a.dag.run({ runId: a.runId, mode: 'C', steps: chain(a, 2) });
+    assert.equal(ar.reason, 'DELEGATION_AUDIT_VIOLATION');
+    assert.equal(a.executor.calls.length, 1);
+    a.storage.close();
+
+    const h = harness();
+    const executor = new FakeExecutor();
+    const dag = new AutonomousDagRunner({
+      controller: h.controller,
+      storage: h.storage,
+      policy: h.policy,
+      executor,
+      qualityGate: new FakeQualityGate(),
+      delegationAudit: new FakeAudit(),
+      worktreePrecheck: {
+        checkEligibility: () => {
+          throw new Error(`worktree boom ${SECRET}`);
+        },
+      },
+      now,
+    });
+    const wr = await dag.run({ runId: h.runId, mode: 'D', steps: independentSteps(h, 2) });
+    assert.equal(wr.status, 'succeeded', JSON.stringify(wr));
+    assert.equal(wr.effectiveMode, 'C');
+    assert.equal(executor.maxActive, 1);
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    h.storage.close();
+  });
+
+  it('R1-11: 承認は selectLatestApproval で最新要求を判定する（古い approved < 新しい pending、タイムゾーン差・入力順逆転）', async () => {
+    // 新しい pending（+09:00 表記）を先に、古い approved（Z 表記）を後に挿入
+    const h = dagHarness();
+    h.storage.approvals.insert({ approvalId: 'appr-new-pending', runId: h.runId, gate: 'G-PLAN', status: 'pending', requestedAt: '2026-12-18T09:00:30+09:00', decidedAt: null, note: null });
+    h.storage.approvals.insert({ approvalId: 'appr-old-approved', runId: h.runId, gate: 'G-PLAN', status: 'approved', requestedAt: iso(-60), decidedAt: iso(-30), note: null });
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 1), approvalGates: ['G-PLAN'] });
+    assert.equal(res.reason, 'APPROVAL_REQUIRED');
+    assert.equal(res.approval?.approvalId, 'appr-new-pending', '既存の最新 pending を再利用する');
+    assert.equal(h.storage.approvals.listByRun(h.runId).length, 2, '承認要求を重複発行しない');
+    assert.equal(h.executor.calls.length, 0);
+    h.storage.close();
+
+    // 古い pending（+09:00 表記で文字列比較だと新しく見える）より新しい approved（Z 表記）が優先される
+    const g = dagHarness();
+    g.storage.approvals.insert({ approvalId: 'appr-new-approved', runId: g.runId, gate: 'G-PLAN', status: 'approved', requestedAt: iso(30), decidedAt: iso(40), note: null });
+    g.storage.approvals.insert({ approvalId: 'appr-old-pending', runId: g.runId, gate: 'G-PLAN', status: 'pending', requestedAt: '2026-12-18T08:59:00+09:00', decidedAt: null, note: null });
+    const ok = await g.dag.run({ runId: g.runId, mode: 'C', steps: chain(g, 1), approvalGates: ['G-PLAN'] });
+    assert.equal(ok.status, 'succeeded', JSON.stringify(ok));
+    assert.equal(g.executor.calls.length, 1);
+    g.storage.close();
+  });
+
+  it('R1-12: Portable Handoff は 12,000 文字をハード上限とし、不正な上限指定を拒否する', () => {
+    const big: Handoff = {
+      decisions: Array.from({ length: 400 }, (_, i) => `decision ${i} ${'x'.repeat(80)}`),
+      changedFiles: Array.from({ length: 400 }, (_, i) => `src/file-${i}.ts`),
+      testResults: [{ command: 'npm test', result: 'not-run' }],
+      unresolved: ['open question'],
+    };
+    const out = buildPortableHandoffPrompt(big, { maxChars: 20_000 });
+    assert.ok(out.prompt.length <= DEFAULT_HANDOFF_PROMPT_MAX_CHARS, String(out.prompt.length));
+    assert.equal(out.truncated, true);
+    assert.ok(buildPortableHandoffPrompt(big, { maxChars: 3000 }).prompt.length <= 3000);
+    for (const maxChars of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+      assert.throws(() => buildPortableHandoffPrompt(big, { maxChars }), RangeError, String(maxChars));
+    }
+    assert.throws(() => buildPortableHandoffPrompt(big, { maxItemChars: Number.NaN }), RangeError);
+  });
+});

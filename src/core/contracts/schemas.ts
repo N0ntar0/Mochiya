@@ -656,7 +656,13 @@ export const BillingEvidenceSchema = z
     evidence: z.array(NonEmptyString),
     budgetCapConfigured: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((v, ctx) => {
+    // R2-1 / AO-005 §5.2: unknown 以外（subscription-verified / paid-api）は 1 件以上の根拠ラベルを必須にする
+    if (v.class !== 'unknown' && v.evidence.length === 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['evidence'], message: 'verified billing class requires non-empty evidence' });
+    }
+  });
 export type BillingEvidence = z.infer<typeof BillingEvidenceSchema>;
 
 export const InvocationKindSchema = z.enum(['interactive', 'unattended']);

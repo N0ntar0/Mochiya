@@ -510,16 +510,20 @@ describe('ハードフィルタ HF-1〜HF-7', () => {
     assert.equal(run(maxRoute, { policy: narrow, requested: { routeId: maxRoute.routeId } }).outcome, 'selected');
   });
 
-  it('HF-2: paid-api は既定で除外、unknown は allowPaidApi: true でも常に除外、古い証拠も除外', () => {
-    const paid = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'paid-api', evidence: [], verifiedAt: iso(0), budgetCapConfigured: true } });
+  it('HF-2: paid-api は既定で除外、unknown は allowPaidApi: true でも常に除外、古い証拠・空証拠も除外', () => {
+    const paid = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'paid-api', evidence: ['api-key-env:TEST'], verifiedAt: iso(0), budgetCapConfigured: true } });
     assert.deepEqual(reasonOf(run(paid)), ['HF-2:billing-paid-api-not-allowed']);
     assert.equal(run(paid, { policy: { ...policy, allowPaidApi: true } }).outcome, 'selected');
-    const noCap = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'paid-api', evidence: [], verifiedAt: iso(0) } });
+    const noCap = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'paid-api', evidence: ['api-key-env:TEST'], verifiedAt: iso(0) } });
     assert.deepEqual(reasonOf(run(noCap, { policy: { ...policy, allowPaidApi: true } })), ['HF-2:billing-paid-api-not-allowed']);
     const unknown = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'unknown', evidence: [], verifiedAt: iso(0) } });
     assert.deepEqual(reasonOf(run(unknown, { policy: { ...policy, allowPaidApi: true } })), ['HF-2:billing-unknown']);
-    const stale = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'subscription-verified', evidence: [], verifiedAt: iso(-301) } });
+    const stale = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'subscription-verified', evidence: ['auth-status:subscription'], verifiedAt: iso(-301) } });
     assert.deepEqual(reasonOf(run(stale)), ['HF-2:billing-evidence-stale']);
+    const emptySub = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'subscription-verified', evidence: [], verifiedAt: iso(0) } });
+    assert.deepEqual(reasonOf(run(emptySub)), ['HF-2:billing-invalid']);
+    const emptyPaid = route('prov-a', 'model-a', 'high', 'pool-a', { billing: { class: 'paid-api', evidence: [], verifiedAt: iso(0), budgetCapConfigured: true } });
+    assert.deepEqual(reasonOf(run(emptyPaid, { policy: { ...policy, allowPaidApi: true } })), ['HF-2:billing-invalid']);
   });
 
   it('HF-3 / HF-4: 未許可の無人実行・再委譲・runtimeMode 不適合', () => {
@@ -930,7 +934,7 @@ describe('シナリオ E: 使用枠不明・/usage JSON 破損（推測しない
     assert.equal(approved.selected?.limited, true);
     assert.equal(pressureBand(50, policy.quota.pressureBands, 'estimated'), 'preserve');
     // 課金が subscription-verified でなければ限定実行の対象外
-    const unverified = route('prov-c', 'model-a', 'high', 'pool-e', { billing: { class: 'paid-api', evidence: [], verifiedAt: iso(0), budgetCapConfigured: true } });
+    const unverified = route('prov-c', 'model-a', 'high', 'pool-e', { billing: { class: 'paid-api', evidence: ['api-key-env:TEST'], verifiedAt: iso(0), budgetCapConfigured: true } });
     const denied = routeTask(input({ policy: { ...policy, allowPaidApi: true }, routes: [unverified], plans, quota: assessMap(quota, [unverified]), limitedExecution: { approved: true, assessments: manual } }));
     assert.equal(denied.outcome, 'paused');
   });
@@ -1205,5 +1209,45 @@ describe('独立レビュー回帰: Router の品質下限・明示指定・runt
     const mixed = routeTask(input({ routes: [impl], plans: [cases[3]?.[0] as ExecutionPlanCandidate, good], quota: quotaFor(impl) }));
     assert.equal(mixed.selected?.plan.planId, 'good');
     assert.deepEqual(mixed.decision.candidates.find((c) => c.planId === 'cycle')?.score, null);
+  });
+
+  it('R2-5 (H8): 独立レビューが実装より先に実行される計画・依存関係のない計画は HF-5 で除外し、実装完了後に依存する計画のみ通す', () => {
+    const revFirst: ExecutionPlanCandidate = {
+      planId: 'rev-before-impl',
+      mode: 'E',
+      maxConcurrentChildren: 1,
+      steps: [
+        { stepId: 's-rev', role: 'review', routeId: reviewer.routeId, estimate: estimate(reviewer, 'pool-b', [['session', 1], ['weekly_all', 1]]), expectedMinutes: 5, dependsOn: [] },
+        { stepId: 's-impl', role: 'implement', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 4], ['weekly_all', 1]]), expectedMinutes: 10, dependsOn: ['s-rev'] },
+      ],
+    };
+    const revParallel: ExecutionPlanCandidate = {
+      planId: 'rev-no-dep',
+      mode: 'E',
+      maxConcurrentChildren: 2,
+      steps: [
+        { stepId: 's-impl', role: 'implement', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 4], ['weekly_all', 1]]), expectedMinutes: 10, dependsOn: [] },
+        { stepId: 's-rev', role: 'review', routeId: reviewer.routeId, estimate: estimate(reviewer, 'pool-b', [['session', 1], ['weekly_all', 1]]), expectedMinutes: 5, dependsOn: [] },
+      ],
+    };
+    const revModeAFirst: ExecutionPlanCandidate = { ...revFirst, planId: 'mode-a-rev-first', mode: 'A', maxConcurrentChildren: 0 };
+    const revTransitive: ExecutionPlanCandidate = {
+      planId: 'impl-integrate-rev',
+      mode: 'E',
+      maxConcurrentChildren: 1,
+      steps: [
+        { stepId: 's-impl', role: 'implement', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 4], ['weekly_all', 1]]), expectedMinutes: 10, dependsOn: [] },
+        { stepId: 's-int', role: 'integrate', routeId: impl.routeId, estimate: estimate(impl, 'pool-a', [['session', 1], ['weekly_all', 1]]), expectedMinutes: 3, dependsOn: ['s-impl'] },
+        { stepId: 's-rev', role: 'review', routeId: reviewer.routeId, estimate: estimate(reviewer, 'pool-b', [['session', 1], ['weekly_all', 1]]), expectedMinutes: 5, dependsOn: ['s-int'] },
+      ],
+    };
+    for (const bad of [revFirst, revParallel, revModeAFirst]) {
+      const res = routeTask(input({ task: { ...NORMAL_TASK, risk: 'critical' }, routes: [impl, reviewer], plans: [bad], quota: quotaFor(impl, reviewer) }));
+      assert.equal(res.outcome, 'paused', bad.planId);
+      assert.deepEqual(reasonOf(res), ['HF-5:below-quality-floor:independent-review-missing'], bad.planId);
+    }
+    const ok = routeTask(input({ task: { ...NORMAL_TASK, risk: 'critical' }, routes: [impl, reviewer], plans: [revFirst, revParallel, revTransitive], quota: quotaFor(impl, reviewer) }));
+    assert.equal(ok.outcome, 'selected');
+    assert.equal(ok.selected?.plan.planId, 'impl-integrate-rev');
   });
 });

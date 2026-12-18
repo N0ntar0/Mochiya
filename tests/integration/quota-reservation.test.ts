@@ -1532,3 +1532,163 @@ describe('アダプター ↔ QuotaRefreshCoordinator ↔ QuotaReservationManage
     storage.close();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Round 2 独立レビュー回帰（R2-1〜R2-4。R2-5 は tests/unit/quota-and-router.test.ts）
+// ---------------------------------------------------------------------------
+
+describe('独立レビュー Round 2 回帰（R2-1〜R2-4）', () => {
+  it('R2-1 (H2): evidence が空の subscription-verified / paid-api は予約・起動クレームともに billing-invalid で拒否する', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)]));
+    const emptySub = { class: 'subscription-verified', verifiedAt: iso(0), evidence: [] } as BillingEvidence;
+    const emptyPaid = { class: 'paid-api', verifiedAt: iso(0), evidence: [], budgetCapConfigured: true } as BillingEvidence;
+    for (const billing of [emptySub, emptyPaid]) {
+      const r = h.manager.reserve({ runId: 'run-r2', taskId: 't-empty', route: ROUTE, usagePool: BINDING, estimate: est(ROUTE, [['session', 1], ['weekly_all', 1]]), billing });
+      assert.deepEqual(r.ok ? [] : r.reasons, ['billing-invalid']);
+    }
+    const id = okReservation(reserveFor(h, 't-ok', [['session', 1], ['weekly_all', 1]]));
+    const c = claim(h, id, { billing: emptySub });
+    assert.deepEqual(c.ok ? [] : c.reasons, ['billing-invalid']);
+    assert.equal(h.manager.getReservation(id)?.status, 'held');
+    assert.equal(h.manager.activeSlotCount(), 0);
+    h.storage.close();
+  });
+
+  it('R2-2 (H3): 手動・推定・無関係なモデル固有窓の部分観測では providerBlocked を解除しない', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 60), win('weekly_all', 70)]));
+    h.setTime(100);
+    h.manager.reportProviderBlocked(POOL, null);
+
+    // 1) 別モデル向けの manual + estimated 部分観測
+    h.setTime(110);
+    h.manager.ingestSnapshot(
+      snap(
+        [
+          {
+            ...win('weekly_scoped', 50, { observedAt: iso(110), scope: 'model', appliesToModels: ['model-other'], confidence: 'estimated' }),
+            source: 'manual',
+          },
+        ],
+        { observedAt: iso(110), completeness: 'partial' },
+      ),
+    );
+    assert.equal(h.manager.getPool(POOL)?.providerBlocked, true);
+    assert.equal(h.manager.assessRoute(ROUTE, BINDING).status, 'blocked');
+
+    // 2) プロバイダー由来の verified でも必須アカウント窓を含まない別モデル固有窓のみでは解除しない
+    h.setTime(120);
+    h.manager.ingestSnapshot(
+      snap([win('weekly_scoped', 50, { observedAt: iso(120), scope: 'model', appliesToModels: ['model-other'], confidence: 'verified' })], {
+        observedAt: iso(120),
+        completeness: 'partial',
+      }),
+    );
+    assert.equal(h.manager.getPool(POOL)?.providerBlocked, true);
+
+    // 3) 必須アカウント窓がすべてブロック後の verified プロバイダー観測で揃って初めて解除
+    h.setTime(130);
+    h.manager.ingestSnapshot(snap([win('session', 58, { observedAt: iso(130) }), win('weekly_all', 69, { observedAt: iso(130) })], { observedAt: iso(130) }));
+    assert.equal(h.manager.getPool(POOL)?.providerBlocked, false);
+    assert.equal(h.manager.assessRoute(ROUTE, BINDING).status, 'ok');
+    h.storage.close();
+  });
+
+  it('R2-3 (H4): 途中に estimated 減少観測を挟んでも起動前の減少を後発予約 B へ誤帰属させない', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 80), win('weekly_all', 90)]));
+    const a = okReservation(reserveFor(h, 'tA', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, a).ok, true);
+    h.manager.markActive(a);
+
+    // 1 分: estimated 残 73
+    h.setTime(1 * MIN);
+    h.manager.ingestSnapshot(
+      snap(
+        [
+          win('session', 73, { observedAt: iso(1 * MIN), confidence: 'estimated' }),
+          win('weekly_all', 90, { observedAt: iso(1 * MIN), confidence: 'verified' }),
+        ],
+        { observedAt: iso(1 * MIN) },
+      ),
+    );
+
+    // 2 分: B（上側 7）起動 → 3 分: B 精算
+    h.setTime(2 * MIN);
+    const b = okReservation(reserveFor(h, 'tB', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, b).ok, true);
+    h.manager.markActive(b);
+    h.setTime(3 * MIN);
+    h.manager.settle(b);
+
+    // 14 分: verified 残 73（A は実行中）→ B 未反映 7・実効残量 59・不要ドリフトなし
+    h.setTime(14 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 73, { observedAt: iso(14 * MIN) }), win('weekly_all', 90, { observedAt: iso(14 * MIN) })], { observedAt: iso(14 * MIN) }));
+    assert.equal(unreflected(h, b, 'session'), 7);
+    assert.equal(effective(h, 'session'), 59);
+    assert.deepEqual(h.manager.listDrift(POOL), []);
+
+    // 15 分: A 精算 → 26 分: verified 残 73 → 減少 7 は A に帰属、B はなお 7
+    h.setTime(15 * MIN);
+    h.manager.settle(a);
+    h.setTime(26 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 73, { observedAt: iso(26 * MIN) }), win('weekly_all', 90, { observedAt: iso(26 * MIN) })], { observedAt: iso(26 * MIN) }));
+    assert.equal(unreflected(h, a, 'session'), 0);
+    assert.equal(unreflected(h, b, 'session'), 7);
+    assert.equal(effective(h, 'session'), 66);
+
+    // 30 分: verified 残 66（B の実消費が反映）→ B も解消
+    h.setTime(30 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 66, { observedAt: iso(30 * MIN) }), win('weekly_all', 90, { observedAt: iso(30 * MIN) })], { observedAt: iso(30 * MIN) }));
+    assert.equal(unreflected(h, b, 'session'), 0);
+    assert.equal(effective(h, 'session'), 66);
+    h.storage.close();
+  });
+
+  it('R2-4 (H6): 空 windows や全窓不正の completeness: full スナップショットでは lastFullObservedAt を更新せず unknown を維持する', () => {
+    const h = harness();
+    h.manager.registerPools([{ poolId: 'pool-r24', requiredWindowIds: ['session', 'weekly_all'] }]);
+    const binding: UsagePoolBinding = { accountPoolId: 'pool-r24', modelScopedPoolIds: [] };
+
+    // 部分観測で必須窓を揃える
+    h.manager.ingestSnapshot(
+      snap([win('session', 60, { poolId: 'pool-r24' }), win('weekly_all', 70, { poolId: 'pool-r24' })], { poolId: 'pool-r24', completeness: 'partial' }),
+    );
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'unknown');
+
+    // 1) windows: [] の full
+    h.setTime(10);
+    const emptyFull = h.manager.ingestSnapshot(snap([], { poolId: 'pool-r24', observedAt: iso(10), completeness: 'full' }));
+    assert.equal(emptyFull.updatedWindows, 0);
+    assert.equal(h.manager.getPool('pool-r24')?.lastFullObservedAt, null);
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'unknown');
+
+    // 2) windows: [{}] の full（window-schema-invalid）
+    h.setTime(20);
+    const brokenFull = h.manager.ingestSnapshot(snap([{} as unknown as QuotaWindow], { poolId: 'pool-r24', observedAt: iso(20), completeness: 'full' }));
+    assert.equal(brokenFull.updatedWindows, 0);
+    assert.ok(brokenFull.errors.includes('window-schema-invalid'));
+    assert.equal(h.manager.getPool('pool-r24')?.lastFullObservedAt, null);
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'unknown');
+
+    // 3) 必須窓が欠けた full（session のみ）も不可
+    h.setTime(30);
+    h.manager.ingestSnapshot(snap([win('session', 59, { poolId: 'pool-r24', observedAt: iso(30) })], { poolId: 'pool-r24', observedAt: iso(30), completeness: 'full' }));
+    assert.equal(h.manager.getPool('pool-r24')?.lastFullObservedAt, null);
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'unknown');
+
+    // 4) 全必須窓を含む実質的な full で初めて ok
+    h.setTime(40);
+    h.manager.ingestSnapshot(
+      snap([win('session', 58, { poolId: 'pool-r24', observedAt: iso(40) }), win('weekly_all', 69, { poolId: 'pool-r24', observedAt: iso(40) })], {
+        poolId: 'pool-r24',
+        observedAt: iso(40),
+        completeness: 'full',
+      }),
+    );
+    assert.equal(h.manager.getPool('pool-r24')?.lastFullObservedAt, iso(40));
+    assert.equal(h.manager.assessRoute(ROUTE, binding).status, 'ok');
+    h.storage.close();
+  });
+});

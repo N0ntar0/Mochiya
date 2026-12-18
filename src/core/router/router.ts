@@ -356,21 +356,37 @@ function evaluatePlan(plan: ExecutionPlanCandidate, routes: ReadonlyMap<string, 
     if (list.length > 0) return excluded(list);
   }
 
-  // HF-5（計画単位）: 独立レビュー必須なら、実装・設計とは別モデルのレビューを含む
+  // HF-5（計画単位）: 独立レビュー必須なら、すべての実装・設計ステップの完了後に実行される別モデルレビューを含む（H8 / R2-5）
   const hf5 = stage('HF-5');
   if (isIndependentReviewRequired(task, policy)) {
+    const byId = new Map(plan.steps.map((s) => [s.stepId, s]));
+    const ancestorMemo = new Map<string, Set<string>>();
+    const ancestorsOf = (id: string): Set<string> => {
+      const hit = ancestorMemo.get(id);
+      if (hit !== undefined) return hit;
+      const set = new Set<string>();
+      for (const dep of byId.get(id)?.dependsOn ?? []) {
+        set.add(dep);
+        for (const a of ancestorsOf(dep)) set.add(a);
+      }
+      ancestorMemo.set(id, set);
+      return set;
+    };
+    const workSteps = plan.steps.filter((s) => s.role === 'implement' || s.role === 'design');
     const implementers = new Set(
-      plan.steps
-        .filter((s) => s.role === 'implement' || s.role === 'design')
+      workSteps
         .map((s) => routes.get(s.routeId)?.route.modelId)
         .filter((m): m is string => m !== undefined),
     );
-    const independent = plan.steps.some((s) => {
+    const independentReviews = plan.steps.filter((s) => {
       if (s.role !== 'review') return false;
       const m = routes.get(s.routeId)?.route.modelId;
       return m !== undefined && !implementers.has(m);
     });
-    if (!independent) hf5.push({ routeId: firstRoute, filter: 'HF-5', reason: 'below-quality-floor:independent-review-missing' });
+    const covered =
+      independentReviews.length > 0 &&
+      workSteps.every((w) => independentReviews.some((rev) => ancestorsOf(rev.stepId).has(w.stepId)));
+    if (!covered) hf5.push({ routeId: firstRoute, filter: 'HF-5', reason: 'below-quality-floor:independent-review-missing' });
   }
   if (hf5.length > 0) return excluded(hf5);
 

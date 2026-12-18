@@ -239,16 +239,12 @@ export function assessRouteQuota(input: AssessRouteQuotaInput): RouteQuotaAssess
     }
   }
   // U-2: 必須窓の欠落（(a)(b) プールの必須窓 + (c) 一度観測されたモデル固有窓・必須 account 窓）。
-  // 契約共有プールは、必須窓の構成が空のまま、または現在の epoch で full スナップショットを一度も取り込んでいない間
-  // （部分イベントのみ）は判定しない（H6）。手動入力窓による限定実行の評価では full 取得の要件だけを外す。
+  // 具体的な必須窓の欠落を先に返し、必須窓が部分イベントで揃っていても現 epoch で実質的な full スナップショットを
+  // 一度も取り込んでいない間は unknown（no-full-snapshot）とする（H6 / R2-4）。
   for (const p of pools) {
-    if (p.layer !== 'account') continue;
-    if (p.requiredWindowIds.length === 0) return { status: 'unknown', reason: 'required-window-missing:(unconfigured)', pools: refs };
-    if (p.lastFullObservedAt === null && input.options?.allowManual !== true) {
-      return { status: 'unknown', reason: 'required-window-missing:(no-full-snapshot)', pools: refs };
+    if (p.layer === 'account' && p.requiredWindowIds.length === 0) {
+      return { status: 'unknown', reason: 'required-window-missing:(unconfigured)', pools: refs };
     }
-  }
-  for (const p of pools) {
     for (const id of p.requiredWindowIds) {
       if (!relevant.some((w) => w.poolId === p.poolId && w.windowId === id)) {
         return { status: 'unknown', reason: `required-window-missing:${id}`, pools: refs };
@@ -260,6 +256,9 @@ export function assessRouteQuota(input: AssessRouteQuotaInput): RouteQuotaAssess
       if (!relevant.some((w) => w.poolId === sticky.poolId && w.windowId === sticky.windowId && scopeKeyOf(w.appliesToModels) === k)) {
         return { status: 'unknown', reason: `required-window-missing:${sticky.windowId}`, pools: refs };
       }
+    }
+    if (p.layer === 'account' && p.lastFullObservedAt === null && input.options?.allowManual !== true) {
+      return { status: 'unknown', reason: 'required-window-missing:(no-full-snapshot)', pools: refs };
     }
   }
   if (relevant.length === 0) return { status: 'unknown', reason: 'required-window-missing:(no-applicable-window)', pools: refs };

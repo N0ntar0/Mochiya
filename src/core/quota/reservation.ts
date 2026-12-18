@@ -209,6 +209,7 @@ export function billingRejectReason(
   if (!parsed.success) return 'billing-invalid';
   const b = parsed.data;
   if (b.class === 'unknown') return 'billing-unknown';
+  if (b.evidence.length === 0) return 'billing-invalid';
   if (b.class === 'paid-api' && !(policy.allowPaidApi && b.budgetCapConfigured === true)) {
     return 'billing-paid-api-not-allowed';
   }
@@ -447,17 +448,22 @@ export class QuotaReservationManager {
     }
 
     let updated = 0;
+    let hasWindowError = errors.length > 0;
     const suddenDrops: string[] = [];
     const touchedPools = new Map<string, UsagePoolState>([[pool.poolId, pool]]);
-    /** プール ID → このスナップショットで更新された有効な窓の最新観測時刻（ブロック解除の判定用）。 */
-    const freshObserved = new Map<string, number>();
+    /** このスナップショットが対象プール自身について報告した有効・非手動の窓 ID（full 実質検証: R2-4）。 */
+    const reportedPoolWindows = new Set<string>();
+    /** このスナップショットで更新されたプロバイダー由来・検証済み窓があるプール（ブロック解除検証: R2-2）。 */
+    const verifiedUpdatedPools = new Set<string>();
     for (const w of windows) {
       if (!isPersistableId(w.poolId) || !isPersistableId(w.windowId)) {
         errors.push('window-id-rejected');
+        hasWindowError = true;
         continue;
       }
       if (Date.parse(w.observedAt) > now.getTime()) {
         errors.push(`window-observed-in-future:${w.windowId}`);
+        hasWindowError = true;
         continue;
       }
       let owner = touchedPools.get(w.poolId) ?? this.#repo.getPool(w.poolId);
@@ -480,6 +486,7 @@ export class QuotaReservationManager {
       }
       if (owner.epochStartedAt !== null && Date.parse(w.observedAt) < Date.parse(owner.epochStartedAt)) {
         errors.push(`pre-epoch-observation:${w.windowId}`);
+        hasWindowError = true;
         continue;
       }
       let appliesToModels = appliesToAllModels(w.appliesToModels) ? undefined : w.appliesToModels;
@@ -508,27 +515,56 @@ export class QuotaReservationManager {
       if (stamped.scope === 'model' || stamped.required) owner = this.#withSticky(owner, stamped);
       touchedPools.set(owner.poolId, owner);
       const previous = this.#repo.getWindow(windowKeyOf(stamped));
+      if (
+        stamped.poolId === pool.poolId &&
+        stamped.source !== MANUAL_SOURCE &&
+        (previous === null || Date.parse(stamped.observedAt) >= Date.parse(previous.observedAt))
+      ) {
+        reportedPoolWindows.add(stamped.windowId);
+      }
       if (shouldReplaceWindow(previous, stamped)) {
         this.#repo.upsertWindow(stamped);
         updated += 1;
         if (this.#reflect(previous, stamped, snapshotId, now)) suddenDrops.push(stamped.windowId);
-        if (stamped.remainingPercent !== null && stamped.confidence !== 'unknown') {
-          freshObserved.set(owner.poolId, Math.max(freshObserved.get(owner.poolId) ?? Number.NEGATIVE_INFINITY, Date.parse(stamped.observedAt)));
+        if (stamped.remainingPercent !== null && isReflectable(stamped)) {
+          verifiedUpdatedPools.add(owner.poolId);
         }
       }
     }
 
     for (const p of touchedPools.values()) {
       const fresh = this.#repo.getPool(p.poolId) ?? p;
-      const latest = freshObserved.get(p.poolId);
-      // H3: ブロック記録より後に取得された有効な観測でのみ解除する（ブロック前の遅延観測では解除しない）
-      const blockedCleared =
-        fresh.providerBlocked &&
-        fresh.blockedAt !== null &&
-        latest !== undefined &&
-        latest > Date.parse(fresh.blockedAt) &&
-        (fresh.blockedUntil === null || latest >= Date.parse(fresh.blockedUntil));
+      // H3 / R2-2: ブロック記録より後に取得されたプロバイダー由来・検証済み観測（アカウントプールは全必須窓）でのみ解除する。
+      // 手動入力（source: 'manual'）・推定（confidence: 'estimated'）・無関係なモデル固有窓だけでは解除しない。
+      let blockedCleared = false;
+      if (fresh.providerBlocked && fresh.blockedAt !== null && verifiedUpdatedPools.has(p.poolId)) {
+        const blockedAtMs = Date.parse(fresh.blockedAt);
+        const blockedUntilMs = fresh.blockedUntil === null ? null : Date.parse(fresh.blockedUntil);
+        const postBlockProof = this.#repo
+          .listWindows([p.poolId])
+          .filter(
+            (w) =>
+              w.poolId === p.poolId &&
+              w.planEpoch === fresh.planEpoch &&
+              w.remainingPercent !== null &&
+              isReflectable(w) &&
+              Date.parse(w.observedAt) > blockedAtMs &&
+              (blockedUntilMs === null || Date.parse(w.observedAt) >= blockedUntilMs),
+          );
+        if (fresh.layer === 'account') {
+          const provedIds = new Set(postBlockProof.map((w) => w.windowId));
+          blockedCleared = fresh.requiredWindowIds.length > 0 && fresh.requiredWindowIds.every((id) => provedIds.has(id));
+        } else {
+          blockedCleared = postBlockProof.length > 0;
+        }
+      }
       const isSnapshotPool = p.poolId === pool.poolId;
+      // H6 / R2-4: 実質的な full 取得（窓検証エラーなし・非手動の有効窓あり・全必須窓を報告）のときだけ lastFullObservedAt を更新する
+      const validFullSnapshot =
+        completeness === 'full' &&
+        !hasWindowError &&
+        reportedPoolWindows.size > 0 &&
+        (fresh.requiredWindowIds.length === 0 || fresh.requiredWindowIds.every((id) => reportedPoolWindows.has(id)));
       this.#repo.upsertPool({
         ...fresh,
         stickyScopedWindows: p.stickyScopedWindows,
@@ -537,7 +573,7 @@ export class QuotaReservationManager {
               latestSnapshotId: snapshotId,
               latestSchemaStatus: 'ok' as const,
               latestObservedAt: laterIso(fresh.latestObservedAt, observedAt),
-              ...(completeness === 'full' ? { lastFullObservedAt: laterIso(fresh.lastFullObservedAt, observedAt) } : {}),
+              ...(validFullSnapshot ? { lastFullObservedAt: laterIso(fresh.lastFullObservedAt, observedAt) } : {}),
             }
           : {}),
         ...(blockedCleared ? { providerBlocked: false, blockedUntil: null, blockedAt: null } : {}),
@@ -1073,7 +1109,17 @@ export class QuotaReservationManager {
       return this.#unreservedDrop(previous, o, key, snapshotId, at);
     }
     if (ledger === null || ledger.planEpoch !== o.planEpoch) {
-      // 新 epoch（または台帳なし）では最初の検証済み観測を起点にする（旧 epoch の起点・区間は比較に使わない）
+      // 新 epoch（または台帳なし）では最初の検証済み観測を起点にする（旧 epoch の起点・区間は比較に使わない）。
+      // 保持中の予約も新 epoch の初回観測残量へ基準を合わせ直す。
+      for (const r of rows) {
+        if (r.status === 'held') continue;
+        const rk = { poolId: r.poolId, windowId: r.windowId, scopeKey: r.scopeKey };
+        this.#repo.updateReservationWindow(r.reservationId, rk, {
+          periodResetsAt: o.resetsAt,
+          baselineRemainingPercent: remaining,
+          baselineObservedAt: o.observedAt,
+        });
+      }
       freshLedger();
       return false;
     }
@@ -1083,9 +1129,15 @@ export class QuotaReservationManager {
       for (const r of rows) {
         const rk = { poolId: r.poolId, windowId: r.windowId, scopeKey: r.scopeKey };
         if (r.status === 'settled') {
-          // 旧期間内に精算済み → 旧期間の消費として解消。リセット後の精算（跨ぎ）は保守的に保持する
+          // 旧期間内に精算済み → 旧期間の消費として解消。リセット後の精算（跨ぎ）は保守的に保持し新期間の起点へ合わせ直す
           if (r.unreflectedPercent > 0 && r.settledAt !== null && Date.parse(r.settledAt) < resetAt) {
             this.#repo.updateReservationWindow(r.reservationId, rk, { unreflectedPercent: 0 });
+          } else if (r.unreflectedPercent > 0) {
+            this.#repo.updateReservationWindow(r.reservationId, rk, {
+              periodResetsAt: o.resetsAt,
+              baselineRemainingPercent: remaining,
+              baselineObservedAt: o.observedAt,
+            });
           }
         } else if (r.status !== 'held') {
           this.#repo.updateReservationWindow(r.reservationId, rk, {
@@ -1118,10 +1170,18 @@ export class QuotaReservationManager {
       baselineObservedAt = laterIso(ledger.baselineObservedAt, o.observedAt);
     }
 
-    // 割当: 区間ごとに、その終わりより前に起動していた reflectionLag 経過済みの精算済み予約へ FIFO
+    // 割当: 区間ごとに、その終わりより前に起動していた reflectionLag 経過済みの精算済み予約へ FIFO。
+    // H4 / R2-3: 予約ごとの起動時基準残量（baselineRemainingPercent）からの実減少も帰属上限とし、
+    // 途中に estimated 観測を挟んだ場合でも起動前に起きていた減少を後発予約へ誤帰属させない。
     const lagMs = this.#policy.quota.reflectionLagSeconds * 1000;
     const observedMs = Date.parse(o.observedAt);
     const unreflected = new Map(rows.map((r) => [r.reservationId, r.unreflectedPercent]));
+    const maxRoomFor = (r: ReservationWindowView): number => {
+      if (r.baselineRemainingPercent === null) return 0;
+      const u = unreflected.get(r.reservationId) ?? 0;
+      const alreadyCredited = Math.max(0, r.upperPercent - u);
+      return Math.max(0, r.baselineRemainingPercent - baseline - alreadyCredited);
+    };
     const startedBefore = (r: ReservationWindowView, toMs: number): boolean =>
       r.claimedAt !== null &&
       r.baselineObservedAt !== null &&
@@ -1140,7 +1200,9 @@ export class QuotaReservationManager {
         if (left <= EPSILON) break;
         const u = unreflected.get(r.reservationId) ?? 0;
         if (u <= EPSILON || !startedBefore(r, toMs)) continue;
-        const c = Math.min(u, left);
+        const room = maxRoomFor(r);
+        const c = Math.min(u, left, room);
+        if (c <= EPSILON) continue;
         unreflected.set(r.reservationId, u - c);
         credits.set(r.reservationId, (credits.get(r.reservationId) ?? 0) + c);
         left -= c;
@@ -1153,14 +1215,15 @@ export class QuotaReservationManager {
       this.#repo.updateReservationWindow(reservationId, key, { unreflectedPercent: Math.max(0, before - c) });
     }
 
-    // 説明可能な残り: 区間の終わりより前に起動した進行中予約の上側推定 + 精算済み予約の未反映量
+    // 説明可能な残り: 区間の終わりより前に起動し、自身の起動基準からも減少が観測されている進行中・未反映予約の上限合算
     let suddenDrop = false;
     const pendingTotal = pending.reduce((sum, e) => sum + e.amountPercent, 0);
     if (pendingTotal > EPSILON) {
       const latestTo = Math.max(...pending.map((e) => Date.parse(e.toObservedAt)));
       const explainable = rows.reduce((sum, r) => {
         if (r.status === 'held' || !startedBefore(r, latestTo)) return sum;
-        return sum + (r.status === 'settled' ? Math.max(0, unreflected.get(r.reservationId) ?? 0) : r.upperPercent);
+        const limit = r.status === 'settled' ? Math.max(0, unreflected.get(r.reservationId) ?? 0) : r.upperPercent;
+        return sum + Math.min(limit, maxRoomFor(r));
       }, 0);
       if (pendingTotal > explainable + EPSILON) {
         const excess = pendingTotal - explainable;

@@ -49,6 +49,10 @@ modePolicy:
     minConsumptionSaving: 0.25
   quality:
     specialistMinComplexity: 3
+  # complexity ごとの最低抽象推論強度（AO-004 §3。数値ではなく強度の初期仮説で、実績で調整する）。
+  # HF-5 で下回るルートを除外するため、コスト係数が安くても覆せない。高い complexity ほど下がってはならない。
+  # `quality` 修飾子は 1 段階引き上げる（表の最大値まで）。省略した表は「下限なし」。
+  minEffortByComplexity: { 1: low, 2: low, 3: medium, 4: high, 5: high }
 
 routing:
   weightPreset: default

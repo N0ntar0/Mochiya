@@ -299,6 +299,42 @@ describe('PolicyConfigSchema の拒否条件', () => {
     assert.throws(() => mergePolicies(basePolicy, { routing: { costMultipliers: { effort: { low: 3 } } } }), ZodError);
   });
 
+  it('AO-022 R1-1: modePolicy.minEffortByComplexity は既知キー・既知の強度・単調非減少のみ受け入れる', () => {
+    const withTable = (table: unknown): boolean => {
+      const q = base();
+      q.modePolicy.minEffortByComplexity = table;
+      return PolicyConfigSchema.safeParse(q).success;
+    };
+    assert.equal(withTable(undefined), true, '省略可（下限なし）');
+    assert.equal(withTable({ 1: 'low', 2: 'low', 3: 'medium', 4: 'high', 5: 'high' }), true);
+    assert.equal(withTable({ 4: 'high', 5: 'high' }), true, '低い complexity の省略は下限なし（最低）で単調');
+    assert.equal(withTable({ 1: 'high', 2: 'high', 3: 'high', 4: 'high', 5: 'high' }), true, '同値は可');
+    assert.equal(withTable({ 3: 'high', 4: 'medium' }), false, '高い complexity ほど下限が低いのは不可');
+    assert.equal(withTable({ 2: 'high', 5: 'high' }), false, '実効値: complexity 3–4 が下限なしで 2 より低い');
+    assert.equal(withTable({ 1: 'medium', 2: 'low' }), false);
+    assert.equal(withTable({ 6: 'high' }), false, '未知の complexity キーは不可');
+    assert.equal(withTable({ 0: 'low' }), false);
+    assert.equal(withTable({ 1: 'ultra' }), false, '未知の強度は不可');
+    assert.equal(withTable({ 1: 'LOW' }), false);
+    assert.equal(withTable({ 1: 3 }), false, '数値は不可');
+    assert.equal(withTable({ model: { 'model-a': 'high' } }), false, 'モデル ID 等の未知の表は不可');
+  });
+
+  it('AO-022 R1-1: 同梱の policies.yaml の既定値は complexity 1–2: low / 3: medium / 4–5: high', () => {
+    const table = loadPolicyConfig(configPath('policies.yaml')).modePolicy.minEffortByComplexity;
+    assert.deepEqual(table, { '1': 'low', '2': 'low', '3': 'medium', '4': 'high', '5': 'high' });
+  });
+
+  it('AO-022 R1-1: 下位層は最低推論強度を引き上げる方向にしか変えられない（引下げは PolicyViolationError）', () => {
+    const basePolicy = loadPolicyConfig(configPath('policies.yaml'));
+    const raised = mergePolicies(basePolicy, { modePolicy: { minEffortByComplexity: { 3: 'high' } } });
+    assert.equal(raised.modePolicy.minEffortByComplexity?.['3'], 'high');
+    assert.equal(raised.modePolicy.minEffortByComplexity?.['4'], 'high', '指定しないキーは上位の値を保持');
+    assert.throws(() => mergePolicies(basePolicy, { modePolicy: { minEffortByComplexity: { 4: 'medium' } } }), PolicyViolationError);
+    assert.throws(() => mergePolicies(basePolicy, { modePolicy: { minEffortByComplexity: { 5: 'low' } } }), PolicyViolationError);
+    assert.throws(() => mergePolicies(basePolicy, { modePolicy: { minEffortByComplexity: { 2: 'high' } } }), ZodError, '単調性違反は ZodError');
+  });
+
   it('重みの合計は 1e-6 の許容内なら受け入れる', () => {
     const p = base();
     p.routing.weightPresets.default.suitability = 0.35 + 5e-7;

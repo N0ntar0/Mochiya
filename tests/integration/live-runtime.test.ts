@@ -1,0 +1,821 @@
+/**
+ * AO-016 統合テスト: `--live`（T3 ライブカタログ + 0 トークンの課金/使用量確認 + T3AgentRunner）の CLI / MCP / サービス結線。
+ *
+ * - 既定（`--live` なし）: 外部プロセス起動ゼロ・`submit_catalog_snapshot` は構造化された拒否・ツールは 9 つのまま
+ * - `--live`: 鮮度内のスナップショットに存在し、課金が subscription-verified で、使用量ハードフィルタを通るルートだけが
+ *   選択・起動される。unknown / paid-api の課金・不明 / 鮮度切れの使用量・stale / 不正なスナップショットは自動委譲しない
+ * - 起動直前のゲート（カタログ再検証）・起動後の実行先不一致での停止（`T3AgentRunner` 結線）
+ * - 秘密値非残留: 課金確認コマンドの出力に含まれるメールアドレス・トークン様の文字列が、CLI の stdout / stderr、MCP 応答、
+ *   ログ、SQLite（WAL を含む）のどこにも残らない
+ *
+ * 実 LLM・実 CLI・ネットワーク・プロバイダー認証・契約使用量は使わない（モックの ProcessRunner / BinaryResolver のみ）。
+ * プロバイダー ID・プール ID・モデル ID はすべて匿名の合成値。
+ * 実行: node --test tests/integration/live-runtime.test.ts
+ */
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { stringify } from 'yaml';
+import { runCli } from '../../src/cli/index.ts';
+import type { CliDeps } from '../../src/cli/index.ts';
+import { createLiveRuntime } from '../../src/cli/live-runtime.ts';
+import { loadPolicyConfig } from '../../src/core/config/loader.ts';
+import type { BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
+import type { ExecutionEnvironment, ModelsConfig, PolicyConfig, TaskAnalysis, TaskPacket } from '../../src/core/contracts/schemas.ts';
+import { level5 } from '../../src/core/mode-planner/planner.ts';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const policyPath = join(repoRoot, 'config', 'policies.yaml');
+const policy: PolicyConfig = loadPolicyConfig(policyPath);
+const MAX_AGE = policy.quota.maxAgeSeconds;
+const tempRoot = mkdtempSync(join(tmpdir(), 'mochiya ao016 live '));
+after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+let dirSeq = 0;
+function tempDir(label: string): string {
+  dirSeq += 1;
+  const dir = join(tempRoot, `${label} ${dirSeq} with space`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+const T0 = new Date('2026-12-18T00:00:00.000Z');
+
+// 秘密値・個人識別子マーカー（コマンド出力に混ぜ、どこにも残らないことを検証する）
+const EMAIL = 'synthetic.person@example.invalid';
+const TOKEN = 'sk-ant-api03-SYNTHETICTOKEN0123456789abcdef';
+const ORG = 'SYNTHETICORGMARKER0123456789';
+const BEARER = 'SYNTHETICBEARER0123456789abcdef';
+const BAD_INPUT = 'BADSNAPSHOTINPUTMARKER0123456789';
+const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT] as const;
+
+// ---------------------------------------------------------------------------
+// 設定・fixture
+// ---------------------------------------------------------------------------
+
+const MODELS: ModelsConfig = {
+  pools: [
+    { id: 'pool-a', requiredWindowIds: ['session', 'weekly_all'] },
+    { id: 'pool-b', requiredWindowIds: ['primary', 'secondary'] },
+  ],
+  bindings: [
+    { match: { providerInstanceId: 'provider-a' }, accountPoolId: 'pool-a' },
+    { match: { providerInstanceId: 'provider-b' }, accountPoolId: 'pool-b' },
+  ],
+  scopeAliases: [],
+  routes: { defaults: { allowedInvocations: ['interactive'] } },
+  profiles: [
+    { providerInstanceId: 'provider-a', modelId: 'model-a', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 80 } },
+    { providerInstanceId: 'provider-b', modelId: 'model-b', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 60 } },
+  ],
+  estimatePriors: { byImplementationLoad: { '1': { session: [0.5, 1, 2], weekly: [0.1, 0.2, 0.5] } } },
+  preferences: { prefer: [] },
+};
+const modelsPath = (() => {
+  const p = join(tempRoot, 'models.yaml');
+  writeFileSync(p, stringify(MODELS));
+  return p;
+})();
+
+const KINDS = { 'provider-a': 'claude', 'provider-b': 'codex' } as const;
+
+interface CapsOptions {
+  /** provider-b を有効にするか（既定: 無効。選択されるルートを provider-a に限定する）。 */
+  bEnabled?: boolean;
+  /** model-a の推論強度の値。 */
+  efforts?: string[];
+  /** model-a を含めるか。 */
+  modelA?: boolean;
+}
+
+/** 匿名の `orchestrator_capabilities` 生出力。 */
+function caps(o: CapsOptions = {}): Record<string, unknown> {
+  const bEnabled = o.bEnabled ?? false;
+  return {
+    providers: [
+      {
+        providerInstanceId: 'provider-a',
+        driverKind: 'driver-a',
+        displayName: ORG,
+        models: o.modelA === false ? [] : [{ id: 'model-a', options: [{ id: 'effort', values: o.efforts ?? ['low', 'medium', 'high'] }] }],
+        runtimeModes: ['full-access'],
+        canRunChildTask: true,
+        canRunCrossProviderChildTask: true,
+        constraints: [],
+      },
+      {
+        providerInstanceId: 'provider-b',
+        driverKind: 'driver-b',
+        displayName: 'B',
+        models: [{ id: 'model-b', options: [{ id: 'effort', values: ['low', 'high'] }] }],
+        canRunChildTask: bEnabled,
+        canRunCrossProviderChildTask: false,
+        constraints: bEnabled ? [] : ['Provider instance is disabled.'],
+      },
+    ],
+    features: {},
+  };
+}
+
+function env(): ExecutionEnvironment {
+  return {
+    isGitRepo: true,
+    hasInitialCommit: true,
+    baseCommit: 'abc1234',
+    dirty: false,
+    dirtyPaths: [],
+    inProgressOperation: null,
+    worktreeAvailable: true,
+    freeChildSlots: 2,
+    maxChildConcurrency: 2,
+    observedAt: T0.toISOString(),
+  };
+}
+
+function analysis(taskId: string): TaskAnalysis {
+  return {
+    schemaVersion: 1,
+    taskId,
+    objective: 'sample objective',
+    kind: 'feature',
+    complexity: { score: level5(1), rationale: 'r', confidence: 'high' },
+    implementationLoad: { score: level5(1), rationale: 'r', confidence: 'high' },
+    risk: { level: 'normal', floorReasons: [] },
+    scope: { repo: 'sample', allowedPaths: ['src/a'], readOnlyPaths: [], excludedPaths: [], dependencies: [], outOfScope: [] },
+    separability: { level: 'none' },
+    ambiguity: { level: 'low', openQuestions: [] },
+    requiredCapabilities: [],
+    acceptanceCriteria: ['tests pass'],
+    estimatedDemand: {
+      entries: [{ poolId: 'pool-a', role: 'parent-analysis', unit: 'window-percent', low: 0.1, high: 0.5, uncertainty: 'low', basis: 'heuristic' }],
+      totalUpperByPool: { 'pool-a': 1 },
+    },
+    assumptions: [],
+    analysis: { method: 'parent-ai', stage: 'S0', analyzedAt: T0.toISOString() },
+  };
+}
+
+function packet(taskId: string): TaskPacket {
+  return {
+    schemaVersion: 1,
+    taskId,
+    objective: 'sample objective',
+    baseCommit: 'abc1234',
+    allowedPaths: ['src/a'],
+    readOnlyPaths: [],
+    excludedPaths: [],
+    constraints: [],
+    acceptanceCriteria: ['tests pass'],
+    requiredChecks: [],
+    dependencies: [],
+    permissions: { delegate: false, deploy: false, push: false },
+    handoff: { decisions: [], changedFiles: [], testResults: [], unresolved: [] },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 外部プロセスのモック（プロバイダー CLI の 0 トークン状態確認 + t3）
+// ---------------------------------------------------------------------------
+
+interface Call {
+  command: string;
+  args: readonly string[];
+  options: ProcessRunOptions | undefined;
+}
+
+interface Behavior {
+  claudeLoggedIn?: boolean;
+  /** t3 の起動後に `show` / `configure` が返すモデル（実行先不一致のシミュレーション）。 */
+  observedModel?: string;
+}
+
+function usageStdout(): string {
+  const limits = [
+    { kind: 'session', group: 'session', percent: 2, resets_at: '2026-12-18T03:00:00+00:00', scope: null },
+    { kind: 'weekly_all', group: 'weekly', percent: 11, resets_at: '2026-12-19T22:00:00+00:00', scope: null },
+  ];
+  const events = [
+    { type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' },
+    {
+      type: 'assistant',
+      message: { model: '<synthetic>', usage: { input_tokens: 0, output_tokens: 0 } },
+      usage_report: { session: { total_cost_usd: 0 }, rate_limits: { limits, extra_usage: { is_enabled: false } } },
+    },
+  ];
+  return events.map((e) => JSON.stringify(e)).join('\n') + '\n';
+}
+
+function codexStdout(): string {
+  const limit = {
+    limitId: 'main_limit',
+    primary: { usedPercent: 32, windowDurationMins: 300, resetsAt: 1797551028 },
+    secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: 1798069529 },
+    credits: { hasCredits: false, unlimited: false, balance: '0' },
+    planType: 'plus',
+  };
+  return [
+    JSON.stringify({ id: 1, result: { userAgent: 'synthetic/0.0.0' } }),
+    JSON.stringify({ id: 2, result: { ordinaryUsageAllowed: true, rateLimits: limit, rateLimitsByLimitId: { main_limit: limit } } }),
+  ].join('\n') + '\n';
+}
+
+class World {
+  readonly calls: Call[] = [];
+  readonly behavior: Behavior;
+  now = T0.getTime();
+  readonly #threads = new Map<string, { threadId: string; title: string | null; providerInstanceId: string; model: string; effort: string }>();
+  #seq = 0;
+
+  constructor(behavior: Behavior = {}) {
+    this.behavior = behavior;
+  }
+
+  readonly clock = (): Date => new Date(this.now);
+  advance(seconds: number): void {
+    this.now += seconds * 1000;
+  }
+
+  readonly resolver: BinaryResolver = { resolve: (name) => (['claude', 'codex', 'agy', 't3'].includes(name) ? `/opt/bin/${name}` : null) };
+
+  readonly runner: ProcessRunner = {
+    run: (command, args, options) => {
+      this.calls.push({ command, args: [...args], options });
+      return Promise.resolve(this.#handle(command, args));
+    },
+  };
+
+  /** プロバイダー CLI のみ（t3 を除く）。 */
+  providerCalls(): Call[] {
+    return this.calls.filter((c) => !c.command.endsWith('/t3'));
+  }
+
+  t3Calls(sub?: string): Call[] {
+    return this.calls.filter((c) => c.command.endsWith('/t3') && (sub === undefined || c.args[1] === sub));
+  }
+
+  #reply(overrides: Partial<ProcessRunResult>): ProcessRunResult {
+    return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, truncated: false, durationMs: 1, ...overrides };
+  }
+
+  #handle(command: string, args: readonly string[]): ProcessRunResult {
+    if (command.endsWith('/claude')) {
+      if (args.includes('/usage')) return this.#reply({ stdout: usageStdout(), stderr: `Authorization: Bearer ${BEARER}` });
+      if (args[0] === 'auth') {
+        const status =
+          this.behavior.claudeLoggedIn === false
+            ? { loggedIn: false, email: EMAIL }
+            : { loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max', email: EMAIL, orgName: ORG, apiToken: TOKEN };
+        return this.#reply({ stdout: JSON.stringify(status), stderr: `warning: token ${TOKEN} for ${EMAIL}` });
+      }
+    }
+    if (command.endsWith('/codex')) {
+      if (args[0] === 'login') return this.#reply({ stdout: `Logged in using ChatGPT as ${EMAIL} (${TOKEN})` });
+      if (args[0] === 'app-server') return this.#reply({ stdout: codexStdout() });
+    }
+    if (command.endsWith('/t3')) return this.#handleT3(args);
+    return this.#reply({ exitCode: 1, stderr: `unsupported ${EMAIL}` });
+  }
+
+  #handleT3(args: readonly string[]): ProcessRunResult {
+    const sub = args[1];
+    const flag = (name: string): string | undefined => {
+      const i = args.indexOf(name);
+      return i >= 0 ? args[i + 1] : undefined;
+    };
+    if (sub === 'start') {
+      this.#seq += 1;
+      const threadId = `mcp:live-${this.#seq}`;
+      const effortOpt = args.flatMap((a, i) => (args[i - 1] === '--option' ? [a] : [])).find((o) => o.startsWith('effort='));
+      this.#threads.set(threadId, {
+        threadId,
+        title: flag('--title') ?? null,
+        providerInstanceId: flag('--provider') ?? 'unknown',
+        model: this.behavior.observedModel ?? flag('--model') ?? 'unknown',
+        effort: effortOpt?.slice('effort='.length) ?? 'high',
+      });
+      return this.#reply({ stdout: JSON.stringify({ threadId, runId: `run-ext-${this.#seq}`, status: 'started', reply: null, error: null }) });
+    }
+    const t = this.#threads.get(args.at(-1) ?? '');
+    if (sub === 'show') {
+      if (t === undefined) return this.#reply({ exitCode: 1, stderr: 'not found' });
+      return this.#reply({
+        stdout: JSON.stringify({
+          thread: { threadId: t.threadId, title: t.title, status: 'running', activeRunId: 'run-live', providerInstanceId: t.providerInstanceId, model: t.model, runtimeMode: 'workspace-write', pendingRequestCount: 0 },
+        }),
+      });
+    }
+    if (sub === 'configure') {
+      if (t === undefined) return this.#reply({ exitCode: 1, stderr: 'not found' });
+      return this.#reply({ stdout: JSON.stringify({ instanceId: t.providerInstanceId, model: t.model, options: [{ id: 'effort', value: t.effort }] }) });
+    }
+    if (sub === 'list') return this.#reply({ stdout: JSON.stringify([...this.#threads.values()].map((x) => ({ threadId: x.threadId, title: x.title }))) });
+    return this.#reply({ exitCode: 1, stderr: 'unsupported' });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CLI / MCP ハーネス
+// ---------------------------------------------------------------------------
+
+class Sink {
+  text = '';
+  write(chunk: string): boolean {
+    this.text += chunk;
+    return true;
+  }
+}
+
+interface RpcMessage {
+  id?: number | string | null;
+  result?: Record<string, unknown>;
+  error?: { code: number; message: string };
+}
+
+/** NDJSON の MCP テストクライアント（`mochiya mcp` の stdin / stdout へ接続する）。 */
+class McpClient {
+  readonly input = new PassThrough();
+  readonly output = new PassThrough();
+  raw = '';
+  readonly #waiters = new Map<string, (m: RpcMessage) => void>();
+  #buf = '';
+  #seq = 0;
+
+  constructor() {
+    this.output.on('data', (chunk: Buffer) => {
+      this.raw += chunk.toString('utf8');
+      this.#buf += chunk.toString('utf8');
+      for (let nl = this.#buf.indexOf('\n'); nl >= 0; nl = this.#buf.indexOf('\n')) {
+        const line = this.#buf.slice(0, nl);
+        this.#buf = this.#buf.slice(nl + 1);
+        const msg = JSON.parse(line) as RpcMessage;
+        const waiter = this.#waiters.get(String(msg.id));
+        if (waiter !== undefined) {
+          this.#waiters.delete(String(msg.id));
+          waiter(msg);
+        }
+      }
+    });
+  }
+
+  request(method: string, params?: unknown): Promise<RpcMessage> {
+    this.#seq += 1;
+    const id = this.#seq;
+    const p = new Promise<RpcMessage>((res) => this.#waiters.set(String(id), res));
+    this.input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) })}\n`);
+    return p;
+  }
+
+  async call(name: string, args: unknown): Promise<{ s: Record<string, unknown>; isError: boolean }> {
+    const res = await this.request('tools/call', { name, arguments: args });
+    assert.equal(res.error, undefined, JSON.stringify(res.error));
+    return { s: rec(res.result?.structuredContent), isError: res.result?.isError === true };
+  }
+}
+
+function rec(v: unknown): Record<string, unknown> {
+  assert.ok(typeof v === 'object' && v !== null && !Array.isArray(v), `expected object, got ${JSON.stringify(v)}`);
+  return v as Record<string, unknown>;
+}
+
+function str(v: unknown): string {
+  assert.equal(typeof v, 'string', `expected string, got ${JSON.stringify(v)}`);
+  return v as string;
+}
+
+interface Session {
+  client: McpClient;
+  world: World;
+  stderr: Sink;
+  stdout: Sink;
+  plan(taskId: string, extra?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  dispatch(plan: Record<string, unknown>, taskId: string, key: string): Promise<Record<string, unknown>>;
+  submit(raw?: unknown, capturedAt?: string): Promise<{ s: Record<string, unknown>; isError: boolean }>;
+}
+
+function baseDeps(world: World, extra: Partial<CliDeps> = {}): CliDeps {
+  return {
+    processRunner: world.runner,
+    binaryResolver: world.resolver,
+    env: {},
+    now: world.clock,
+    createLiveRuntime: (options) => createLiveRuntime({ ...options, providerKinds: KINDS }),
+    ...extra,
+  };
+}
+
+/** `mochiya mcp [--live]` を起動して fn を実行し、入力を閉じて終了コードを検証する。 */
+async function withMcp<T>(
+  world: World,
+  options: { live: boolean; db?: string; catalogFile?: string },
+  fn: (s: Session) => Promise<T>,
+): Promise<T> {
+  const client = new McpClient();
+  const stderr = new Sink();
+  const stdout = new Sink();
+  const argv = [
+    'mcp',
+    ...(options.live ? ['--live'] : []),
+    ...(options.catalogFile === undefined ? [] : ['--catalog', options.catalogFile]),
+    '--db',
+    options.db ?? ':memory:',
+    '--repo',
+    repoRoot,
+    '--policy',
+    policyPath,
+    '--models',
+    modelsPath,
+  ];
+  const done = runCli(argv, baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr, stdout }));
+  await client.request('initialize', {});
+  const session: Session = {
+    client,
+    world,
+    stderr,
+    stdout,
+    plan: async (taskId, extra = {}) => (await client.call('plan_task', { analysis: analysis(taskId), environment: env(), ...extra })).s,
+    dispatch: async (plan, taskId, key) =>
+      (await client.call('dispatch_task', { runId: plan.runId, taskId, planId: plan.planId, idempotencyKey: key, packet: packet(taskId) })).s,
+    submit: (raw = caps(), capturedAt = world.clock().toISOString()) => client.call('submit_catalog_snapshot', { capabilities: raw, capturedAt }),
+  };
+  try {
+    return await fn(session);
+  } finally {
+    client.input.end();
+    assert.equal(await done, 0);
+  }
+}
+
+function exclusionReasons(plan: Record<string, unknown>): string[] {
+  const decision = plan.decision === undefined ? {} : rec(plan.decision);
+  return ((decision.exclusions ?? []) as Array<{ filter: string; reason: string }>).map((e) => `${e.filter}:${e.reason}`);
+}
+
+async function cli(argv: string[], world: World, extra: Partial<CliDeps> = {}): Promise<{ code: number; out: string; err: string }> {
+  const stdout = new Sink();
+  const stderr = new Sink();
+  const code = await runCli(argv, baseDeps(world, { stdout, stderr, ...extra }));
+  return { code, out: stdout.text, err: stderr.text };
+}
+
+const COMMON = ['--repo', repoRoot, '--policy', policyPath, '--models', modelsPath];
+
+function dbBytes(dbPath: string): string {
+  return ['', '-wal', '-shm', '-journal']
+    .map((suffix) => `${dbPath}${suffix}`)
+    .filter((p) => existsSync(p))
+    .map((p) => readFileSync(p).toString('latin1'))
+    .join('\n');
+}
+
+function assertNoSecrets(label: string, text: string): void {
+  for (const secret of SECRET_MARKERS) assert.ok(!text.includes(secret), `${label} leaked ${secret}`);
+}
+
+// ---------------------------------------------------------------------------
+// 既定（--live なし）
+// ---------------------------------------------------------------------------
+
+describe('既定（--live なし）: 外部起動ゼロ・動作不変', () => {
+  it('run / plan / doctor / mcp は外部プロセスを 1 つも起動せず、run は全ルート catalog-missing で安全停止する', async () => {
+    const world = new World();
+    const dir = tempDir('default');
+    const input = join(dir, 'input.json');
+    writeFileSync(input, JSON.stringify({ plan: { analysis: analysis('task-d'), environment: env(), refreshQuota: true }, packet: packet('task-d') }));
+
+    const planInput = join(dir, 'plan.json');
+    writeFileSync(planInput, JSON.stringify({ analysis: analysis('task-d'), environment: env(), refreshQuota: true }));
+
+    const run = await cli(['run', '--json', '--input', input, ...COMMON], world);
+    assert.equal(run.code, 3);
+    const body = JSON.parse(run.out) as Record<string, unknown>;
+    assert.equal(body.status, 'paused');
+    assert.ok(exclusionReasons(rec(body.plan)).every((r) => r === 'HF-1:catalog-missing'), exclusionReasons(rec(body.plan)).join(','));
+    assert.equal(body.dispatch, null);
+
+    const plan = await cli(['plan', '--dry-run', '--json', '--input', planInput, ...COMMON], world, {});
+    assert.equal(plan.code, 0, plan.out + plan.err);
+    assert.notEqual(((JSON.parse(plan.out) as { result: Record<string, unknown> }).result).outcome, 'selected');
+    const doctor = await cli(['doctor', '--json', ...COMMON], world);
+    assert.ok([0, 1].includes(doctor.code));
+    assert.ok(!doctor.out.includes('liveCatalog'), '既定の doctor 出力に live チェックは含めない');
+    assert.equal(world.calls.length, 0, '既定ではプロバイダー CLI も t3 も起動しない');
+
+    await withMcp(world, { live: false }, async (s) => {
+      const list = await s.client.request('tools/list');
+      const names = (list.result?.tools as Array<{ name: string }>).map((t) => t.name);
+      assert.equal(names.length, 9);
+      assert.ok(!names.includes('submit_catalog_snapshot'));
+      const refused = await s.submit();
+      assert.equal(refused.isError, true);
+      assert.equal(refused.s.ok, false);
+      assert.equal(refused.s.reason, 'live-mode-required');
+      assert.equal(refused.s.tool, 'submit_catalog_snapshot');
+      const planned = await s.plan('task-d2', { refreshQuota: true });
+      assert.notEqual(planned.outcome, 'selected');
+    });
+    assert.equal(world.calls.length, 0);
+  });
+
+  it('--catalog は --live なしでは使い方の誤り（終了コード 2）で、何も起動しない', async () => {
+    const world = new World();
+    for (const argv of [['doctor', '--catalog', 'c.json'], ['mcp', '--catalog', 'c.json'], ['run', '--catalog', 'c.json', '--input', 'x.json'], ['plan', '--dry-run', '--catalog', 'c.json', '--input', 'x.json']]) {
+      const r = await cli([...argv, ...COMMON], world);
+      assert.equal(r.code, 2, argv.join(' '));
+      assert.match(r.err, /--catalog requires --live/);
+    }
+    assert.equal(world.calls.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// --live: 選択・起動の条件
+// ---------------------------------------------------------------------------
+
+describe('--live: スナップショット × 課金 × 使用量を満たすルートだけが選択・起動される', () => {
+  it('E2E: スナップショットなしは catalog-missing → 提出後は使用量が不明なので未選択 → refreshQuota で選択 → dispatch で t3 起動（実行先一致）', async () => {
+    const world = new World();
+    await withMcp(world, { live: true }, async (s) => {
+      const list = await s.client.request('tools/list');
+      const names = (list.result?.tools as Array<{ name: string }>).map((t) => t.name);
+      assert.equal(names.length, 10);
+      assert.ok(names.includes('submit_catalog_snapshot'));
+
+      // 1) スナップショット未提出: 全ルート catalog-missing（エラーではなく安全停止）。プローブも起動しない
+      const missing = await s.plan('task-1');
+      assert.equal(missing.ok, true);
+      assert.equal(missing.outcome, 'paused');
+      assert.ok(exclusionReasons(missing).length > 0 && exclusionReasons(missing).every((r) => r === 'HF-1:catalog-missing'));
+      assert.equal(world.calls.length, 0);
+
+      // 2) 不正なスナップショット: 固定の理由コードのみ・入力を echo しない・保持しない
+      const bad = await s.submit({ providers: BAD_INPUT });
+      assert.equal(bad.isError, true);
+      assert.deepEqual([bad.s.ok, bad.s.reason], [false, 'capabilities-invalid']);
+      assert.ok(!JSON.stringify(bad.s).includes(BAD_INPUT));
+
+      // 3) 提出（メモリのみ）。まだ使用量を取得していないルートは使用量不明で選択されない
+      const accepted = await s.submit();
+      assert.deepEqual([accepted.isError, accepted.s.ok, accepted.s.persisted], [false, true, false]);
+      const unknownQuota = await s.plan('task-2');
+      assert.notEqual(unknownQuota.outcome, 'selected');
+      assert.equal(world.t3Calls().length, 0);
+
+      // 4) 使用量を取得（0 トークンのプローブを共有）→ 選択される
+      const caps2 = await s.client.call('get_capabilities', {});
+      const routes = (caps2.s.routes as Array<{ routeId: string }>).map((r) => r.routeId).sort();
+      assert.deepEqual(routes, ['provider-a::model-a::high', 'provider-a::model-a::low', 'provider-a::model-a::medium']);
+      const selected = await s.plan('task-3', { refreshQuota: true });
+      assert.equal(selected.outcome, 'selected', JSON.stringify(selected));
+      assert.equal(selected.dispatchable, true);
+
+      // 5) dispatch_task → T3AgentRunner が t3 thread start（プロバイダー・モデル・推論強度オプション）を起動し、実行先が一致
+      const dispatched = await s.dispatch(selected, 'task-3', 'live-key-1');
+      assert.equal(dispatched.ok, true, JSON.stringify(dispatched));
+      assert.equal(dispatched.launched, true);
+      assert.equal(dispatched.routeCheck, 'match');
+      const start = world.t3Calls('start')[0];
+      assert.ok(start);
+      assert.equal(start.args[start.args.indexOf('--provider') + 1], 'provider-a');
+      assert.equal(start.args[start.args.indexOf('--model') + 1], 'model-a');
+      assert.match(start.args[start.args.indexOf('--option') + 1] ?? '', /^effort=(low|medium|high)$/);
+      assert.equal(start.args.at(-2), repoRoot, 'T3 プロジェクトはリポジトリルート');
+      assert.equal(world.t3Calls('start').length, 1);
+    });
+  });
+
+  it('課金が unknown（未ログイン）/ paid-api（API キー環境）のプロバイダーは使用量が正常でも選択・起動されない', async () => {
+    for (const mode of ['unknown', 'paid-api'] as const) {
+      const world = new World({ claudeLoggedIn: mode === 'unknown' ? false : true });
+      const runtimeEnv = mode === 'paid-api' ? { ANTHROPIC_API_KEY: 'synthetic' } : {};
+      const client = new McpClient();
+      const stderr = new Sink();
+      const done = runCli(['mcp', '--live', '--db', ':memory:', ...COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr, env: runtimeEnv }));
+      await client.request('initialize', {});
+      assert.equal((await client.call('submit_catalog_snapshot', { capabilities: caps(), capturedAt: world.clock().toISOString() })).s.ok, true);
+      const plan = (await client.call('plan_task', { analysis: analysis(`task-${mode}`), environment: env(), refreshQuota: true })).s;
+      assert.notEqual(plan.outcome, 'selected', mode);
+      assert.equal(plan.dispatchable === true, false);
+      const caps2 = (await client.call('get_capabilities', {})).s;
+      assert.deepEqual(caps2.routes, [], `${mode}: provider-a のルートは作られない`);
+      assert.equal(world.t3Calls('start').length, 0, mode);
+      client.input.end();
+      assert.equal(await done, 0);
+    }
+  });
+
+  it('スナップショットが鮮度切れ（maxAge 超過）なら catalog-missing。使用量が鮮度切れのルートも選択されない', async () => {
+    const world = new World();
+    await withMcp(world, { live: true }, async (s) => {
+      await s.submit();
+      const first = await s.plan('task-1', { refreshQuota: true });
+      assert.equal(first.outcome, 'selected');
+
+      // スナップショットの鮮度切れ → catalog-missing（プローブも起動しない）
+      world.advance(MAX_AGE + 1);
+      const callsBefore = world.calls.length;
+      const stale = await s.plan('task-2');
+      assert.equal(stale.outcome, 'paused');
+      assert.ok(exclusionReasons(stale).length > 0 && exclusionReasons(stale).every((r) => r === 'HF-1:catalog-missing'));
+      assert.equal(world.calls.length, callsBefore);
+
+      // スナップショットだけ新しくしても、DB の使用量窓は古いまま（refreshQuota なし）なので選択されない
+      await s.submit();
+      const staleQuota = await s.plan('task-3');
+      assert.notEqual(staleQuota.outcome, 'selected', JSON.stringify(exclusionReasons(staleQuota)));
+      assert.ok(world.providerCalls().length > callsBefore, 'ルート導出のために課金プローブは再実行される（最小間隔経過後）');
+
+      // 使用量を再取得すれば選択できる
+      const refreshed = await s.plan('task-4', { refreshQuota: true });
+      assert.equal(refreshed.outcome, 'selected', JSON.stringify(exclusionReasons(refreshed)));
+      assert.equal(world.t3Calls().length, 0);
+    });
+  });
+
+  it('スナップショット上で無効なプロバイダー・カタログに無い推論強度の値のルートは作られない（get_capabilities に現れない）', async () => {
+    const world = new World();
+    await withMcp(world, { live: true }, async (s) => {
+      await s.submit(caps({ bEnabled: false, efforts: ['low'] }));
+      const routes = ((await s.client.call('get_capabilities', {})).s.routes as Array<{ routeId: string }>).map((r) => r.routeId);
+      assert.deepEqual(routes, ['provider-a::model-a::low']);
+      // 有効化したプロバイダーは課金が確認できればルートに現れる（直前の除外は無効化が原因だった）
+      world.advance(1);
+      await s.submit(caps({ bEnabled: true, efforts: ['low'] }));
+      const enabled = ((await s.client.call('get_capabilities', {})).s.routes as Array<{ routeId: string }>).map((r) => r.routeId).sort();
+      assert.deepEqual(enabled, ['provider-a::model-a::low', 'provider-b::model-b::high', 'provider-b::model-b::low']);
+    });
+  });
+
+  it('起動直前に再検証する: 計画後にスナップショットからモデル・推論強度の値が消えた / 提供元が無効になったら起動せず拒否する', async () => {
+    for (const variant of [caps({ modelA: false }), caps({ efforts: ['low'] }), { ...caps(), providers: (caps().providers as Array<Record<string, unknown>>).map((p) => (p.providerInstanceId === 'provider-a' ? { ...p, canRunChildTask: false, constraints: ['Provider instance is disabled.'] } : p)) }]) {
+      const world = new World();
+      await withMcp(world, { live: true }, async (s) => {
+        await s.submit();
+        const selected = await s.plan('task-gate', { refreshQuota: true, requestedRouteId: 'provider-a::model-a::high' });
+        assert.equal(selected.outcome, 'selected');
+        world.advance(5);
+        await s.submit(variant);
+        const rejected = await s.dispatch(selected, 'task-gate', 'gate-key');
+        assert.equal(rejected.ok, false, JSON.stringify(rejected));
+        assert.notEqual(rejected.launched, true);
+        assert.equal(world.t3Calls('start').length, 0, '起動前ゲートで拒否し t3 を起動しない');
+      });
+    }
+  });
+
+  it('起動後の実行先不一致で Run を停止し、以降の追加委譲を拒否する（T3AgentRunner 結線）', async () => {
+    const world = new World({ observedModel: 'model-other' });
+    await withMcp(world, { live: true }, async (s) => {
+      await s.submit();
+      const p1 = await s.plan('task-mm-1', { refreshQuota: true });
+      const p2 = await s.plan('task-mm-2', { runId: str(p1.runId) });
+      assert.equal(p1.outcome, 'selected');
+      assert.equal(p2.runId, p1.runId);
+
+      const first = await s.dispatch(p1, 'task-mm-1', 'mm-key-1');
+      assert.equal(first.launched, true);
+      assert.equal(first.ok, false);
+      assert.equal(first.halted, true);
+      assert.equal(first.reason, 'ROUTE_MISMATCH_HALTED');
+      assert.equal(world.t3Calls('start').length, 1);
+
+      const second = await s.dispatch(p2, 'task-mm-2', 'mm-key-2');
+      assert.equal(second.ok, false);
+      assert.equal(second.reason, 'RUN_HALTED_ROUTE_MISMATCH');
+      assert.equal(world.t3Calls('start').length, 1, '停止後は t3 を起動しない');
+    });
+  });
+
+  it('--catalog <file> でスナップショットを渡せる。古い・読めないファイルは catalog-missing（エラーにしない・固定理由を stderr へ）', async () => {
+    const world = new World();
+    const dir = tempDir('catalog file');
+    const good = join(dir, 'caps.json');
+    writeFileSync(good, JSON.stringify({ capabilities: caps(), capturedAt: world.clock().toISOString() }));
+    const input = join(dir, 'plan.json');
+    writeFileSync(input, JSON.stringify({ analysis: analysis('task-f'), environment: env(), refreshQuota: true }));
+
+    const ok = await cli(['plan', '--dry-run', '--json', '--live', '--catalog', good, '--input', input, ...COMMON], world);
+    assert.equal(ok.code, 0, ok.out + ok.err);
+    const body = JSON.parse(ok.out) as { launches: number; result: Record<string, unknown> };
+    assert.equal(body.launches, 0);
+    assert.equal(body.result.outcome, 'selected');
+    assert.equal(world.t3Calls().length, 0, 'plan は agent を起動しない');
+    assert.ok(world.providerCalls().length > 0, '--live では 0 トークンのプローブを実行する');
+
+    const stale = join(dir, 'stale.json');
+    writeFileSync(stale, JSON.stringify({ capabilities: caps(), capturedAt: new Date(world.now - (MAX_AGE + 5) * 1000).toISOString() }));
+    const noRefreshInput = join(dir, 'plan-no-refresh.json');
+    writeFileSync(noRefreshInput, JSON.stringify({ analysis: analysis('task-f2'), environment: env() }));
+    for (const file of [stale, join(dir, 'missing.json')]) {
+      const w = new World();
+      const r = await cli(['plan', '--dry-run', '--json', '--live', '--catalog', file, '--input', noRefreshInput, ...COMMON], w);
+      const parsed = JSON.parse(r.out) as { result: Record<string, unknown> };
+      assert.equal(parsed.result.outcome, 'paused');
+      assert.match(r.err, /--catalog was not loaded \((snapshot-stale|catalog-file-unreadable)\); all routes are catalog-missing/);
+      assert.equal(w.calls.length, 0);
+    }
+
+    // run --live も同様に、スナップショットがなければ t3 を起動せず安全停止（終了コード 3）
+    const runInput = join(dir, 'run.json');
+    writeFileSync(runInput, JSON.stringify({ plan: { analysis: analysis('task-r'), environment: env() }, packet: packet('task-r') }));
+    const w2 = new World();
+    const run = await cli(['run', '--json', '--live', '--input', runInput, ...COMMON], w2);
+    assert.equal(run.code, 3);
+    assert.equal((JSON.parse(run.out) as { status: string }).status, 'paused');
+    assert.equal(w2.calls.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// doctor --live
+// ---------------------------------------------------------------------------
+
+describe('doctor --live', () => {
+  it('カタログ（OK/WARN）・プロバイダー別の課金区分・プール別の使用量を報告し、個人識別子・秘密値を出さない', async () => {
+    const dir = tempDir('doctor');
+    const world = new World();
+    const file = join(dir, 'caps.json');
+    writeFileSync(file, JSON.stringify({ capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() }));
+
+    const withCatalog = await cli(['doctor', '--live', '--json', '--catalog', file, ...COMMON], world);
+    const report = JSON.parse(withCatalog.out) as { checks: Array<{ id: string; status: string; summary: string; details: string[] }> };
+    const byId = Object.fromEntries(report.checks.map((c) => [c.id, c]));
+    assert.equal(byId.liveCatalog?.status, 'ok');
+    assert.equal(byId.liveQuota?.status, 'ok');
+    assert.deepEqual(byId.liveQuota?.details, ['pool-a: fresh (ok)', 'pool-b: fresh (ok)']);
+    assert.equal(byId.billing?.status, 'ok');
+    assert.deepEqual(byId.billing?.details, ['provider-a: subscription-verified', 'provider-b: subscription-verified']);
+    assert.equal(byId.catalog?.status, 'ok');
+    assertNoSecrets('doctor json', withCatalog.out + withCatalog.err);
+
+    const text = await cli(['doctor', '--live', '--catalog', file, ...COMMON], world);
+    assert.match(text.out, /\[OK  \] liveCatalog: live catalog snapshot is fresh/);
+    assert.match(text.out, /\[OK  \] liveQuota/);
+    assertNoSecrets('doctor text', text.out + text.err);
+
+    // スナップショットなし → WARN（エラーにしない）
+    const noCatalog = await cli(['doctor', '--live', '--json', ...COMMON], new World());
+    const warn = (JSON.parse(noCatalog.out) as { checks: Array<{ id: string; status: string; details: string[] }> }).checks.find((c) => c.id === 'liveCatalog');
+    assert.equal(warn?.status, 'warn');
+    assert.ok(warn?.details.includes('reason: no-snapshot-submitted'));
+
+    // 課金・使用量が確認できない場合は WARN で、課金は unknown と表示する
+    const unknownWorld = new World({ claudeLoggedIn: false });
+    const unknown = await cli(['doctor', '--live', '--json', '--catalog', file, ...COMMON], unknownWorld);
+    const checks = (JSON.parse(unknown.out) as { checks: Array<{ id: string; status: string; details: string[] }> }).checks;
+    assert.equal(checks.find((c) => c.id === 'billing')?.status, 'warn');
+    assert.ok(checks.find((c) => c.id === 'billing')?.details.some((d) => d.startsWith('provider-a: UNKNOWN billing')));
+    assertNoSecrets('doctor unknown', unknown.out + unknown.err);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 秘密値非残留
+// ---------------------------------------------------------------------------
+
+describe('秘密値非残留: 課金確認コマンドの出力（メール・トークン様）が出力・ログ・SQLite のどこにも残らない', () => {
+  it('フルフロー（提出 → 計画 → 起動 → 結果報告）+ doctor の全出力と DB（WAL を含む）を走査する', async () => {
+    const dir = tempDir('residue');
+    const dbPath = join(dir, 'state db.sqlite');
+    const world = new World();
+    const transcript: string[] = [];
+
+    const client = new McpClient();
+    const stderr = new Sink();
+    const done = runCli(['mcp', '--live', '--db', dbPath, ...COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr }));
+    await client.request('initialize', {});
+    await client.call('submit_catalog_snapshot', { capabilities: caps(), capturedAt: world.clock().toISOString() });
+    await client.call('submit_catalog_snapshot', { capabilities: { providers: BAD_INPUT }, capturedAt: world.clock().toISOString() });
+    const quota = await client.call('get_quota_status', { refresh: true });
+    transcript.push(JSON.stringify(quota.s));
+    const plan = (await client.call('plan_task', { analysis: analysis('task-s'), environment: env(), refreshQuota: true })).s;
+    assert.equal(plan.outcome, 'selected', JSON.stringify(exclusionReasons(plan)));
+    const dispatched = (await client.call('dispatch_task', { runId: plan.runId, taskId: 'task-s', planId: plan.planId, idempotencyKey: 'residue-key', packet: packet('task-s') })).s;
+    assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+    const attempt = rec(dispatched.attempt);
+    await client.call('report_result', {
+      runId: plan.runId,
+      taskId: 'task-s',
+      attemptId: attempt.attemptId,
+      outcome: 'completed',
+      externalTerminationConfirmed: true,
+      evidence: { checks: [{ name: 'unit', result: 'pass' }], reviewed: true },
+    });
+    const status = await client.call('get_run_status', { runId: plan.runId });
+    transcript.push(JSON.stringify(status.s));
+    client.input.end();
+    assert.equal(await done, 0);
+
+    assert.ok(world.calls.some((c) => c.command.endsWith('/claude')), 'プローブが実際に実行された（マーカーを含む出力を受け取った）');
+    assertNoSecrets('mcp responses', client.raw);
+    assertNoSecrets('mcp transcript', transcript.join('\n'));
+    assertNoSecrets('mcp log (stderr)', stderr.text);
+    assertNoSecrets('sqlite bytes', dbBytes(dbPath));
+
+    // 提出されたスナップショット由来の表示名（未知フィールド）も DB・応答に残らない
+    assert.ok(!dbBytes(dbPath).includes(ORG));
+  });
+});

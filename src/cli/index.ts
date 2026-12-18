@@ -257,6 +257,7 @@ async function openLiveRuntime(
   options: CliRuntimeOptions,
   cwd: string,
   env: Record<string, string | undefined>,
+  recoverOnStartup = false,
 ): Promise<LiveRuntime> {
   const runtime = await (deps.createLiveRuntime ?? createLiveRuntime)({
     ...options,
@@ -274,10 +275,18 @@ async function openLiveRuntime(
     const message = runtime.writerLease.denial === 'db-hardlinked' ? DB_HARDLINKED_MESSAGE : WRITER_LEASE_NOT_HELD_MESSAGE;
     (deps.stderr ?? process.stderr).write(`${message}（理由: ${runtime.writerLease.denial}）\n`);
   }
+  // R8-2: 起動可能ライターになれたら、起動直後に 1 回だけ未解決の意図を照合する。外部起動の前にリースを失った旧ライターの意図は
+  // 未起動と証明できれば解放される。結果（件数と固定コードだけ）を 1 行の構造化ログで stderr に出す。照合の失敗は起動を止めない。
+  if (recoverOnStartup && runtime.recoverOnStartup !== undefined) {
+    const summary = await runtime.recoverOnStartup();
+    if (summary.status !== 'skipped') (deps.stderr ?? process.stderr).write(`mochiya: startup-recovery ${JSON.stringify(summary)}\n`);
+  }
   return runtime;
 }
 
 async function withRuntime<T>(deps: CliDeps, args: ParsedArgs, fn: (runtime: CliRuntime) => Promise<T>): Promise<T> {
+  // 起動直後の照合は、状態を変える常駐・実行コマンド（`mcp` / `run`）だけ。`plan --dry-run` は DB を変更しない
+  const recoverOnStartup = args.command === 'mcp' || args.command === 'run';
   const cwd = deps.cwd ?? process.cwd();
   const repoRoot = resolve(cwd, args.repo ?? '.');
   const env = deps.env ?? process.env;
@@ -287,7 +296,7 @@ async function withRuntime<T>(deps: CliDeps, args: ParsedArgs, fn: (runtime: Cli
     policyPath: resolve(cwd, args.policy ?? join(repoRoot, 'config', 'policies.yaml')),
     modelsPath: resolve(cwd, args.models ?? join(repoRoot, 'config', 'models.example.yaml')),
   };
-  const runtime = args.live ? await openLiveRuntime(deps, args, runtimeOptions, cwd, env) : await (deps.createRuntime ?? createDefaultRuntime)(runtimeOptions);
+  const runtime = args.live ? await openLiveRuntime(deps, args, runtimeOptions, cwd, env, recoverOnStartup) : await (deps.createRuntime ?? createDefaultRuntime)(runtimeOptions);
   try {
     return await fn(runtime);
   } finally {

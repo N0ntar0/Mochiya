@@ -1115,3 +1115,277 @@ describe('R7-3: 途中（await をまたいで）でリースを失ったライ�
     s1.release();
   });
 });
+
+// ---------------------------------------------------------------------------
+// R8-2: 起動クレームの後・外部起動の前にリースが引き継がれた意図は、新しいライターが「未起動」と証明して解放できる
+// ---------------------------------------------------------------------------
+
+/** attempt に結び付いた予約の ID（状態を問わない）。 */
+function openReservationIdOf(n: Node, attemptId: string): string | undefined {
+  return n.storage.quota
+    .listReservationsByStatus(['held', 'claimed', 'active', 'unknown_outcome', 'settled', 'released'])
+    .find((r) => r.attemptId === attemptId)?.reservationId;
+}
+
+/** 別の生の接続で、意図ごとの起動段階の行を読む。 */
+function stageRows(dbPath: string): Array<Record<string, unknown>> {
+  const raw = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return raw.prepare('SELECT * FROM dispatch_launch_stages ORDER BY recorded_at').all().map((r) => ({ ...r }));
+  } finally {
+    raw.close();
+  }
+}
+
+describe('R8-2: 起動クレーム後・外部起動前に引き継がれた意図の解決（起動開始マーカーと起動時の自動照合）', () => {
+  /** S1 が task-a をクレームした直後（外部起動の前、ソースの bind の同期区間）に S2 が引き継ぐ。 */
+  async function takenOverAfterClaim(label: string) {
+    const dbPath = join(tempDir(label), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const t = takeoverHook(dbPath);
+    s1.source.onBind = () => void t.hook();
+    const d = await dispatchOf(s1, 'task-a', pa);
+    return { dbPath, s1, pa, t, d };
+  }
+
+  it('R8-2 再現: 引き継ぎ後の旧ライターは writer-lease-lost・launchAttempted:false・起動 0。新しいライターの recoverOnRestart() が意図を取消し、予約・スロットを解放し、attempt を終了させ、タスクは再ディスパッチできる（2 回呼んでも冪等）', async () => {
+    const { dbPath, s1, pa, t, d } = await takenOverAfterClaim('r8-2-release');
+    lost(d, 'dispatch_task');
+    assert.equal(d.launched, false);
+    assert.equal(d.launchAttempted, false);
+    assert.equal(s1.runner.launches.length, 0, '旧ライターは起動しない');
+    assert.equal(stageRows(dbPath).length, 1);
+    assert.equal(stageRows(dbPath)[0]?.launch_started_at, null, '起動開始マーカーは書かれていない（旧ライターはフェンスで書けない）');
+
+    const s2 = t.taker();
+    assert.equal(s2.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 1, '前提: 意図は INTENT_RECORDED のまま');
+    assert.equal(openReservations(s2).length, 1, '前提: 予約は claimed のまま');
+
+    const first = await s2.service.recoverOnRestart();
+    assert.equal(first.releasedUnlaunched.length, 1, JSON.stringify(first));
+    assert.equal(first.inspected, 0, '解放した意図は lookup の対象に残らない');
+    assert.equal(s2.runner.lookupCalls, 0, '未起動と証明できたので、外部の照合（lookup）は不要');
+    assert.equal(s2.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 0);
+    assert.equal(s2.storage.dispatchIntents.listByStatus('CANCELLED').length, 1);
+    assert.deepEqual(openReservations(s2), [], '予約を解放');
+    assert.deepEqual(s2.storage.quota.listSlots('held'), [], 'スロットを解放');
+    const attempt = s2.storage.attempts.listByTask('task-a')[0];
+    assert.notEqual(attempt?.endedAt, null, 'attempt を終了させる');
+    assert.equal(attempt?.reservationStatus, 'released');
+    const second = await s2.service.recoverOnRestart();
+    assert.equal(second.releasedUnlaunched.length, 0, '2 回目は何もしない（冪等）');
+    assert.equal(second.inspected, 0);
+
+    // 再ディスパッチ: 新しいライターが同じタスクを計画し直して起動できる
+    const p2 = await planOf(s2, 'task-a', pa.runId);
+    const again = await dispatchOf(s2, 'task-a', p2, 'task-a-key-2');
+    assert.equal(again.launched, true, JSON.stringify(again));
+    assert.equal(s2.runner.launches.length, 1);
+    assert.equal(s1.runner.launches.length, 0, '起動は新しいライターの 1 回だけ');
+    s2.release();
+    s1.release();
+  });
+
+  it('旧ライターは引き継ぎ後に起動開始マーカーを書けない（フェンス: WriterLeaseLostError・DB は変わらない）。同じ計画の再ディスパッチも writer-lease-held で拒否され、起動 0', async () => {
+    const { dbPath, s1, pa, t } = await takenOverAfterClaim('r8-2-fence');
+    const s2 = t.taker();
+    const intentId = str(s2.storage.dispatchIntents.listByStatus('INTENT_RECORDED')[0]?.intentId);
+    const before = dumpDb(dbPath);
+    assert.throws(() => s1.storage.markLaunchStarted(intentId, T0), (e: Error) => e instanceof WriterLeaseLostError);
+    assert.equal(dumpDb(dbPath), before, 'マーカーの書込みは何も残さない');
+    const retry = await dispatchOf(s1, 'task-a', pa, 'task-a-key-retry');
+    refused(retry, 'dispatch_task');
+    assert.equal(s1.runner.launches.length, 0);
+    s2.release();
+    s1.release();
+  });
+
+  it('起動開始マーカーを書いた後（runner.launch の await 中）に引き継がれた意図は、保守的なまま: 自動解放されず、lookup で見つからなければ UNKNOWN_OUTCOME。予約・スロットは保持され、再ディスパッチは TASK_HAS_UNRESOLVED_ATTEMPT', async () => {
+    const dbPath = join(tempDir('r8-2-marker'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const gate = deferred();
+    s1.runner.launchGate = gate.promise;
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    assert.equal(s1.runner.launches.length, 1, '前提: 外部起動の呼出し中（マーカーは書かれている）');
+    assert.notEqual(stageRows(dbPath)[0]?.launch_started_at, null, '起動開始マーカーが書かれている');
+    const t = takeoverHook(dbPath);
+    await t.hook();
+    gate.resolve();
+    lost(await dP.promise, 'dispatch_task');
+
+    const s2 = t.taker();
+    const recovered = await s2.service.recoverOnRestart();
+    assert.equal(recovered.releasedUnlaunched.length, 0, 'マーカーがある意図は自動で解放しない');
+    assert.equal(recovered.inspected, 1);
+    assert.equal(s2.runner.lookupCalls, 1, '従来どおり lookup で照合する');
+    assert.equal(s2.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 1, 'not-found は UNKNOWN_OUTCOME（人の判断を待つ）');
+    assert.equal(openReservations(s2).length, 1, '予約は解放されない');
+    assert.equal(s2.storage.quota.listSlots('held').length, 1, 'スロットも保持される');
+    const p2 = await planOf(s2, 'task-a', pa.runId);
+    const again = await dispatchOf(s2, 'task-a', p2, 'task-a-key-2');
+    assert.equal(again.launched, false);
+    assert.equal(again.reason, 'TASK_HAS_UNRESOLVED_ATTEMPT');
+    assert.equal(s2.runner.launches.length, 0);
+    s2.release();
+    s1.release();
+  });
+
+  it('段階の記録が無い意図（旧スキーマ・Controller 直経路と同じ）は、マーカーが無くても自動解放しない（保守的）', async () => {
+    const { dbPath, s1, t } = await takenOverAfterClaim('r8-2-legacy');
+    const s2 = t.taker();
+    const raw = new DatabaseSync(dbPath);
+    try {
+      raw.exec('DELETE FROM dispatch_launch_stages');
+    } finally {
+      raw.close();
+    }
+    const recovered = await s2.service.recoverOnRestart();
+    assert.equal(recovered.releasedUnlaunched.length, 0);
+    assert.equal(s2.runner.lookupCalls, 1);
+    assert.equal(s2.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 1);
+    s2.release();
+    s1.release();
+  });
+});
+
+describe('R8-2: UNKNOWN_OUTCOME の手動解決手順（ガイドの手順どおりに解決でき、再ディスパッチできる）', () => {
+  it('マーカー後に引き継がれて UNKNOWN_OUTCOME になった意図は、report_result(cancelled, externalTerminationConfirmed:true) で確定し（予約は精算・スロットは返却）、plan_task をやり直して新しい冪等キーで再ディスパッチできる', async () => {
+    const dbPath = join(tempDir('r8-2-manual'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const gate = deferred();
+    s1.runner.launchGate = gate.promise;
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    const t = takeoverHook(dbPath);
+    await t.hook();
+    gate.resolve();
+    lost(await dP.promise, 'dispatch_task');
+    const s2 = t.taker();
+    await s2.service.recoverOnRestart();
+    const attemptId = str(s2.storage.attempts.listByTask('task-a')[0]?.attemptId);
+    assert.equal(s2.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 1, '前提: 自動では解決しない');
+
+    const unconfirmed = await s2.service.callTool('report_result', { runId: pa.runId, taskId: 'task-a', attemptId, outcome: 'cancelled', externalTerminationConfirmed: false });
+    assert.equal(unconfirmed.finalized, false, '確認なしでは何も確定しない');
+    assert.equal(s2.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 1);
+
+    const reported = await s2.service.callTool('report_result', { runId: pa.runId, taskId: 'task-a', attemptId, outcome: 'cancelled', externalTerminationConfirmed: true });
+    assert.equal(reported.ok, true, JSON.stringify(reported));
+    assert.equal(s2.storage.dispatchIntents.listByStatus('CANCELLED').length, 1);
+    assert.equal(s2.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 0);
+    assert.equal(s2.storage.quota.getReservation(str(openReservationIdOf(s2, attemptId)))?.status, 'settled', '起動された可能性が残るので、予約は解放ではなく精算');
+    assert.deepEqual(s2.storage.quota.listSlots('held'), []);
+
+    const p2 = await planOf(s2, 'task-a', pa.runId);
+    const again = await dispatchOf(s2, 'task-a', p2, 'task-a-key-2');
+    assert.equal(again.launched, true, JSON.stringify(again));
+    s2.release();
+    s1.release();
+  });
+});
+
+describe('R8-2: mochiya mcp --live / run --live は、起動可能ライターになった直後に recoverOnRestart() を 1 回だけ自動実行し、結果を stderr に出す', () => {
+  const noProcesses: ProcessRunner = {
+    run: () => Promise.reject(new Error('no external process may run in this test')),
+  } as unknown as ProcessRunner;
+
+  const runMcp = async (dbPath: string, writerLeaseOptions: WriterLeaseOptions): Promise<{ code: number; stderr: string }> => {
+    const stderr: string[] = [];
+    const input = new PassThrough();
+    input.end('');
+    const code = await runCli(['mcp', '--live', '--db', dbPath, '--repo', repoRoot], {
+      stderr: { write: (c) => stderr.push(c) },
+      stdout: { write: () => true },
+      cwd: repoRoot,
+      createLiveRuntime: (o) => createLiveRuntime({ ...o, runner: noProcesses, writerLeaseOptions }),
+      mcpInput: input,
+      mcpOutput: new PassThrough(),
+    });
+    return { code, stderr: stderr.join('') };
+  };
+
+  it('旧ライターが起動クレーム後に落ちた DB（pid 不在）で mcp --live を起動すると、未起動と証明できた意図を解放し、startup-recovery の要約（件数のみ）を stderr に出す。外部プロセスは起動しない', async () => {
+    const { dbPath, s1, t } = await (async () => {
+      const dbPath = join(tempDir('r8-2-cli'), 'state db.sqlite');
+      const s1 = node(dbPath);
+      s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+      const pa = await planOf(s1, 'task-a');
+      const t = takeoverHook(dbPath);
+      s1.source.onBind = () => void t.hook();
+      lost(await dispatchOf(s1, 'task-a', pa), 'dispatch_task');
+      return { dbPath, s1, t };
+    })();
+    const s2 = t.taker();
+    assert.equal(s2.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 1, '前提: 解決されていない意図がある');
+
+    const { code, stderr } = await runMcp(dbPath, DEAD);
+    assert.equal(code, 0);
+    const line = stderr.split('\n').find((l) => l.startsWith('mochiya: startup-recovery '));
+    assert.ok(line !== undefined, stderr);
+    const summary = JSON.parse(line.slice('mochiya: startup-recovery '.length)) as Record<string, unknown>;
+    assert.deepEqual(summary, { status: 'done', inspected: 0, releasedUnlaunched: 1, outcomes: {}, unknownOutcome: 0, haltedRuns: 0 });
+    assert.equal(s2.storage.dispatchIntents.listByStatus('INTENT_RECORDED').length, 0);
+    assert.equal(s2.storage.dispatchIntents.listByStatus('CANCELLED').length, 1);
+    assert.deepEqual(openReservations(s2), []);
+    assert.doesNotMatch(stderr, /intent_|attempt_|idk_/, '識別子・冪等キーのハッシュは出さない');
+    s2.release();
+    s1.release();
+  });
+
+  it('マーカーがある（起動された可能性がある）意図は自動で解放されず、summary に unknownOutcome として見える（外部プロセスの照合は失敗して保守的に UNKNOWN_OUTCOME）', async () => {
+    const dbPath = join(tempDir('r8-2-cli-marker'), 'state db.sqlite');
+    const s1 = node(dbPath);
+    s1.service.quotaManager.ingestSnapshot(okSnapshot('snap-seed'));
+    const pa = await planOf(s1, 'task-a');
+    const gate = deferred();
+    s1.runner.launchGate = gate.promise;
+    const dP = tracked(dispatchOf(s1, 'task-a', pa));
+    await settle();
+    const t = takeoverHook(dbPath);
+    await t.hook();
+    gate.resolve();
+    lost(await dP.promise, 'dispatch_task');
+    const s2 = t.taker();
+
+    const { stderr } = await runMcp(dbPath, DEAD);
+    const line = stderr.split('\n').find((l) => l.startsWith('mochiya: startup-recovery '));
+    assert.ok(line !== undefined, stderr);
+    const summary = JSON.parse(line.slice('mochiya: startup-recovery '.length)) as Record<string, unknown>;
+    assert.equal(summary.status, 'done');
+    assert.equal(summary.releasedUnlaunched, 0);
+    assert.equal(summary.inspected, 1);
+    assert.equal(summary.unknownOutcome, 1);
+    assert.equal(s2.storage.dispatchIntents.listByStatus('UNKNOWN_OUTCOME').length, 1);
+    assert.equal(openReservations(s2).length, 1);
+    s2.release();
+    s1.release();
+  });
+
+  it('リースを取れなかったプロセス（別の生きているライターがいる）と :memory: は、照合しない（startup-recovery を出さず、DB を書かない）', async () => {
+    const dbPath = join(tempDir('r8-2-cli-notheld'), 'state db.sqlite');
+    const holder = node(dbPath);
+    const before = dumpDb(dbPath);
+    const { stderr } = await runMcp(dbPath, {});
+    assert.ok(stderr.includes(WRITER_LEASE_NOT_HELD_MESSAGE));
+    assert.doesNotMatch(stderr, /startup-recovery/);
+    assert.equal(dumpDb(dbPath), before);
+    holder.release();
+    const mem = createLiveRuntime({
+      dbPath: ':memory:',
+      policyPath: join(repoRoot, 'config', 'policies.yaml'),
+      modelsPath: join(repoRoot, 'config', 'models.example.yaml'),
+      repoRoot,
+      runner: noProcesses,
+      offlineCatalog: () => ({ catalogVersion: 'offline', routes: [], runtimeModes: [] }),
+    });
+    assert.deepEqual(await mem.recoverOnStartup?.(), { status: 'skipped', reason: 'no-persistent-db' });
+    mem.close();
+  });
+});

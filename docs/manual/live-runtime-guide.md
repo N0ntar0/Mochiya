@@ -217,7 +217,34 @@ Run ごとのロック（上記）は**プロセス内**の直列化です。同
 - **フェンス（書込みごとの確認）**: リースを取ったストレージは、**書込みトランザクションごとに、最初の書込みの前に、同じトランザクションの中で** `owner_token = 自分 AND epoch = 自分の epoch` を確認します（予約・クレーム・意図・attempt・Run・決定ログ・チェックポイント・使用量の取り込みなど、すべての書込みが 1 か所の経路を通ります）。確認に失敗すれば（引き継がれて epoch が進んだ・行が消された）そのトランザクションは巻き戻され、何も書かれず、`writer-lease-lost` になります。外側のトランザクションは書込みロックを持つので、確認から COMMIT までの間に他者がリースを変えることはありません。
 - **ハードリンクの拒否（R8-1）**: リース対象のファイル DB は、DB 本体と `-wal` / `-shm`（存在するもの）の **`nlink` がすべて 1** のときだけ書込み権を取れます。`nlink > 1`（別名のハードリンクがある）なら、**何も書かずに**取得を拒否します（`denial: db-hardlinked`。CLI は stderr に日本語で、ハードリンクを解除して実パスだけを `--db` に指定するよう案内します）。取得できた後も、**書込みトランザクションごとのフェンス**と**外部起動直前の同期ガード**（`holdsWriterLease()`）で、`nlink > 1` になった・取得時と別のファイル（`dev` / `ino` の変化）に入れ替えられた・`stat` できない場合は、リースを保持していない扱い（fail-closed）にします。後から別名が作られても、既存のライターは外部起動せず（`writer-lease-lost`）、別名で開いたプロセスも書込み権を得られないので、二重起動は起きません。シンボリックリンクは対象外です（実パスの `nlink` を見ます）。`node:sqlite` は接続の fd を公開しないため、fstat ではなくパスの stat で確認します。ハードリンクを作れない OS / ファイルシステム（一部のネットワークドライブなど）では、そもそも別名が作れないので該当しません。
 - **取得できなかったとき**: そのプロセスは起動可能になりません。**そのストレージは DB を一切書きません**（スキーマ移行も、プール定義の登録も行いません。書込みは `WriterLeaseNotHeldError`）。`plan_task`（`dryRun` 以外、および `refreshQuota`）/ `dispatch_task` / `cancel_run` / `replan_task` / `report_result` / `get_quota_status` の `refresh: true` / `submit_catalog_snapshot` は固定コード **`writer-lease-held`** で拒否され（DB・外部プロセスに触れません）、`recoverOnRestart()` は `WriterLeaseHeldError` で拒否されます。読み取りツール（`get_capabilities`（`launchCapable: false`）/ `get_run_status` / `get_quota_status` / `get_model_statistics` / `dryRun` の `plan_task`）は動きます。CLI は stderr に日本語で「別の `--db` を指定するか、もう一方のプロセスを停止してください」と案内し、読み取り専用で続行します。保持者のプール定義（必須の窓）を、設定の違う別のプロセスが上書きすることもありません。
-- **保持中に行が消された・引き継がれたとき（`writer-lease-lost`）**: 状態変更ツールは次の呼び出しから `writer-lease-held` で拒否します。処理の途中（`await` をまたいだ後）に失った場合は、書込みに進む前の確認と、書込み自体のフェンスの両方で止まり、固定コード **`writer-lease-lost`** を返します（それまでの書込み以外は何も書かれません）。`dispatch_task` の結果には `launchAttempted` / `launched` が付き、外部起動の呼出しに達していた場合は `nextAction: 'reconcile-by-writer'`（新しいライターの `recoverOnRestart()` が照合する）になります。古い所有者は、予約・スロット・意図の解放も書けません（新しいライターが引き継いだ状態から解決します）。`cancel_run` は、照合（`lookup`）の後にリースを失っていれば、外部の取消も呼びません。
+- **保持中に行が消された・引き継がれたとき（`writer-lease-lost`）**: 状態変更ツールは次の呼び出しから `writer-lease-held` で拒否します。処理の途中（`await` をまたいだ後）に失った場合は、書込みに進む前の確認と、書込み自体のフェンスの両方で止まり、固定コード **`writer-lease-lost`** を返します（それまでの書込み以外は何も書かれません）。`dispatch_task` の結果には `launchAttempted` / `launched` が付き、外部起動の呼出しに達していた場合は `nextAction: 'reconcile-by-writer'`（新しいライターの `recoverOnRestart()` が照合する。`mcp --live` / `run --live` は起動直後に自動で実行します）になります。古い所有者は、予約・スロット・意図の解放も書けません（新しいライターが引き継いだ状態から解決します。下記「外部起動の前に引き継がれた意図の解決」）。`cancel_run` は、照合（`lookup`）の後にリースを失っていれば、外部の取消も呼びません。
+- **外部起動の前に引き継がれた意図の解決（R8-2）**: 起動クレーム（予約・スロット・attempt・`INTENT_RECORDED` の意図を 1 トランザクションで記録）の後、外部起動の呼出しの前にリースが引き継がれると、旧ライターは起動できません（`writer-lease-lost`・`launchAttempted: false`・起動 0）。しかし新しいライターから見た意図は `INTENT_RECORDED` のままで、そのままでは「起動されたかもしれない」と区別できず、照合は `UNKNOWN_OUTCOME` に倒れて人の解決を待つことになります。そこで意図ごとに `dispatch_launch_stages`（スキーマ v9）へ次の 2 つを**フェンス付き**で永続化します（保存するのは識別子・整数・時刻だけで、自由文はありません）。
+  - **記録したライター**（`writer_epoch` と、リースのトークンの SHA-256 先頭 16 桁 `writer_ref`）: 起動クレームと同じトランザクションで書く。正常終了で epoch が 1 に戻っても、トークンのハッシュで別のライターと分かる。
+  - **起動開始マーカー**（`launch_started_at`）: 外部起動の呼出しの直前（最終確認と同じ同期区間・`await` なし）に書く。書込みはフェンス付きなので、リースを失った旧ライターはマーカーを書けず（`WriterLeaseLostError`）、したがって起動もできません。
+
+  `recoverOnRestart()` は、`lookup` による照合の前に、各 `INTENT_RECORDED` の意図を次の表で分類します。**自動で解放するのは `prior-writer-no-launch` だけ**で、それ以外は従来どおりの保守的な照合（`lookup`。見つからなければ `UNKNOWN_OUTCOME` のまま予約・スロットを保持し、自動では解放しません）です。
+
+  | 段階の記録 | 起動開始マーカー | 記録したライター | 分類 | 処理 |
+  |---|---|---|---|---|
+  | なし（旧スキーマ・`ControllerCore.dispatchTaskAttempt` の直経路） | - | - | `unknown` | 保守的な `lookup` |
+  | あり | あり | 任意 | `launch-started` | 保守的な `lookup`（`not-found` → `UNKNOWN_OUTCOME`） |
+  | あり | なし | リースなしのストレージ（epoch 0）/ 自分 / 自分がリースを保持していない | `unknown` | 保守的な `lookup` |
+  | あり | なし | リースを保持する**別の**ライター、かつ自分がいまのライター | `prior-writer-no-launch` | **意図を取消し、予約とスロットを解放し、attempt を終了**（チェックポイント `prior-writer-unlaunched-released`）。タスクは再ディスパッチできる（`plan_task` をやり直して新しい冪等キーで `dispatch_task`） |
+
+  マーカーを書いた後に引き継がれた場合（`runner.launch` の `await` 中など）は `launch-started` なので、起動されたかもしれないものとして保守的に扱います（起動が実際には起きていなくても自動では解放しません）。`recoverOnRestart()` の結果には `releasedUnlaunched`（解放した意図の識別子）が載ります。
+- **起動直後の自動照合（R8-2）**: `mochiya mcp --live` と `mochiya run --live` は、起動可能ライターになれたとき（`held`）に限り、起動直後に `recoverOnRestart()` を**1 回だけ**自動実行します（外部起動は一切せず、`lookup` による読み取りの照合だけです。`plan --dry-run`・`doctor --live`・リースを取れなかったプロセス・`:memory:` では実行しません）。結果は stderr に 1 行の構造化ログ（件数と固定コードだけ。識別子・冪等キーのハッシュ・生の値は含みません）で出ます。
+  ```
+  mochiya: startup-recovery {"status":"done","inspected":1,"releasedUnlaunched":1,"outcomes":{"UNKNOWN_OUTCOME":1},"unknownOutcome":1,"haltedRuns":0}
+  ```
+  `releasedUnlaunched`: 未起動と証明して解放した件数。`outcomes`: `lookup` の照合結果（遷移先の状態ごとの件数）。`unknownOutcome`: 人の判断が必要なまま残る件数。照合に失敗しても起動は止めず、`{"status":"failed","reason":"writer-lease-lost"|"recovery-error"}` を出します（意図・予約は変更されないか、保守的なままです）。
+- **`UNKNOWN_OUTCOME` の手動解決手順（R8-2）**: 自動では解決しない（マーカーがある・照合できなかった）意図は、予約・スロット・タスクの排他を保持したまま止まり、同じタスクの再ディスパッチは `TASK_HAS_UNRESOLVED_ATTEMPT` で拒否されます。次の順で、起動の有無を**人が確認してから**報告します（確認できないまま解放しないでください。二重起動になり得ます）。
+  1. `get_run_status`（`runId`）で、`dispatchIntents` の `UNKNOWN_OUTCOME` の意図と、その `attemptId` / `taskId` を確認する（`startup-recovery` の `unknownOutcome` 件数と一致します）。
+  2. T3 側で、そのタスクのスレッドが**起動されたか**・実行中か・終了したかを確認する（T3 のスレッド一覧・各スレッドの状態）。実行中なら、T3 側でスレッドを止め、終了を確認してから次へ進む。
+  3. `report_result` で結果を報告する（`externalTerminationConfirmed: true` が必須。`false` なら何も確定しません）。
+     - スレッドが**起動されていなかった／起動後に取消した**: `outcome: "cancelled"`。意図は `CANCELLED`、attempt は終了し、予約は**精算**（使用量の控除を保つ。起動された可能性が残るため解放ではない）、スロットは返ります。
+     - 完了していた: `outcome: "completed"`（`evidence.checks` を添える）。失敗していた: `outcome: "failed"`（`failure` を添える）。
+  4. その後、`plan_task`（同じ `runId`）で計画し直し、**新しい冪等キー**で `dispatch_task` する。使用量は予約の精算と次の観測で反映されます。
+  `report_result` を呼べるのは起動可能ライターだけです（それ以外のプロセスは `writer-lease-held`）。
 - **プール定義の不一致（多層防御）**: ライターは、DB に保存されたプール定義（必須の窓）が自分の設定（`models.pools`）と一致しなければ、外部起動せず `PRE_LAUNCH_REJECTED`（`error.message` は `pool-config-mismatch`）で予約・スロット・意図を解放・取消します（リースの外から DB が直接書き換えられた場合などの最後の防御）。
 - **複数の T3 スレッドが同じ DB に対して `mochiya mcp --live` を起動した場合**、最初に起動した 1 つだけが起動可能になり、残りは読み取り専用です。スレッドごとに独立して委譲したいときは、`--db` を別にしてください（Run・予約・スロットは DB 単位なので、使用量の予約は DB をまたいで共有されません）。
 - 非ライブ（既定）の構成にはリースは関係せず、動作は変わりません（リースの行も作りません）。非ライブのプロセスが同じ DB の状態変更ツールを実行することは、このリースでは防げません（`--live` を使う DB は、`--live` のプロセスだけが書く運用にしてください）。

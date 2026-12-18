@@ -13,6 +13,7 @@
  *   累積カウンタ（`internal_retry_count` / `replan_count`）の減少を拒否する（二重の防御）。
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
@@ -101,6 +102,8 @@ import {
 } from './writer-lease.ts';
 import type { WriterLeaseOptions, WriterLeaseState } from './writer-lease.ts';
 import { checkDbFiles } from './db-file-guard.ts';
+import { IntentNotLaunchableError } from './launch-stage.ts';
+import type { IntentLaunchStage, LaunchStageStorage } from './launch-stage.ts';
 import type { DbFileIdentity } from './db-file-guard.ts';
 
 // ---------------------------------------------------------------------------
@@ -595,6 +598,22 @@ CREATE TABLE IF NOT EXISTS writer_lease (
 ) STRICT;
 `;
 
+/**
+ * v9（AO-016 R8-2）: 外部起動の段階マーカー。意図ごとに、記録したライター（epoch とトークンのハッシュ）と、外部起動の直前に書く
+ * 起動開始マーカー（`launch_started_at`）を持つ。新しいライターは、マーカーが無く記録したライターが自分でない `INTENT_RECORDED` を
+ * 「起動されていない」と証明できる（旧ライターはリースを失った後はマーカーを書けない）。段階の行が無い意図（旧スキーマ・
+ * Controller 直経路）は証明できないので従来どおり保守的に照合する。保存するのは識別子・整数・時刻だけ（自由文なし）。
+ */
+const SCHEMA_V9 = `
+CREATE TABLE IF NOT EXISTS dispatch_launch_stages (
+  intent_id         TEXT PRIMARY KEY REFERENCES dispatch_intents(intent_id),
+  writer_epoch      INTEGER NOT NULL CHECK (writer_epoch >= 0),
+  writer_ref        TEXT NOT NULL,
+  recorded_at       TEXT NOT NULL,
+  launch_started_at TEXT
+) STRICT;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
@@ -604,6 +623,7 @@ const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 6, sql: SCHEMA_V6 },
   { version: 7, sql: SCHEMA_V7 },
   { version: 8, sql: SCHEMA_V8 },
+  { version: 9, sql: SCHEMA_V9 },
 ];
 
 interface TransactionAsyncContext {
@@ -633,6 +653,7 @@ export const DOMAIN_TABLES = [
   'unattributed_drift',
   'slot_policy',
   'writer_lease',
+  'dispatch_launch_stages',
 ] as const;
 export type DomainTable = (typeof DOMAIN_TABLES)[number];
 
@@ -1073,7 +1094,7 @@ export interface SqliteStorageOptions {
   writerLease?: WriterLeaseOptions;
 }
 
-export class SqliteStorage implements QuotaStorage {
+export class SqliteStorage implements QuotaStorage, LaunchStageStorage {
   readonly runs: RunRepository;
   readonly tasks: TaskRepository;
   readonly attempts: AttemptRepository;
@@ -1259,6 +1280,61 @@ export class SqliteStorage implements QuotaStorage {
       }
       throw error;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // 外部起動の段階マーカー（R8-2）
+  // -------------------------------------------------------------------------
+
+  /** 自分（このストレージの現在のライター）の識別。リースを持たない場合は epoch 0・ref `none`（記録したライターを証明できない）。 */
+  #writerIdentity(): { epoch: number; ref: string } {
+    if (this.#lease.status === 'held' && this.#leaseToken !== null) {
+      return { epoch: this.#lease.epoch, ref: createHash('sha256').update(this.#leaseToken).digest('hex').slice(0, 16) };
+    }
+    return { epoch: 0, ref: 'none' };
+  }
+
+  recordIntentStage(intentId: string, at: string): void {
+    const id = safeId(intentId, 'intentId');
+    const recordedAt = validate(DispatchIntentRecordSchema.shape.updatedAt, at, 'recordedAt');
+    const writer = this.#writerIdentity();
+    this.#run(
+      'INSERT INTO dispatch_launch_stages (intent_id, writer_epoch, writer_ref, recorded_at, launch_started_at) VALUES (?, ?, ?, ?, NULL)',
+      id,
+      writer.epoch,
+      writer.ref,
+      recordedAt,
+    );
+  }
+
+  markLaunchStarted(intentId: string, at: string): void {
+    const id = safeId(intentId, 'intentId');
+    const startedAt = validate(DispatchIntentRecordSchema.shape.updatedAt, at, 'launchStartedAt');
+    this.transaction(() => {
+      this.#fence(); // リースを失っていれば、意図の状態より先にこれで拒否する（何も書かない）
+      // 起動してよいのは、意図がまだ `INTENT_RECORDED` のときだけ（別のライターの照合が取消した意図に起動マーカーを付けない）
+      const intent = this.#get('SELECT status FROM dispatch_intents WHERE intent_id = ?', id);
+      if (intent === undefined || str(intent, 'status') !== 'INTENT_RECORDED') throw new IntentNotLaunchableError();
+      const stage = this.#get('SELECT launch_started_at FROM dispatch_launch_stages WHERE intent_id = ?', id);
+      if (stage === undefined) throw new IntentNotLaunchableError();
+      if (strOrNull(stage, 'launch_started_at') !== null) return;
+      this.#requireChanged(
+        this.#run('UPDATE dispatch_launch_stages SET launch_started_at = ? WHERE intent_id = ? AND launch_started_at IS NULL', startedAt, id),
+        'launch stage',
+      );
+    });
+  }
+
+  classifyIntentLaunchStage(intentId: string): IntentLaunchStage {
+    const row = this.#get('SELECT writer_epoch, writer_ref, launch_started_at FROM dispatch_launch_stages WHERE intent_id = ?', intentId);
+    if (row === undefined) return 'unknown';
+    if (strOrNull(row, 'launch_started_at') !== null) return 'launch-started';
+    // 「起動されていない」と証明できるのは、リースを保持する（フェンスで旧ライターを締め出せる）いまのライターだけ
+    if (this.#lease.status !== 'held' || !this.holdsWriterLease()) return 'unknown';
+    // リースなしで記録された意図（epoch 0）は、記録したライターが生きていてもフェンスされないので証明できない
+    if (num(row, 'writer_epoch') < 1) return 'unknown';
+    const self = this.#writerIdentity();
+    return num(row, 'writer_epoch') === self.epoch && str(row, 'writer_ref') === self.ref ? 'unknown' : 'prior-writer-no-launch';
   }
 
   isInTransaction(): boolean {

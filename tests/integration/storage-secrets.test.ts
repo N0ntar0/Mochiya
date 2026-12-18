@@ -402,6 +402,8 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     rawKeyInsertError = error;
   }
   storage.dispatchIntents.insert(withUnlisted({ ...directIntent, idempotencyKeyHash: hashIdempotencyKey(idemKey3) }, 'intent'));
+  // --- dispatch_launch_stages（R8-2: 外部起動の段階マーカー。識別子・整数・時刻だけを保存する）------------------
+  storage.recordIntentStage('intent-direct', NOW);
 
   // --- decisions ------------------------------------------------------------
   const dry = controller.planDryRun({

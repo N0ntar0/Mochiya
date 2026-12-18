@@ -71,6 +71,8 @@ import { sanitizeObservedRoute, sanitizeObservedValue } from '../core/redaction/
 import { hashIdempotencyKey, redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
 import { routeTask } from '../core/router/router.ts';
 import type { RouterRoute, RouterTask } from '../core/router/router.ts';
+import { IntentNotLaunchableError, hasLaunchStageSupport } from '../storage/launch-stage.ts';
+import type { LaunchStageStorage } from '../storage/launch-stage.ts';
 import { WriterLeaseLostError, WriterLeaseNotHeldError } from '../storage/writer-lease.ts';
 import {
   UNRESOLVED_DISPATCH_INTENT_STATUSES,
@@ -820,6 +822,11 @@ interface RecoveryResult {
   reconciliations: unknown[];
   reservations: Array<{ reservationId: string; from: string; to: string }>;
   haltedRuns: string[];
+  /**
+   * 前のライターが起動クレームまで記録したが、外部起動の呼出しの前にリースを失ったため**起動されていないと証明できた**意図（R8-2）。
+   * 意図の取消・予約とスロットの解放・attempt の終了まで済み、タスクは再ディスパッチできる。マーカーがある意図はここに入らない。
+   */
+  releasedUnlaunched: Array<{ intentId: string; attemptId: string; taskId: string }>;
 }
 
 export class MochiyaOrchestratorService {
@@ -831,6 +838,8 @@ export class MochiyaOrchestratorService {
   readonly #sources: readonly QuotaSource[];
   readonly #launchSources: ((route: RouteKey) => readonly QuotaSource[]) | null;
   readonly #writerLease: WriterLeaseGuard | null;
+  /** 外部起動の段階マーカー（R8-2）を扱えるストレージ。扱えなければ null（マーカーは書かれず、再起動照合は常に保守的）。 */
+  readonly #launchStages: LaunchStageStorage | null;
   readonly #tokenMinter: LaunchTokenMinter;
   readonly #now: () => Date;
   readonly #newId: (prefix: string) => string;
@@ -857,6 +866,7 @@ export class MochiyaOrchestratorService {
     this.#sources = options.quotaSources ?? [];
     this.#launchSources = options.launchQuotaSources ?? null;
     this.#writerLease = options.writerLease ?? null;
+    this.#launchStages = hasLaunchStageSupport(options.storage) ? options.storage : null;
     this.#tokenMinter = options.launchTokenIssuer ?? createLaunchTokenIssuer().minter;
     this.#now = options.now ?? (() => new Date());
     this.#newId = options.idFactory ?? defaultIdFactory;
@@ -1575,6 +1585,9 @@ export class MochiyaOrchestratorService {
             createdAt: at,
             updatedAt: at,
           });
+          // R8-2: この意図を記録したライター（フェンス付き・同じトランザクション）。外部起動の前にリースを失った場合に、
+          // 新しいライターが「起動されていない」ことを証明するための記録
+          this.#launchStages?.recordIntentStage(intentId, at);
           // R1-5 / R1-9 / R2-1: 要求ルート・プロバイダー/モデル指紋・権限モード・要求フィンガープリントを同一トランザクションで永続化する。
           const pmId = canonicalProviderModelId(step.route.providerInstanceId, step.route.modelId);
           this.#storage.checkpoints.insert({
@@ -1663,6 +1676,11 @@ export class MochiyaOrchestratorService {
       // R4-1: 外部起動の呼出しの直前の最終確認（await なし）。観測ソースを持たない構成でもここで必ず確認する
       const finalDenied = this.#launchDenied(permit, plan);
       if (finalDenied !== null) return this.#preLaunchRejected(intent, reservationId, { name: 'LaunchPermissionRevoked', message: finalDenied });
+      // R8-2: 起動開始マーカーを**フェンス付き**で書く（最終確認から外部起動の呼出しまで await なし）。リースを失った旧ライターはここで
+      // `WriterLeaseLostError` になり、起動しない（`launchAttempted: false`）。マーカーが無いまま引き継がれた意図は、新しいライターが
+      // 「起動されていない」と証明して解放できる。マーカーを書いた後に引き継がれた意図は、保守的な照合（lookup）に委ねる。
+      const markerDenied = this.#markLaunchStarted(intentId);
+      if (markerDenied !== null) return this.#preLaunchRejected(intent, reservationId, { name: 'LaunchPermissionRevoked', message: markerDenied });
       permit.phase = 'launching';
       progress.launchAttempted = true;
       try {
@@ -1926,6 +1944,22 @@ export class MochiyaOrchestratorService {
     return null;
   }
 
+  /**
+   * 起動開始マーカーを書く（フェンス付き・同期）。書けたら null。意図がもう `INTENT_RECORDED` でない（別の照合が取消した）なら固定コード
+   * `intent-not-owned`（起動しない）。リースの喪失・非保持は例外（`WriterLeaseLostError` 等）のまま呼出し元へ伝える（何も書かれない）。
+   * 段階マーカーを扱えないストレージでは何もしない（再起動照合は常に保守的になる）。
+   */
+  #markLaunchStarted(intentId: string): string | null {
+    if (this.#launchStages === null) return null;
+    try {
+      this.#launchStages.markLaunchStarted(intentId, this.#iso());
+      return null;
+    } catch (error) {
+      if (error instanceof IntentNotLaunchableError) return 'intent-not-owned';
+      throw error;
+    }
+  }
+
   /** 応答喪失: 意図を `UNKNOWN_OUTCOME`、予約を `unknown_outcome` にする。予約・スロット・タスク排他は解放しない。 */
   #launchOutcomeUnknown(intent: DispatchIntentRecord, reservationId: string, error: { name: string; message: string }): MochiyaToolResult {
     this.#storage.transaction(() => {
@@ -1969,24 +2003,52 @@ export class MochiyaOrchestratorService {
    * 未起動と確定した意図の後始末（冪等）。意図が `INTENT_RECORDED` なら CANCELLED、予約が held / claimed なら解放し
    * （スロットも解放される）、チェックポイントを残す。`cancelRun` が撤回済みの起動中の意図を確定させるときにも使う（R4-1）。
    */
-  #finalizePreLaunch(intent: DispatchIntentRecord, reservationId: string, errorName: string): void {
+  #finalizePreLaunch(intent: DispatchIntentRecord, reservationId: string | null, errorName: string, checkpointReason = 'pre-launch-rejected'): void {
     this.#storage.transaction(() => {
       const current = this.#requireIntent(intent.idempotencyKeyHash);
       if (current.status === 'INTENT_RECORDED') {
         this.#applyIntent(current, 'CANCELLED', {});
       }
-      const r = this.#quota.getReservation(reservationId);
-      if (r !== null && (r.status === 'held' || r.status === 'claimed')) {
+      const r = reservationId === null ? null : this.#quota.getReservation(reservationId);
+      if (reservationId !== null && r !== null && (r.status === 'held' || r.status === 'claimed')) {
         this.#quota.release(reservationId, 'pre-launch-rejected');
         this.#storage.attempts.update(intent.attemptId, { reservationStatus: 'released' });
       }
       this.#controller.recordCheckpoint({
         runId: intent.runId,
         taskId: intent.taskId,
-        reason: 'pre-launch-rejected',
+        reason: checkpointReason,
         summary: `attempt ${intent.attemptId}: pre-launch rejection confirmed (${errorName}); reservation and slot released`,
       });
     });
+  }
+
+  /**
+   * 前のライターが起動クレームまで記録して外部起動の前にリースを失った意図を、「起動されていない」と証明して解放する（R8-2）。
+   * 証明の条件は `LaunchStageStorage.classifyIntentLaunchStage` が `prior-writer-no-launch` を返すこと（起動開始マーカーが無く、
+   * 記録したライターが自分でなく、自分がリースを保持している）。旧ライターはリースを失った後はマーカーを書けない（フェンス）ので、
+   * 起動されることもない。解放するのは意図の取消・予約とスロットの解放・attempt の終了で、タスクは再ディスパッチできる。
+   * マーカーがある意図・段階の記録が無い意図は触らない（従来どおり `lookup` による保守的な照合へ）。再起動照合の全体排他の下で呼ぶ。
+   */
+  #releaseUnlaunchedIntents(): Array<{ intentId: string; attemptId: string; taskId: string }> {
+    const stages = this.#launchStages;
+    if (stages === null) return [];
+    const released: Array<{ intentId: string; attemptId: string; taskId: string }> = [];
+    for (const intent of this.#storage.dispatchIntents.listByStatus('INTENT_RECORDED')) {
+      if (this.#inflight.has(intent.intentId)) continue;
+      this.#storage.transaction(() => {
+        // 判定と解放を同じトランザクションで行う（判定の後に状態が変わらない）
+        const current = this.#storage.dispatchIntents.getByIdempotencyKeyHash(intent.idempotencyKeyHash);
+        if (current === null || current.status !== 'INTENT_RECORDED') return;
+        if (stages.classifyIntentLaunchStage(current.intentId) !== 'prior-writer-no-launch') return;
+        const reservation = this.#storage.quota
+          .listReservationsByStatus(['held', 'claimed'])
+          .find((r) => r.attemptId === current.attemptId);
+        this.#finalizePreLaunch(current, reservation?.reservationId ?? null, 'prior-writer-no-launch', 'prior-writer-unlaunched-released');
+        released.push({ intentId: current.intentId, attemptId: current.attemptId, taskId: current.taskId });
+      });
+    }
+    return released;
   }
 
   /**
@@ -2086,6 +2148,8 @@ export class MochiyaOrchestratorService {
   }
 
   async #recoverLocked(): Promise<RecoveryResult> {
+    // R8-2: 外部起動の前に旧ライターがリースを失った（起動マーカーが無い）意図は、照合の前に「未起動」として解放する
+    const releasedUnlaunched = this.#releaseUnlaunchedIntents();
     const report = await this.#controller.recoverOnRestart();
     const reservations: Array<{ reservationId: string; from: string; to: string }> = [];
     for (const r of this.#storage.quota.listReservationsByStatus(['claimed', 'active', 'unknown_outcome'])) {
@@ -2115,6 +2179,7 @@ export class MochiyaOrchestratorService {
       reconciliations: redactValue(report.reconciliations.map((rec) => this.#sanitizeReconciliation(rec))) as unknown[],
       reservations,
       haltedRuns: [...haltedRuns],
+      releasedUnlaunched,
     };
   }
 

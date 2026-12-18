@@ -36,10 +36,10 @@ import { displayRouteId } from '../core/quota/cache.ts';
 import { canonicalRouteId } from '../core/recovery/failure-classifier.ts';
 import { billingRejectReason } from '../core/quota/reservation.ts';
 import type { RouterRoute } from '../core/router/router.ts';
-import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL, createLaunchTokenIssuer } from '../mcp/service.ts';
+import { MochiyaOrchestratorService, WRITER_LEASE_REFUSAL, WriterLeaseHeldError, createLaunchTokenIssuer } from '../mcp/service.ts';
 import type { LaunchToken, LaunchTokenVerifier, ObservingQuotaSource, QuotaObservation, RouteCatalogProvider, RouteCatalogSnapshot } from '../mcp/service.ts';
 import type { CatalogSubmissionPort } from '../mcp/stdio-server.ts';
-import { SqliteStorage, dbNeedsWriterLease } from '../storage/index.ts';
+import { SqliteStorage, WriterLeaseLostError, dbNeedsWriterLease } from '../storage/index.ts';
 import type { WriterLeaseDenial, WriterLeaseOptions } from '../storage/index.ts';
 import type { DoctorCatalog, DoctorLiveInput } from './doctor.ts';
 import type { CliRuntime } from './index.ts';
@@ -998,6 +998,24 @@ export interface LiveRuntimeOptions extends Omit<LiveContextOptions, 'policy' | 
   writerLeaseOptions?: WriterLeaseOptions;
 }
 
+/**
+ * 起動直後の再起動照合（`recoverOnRestart()`）の結果の要約（R8-2）。秘密値・自由文を含まない（件数と固定コードだけ）。
+ * `skipped`: 起動可能ライターではない（照合しない）。`failed`: 照合を完了できなかった（意図・予約は変更されないか、保守的なまま）。
+ * `done`: `releasedUnlaunched` は「外部起動の前にリースを失った旧ライターの、未起動と証明できた意図」を解放した件数、`outcomes` は
+ * `lookup` による照合の結果（遷移先の状態ごとの件数）、`unknownOutcome` は人の判断が必要なまま残る件数（`report_result` で解決する）。
+ */
+export type StartupRecoverySummary =
+  | { status: 'skipped'; reason: 'writer-lease-not-held' | 'no-persistent-db' }
+  | { status: 'failed'; reason: 'writer-lease-lost' | 'recovery-error' }
+  | {
+      status: 'done';
+      inspected: number;
+      releasedUnlaunched: number;
+      outcomes: Record<string, number>;
+      unknownOutcome: number;
+      haltedRuns: number;
+    };
+
 export interface LiveRuntime extends CliRuntime {
   catalogSubmission: CatalogSubmissionPort;
   /** `--catalog` の読込結果（未指定なら null）。 */
@@ -1008,6 +1026,29 @@ export interface LiveRuntime extends CliRuntime {
    * （または判定不能）ため、状態変更ツールは `writer-lease-held` で拒否され、外部起動しない。`not-required`: `:memory:` の DB。
    */
   writerLease?: { status: 'held' | 'not-required' } | { status: 'not-held'; denial: WriterLeaseDenial };
+  /**
+   * 起動可能ライターになれたとき、起動直後に 1 回だけ `recoverOnRestart()` で未解決の意図を照合する（R8-2。`mcp --live` / `run --live` が呼ぶ）。
+   * 外部起動の前にリースを失った旧ライターの意図は、未起動と証明できれば解放され、タスクは再ディスパッチできる。起動は一切しない。
+   * 失敗しても例外にせず（起動を止めない）、要約だけを返す。
+   */
+  recoverOnStartup?(): Promise<StartupRecoverySummary>;
+}
+
+/** `recoverOnRestart()` の結果を要約する（件数だけ。意図・attempt の識別子や照合の生の値は載せない）。 */
+function summarizeRecovery(result: Awaited<ReturnType<MochiyaOrchestratorService['recoverOnRestart']>>): StartupRecoverySummary {
+  const outcomes: Record<string, number> = {};
+  for (const rec of result.reconciliations) {
+    const to = typeof rec === 'object' && rec !== null ? (rec as { to?: unknown }).to : undefined;
+    if (typeof to === 'string') outcomes[to] = (outcomes[to] ?? 0) + 1;
+  }
+  return {
+    status: 'done',
+    inspected: result.inspected,
+    releasedUnlaunched: result.releasedUnlaunched.length,
+    outcomes,
+    unknownOutcome: outcomes['UNKNOWN_OUTCOME'] ?? 0,
+    haltedRuns: result.haltedRuns.length,
+  };
 }
 
 /** 実行時構成（`--live`）: SQLite + ライブカタログ（提出されたスナップショット）+ QuotaSource + `T3AgentRunner`。 */
@@ -1053,6 +1094,15 @@ export function createLiveRuntime(options: LiveRuntimeOptions): LiveRuntime {
       catalogLoad,
       diagnose: () => context.diagnose(),
       writerLease,
+      recoverOnStartup: async () => {
+        if (writerLease.status === 'not-required') return { status: 'skipped', reason: 'no-persistent-db' };
+        if (writerLease.status !== 'held') return { status: 'skipped', reason: 'writer-lease-not-held' };
+        try {
+          return summarizeRecovery(await service.recoverOnRestart());
+        } catch (error) {
+          return { status: 'failed', reason: error instanceof WriterLeaseLostError || error instanceof WriterLeaseHeldError ? 'writer-lease-lost' : 'recovery-error' };
+        }
+      },
     };
   } catch (error) {
     storage?.close();

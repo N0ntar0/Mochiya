@@ -11,7 +11,7 @@
 ## 使い方
 
 ```bash
-# 層別統計（テキスト / JSON）。読み取り専用で、書込みリースを取らない
+# 層別統計（テキスト / JSON）。読み取り専用接続で開き、DB を一切変更しない
 node src/cli/index.ts stats --db .mochiya/state.sqlite
 node src/cli/index.ts stats --db .mochiya/state.sqlite --json
 
@@ -26,7 +26,9 @@ node src/cli/index.ts stats --db .mochiya/state.sqlite --policies
 ```
 
 - `--db` を省略すると環境変数 `MOCHIYA_DB_PATH`、それも無ければ空の `:memory:`（何も出ません）。**DB ファイルが無ければ作らずに終了コード 1** で終わります。
-- 終了コード: `0` 成功 / `1` 実行時エラー（DB が無い等）/ `2` 使い方の誤り（不正な `--kind` / `--min-sample`・未知のフラグ。`--live` は不要なので受け付けません）。
+- **読み取り専用接続（SQLite の `readOnly`）で開きます。** ジャーナルモードの変更（WAL への切替え）・スキーマ移行・書込みリースの取得・ポリシー履歴の追記は一切しません（DB ファイルはバイト単位で変わりません）。**スキーマが未作成（空の DB）または古い（移行が必要）DB は、DB を変更せず固定文言を stderr に出して終了コード 1** で終わります。その場合は、書込み可能な Mochiya のコマンド（`mochiya mcp` など）で一度開いて移行してから、もう一度 `stats` を実行してください。
+- 終了コード: `0` 成功 / `1` 実行時エラー（DB が無い・スキーマが未作成か古い 等）/ `2` 使い方の誤り（不正な `--kind` / `--route` / `--min-sample`・未知のフラグ。`--live` は不要なので受け付けません）。
+- `--route` は**正規ルート ID（`rt_` + 32 桁の 16 進）または `<provider>::<model>::<effort>`** だけを受け付けます。それ以外の文字列（人名などの自由入力）は使い方の誤り（終了コード 2）で、入力値はエラーにも出力にも出ません。結果の `filters.route`（JSON）には、入力値ではなく**一致した記録の正規ルート ID**（複数なら `,` 区切り）を出し、一致する記録が無ければ固定の `unmatched` を出します。`get_model_statistics` の `statisticsMethod.filters`（`routeId` / `runId`）も同じ規則です（存在しない `runId` も `unmatched`）。`kind` は列挙値なのでそのまま出ます。
 - 同じ内容は MCP ツール `get_model_statistics`（`kind` / `routeId` / `minSampleSize` / `runId` / `includePolicyHistory`）でも取れます。従来の `statistics`（種別または計画 × ルートの試行数・成功率）は変わらず、新しい層別統計は `strata` に入ります。
 
 ---
@@ -52,6 +54,21 @@ node src/cli/index.ts stats --db .mochiya/state.sqlite --policies
 ### 検証待ちの記録
 
 再起動時の照合で完了が確定した試行は、証跡が無いので品質ゲートが未確定（`unknown`）のまま記録され、**成功率の母数には入りません**（`unverified` として件数だけ表示）。後から証跡つきの `report_result` / `mochiya report`（[AO-023](live-runtime-guide.md#完了の確定-mochiya-status--mochiya-reportao-023)）で確定すると、**一度だけ**検証結果が反映されます。確定済みの値は書き換えられません。
+
+「一度だけ」はコードとトリガーの両方で強制されます。
+
+- 反映後の品質ゲートは `passed` / `failed` だけです。検証待ちのまま（`incomplete` / `unknown`）の報告は、記録に触れません（ストレージも拒否し、直接 SQL での更新もトリガーが拒否します）。
+- 観測消費の反映は `observed_at` が入る更新だけが通り、反映後の再更新・`observed_at` が `NULL` のままの更新はトリガーが拒否します。
+
+**再報告で省略した任意の証跡（`reviewIndependence` / `rework` / `apiListPriceUsd`）は、既存の値を保ちます。** 併合の規則は「**既知の値は上書きしない**」です。
+
+| 項目 | 規則 |
+|---|---|
+| `reviewIndependence` / `rework` | 既存が `unknown` のときだけ、再報告の明示値で埋める。既存が既知（`independent` / `yes` など）なら、省略しても別の明示値を渡しても既存を保つ |
+| `apiListPriceUsd` | 既存が `null` のときだけ、再報告の明示値で埋める。既知の値は保つ |
+| 検査件数（`tests`） | 再報告が検査を報告していればそれ（検証の証跡）に置き換え、無ければ既存を保つ |
+
+検証待ちのまま終わる報告（検査が無い・未実行を含む）で渡した任意の証跡は、その時点では記録に反映されず、検証を確定する報告（`passed` / `failed`）のときに、上の規則で併合されます。Task の前進・チェックポイント・この記録の更新は 1 つのトランザクションで、途中で失敗すると全体が巻き戻って再報告できます。
 
 ---
 
@@ -102,7 +119,7 @@ consumption attribution: exact 0 / aggregate-delta 5 (個別消費は分離不�
 | `aggregate-delta` | 使用枠の観測差分（起動直前の残量 − 確定後の最新の検証済み観測）。他の試行・管理外の消費と分離できない集計の推定 |
 | `unknown` | 観測できていない（まだ反映されていない / 基準が無い / 窓期間・プラン世代が変わった / 残量が増えた） |
 
-観測消費は確定の**後から、一度だけ**反映されます（確定から反映遅延 `quota.reflectionLagSeconds` を過ぎた、検証済み・手動入力でない観測が取り込まれたとき。`get_quota_status` の再取得や起動直前の再取得のあとに自動で反映）。反映までは `unknown` です。観測が 7 日出なければ、未観測のまま確定します。
+観測消費は確定の**後から、一度だけ**反映されます（確定から反映遅延 `quota.reflectionLagSeconds` を過ぎた、検証済み・手動入力でない観測が取り込まれたとき。`get_quota_status` の再取得や起動直前の再取得のあとに自動で反映）。反映までは `unknown` です。観測が 7 日出なければ、未観測のまま確定します。反映待ちの記録は確定の古い順にカーソルで走査するため、観測が止まったプールの古い保留が、他のプールの観測可能な記録を塞ぐことはありません（1 回の走査は最大 50 バッチ × 200 件）。
 
 `aggregate-delta` には次を併記します。
 

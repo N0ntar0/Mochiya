@@ -1,7 +1,7 @@
 # Mochiya | GitHub Issue 索引・ロードマップ
 
 > **仕様正本は [GitHub Issues](https://github.com/N0ntar0/Mochiya/issues) です。**
-> 本ファイルは、論理 ID（`AO-001`〜`AO-015`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
+> 本ファイルは、論理 ID（`AO-001`〜`AO-016`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
 
 ## ドキュメントの役割分担
 
@@ -15,7 +15,7 @@
 
 ---
 
-## Issue 一覧（AO-001〜AO-015）
+## Issue 一覧（AO-001〜AO-016）
 
 | 論理 ID | GitHub Issue | Milestone | 状態 | 依存 | 主な関連文書 |
 |---|---|---|---|---|---|
@@ -26,14 +26,15 @@
 | **AO-005** | [#5 ルーティング・使用枠管理仕様](https://github.com/N0ntar0/Mochiya/issues/5) | Phase 1 - Skill MVP（Closed） | Closed | #3, #4 | [AO-005-routing-and-quota.md](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-006** | [#6 Skill MVP](https://github.com/N0ntar0/Mochiya/issues/6) | Phase 1 - Skill MVP（Closed） | Closed | #2, #3, #4, #5 | [SKILL.md](skills/mochiya/SKILL.md), [利用ガイド](docs/manual/phase1-skill-guide.md), [実機検証](docs/research/phase1-skill-verification.md) |
 | **AO-007** | [#7 Controller Core・永続化・状態管理](https://github.com/N0ntar0/Mochiya/issues/7) | Phase 2A - Controller Core（Closed） | Closed | #4, #5 | [AO-004](docs/specs/AO-004-task-analysis-and-modes.md), [AO-005](docs/specs/AO-005-routing-and-quota.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
-| **AO-008** | [#8 Quota Manager・Model Router](https://github.com/N0ntar0/Mochiya/issues/8) | Phase 2B - Quota and Routing | Open | #3, #5, #7 | [AO-005](docs/specs/AO-005-routing-and-quota.md), [quota-access.md](docs/research/quota-access.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
-| **AO-009** | [#9 MCP・CLI・T3 Adapter](https://github.com/N0ntar0/Mochiya/issues/9) | Phase 2C - MCP and T3 Integration | Open | #2, #7, #8 | [ADR-001](docs/adr/001-t3-integration.md), [thread-control.md](docs/research/thread-control.md), [enforcement.md](docs/research/enforcement.md) |
-| **AO-010** | [#10 自律実行・品質ゲート・フェイルオーバー](https://github.com/N0ntar0/Mochiya/issues/10) | Phase 3 - Autonomous Execution | Open | #9 | [delegation.md](docs/research/delegation.md), [recovery.md](docs/research/recovery.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
+| **AO-008** | [#8 Quota Manager・Model Router](https://github.com/N0ntar0/Mochiya/issues/8) | Phase 2B - Quota and Routing（Closed） | Closed | #3, #5, #7 | [AO-005](docs/specs/AO-005-routing-and-quota.md), [quota-access.md](docs/research/quota-access.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
+| **AO-009** | [#9 MCP・CLI・T3 Adapter](https://github.com/N0ntar0/Mochiya/issues/9) | Phase 2C - MCP and T3 Integration（Closed） | Closed | #2, #7, #8 | [ADR-001](docs/adr/001-t3-integration.md), [thread-control.md](docs/research/thread-control.md), [enforcement.md](docs/research/enforcement.md) |
+| **AO-010** | [#10 自律実行・品質ゲート・フェイルオーバー](https://github.com/N0ntar0/Mochiya/issues/10) | Phase 3 - Autonomous Execution（Closed） | Closed | #9 | [delegation.md](docs/research/delegation.md), [recovery.md](docs/research/recovery.md), [回帰ゲート](poc/phase2-regression-gates/README.md) |
 | **AO-011** | [#11 T3 Workflows統合・E2E（オプション）](https://github.com/N0ntar0/Mochiya/issues/11) | Phase 3 - Autonomous Execution | Open | #10 | [workflows.md](docs/research/workflows.md), [ADR-001](docs/adr/001-t3-integration.md) |
 | **AO-012** | [#12 実績収集・統計・評価](https://github.com/N0ntar0/Mochiya/issues/12) | Phase 4 - Analytics and Optimization | Open | #10（#11 は任意連携） | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-013** | [#13 自動最適化（オプション）](https://github.com/N0ntar0/Mochiya/issues/13) | Phase 4 - Analytics and Optimization | Open（保留可） | #12 | [AO-005](docs/specs/AO-005-routing-and-quota.md) |
 | **AO-014** | [#14 インストール・汎用化](https://github.com/N0ntar0/Mochiya/issues/14) | Phase 5 - Distribution | Open | #10, #12（#11 は任意連携） | [AO-001](docs/specs/AO-001-design-principles.md), [providers.md](docs/research/providers.md) |
 | **AO-015** | [#15 Public化準備・プライバシー保護・OSS配布整備](https://github.com/N0ntar0/Mochiya/issues/15) | Phase 5 - Distribution | Open（進行中） | #7, #14（Phase 2A 完了後に先行実施） | [公開前最終チェックリスト](docs/release/public-readiness-checklist.md), [LICENSE](LICENSE), [AO-001](docs/specs/AO-001-design-principles.md) |
+| **AO-016** | [#22 実行時構成の実接続（ライブカタログ・AgentRunner・QuotaSource）と明示 opt-in](https://github.com/N0ntar0/Mochiya/issues/22) | Phase 3 - Autonomous Execution | Open | #8, #9, #10 | [ADR-001](docs/adr/001-t3-integration.md), [AO-005](docs/specs/AO-005-routing-and-quota.md), [quota-access.md](docs/research/quota-access.md) |
 
 ---
 
@@ -51,9 +52,9 @@
 Phase 0 (Closed): #1 [AO-001] → #2 [AO-002] / #3 [AO-003]
 Phase 1 (Closed): #4 [AO-004] / #5 [AO-005] → #6 [AO-006] (Skill MVP 実用開始)
 Phase 2A (Closed): #7 [AO-007] (Controller Core・永続化・状態管理 + CI / AGENTS.md)
-Phase 2B:         #8 [AO-008] (Quota Manager・Model Router・原子予約)
-Phase 2C:         #9 [AO-009] (MCP・CLI・T3 Adapter)
-Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート) → #11 [AO-011] (任意 Workflows)
-Phase 4:          #12 [AO-012] (実績統計) → #13 [AO-013] (任意自動最適化)
+Phase 2B (Closed): #8 [AO-008] (Quota Manager・Model Router・原子予約)
+Phase 2C (Closed): #9 [AO-009] (MCP・CLI・T3 Adapter)
+Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in) / #11 [AO-011] (任意 Workflows)
+Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用) → #13 [AO-013] (任意自動最適化)
 Phase 5:          #14 [AO-014] (インストール・汎用化) → #15 [AO-015]（Public化準備・別途承認）
 ```

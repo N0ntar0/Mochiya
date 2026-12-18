@@ -7,6 +7,8 @@
  * - `tools/call` は `MochiyaOrchestratorService.callTool` へ委ね、引数は Zod で厳格に検証する。
  *   結果は MCP の `content: [{ type: 'text' }]` と `structuredContent` の両方で返し、例外は `isError: true` と
  *   伏せ字化済みメッセージだけを返す（生のエラーオブジェクト・stderr を返さない）。
+ * - `submit_catalog_snapshot`（AO-016）は `--live` 起動時（`catalogSubmission` 注入時）だけ `tools/list` に載せる。
+ *   それ以外で呼ばれた場合は、構造化された拒否 `live-mode-required` を返す（既定の 9 ツールは変わらない）。
  */
 import type { Readable, Writable } from 'node:stream';
 import { redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';

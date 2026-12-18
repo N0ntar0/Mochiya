@@ -20,13 +20,138 @@
 2. **`--models` で個人用設定を指定する**: `--live` を付けるコマンドには、毎回 `--models .mochiya/models.yaml` を渡します（省略すると匿名テンプレートが使われ、自分の契約とは一致しません）。
 3. **カタログのスナップショットを渡す**: スナップショットがないと全ルートが `catalog-missing` です（[ライブカタログの取得経路](#ライブカタログの取得経路)）。
 4. **最初に使用量を一度取得する**: スナップショットを渡しただけでは、使用量が未取得のためルートは選択されません（使用量不明は 100% とみなさない）。初回は `plan_task` の `refreshQuota: true`、または `get_quota_status` の `refresh: true` で使用量を取得してください。以降は 300 秒（`quota.maxAgeSeconds`）を超えるたびに再取得が必要です。
-5. **推奨する実行順は `doctor` → `plan --dry-run` → `run`**:
+5. **推奨する実行順は `doctor` → `plan --dry-run` → `run`**（`plan` と `run` は**入力ファイルの形が違う**ので、別のファイルを使います。次の例では `plan.yaml` / `run.yaml`）:
    ```bash
    node src/cli/index.ts doctor --live --catalog caps.json --models .mochiya/models.yaml
-   node src/cli/index.ts plan --dry-run --live --catalog caps.json --input <task.yaml> --models .mochiya/models.yaml
-   node src/cli/index.ts run --live --catalog caps.json --input <task.yaml> --models .mochiya/models.yaml
+   node src/cli/index.ts plan --dry-run --live --catalog caps.json --input plan.yaml --models .mochiya/models.yaml
+   node src/cli/index.ts run --live --catalog caps.json --input run.yaml --models .mochiya/models.yaml
    ```
    `doctor` で課金区分・使用量・カタログが想定どおりかを確認し、`plan --dry-run`（エージェントを起動しない）でルート選択を確認してから、`run` で実際に起動します。`doctor` に WARN があるまま `run` へ進まないでください。
+
+### 入力ファイルの形（匿名の最小例）
+
+どちらも YAML（JSON も可）です。値はすべて匿名のプレースホルダー（`example-pool` など）なので、自分のタスクに合わせて書き換えてください。`poolId` は `models.yaml` の `pools[].id` に、時刻は現在時刻（ISO 8601）にします。
+
+**`plan.yaml`（`plan --dry-run` 用）— `plan_task` の引数そのもの**。使用量が未取得のときは `refreshQuota: true` を**トップレベル**に置くと、計画の前に使用量を取得します（手順 4）。
+
+```yaml
+# plan_task の引数（plan --dry-run が読む）
+analysis:
+  schemaVersion: 1
+  taskId: example-task-1
+  objective: Add a small helper function
+  kind: feature
+  complexity: { score: 1, rationale: small change, confidence: high }
+  implementationLoad: { score: 1, rationale: small change, confidence: high }
+  risk: { level: normal, floorReasons: [] }
+  scope: { repo: example-repo, allowedPaths: [src/example], readOnlyPaths: [], excludedPaths: [], dependencies: [], outOfScope: [] }
+  separability: { level: none }
+  ambiguity: { level: low, openQuestions: [] }
+  requiredCapabilities: []
+  acceptanceCriteria: [tests pass]
+  estimatedDemand:
+    entries:
+      - { poolId: example-pool, role: parent-analysis, unit: window-percent, low: 0.1, high: 0.5, uncertainty: low, basis: heuristic }
+    totalUpperByPool: { example-pool: 1 }
+  assumptions: []
+  analysis: { method: parent-ai, stage: S0, analyzedAt: "2026-12-18T00:00:00Z" }
+environment:
+  isGitRepo: true
+  hasInitialCommit: true
+  baseCommit: abc1234
+  dirty: false
+  dirtyPaths: []
+  inProgressOperation: null
+  worktreeAvailable: true
+  freeChildSlots: 2
+  maxChildConcurrency: 2
+  observedAt: "2026-12-18T00:00:00Z"
+refreshQuota: true
+```
+
+**`run.yaml`（`run` 用）— `{ plan, packet, idempotencyKey? }`**。`plan:` の中身は `plan.yaml` と同じ（`refreshQuota: true` もここに置く）で、`packet:` が子へ渡すタスクパケット、`idempotencyKey` は省略可（省略すると自動生成）です。取り違えると、`plan --dry-run` に `run.yaml` を渡したときは `ToolInputError: invalid tool arguments`（終了コード 1）、`run` に `plan.yaml` を渡したときは `--input must contain ...` の使い方の誤り（終了コード 2）になります。いずれも何も起動しません。
+
+```yaml
+# run が読む: plan（plan_task の引数）・packet（タスクパケット）・idempotencyKey（任意）
+plan:
+  analysis:
+
+    schemaVersion: 1
+
+    taskId: example-task-1
+
+    objective: Add a small helper function
+
+    kind: feature
+
+    complexity: { score: 1, rationale: small change, confidence: high }
+
+    implementationLoad: { score: 1, rationale: small change, confidence: high }
+
+    risk: { level: normal, floorReasons: [] }
+
+    scope: { repo: example-repo, allowedPaths: [src/example], readOnlyPaths: [], excludedPaths: [], dependencies: [], outOfScope: [] }
+
+    separability: { level: none }
+
+    ambiguity: { level: low, openQuestions: [] }
+
+    requiredCapabilities: []
+
+    acceptanceCriteria: [tests pass]
+
+    estimatedDemand:
+
+      entries:
+
+        - { poolId: example-pool, role: parent-analysis, unit: window-percent, low: 0.1, high: 0.5, uncertainty: low, basis: heuristic }
+
+      totalUpperByPool: { example-pool: 1 }
+
+    assumptions: []
+
+    analysis: { method: parent-ai, stage: S0, analyzedAt: "2026-12-18T00:00:00Z" }
+
+  environment:
+
+    isGitRepo: true
+
+    hasInitialCommit: true
+
+    baseCommit: abc1234
+
+    dirty: false
+
+    dirtyPaths: []
+
+    inProgressOperation: null
+
+    worktreeAvailable: true
+
+    freeChildSlots: 2
+
+    maxChildConcurrency: 2
+
+    observedAt: "2026-12-18T00:00:00Z"
+
+  refreshQuota: true
+
+packet:
+  schemaVersion: 1
+  taskId: example-task-1
+  objective: Add a small helper function
+  baseCommit: abc1234
+  allowedPaths: [src/example]
+  readOnlyPaths: []
+  excludedPaths: []
+  constraints: []
+  acceptanceCriteria: [tests pass]
+  requiredChecks: []
+  dependencies: []
+  permissions: { delegate: false, deploy: false, push: false }
+  handoff: { decisions: [], changedFiles: [], testResults: [], unresolved: [] }
+idempotencyKey: example-key-1
+```
 
 ---
 
@@ -59,7 +184,7 @@
 
 ## 2. 起動するもの（外部プロセス）
 
-`--live` では、次の**0 トークン**の状態確認コマンドを `BinaryResolver` で解決して実行します（認証ファイルは読まず、トークンの抽出もしません）。同一プローブの再実行は**最小 60 秒間隔**です。
+`--live` では、次の**0 トークン**の状態確認コマンドを `BinaryResolver` で解決して実行します（認証ファイルは読まず、トークンの抽出もしません）。同一プローブの再実行は `policies.yaml` の `quota.minRefetchIntervalSeconds`（既定 **60 秒**）以上の間隔で、失敗したあとは `quota.refetchFailureBackoffSeconds` のバックオフに従います。実行間隔・バックオフ・観測の世代は**ライブ構成の内部で一元管理**され（`get_capabilities` / `plan_task` / `get_quota_status` / `dispatch_task` / 起動直前の課金再確認が同じキャッシュを共有します）、キャッシュを取り込んだ時刻を「取得に成功した時刻」として記録することはありません。
 
 | プロバイダー種別 | コマンド | 用途 |
 |---|---|---|
@@ -68,8 +193,8 @@
 | Antigravity | `agy usage --json` | 使用量・課金区分 |
 
 - プロバイダーインスタンス ID とアダプターの対応は、既定で T3 の `driverKind` と同名（`claudeAgent` / `codex` / `antigravity`）です。別名のインスタンスは `createLiveRuntime` の `providerKinds` で指定します。スナップショットの `driverKind` がインスタンスに結び付けたアダプター種別と一致しない（または未知の）プロバイダーは、計画時にルートから除外し、起動時にも拒否します（別ドライバーのインスタンスへ別プロバイダーの課金根拠を当てはめないため）。
-- **Codex のログイン方式**は `codex login status` の出力から判定します。確実に知られた肯定形式（`Logged in using ChatGPT`）だけをサブスクリプションと認め、API キー系の表記は従量課金側、否定・矛盾・未知の形式は `unknown`（自動委譲しない）に倒します。**この表記は実 CLI に対して未検証**なので、実機の出力は G-OPERATE で確認してください（異なる表記なら `unknown` のままになり、自動委譲されません）。
-- プラン識別子（Codex の `planType`、Claude の `subscriptionType`）は、使用量プールの「プラン変更の検出」にだけ使い、**不可逆ハッシュ（`plan_<32 桁 16 進>`）としてのみ**保持します。元の値は DB にも出力にも残りません。
+- **Codex のログイン方式**は `codex login status` の出力**全体**を許可リストで判定します。stderr が空で、stdout の空でない行が**ちょうど 1 行**かつ既知の成功行（`Logged in using ChatGPT`）と完全一致したときだけサブスクリプションと認めます。付記（`(revoked)` / メールアドレス / ピリオドなど）・追加の行・stderr の出力・未知の行が 1 つでもあれば `unknown`（自動委譲しない）です。API キー系の表記は従量課金側、否定・矛盾・未知の形式は `unknown` に倒します。**この表記は実 CLI に対して未検証**なので、実機の出力は G-OPERATE で確認してください（異なる表記なら `unknown` のままになり、自動委譲されません。その場合はコード内の許可リスト `CODEX_CHATGPT_SUCCESS_LINES` を実機の表記に合わせて更新します）。
+- プラン識別子（Codex の `planType`、Claude の `subscriptionType`）は、使用量プールの「プラン変更の検出」にだけ使い、**不可逆ハッシュ（`plan_<32 桁 16 進>`）としてのみ**保持します。元の値は DB にも出力にも残りません。同様に、応答に含まれるキー名・表示名に由来する窓の識別子（Codex の追加 `limitId`、Claude のモデル固有枠の表示名など）も、設定・アダプター固定の ID を除いて**不可逆ハッシュ（`win_<32 桁 16 進>` など）**に置き換えて保持します（同じ入力は同じ値なので追跡は安定です）。応答由来の文字列がエラー文言として残ることもありません。
 - 起動するのは、`plan_task` / `get_capabilities` / `dispatch_task` / `doctor --live` がルートを導出・検証する時点と、`refreshQuota` / `get_quota_status refresh:true` で使用量を更新する時点です。**有効なスナップショットが無いときは、ルート導出のためのプローブは起動しません**（`refreshQuota` を明示した場合を除く）。
 - コマンドの出力は、課金区分・固定の根拠ラベル・正規化した使用量だけを使い、**生の出力・メールアドレス等は保持・表示・永続化しません**。
 
@@ -80,7 +205,7 @@
 1. **鮮度内のスナップショットに存在する**: プロバイダーが有効（無効化制約なし かつ `canRunChildTask`）、モデル ID が完全一致、推論強度のオプション値がカタログに存在する。
 2. **課金が `subscription-verified`**: `unknown`・`paid-api` は常に除外。課金コマンドが失敗・未インストール・API キー環境の場合も `unknown` / `paid-api`。
 3. **使用量が確認できる**: 取得できない・古い（`policies.yaml` の `quota.maxAgeSeconds`、既定 300 秒超）窓は不明として除外し、100% とはみなさない。
-4. 起動の直前に、使用量を再取得して取り込み（`dispatch_task` が予約の前に実行。最小 60 秒間隔・バックオフを守る）、その最新の観測で予約・クレーム（必須の窓・鮮度・安全バッファ・他の予約を引いた残量）を検証する。取得に失敗した・窓が解析できない・バックオフ中のときは、以前の良い値へ戻らず `QUOTA_REFRESH_FAILED` で拒否する（予約・スロットは取らない）。続けて、ゲート（スナップショットの鮮度・ルートの存在・`driverKind`・使用量観測の有効性・課金証拠の鮮度）を `t3` 起動前に再実行する。プローブ待ちの間にスナップショットが鮮度切れ・差し替えになった場合も、待機後に読み直して拒否する。
+4. 起動の直前に、使用量を再取得して取り込み（`dispatch_task` が予約の前に実行）、その最新の観測で予約・クレーム（必須の窓・鮮度・安全バッファ・他の予約を引いた残量）を検証する。キャッシュの再利用は、観測の**実際の観測時刻**から最小再取得間隔（既定 60 秒）以内のときだけで、それを超えていれば（直近に `plan_task` などがキャッシュを取り込んでいても）再観測する。取得に失敗した・窓が解析できない・バックオフ中・観測が古いときは、以前の良い値へ戻らず `QUOTA_REFRESH_FAILED` で拒否する（予約・スロットは取らない）。続けて、クレーム後・外部起動の前に、予約に使った観測より**新しい観測**（並行する呼び出しや課金の再確認で得たもの）があれば取り込み、全ての必須窓・安全バッファ・他の予約の控除で予約を再評価する。再評価できない・満たさないときは `PRE_LAUNCH_REJECTED` で外部起動の前に拒否し、予約・スロットを解放する。さらに、ゲート（スナップショットの鮮度・ルートの存在・`driverKind`・使用量観測の有効性・課金証拠の鮮度・取り込まれていない新しい観測が無いこと）を `t3` 起動前に再実行する。プローブ待ちの間にスナップショットが鮮度切れ・差し替えになった場合も、待機後に読み直して拒否する。
 5. 起動後に実際のプロバイダー・モデルを照合し、不一致なら以降の委譲を停止する。
 
 スナップショットの鮮度は `quota.maxAgeSeconds`（既定 300 秒）です。超過・未提出・不正なスナップショットは**エラーではなく** `catalog-missing`（安全停止）で、`plan_task` / `dispatch_task` の直前に渡し直します。

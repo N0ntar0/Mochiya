@@ -12,11 +12,12 @@
  * 実行: node --test tests/unit/live-runtime.test.ts
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parse as parseYaml } from 'yaml';
 import {
   CatalogSnapshotStore,
   isSnapshotFresh,
@@ -34,7 +35,9 @@ import { isPreLaunchRejection } from '../../src/core/contracts/ports.ts';
 import type { AgentLaunchRequest, BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
 import type { BillingEvidence, ModelsConfig, PolicyConfig, PoolSnapshot } from '../../src/core/contracts/schemas.ts';
 import type { RouterRoute } from '../../src/core/router/router.ts';
+import { ToolInputSchemas } from '../../src/mcp/service.ts';
 import type { ObservingQuotaSource } from '../../src/mcp/service.ts';
+import { TaskPacketSchema } from '../../src/core/contracts/schemas.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const policy: PolicyConfig = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
@@ -1076,6 +1079,39 @@ describe('R1-6: プラン識別子（planType / subscriptionType）は不可逆�
 // ---------------------------------------------------------------------------
 // CLI 引数
 // ---------------------------------------------------------------------------
+
+describe('R2-4: --live ガイドの入力ファイル例（plan.yaml / run.yaml）は実際の入力スキーマを満たし、コピー可能なコマンドに山括弧を含まない', () => {
+  const guide = readFileSync(join(repoRoot, 'docs', 'manual', 'live-runtime-guide.md'), 'utf8');
+  const blocks = (lang: string): string[] => [...guide.matchAll(new RegExp('```' + lang + '\\n([\\s\\S]*?)```', 'g'))].map((m) => m[1] ?? '');
+  const yamlBlocks = blocks('yaml').map((text) => parseYaml(text) as Record<string, unknown>);
+  const planDoc = yamlBlocks.find((doc) => 'analysis' in doc);
+  const runDoc = yamlBlocks.find((doc) => 'plan' in doc);
+
+  it('plan.yaml は plan_task の引数として妥当で、refreshQuota: true がトップレベルにある', () => {
+    assert.ok(planDoc, 'plan.yaml の例がある');
+    const parsed = ToolInputSchemas.plan_task.safeParse(planDoc);
+    assert.equal(parsed.success, true, parsed.success ? '' : JSON.stringify(parsed.error.issues));
+    assert.equal(planDoc.refreshQuota, true);
+  });
+
+  it('run.yaml は { plan, packet, idempotencyKey? } で、plan は plan_task の引数・packet は TaskPacket として妥当', () => {
+    assert.ok(runDoc, 'run.yaml の例がある');
+    assert.deepEqual(Object.keys(runDoc).sort(), ['idempotencyKey', 'packet', 'plan']);
+    assert.equal(ToolInputSchemas.plan_task.safeParse(runDoc.plan).success, true);
+    const packet = TaskPacketSchema.safeParse(runDoc.packet);
+    assert.equal(packet.success, true, packet.success ? '' : JSON.stringify(packet.error.issues));
+    assert.equal((runDoc.plan as Record<string, unknown>).refreshQuota, true);
+    assert.equal(typeof runDoc.idempotencyKey, 'string');
+  });
+
+  it('plan と run のコマンド例は別の入力ファイル（plan.yaml / run.yaml）を使い、bash の例に <...> / リダイレクト記号を含まない', () => {
+    const commands = blocks('bash').join('\n');
+    assert.match(commands, /plan --dry-run --live .*--input plan\.yaml/);
+    assert.match(commands, /run --live .*--input run\.yaml/);
+    assert.ok(!/[<>]/.test(commands), 'bash の例にシェルのリダイレクトと解釈される山括弧がある');
+    assert.ok(!guide.includes('task.yaml'));
+  });
+});
 
 describe('CLI 引数: --live / --catalog', () => {
   it('--live は plan / run / mcp / doctor で受け付け、既定は false', () => {

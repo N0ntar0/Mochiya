@@ -188,8 +188,8 @@ function collectModelsRenames(text: string, root: YAMLMap, changes: MigrationCha
   });
 }
 
-function issuesOf(error: { issues: ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }> }): string[] {
-  return error.issues.map((i) => `${safeIssuePath(i.path)}:${i.code}`);
+function issuesOf(error: { issues: ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }> }, schema: object): string[] {
+  return error.issues.map((i) => `${safeIssuePath(i.path, schema)}:${i.code}`);
 }
 
 function failed(kind: MigratableConfigKind, finding: MigrationFinding, text: string): MigrationReport {
@@ -274,8 +274,9 @@ export function migrateConfigText(kind: MigratableConfigKind, text: string): Mig
   const result = blocked || (outDoc?.errors.length ?? 0) > 0
     ? { valid: false, issues: [] as string[] }
     : (() => {
-        const r = (kind === 'models' ? ModelsConfigSchema : PolicyConfigSchema).safeParse(parsed);
-        return r.success ? { valid: true, issues: [] as string[] } : { valid: false, issues: issuesOf(r.error) };
+        const schema = kind === 'models' ? ModelsConfigSchema : PolicyConfigSchema;
+        const r = schema.safeParse(parsed);
+        return r.success ? { valid: true, issues: [] as string[] } : { valid: false, issues: issuesOf(r.error, schema) };
       })();
 
   return {

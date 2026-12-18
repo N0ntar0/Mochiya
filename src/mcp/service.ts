@@ -501,9 +501,6 @@ export const ToolInputSchemas = {
     .strict(),
 } as const satisfies Record<MochiyaToolName, z.ZodTypeAny>;
 
-/** 引数のフィールド名（`contracts/schemas.ts` に無いもの）を issue パスに残すため、全ツールの入力スキーマを `safeIssuePath` へ渡す。 */
-const TOOL_INPUT_SCHEMA_LIST: readonly object[] = Object.values(ToolInputSchemas);
-
 export type ToolInput<T extends MochiyaToolName> = z.infer<(typeof ToolInputSchemas)[T]>;
 
 // ---------------------------------------------------------------------------
@@ -532,7 +529,7 @@ export class ToolInputError extends Error {
 function parseInput<T extends MochiyaToolName>(tool: T, args: unknown): ToolInput<T> {
   const parsed = ToolInputSchemas[tool].safeParse(args ?? {});
   if (!parsed.success) {
-    throw new ToolInputError(parsed.error.issues.map((i) => `${safeIssuePath(i.path, TOOL_INPUT_SCHEMA_LIST)}:${i.code}`).slice(0, 20));
+    throw new ToolInputError(parsed.error.issues.map((i) => `${safeIssuePath(i.path, ToolInputSchemas[tool])}:${i.code}`).slice(0, 20));
   }
   return parsed.data as ToolInput<T>;
 }
@@ -721,7 +718,7 @@ type PacketValidation = { ok: true; packet: TaskPacket } | { ok: false; issues: 
 function validatePacket(raw: unknown, taskId: string, modifier: SkillModifier, plan: PlanSnapshot, stepRole: string): PacketValidation {
   const parsed = TaskPacketSchema.safeParse(raw);
   if (!parsed.success) {
-    return { ok: false, issues: parsed.error.issues.map((i) => `${safeIssuePath(i.path)}:${i.code}`).slice(0, 20) };
+    return { ok: false, issues: parsed.error.issues.map((i) => `${safeIssuePath(i.path, TaskPacketSchema)}:${i.code}`).slice(0, 20) };
   }
   const p = parsed.data;
   if (p.taskId !== taskId) return { ok: false, issues: ['taskId:mismatch'] };

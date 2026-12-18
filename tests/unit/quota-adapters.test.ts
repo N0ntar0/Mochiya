@@ -1374,6 +1374,36 @@ describe('ClaudeQuotaSource auth status・課金判定', () => {
   });
 });
 
+describe('Issue #47 R3: Claude / Antigravity のスキーマ違反 errors も safeIssuePath（ルートスキーマ付き）でパスを要約する', () => {
+  it('Claude の rate_limit_event: ルート不正は (root)、入れ子は固定フィールド名と添字だけ', () => {
+    const root = parseClaudeRateLimitEvent('not an object', { poolId: 'pool_claude', now });
+    assertInvalid(root);
+    assert.deepEqual(root.errors, ['unexpected rate limit event shape ((root):invalid_type)']);
+    const nested = parseClaudeRateLimitEvent(
+      { type: 'rate_limit_event', rate_limit_info: { unifiedWindows: { five_hour: { utilization: 'x' }, [FAKE_EMAIL]: 1 } } },
+      { poolId: 'pool_claude', now },
+    );
+    assertInvalid(nested);
+    assert.deepEqual(nested.errors, ['unexpected rate limit event shape (rate_limit_info.unifiedWindows.five_hour.utilization:invalid_type)']);
+  });
+
+  it('Claude の /usage: 配列内の不正は limits.<添字>.<固定名>', async () => {
+    const { runner } = scriptedRunner({ stdout: streamJson(usageEvent([{ kind: 'session', percent: 'x' }])) });
+    const snapshot = only(await claudeSource(runner).fetchSnapshots());
+    assertInvalid(snapshot);
+    assert.deepEqual(snapshot.errors, ['unexpected usage report shape (limits.0.percent:invalid_type)']);
+  });
+
+  it('Antigravity の応答: ルート不正は (root)、入れ子は固定フィールド名だけ', async () => {
+    const root = (await agySource(scriptedRunner(stdoutOf('x')).runner).fetchSnapshots())[0] as PoolSnapshot;
+    assertInvalid(root);
+    assert.ok(root.errors.includes('unexpected response shape ((root):invalid_type)'), root.errors.join('|'));
+    const nested = (await agySource(scriptedRunner(stdoutOf({ command: { data: { groups: 'x' } } })).runner).fetchSnapshots())[0] as PoolSnapshot;
+    assertInvalid(nested);
+    assert.ok(nested.errors.includes('unexpected response shape (command.data.groups:invalid_type)'), nested.errors.join('|'));
+  });
+});
+
 describe('parseClaudeRateLimitEvent', () => {
   function rateLimitEvent(unifiedWindows: Record<string, unknown>, extra: Record<string, unknown> = {}) {
     return {

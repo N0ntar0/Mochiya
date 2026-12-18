@@ -18,6 +18,7 @@ import { z } from 'zod';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
 import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
+import { safeIssuePath } from '../../core/config/issue-path.ts';
 import { redactText } from '../../core/redaction/redact.ts';
 
 export const CLAUDE_USAGE_SOURCE_ID = 'claude-usage-cmd';
@@ -241,7 +242,7 @@ function extractUsage(stdout: string): ExtractResult {
   const report = candidates[0];
   if (isRecord(report) && Array.isArray(report.limits)) {
     const parsed = LimitsReportSchema.safeParse(report);
-    if (!parsed.success) return { ok: false, error: `unexpected usage report shape (${describeIssues(parsed.error)})` };
+    if (!parsed.success) return { ok: false, error: `unexpected usage report shape (${describeIssues(parsed.error, LimitsReportSchema)})` };
     const limits: RawLimit[] = [];
     for (const entry of parsed.data.limits) {
       const resetsAt = entry.resets_at == null ? null : new Date(entry.resets_at).toISOString();
@@ -259,7 +260,7 @@ function extractUsage(stdout: string): ExtractResult {
   }
 
   const keyed = KeyedReportSchema.safeParse(report);
-  if (!keyed.success) return { ok: false, error: `unexpected usage report shape (${describeIssues(keyed.error)})` };
+  if (!keyed.success) return { ok: false, error: `unexpected usage report shape (${describeIssues(keyed.error, KeyedReportSchema)})` };
   const toIso = (value: string | null | undefined): string | null => (value == null ? null : new Date(value).toISOString());
   return {
     ok: true,
@@ -489,7 +490,7 @@ export function parseClaudeRateLimitEvent(event: unknown, options: ClaudeRateLim
 
   try {
     const parsed = RateLimitEventSchema.safeParse(event);
-    if (!parsed.success) return invalid(`unexpected rate limit event shape (${describeIssues(parsed.error)})`);
+    if (!parsed.success) return invalid(`unexpected rate limit event shape (${describeIssues(parsed.error, RateLimitEventSchema)})`);
     const unified = parsed.data.rate_limit_info.unifiedWindows;
     const specs = [
       { value: unified.five_hour, windowId: 'session', kind: 'session', durationMinutes: 300 },
@@ -730,13 +731,10 @@ function launchErrorCode(error: unknown): string {
 }
 
 /** Zod の指摘をパスとコードだけに要約する（受け取った値は含めない）。 */
-function describeIssues(error: z.ZodError): string {
+function describeIssues(error: z.ZodError, schema: object): string {
   return error.issues
     .slice(0, 3)
-    .map((issue) => {
-      const path = issue.path.map((segment) => String(segment).replace(/[^A-Za-z0-9_.-]/g, '?').slice(0, 32)).join('.');
-      return `${path === '' ? '<root>' : path}:${issue.code}`;
-    })
+    .map((issue) => `${safeIssuePath(issue.path, schema)}:${issue.code}`)
     .join(', ');
 }
 

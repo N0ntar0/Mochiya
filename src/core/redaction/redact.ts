@@ -518,8 +518,9 @@ function redactInner(value: unknown, ancestors: Set<object>): unknown {
   ancestors.add(obj);
   try {
     if (obj instanceof Error) {
-      // スタック・cause・独自プロパティは持ち込まない（生のエラーオブジェクトを永続化境界へ通さない）
-      return { name: redactText(obj.name), message: redactText(obj.message) };
+      // スタック・cause・独自プロパティは持ち込まない（生のエラーオブジェクトを永続化境界へ通さない）。
+      // `ZodError` の `message` は issue 一覧の JSON（利用者のキーを含む）なので、`summarizeError` に任せる
+      return summarizeError(obj);
     }
     if (Array.isArray(obj)) return obj.map((item) => redactInner(item, ancestors));
     if (obj instanceof Set) return [...obj].map((item) => redactInner(item, ancestors));
@@ -548,11 +549,24 @@ export function redactValue(value: unknown): unknown {
   return redactInner(value, new Set());
 }
 
-/** `ZodError` かどうか（`message` が issue 一覧の JSON で、パスに利用者のキー名を含みうる）。 */
-function zodIssuesOf(error: unknown): ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }> | null {
-  if (!(error instanceof Error) || error.name !== 'ZodError') return null;
+type ZodIssueLike = { path: ReadonlyArray<string | number>; code: string };
+
+/** issue が `path`（文字列 / 数値の配列）と `code`（文字列）を持つ形か。 */
+function isZodIssueLike(issue: unknown): issue is ZodIssueLike {
+  if (typeof issue !== 'object' || issue === null) return false;
+  const { path, code } = issue as { path?: unknown; code?: unknown };
+  return typeof code === 'string' && Array.isArray(path) && path.every((segment) => typeof segment === 'string' || typeof segment === 'number');
+}
+
+/**
+ * `ZodError` と名乗るエラーの issue 一覧。`message` は issue 一覧の JSON で、パスに利用者のキー名を含みうる。
+ * 名前と配列だけで判定せず、全 issue の形まで検証する。`ZodError` でなければ `undefined`、
+ * `ZodError` だが issue の形が不正なら `null`（`message` を信用せず固定の文言にする）。
+ */
+function zodIssuesOf(error: unknown): ReadonlyArray<ZodIssueLike> | null | undefined {
+  if (!(error instanceof Error) || error.name !== 'ZodError') return undefined;
   const issues = (error as { issues?: unknown }).issues;
-  return Array.isArray(issues) ? (issues as ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }>) : null;
+  return Array.isArray(issues) && issues.every(isZodIssueLike) ? issues : null;
 }
 
 /**
@@ -561,7 +575,8 @@ function zodIssuesOf(error: unknown): ReadonlyArray<{ path: ReadonlyArray<string
  */
 export function summarizeError(error: unknown): { name: string; message: string } {
   const zodIssues = zodIssuesOf(error);
-  if (zodIssues !== null) {
+  if (zodIssues === null) return { name: 'ZodError', message: 'schema validation failed' };
+  if (zodIssues !== undefined) {
     return { name: 'ZodError', message: `schema validation failed (${zodIssues.slice(0, 8).map((i) => `${safeIssuePath(i.path)}:${i.code}`).join(', ')})` };
   }
   if (error instanceof Error) return { name: redactText(error.name), message: redactText(error.message) };

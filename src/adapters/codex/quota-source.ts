@@ -497,7 +497,7 @@ function describeIssues(error: z.ZodError): string {
   return error.issues
     .slice(0, 3)
     .map((issue) => {
-      return `${safeIssuePath(issue.path, [RateLimitsResultSchema])}:${issue.code}`;
+      return `${safeIssuePath(issue.path, RateLimitsResultSchema)}:${issue.code}`;
     })
     .join(', ');
 }

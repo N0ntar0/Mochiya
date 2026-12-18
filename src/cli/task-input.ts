@@ -127,7 +127,7 @@ export type TaskFile = z.infer<typeof TaskFileSchema>;
 function issueLabels(error: z.ZodError): string {
   return error.issues
     .slice(0, 10)
-    .map((i) => `${safeIssuePath(i.path, [TaskFileSchema])}:${i.code === 'custom' ? i.message : i.code}`)
+    .map((i) => `${safeIssuePath(i.path, TaskFileSchema)}:${i.code === 'custom' ? i.message : i.code}`)
     .join(', ');
 }
 

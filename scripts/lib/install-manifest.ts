@@ -124,7 +124,7 @@ export function readManifest(root: string): ManifestRead {
   }
   const parsed = InstallManifestSchema.safeParse(raw);
   if (!parsed.success) {
-    return { state: 'invalid', reason: `manifest schema: ${parsed.error.issues.slice(0, 4).map((i) => `${safeIssuePath(i.path)}:${i.code}`).join(', ')}` };
+    return { state: 'invalid', reason: `manifest schema: ${parsed.error.issues.slice(0, 4).map((i) => `${safeIssuePath(i.path, InstallManifestSchema)}:${i.code}`).join(', ')}` };
   }
   return { state: 'ok', manifest: parsed.data };
 }

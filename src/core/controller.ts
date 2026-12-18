@@ -313,7 +313,7 @@ const GIT_COMMIT_SHA = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/;
 function validateDispatchPacket(packet: unknown, taskId: string): TaskPacket {
   const parsed = TaskPacketSchema.safeParse(packet);
   if (!parsed.success) {
-    const where = parsed.error.issues.map((i) => `${safeIssuePath(i.path)}:${i.code}`).join(', ');
+    const where = parsed.error.issues.map((i) => `${safeIssuePath(i.path, TaskPacketSchema)}:${i.code}`).join(', ');
     throw new InvalidTaskPacketError(`invalid task packet (${where})`);
   }
   if (parsed.data.taskId !== taskId) throw new InvalidTaskPacketError('task packet taskId does not match the dispatched task');

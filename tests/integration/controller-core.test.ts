@@ -1434,7 +1434,12 @@ describe('H7: ディスパッチ前に TaskPacket を実行時検証し、秘密
     const bad = { ...packet(h.taskId), permissions: { ...packet(h.taskId).permissions, zzIssue47SentinelKey: true, taskId: 1 }, zzIssue47SentinelKey: 1 };
     await assert.rejects(
       badDispatch(h, 'i47-keys', bad),
-      (e: unknown) => e instanceof InvalidTaskPacketError && /^invalid task packet \(/.test(e.message) && !e.message.includes('zzIssue47SentinelKey'),
+      (e: unknown) =>
+        e instanceof InvalidTaskPacketError &&
+        /^invalid task packet \(/.test(e.message) &&
+        !e.message.includes('zzIssue47SentinelKey') &&
+        // ルートスキーマを辿るので、固定フィールド名（permissions）とルートの表記 (root) が残る
+        e.message.includes('(permissions:unrecognized_keys, (root):unrecognized_keys)'),
     );
     assertNothingWritten(h, 'i47-keys');
     h.storage.close();

@@ -6,7 +6,7 @@
  * - `scripts/validate-config.ts`: 標準エラー出力にキー名・Zod メッセージ（未知キー名や設定値を含みうる）が出ない
  * - `summarizeError`: `loadModelsConfig` などが投げる `ZodError` の `message`（issue 一覧の JSON）をそのまま出さない
  * - インストール台帳の検証理由
- * - `safeIssuePath` の `extraSchemas`（アダプタのローカルスキーマ用）
+ * - `safeIssuePath` のスキーマ対応（array / record / union / 包み等の形ごと）と、`redactValue` の入れ子 Error
  * 各ケースは、固定フィールド名と同名のキー（例: `modelId`）も使う。
  *
  * MCP ツール引数 / 実行時パケット検証は `mcp-and-cli.test.ts`、controller の検証は `controller-core.test.ts`、
@@ -25,8 +25,9 @@ import { z } from 'zod';
 import { readManifest } from '../../scripts/lib/install-manifest.ts';
 import { safeIssuePath } from '../../src/core/config/issue-path.ts';
 import { loadModelsConfig } from '../../src/core/config/loader.ts';
+import { SuitabilityPriorsSchema } from '../../src/core/contracts/schemas.ts';
 import type { DecisionRecord } from '../../src/core/contracts/schemas.ts';
-import { summarizeError } from '../../src/core/redaction/redact.ts';
+import { redactValue, sanitizeWhitelistedRecord, summarizeError } from '../../src/core/redaction/redact.ts';
 import { SqliteStorage, StorageValidationError } from '../../src/storage/index.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -158,7 +159,8 @@ describe('summarizeError は ZodError の message（issue 一覧の JSON）を�
     assert.equal(summary.name, 'ZodError');
     assert.ok(!summary.message.includes(SENTINEL), summary.message);
     assert.ok(!summary.message.includes(`suitabilityPriors.${COLLIDING}`), summary.message);
-    assert.match(summary.message, /^schema validation failed \(profiles\.0\.suitabilityPriors\.<key>:custom, profiles\.0\.suitabilityPriors\.<key>:custom\)$/);
+    // ルートスキーマが無いので、数値の添字以外は固定フィールド名（profiles / suitabilityPriors）も含めて <key>
+    assert.match(summary.message, /^schema validation failed \(<key>\.0\.<key>\.<key>:custom, <key>\.0\.<key>\.<key>:custom\)$/);
   });
 
   it('ZodError 以外のエラーは従来どおり（name と伏せ字化した message）', () => {
@@ -180,18 +182,146 @@ describe('インストール台帳の検証理由に未知キー・record のキ
   });
 });
 
-describe('safeIssuePath: extraSchemas（contracts/schemas.ts 外のローカルスキーマ）', () => {
+describe('safeIssuePath: ルートスキーマを辿って、利用者のキーだけを <key> にする', () => {
   const Local = z.object({ outer: z.record(z.object({ inner: z.number() })), plain: z.object({ leaf: z.string() }) });
 
-  it('渡さなければローカルのフィールド名は <key>（取りこぼしは出さない側）', () => {
+  it('ルートスキーマが無ければ、数値の添字以外は全て <key>（取りこぼしは出さない側）', () => {
     assert.equal(safeIssuePath(['outer', SENTINEL, 'inner']), '<key>.<key>.<key>');
+    assert.equal(safeIssuePath(['list', 2, 'leaf']), '<key>.2.<key>');
+    assert.equal(safeIssuePath([]), '(root)');
   });
 
   it('渡すと固定フィールド名と添字は残し、record のキーは（固定名と同名でも）<key>', () => {
-    assert.equal(safeIssuePath(['outer', SENTINEL, 'inner'], [Local]), 'outer.<key>.inner');
-    assert.equal(safeIssuePath(['outer', 'inner', 'inner'], [Local]), 'outer.<key>.inner');
-    assert.equal(safeIssuePath(['plain', 'leaf'], [Local]), 'plain.leaf');
-    assert.equal(safeIssuePath(['plain', SENTINEL], [Local]), 'plain.<key>');
-    assert.equal(safeIssuePath([], [Local]), '(root)');
+    assert.equal(safeIssuePath(['outer', SENTINEL, 'inner'], Local), 'outer.<key>.inner');
+    assert.equal(safeIssuePath(['outer', 'inner', 'inner'], Local), 'outer.<key>.inner');
+    assert.equal(safeIssuePath(['plain', 'leaf'], Local), 'plain.leaf');
+    assert.equal(safeIssuePath(['plain', SENTINEL], Local), 'plain.<key>');
+    assert.equal(safeIssuePath([], Local), '(root)');
+  });
+
+  it('R2: array(record(...)) の中の record キーは、固定フィールド名と同名でも <key>', () => {
+    const Outer = z.object({ outer: z.array(z.record(z.number())) });
+    assert.equal(safeIssuePath(['outer', 0, COLLIDING], Outer), 'outer.0.<key>');
+    assert.equal(safeIssuePath(['outer', 3, SENTINEL], Outer), 'outer.3.<key>');
+    // 実際の Zod が出すパスでも確かめる
+    const parsed = Outer.safeParse({ outer: [{ [COLLIDING]: 'x', [SENTINEL]: 'y' }] });
+    assert.ok(!parsed.success);
+    const paths = parsed.error.issues.map((i) => safeIssuePath(i.path, Outer));
+    assert.deepEqual(paths, ['outer.0.<key>', 'outer.0.<key>']);
+  });
+
+  it('R2: ルート自体が record のスキーマ（SuitabilityPriorsSchema）でも、キーは <key>', () => {
+    const parsed = SuitabilityPriorsSchema.safeParse({ [COLLIDING]: 2, [SENTINEL]: 2 });
+    assert.ok(!parsed.success);
+    assert.ok(parsed.error.issues.some((i) => i.path.includes(COLLIDING)), 'fixture: パスに固定名と同名のキーが入る');
+    const paths = parsed.error.issues.map((i) => safeIssuePath(i.path, SuitabilityPriorsSchema));
+    assert.ok(paths.every((p) => p === '<key>'), paths.join('|'));
+    assert.ok(!JSON.stringify(summarizeError(parsed.error)).includes(SENTINEL));
+    assert.ok(!JSON.stringify(summarizeError(parsed.error)).includes(COLLIDING));
+  });
+
+  it('R2: optional / nullable / default / effects / lazy / pipeline / branded / readonly の包みを外して辿る', () => {
+    const Inner = z.record(z.object({ modelId: z.number() }));
+    type Node = { child?: Node | undefined };
+    const Wrapped = z.object({
+      opt: Inner.optional(),
+      nul: Inner.nullable(),
+      def: Inner.default({}),
+      eff: Inner.refine(() => true),
+      lazy: z.lazy(() => Inner),
+      pipe: z.pipeline(Inner, z.record(z.unknown())),
+      brand: Inner.brand<'b'>(),
+      ro: Inner.readonly(),
+      catchy: Inner.catch({}),
+    });
+    for (const field of ['opt', 'nul', 'def', 'eff', 'lazy', 'pipe', 'brand', 'ro', 'catchy']) {
+      assert.equal(safeIssuePath([field, COLLIDING, 'modelId'], Wrapped), `${field}.<key>.modelId`, field);
+    }
+    const Recursive: z.ZodType<Node> = z.lazy(() => z.object({ child: Recursive.optional() }));
+    assert.equal(safeIssuePath(['child', 'child', SENTINEL], Recursive), 'child.child.<key>');
+  });
+
+  it('R2: tuple / set は添字を残し、catchall / passthrough の未知キーは <key>', () => {
+    const Shape = z.object({
+      pair: z.tuple([z.object({ a: z.number() }), z.record(z.number())]),
+      tags: z.set(z.object({ t: z.number() })),
+      extra: z.object({ known: z.number() }).catchall(z.object({ known: z.number() })),
+      open: z.object({ known: z.number() }).passthrough(),
+    });
+    assert.equal(safeIssuePath(['pair', 0, 'a'], Shape), 'pair.0.a');
+    assert.equal(safeIssuePath(['pair', 1, 'a'], Shape), 'pair.1.<key>');
+    assert.equal(safeIssuePath(['tags', 1, 't'], Shape), 'tags.1.t');
+    assert.equal(safeIssuePath(['extra', SENTINEL, 'known'], Shape), 'extra.<key>.known');
+    assert.equal(safeIssuePath(['extra', 'known'], Shape), 'extra.known');
+    assert.equal(safeIssuePath(['open', SENTINEL], Shape), 'open.<key>');
+  });
+
+  it('R2: union / discriminatedUnion は選択肢を全て候補にし、一つでも利用者キーなら <key>', () => {
+    const Union = z.object({
+      u: z.union([z.object({ modelId: z.number() }), z.record(z.number())]),
+      v: z.union([z.object({ modelId: z.number() }), z.object({ other: z.number() })]),
+      d: z.discriminatedUnion('kind', [z.object({ kind: z.literal('a'), aField: z.number() }), z.object({ kind: z.literal('b'), bField: z.number() })]),
+    });
+    assert.equal(safeIssuePath(['u', 'modelId'], Union), 'u.<key>', 'record の選択肢があれば固定名と同名でも伏せる');
+    assert.equal(safeIssuePath(['v', 'modelId'], Union), 'v.modelId');
+    assert.equal(safeIssuePath(['v', SENTINEL], Union), 'v.<key>');
+    assert.equal(safeIssuePath(['d', 'aField'], Union), 'd.aField');
+    assert.equal(safeIssuePath(['d', 'bField'], Union), 'd.bField');
+    assert.equal(safeIssuePath(['d', SENTINEL], Union), 'd.<key>');
+  });
+
+  it('複数のルートスキーマを渡すと全て候補にする', () => {
+    assert.equal(safeIssuePath(['plain', 'leaf'], [Local, z.object({ other: z.string() })]), 'plain.leaf');
+    assert.equal(safeIssuePath(['other'], [Local, z.object({ other: z.string() })]), 'other');
+    assert.equal(safeIssuePath(['other'], [Local]), '<key>');
+  });
+});
+
+describe('R1: redactValue / sanitizeWhitelistedRecord は入れ子の Error（ZodError）の message を素通りさせない', () => {
+  const zodError = () => {
+    const parsed = SuitabilityPriorsSchema.safeParse({ [SENTINEL]: 2 });
+    assert.ok(!parsed.success);
+    assert.ok(parsed.error.message.includes(SENTINEL), 'fixture: ZodError.message にはキーが含まれる');
+    return parsed.error;
+  };
+
+  it('redactValue({ error: ZodError }) の JSON にキーが出ない（name と固定形式の message）', () => {
+    const redacted = redactValue({ error: zodError(), list: [zodError()] });
+    assert.ok(!JSON.stringify(redacted).includes(SENTINEL), JSON.stringify(redacted));
+    assert.deepEqual((redacted as { error: unknown }).error, { name: 'ZodError', message: 'schema validation failed (<key>:custom)' });
+  });
+
+  it('通常の Error は従来どおり name と伏せ字化した message だけ', () => {
+    assert.deepEqual(redactValue({ error: new TypeError('boom') }), { error: { name: 'TypeError', message: 'boom' } });
+  });
+
+  it('sanitizeWhitelistedRecord が許可したキーの値に ZodError があっても、キーが出ない', () => {
+    const out = sanitizeWhitelistedRecord({ error: zodError(), note: 'ok', dropped: 'x' }, ['error', 'note']);
+    assert.ok(!JSON.stringify(out).includes(SENTINEL), JSON.stringify(out));
+    assert.equal(out.note, 'ok');
+  });
+});
+
+describe('R4: summarizeError は ZodError と名乗るだけのエラーを信用せず、issue の形まで検証する', () => {
+  it('issues の要素が不正な形なら例外を投げず、message も使わず固定の文言にする', () => {
+    const SECRET_TEXT = `${SENTINEL}=secret-message`;
+    const fakes = [
+      Object.assign(new Error(SECRET_TEXT), { name: 'ZodError', issues: [{}] }),
+      Object.assign(new Error(SECRET_TEXT), { name: 'ZodError', issues: [null] }),
+      Object.assign(new Error(SECRET_TEXT), { name: 'ZodError', issues: [{ path: 'a.b', code: 'custom' }] }),
+      Object.assign(new Error(SECRET_TEXT), { name: 'ZodError', issues: [{ path: [{}], code: 'custom' }] }),
+      Object.assign(new Error(SECRET_TEXT), { name: 'ZodError', issues: [{ path: ['a'], code: 1 }] }),
+      Object.assign(new Error(SECRET_TEXT), { name: 'ZodError', issues: 'nope' }),
+      Object.assign(new Error(SECRET_TEXT), { name: 'ZodError' }),
+    ];
+    for (const fake of fakes) {
+      assert.deepEqual(summarizeError(fake), { name: 'ZodError', message: 'schema validation failed' });
+      assert.ok(!JSON.stringify(redactValue({ fake })).includes(SENTINEL));
+    }
+  });
+
+  it('形が正しい issue だけなら、通常どおり パス:コード の一覧にする', () => {
+    const real = Object.assign(new Error(SENTINEL), { name: 'ZodError', issues: [{ path: ['a', 0, SENTINEL], code: 'custom' }] });
+    assert.deepEqual(summarizeError(real), { name: 'ZodError', message: 'schema validation failed (<key>.0.<key>:custom)' });
   });
 });

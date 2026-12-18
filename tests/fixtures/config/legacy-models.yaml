@@ -1,0 +1,111 @@
+# 旧形式フィクスチャ（AO-014）: schemaVersion なし・旧キー docs / chore を含む匿名サンプル。移行後は現行スキーマで読める。
+# Mochiya モデル・使用量プール設定の匿名サンプル
+#
+# ★ このファイルの値はすべて「置換可能な例」です。契約名・プール ID・モデル ID を実際の
+#   契約・環境に合わせて書き換えてください。コピーして使い、個人の契約情報はコミットしないでください
+#   （個人用の設定ファイルは .gitignore で除外する）。
+#
+# 作り方（ハードコードしない）:
+#   1. T3 Code で `orchestrator_capabilities` を実行し、providers[] / models[].id / options[] を確認する。
+#   2. 実在するモデル ID だけを profiles に書く（<model-id> を実際の ID に置換）。
+#      設定にあってもライブカタログにないモデル・オプションは無効（catalog-missing）として扱われる。
+#   3. 契約（プール）ごとに pools / bindings を作る。同じ契約を複数の経路で使うなら同じ accountPoolId にする。
+#   4. 契約を変更したら（プラン縮小・解約・追加）、pools / bindings / profiles を更新し、
+#      使用量を取り直す（古い上限を流用しない）。
+#
+# 課金区分は設定では決まりません。サブスク課金の確認は毎回の検証結果で行い、
+# モデル名や表示名だけで契約内課金とみなしません。
+
+# ---- 使用量プール（accountPoolId）: すべて例 ----
+pools:
+  - id: claude_max                  # 例: サブスク契約 A
+    example: true
+    requiredWindowIds: [session, weekly_all]
+  - id: chatgpt_plus                # 例: サブスク契約 B
+    example: true
+    requiredWindowIds: [primary, secondary]
+  - id: antigravity_gemini          # 例: 契約 C の Gemini 系モデル群
+    example: true
+    requiredWindowIds: [five_hour, weekly]
+  - id: antigravity_3p              # 例: 契約 C の Claude/GPT 系 3P モデル群（契約 A とは別プール）
+    example: true
+    requiredWindowIds: [five_hour, weekly]
+
+# ---- providerInstanceId → accountPoolId の束ね方（例）----
+# 同じ契約を別の端末・インスタンスで使う場合は、同じ accountPoolId にバインドして二重に数えない。
+bindings:
+  - match: { providerInstanceId: claudeAgent }
+    accountPoolId: claude_max
+  - match: { providerInstanceId: codex }
+    accountPoolId: chatgpt_plus
+  # 同じプロバイダーに複数の quotaGroup（別プール）があるときは、modelIds で「どのモデルがどのグループか」を書く。
+  # modelIds を書かないと、そのプロバイダーのルートはプールが決まらず pool-unbound として自動委譲されない。
+  # 同じモデル ID を同じプロバイダーの複数の binding に書くことはできない（設定エラー）。
+  # 同じプロバイダーの quotaGroup ごとに別の accountPoolId にする（同じプールを複数の quotaGroup で共有すると設定エラー）。
+  - match: { providerInstanceId: antigravity, quotaGroup: "Gemini Models", modelIds: ["<model-id-g>"] }
+    accountPoolId: antigravity_gemini
+    # billingAttestation: subscription-no-overflow   # 申告（下記）。ご自身で確認したうえで、各 binding に自分で書く
+  - match: { providerInstanceId: antigravity, quotaGroup: "Claude and GPT models", modelIds: ["<model-id-a-3p>"] }
+    accountPoolId: antigravity_3p
+    # billingAttestation: subscription-no-overflow
+  # Antigravity の課金申告: Google OAuth のログインは Pay As You Go / 購入済み AI credits の消費と両立し得るため、
+  # 「OAuth でログイン済み + 使用量グループが報告された」だけでは追加課金が無いと分かりません。
+  # 「このアカウントは上限超過時に AI credits / Pay As You Go を消費しない設定である」ことをご自身で確認した場合だけ、
+  # 上のコメントを外して `billingAttestation: subscription-no-overflow` を書きます。書かない binding のプールは課金 unknown になり、
+  # そのプロバイダーのルートは自動委譲されません。公開テンプレートでは申告しません（エージェントが代わりに書かないでください）。
+
+# ---- モデル固有枠の対応付け（例）----
+# 使用量の取得結果に出るスコープ表示名を modelId へ結び付ける。
+# 対応付けできないスコープ付きの窓は、同じ accountPoolId の全モデルに保守的に適用される。
+scopeAliases:
+  - providerInstanceId: claudeAgent
+    scopeDisplayName: "<scoped-model-display-name>"
+    modelIds: ["<model-id>"]
+
+# ---- 起動形態（既定は対話のみ。無人実行は規約上の確認が取れた経路だけ追加する）----
+routes:
+  defaults: { allowedInvocations: [interactive] }
+
+# ---- モデルプロファイル（providerInstanceId + modelId 単位）----
+# 同じ系統のモデルが複数経路で提供されても、経路ごとに別プロファイルを持つ。
+# プール・課金・オプションは経路ごとに独立で、modelFamilyKey は適性の事前値の共有にだけ使う。
+# tier: 0（決定的ツール）〜 4（最高性能）。capabilities / suitabilityPriors は自分の評価で調整する。
+profiles:
+  - providerInstanceId: claudeAgent
+    modelId: "<model-id-a>"
+    modelFamilyKey: "<family-a>"
+    tier: 3
+    capabilities: [ui, db, long-context]
+    suitabilityPriors: { feature: 70, bugfix: 70, refactor: 65 }
+  - providerInstanceId: antigravity     # 同じ系統のモデルを別経路（3P 枠）で使う例
+    modelId: "<model-id-a-3p>"
+    modelFamilyKey: "<family-a>"        # 事前値の共有のみ。プール・課金・オプション ID（thought_level 等）は独立
+    tier: 3
+    capabilities: [ui, db]
+    suitabilityPriors: { feature: 60 }
+  - providerInstanceId: codex
+    modelId: "<model-id-b>"
+    tier: 3
+    capabilities: [db, security]
+    suitabilityPriors: { bugfix: 70, migration: 65 }
+  - providerInstanceId: antigravity
+    modelId: "<model-id-g>"
+    tier: 2
+    capabilities: [ui, browser]
+    suitabilityPriors: { ui: 65, docs: 55, chore: 40 }
+
+# ---- 消費の事前見積り（抽象ウィンドウ種別ごとの % ポイント。[lower, expected, upper]。例）----
+# 抽象キーは各プールの requiredWindowIds へ対応付けて使う:
+#   session → 短期 5 時間窓（例: session / primary / five_hour）
+#   weekly  → 長期 週次窓（例: weekly_all / secondary / weekly / モデル固有週次窓）
+# Phase 1 では定性的な小・中・大の相対見積りで代用してよい。値が不明なら「不明」と明示する。
+estimatePriors:
+  byImplementationLoad:
+    1: { session: [0.5, 1, 2], weekly: [0.1, 0.2, 0.5] }
+    3: { session: [3, 5, 9], weekly: [0.5, 1, 2] }
+    5: { session: [10, 15, 25], weekly: [2, 4, 7] }
+
+# ---- 個人の優先順位（ハードフィルタを通過した候補間でのみ小さなバイアスとして使う）----
+# 公開テンプレートでは空にしておく。個人の契約の優先順位はここに書かない（個人用ファイルで管理する）。
+preferences:
+  prefer: []

@@ -897,6 +897,9 @@ export const MinEffortByComplexitySchema = z
   .strict();
 export type MinEffortByComplexity = z.infer<typeof MinEffortByComplexitySchema>;
 
+/** `policies.yaml` の現行 `policyVersion`（移行ツールの基準。AO-014）。 */
+export const CURRENT_POLICY_VERSION = 1;
+
 /**
  * 構造のみ（相互制約なし）の policies スキーマ。`deepPartial()` で階層上書き用スキーマを作るために分離している。
  * 相互制約は `PolicyConfigSchema` の superRefine で検証する。
@@ -1048,8 +1051,16 @@ const EstimateTriple = z
     message: 'require [lower, expected, upper] with lower <= expected <= upper',
   });
 
+/**
+ * `models.yaml` の現行スキーマ版。省略可（省略時は現行版として扱う）で、`mochiya config migrate` が明示的に書き足す。
+ * 値を上げるのは互換を壊す変更のときだけで、そのときは `src/core/config/migrate.ts` に移行規則を追加する（AO-014）。
+ */
+export const MODELS_SCHEMA_VERSION = 1;
+
 export const ModelsConfigSchema = z
   .object({
+    /** 設定スキーマ版（任意。AO-014）。未知の版は移行ツールが拒否する。 */
+    schemaVersion: z.literal(MODELS_SCHEMA_VERSION).optional(),
     pools: z
       .array(
         z

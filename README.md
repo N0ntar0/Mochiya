@@ -20,7 +20,8 @@
 | **Phase 2C** | MCP・CLI・T3 Adapter（AO-009） | **実装・3-OS CI 検証済み** | ローカル stdio MCP サーバー、`mochiya` CLI（`doctor` / `plan --dry-run` / `run` / `mcp`）、Platform BinaryResolver・ProcessRunner、T3 Thread Adapter |
 | **Phase 3** | 自律実行・品質ゲート・フェイルオーバー（AO-010） | **実装・3-OS CI 検証済み** | 隔離 worktree の作成・決定的順次統合・安全な後片付け、リスク階層別品質ゲート・子の再委譲の事後監査、安全な使用制限フェイルオーバー、タスク DAG ランナー・再起動復旧・親モデル切替 |
 | **Phase 3（実接続）** | 実行時構成の実接続・明示 opt-in（AO-016） | **実装・3-OS CI 検証済み** | 明示的な `--live` フラグによるライブカタログ・AgentRunner・QuotaSource の接続。詳細は **[実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md)** を参照 |
-| **Phase 3〜5** | 任意 Workflows・統計・配布整備（AO-011〜014） | **未実装** | 任意 Workflows 連携、実績統計・自動最適化、インストーラー・汎用化 |
+| **Phase 5（一部）** | インストール・汎用化（AO-014） | **一部実装（3 OS 実機の手動検証・公開前の判断事項は未完了）** | プロジェクト内インストーラー／アンインストーラー（台帳・退避・`--dry-run`）、明示同意のグローバル導入、設定の版移行（`config migrate`）、`doctor` 拡張、他基盤アダプターガイド。詳細は **[インストールガイド](docs/manual/install-guide.md)** / **[アダプターガイド](docs/manual/adapter-guide.md)** |
+| **Phase 3〜4** | 任意 Workflows・統計・自動最適化（AO-011〜013） | **未実装** | 任意 Workflows 連携、実績統計・自動最適化 |
 | **非対応** | 通常チャット送信前の自動モデル切替 | **`unsupported`** | T3 Code 公開 API 非対応のため対象外（明示起動・外部オーケストレーションで対応） |
 
 > **現在の利用上の注意**: Controller（Phase 2〜3）のコードはマージ済みですが、既定の実行構成にはライブモデルカタログ・エージェント起動（AgentRunner）・実使用枠取得がまだ接続されていません。そのため `mochiya run` や MCP の `dispatch_task` は全経路を `catalog-missing` として安全側に停止し、何も起動しません。日常の開発で実用できるのは、`$mochiya` Skill（Phase 1・**明示起動・助言モード**）と、CLI の `doctor` / `plan --dry-run`（判断の記録のみ・外部起動なし）です。予算予約・並列上限・書込みスコープ・再委譲禁止のプログラム強制は、実行時の接続が入るまで実運用では有効になりません。明示 opt-in の `--live`（[クイックスタート 4](#4-実行時の接続live明示-opt-in)）でライブカタログ・課金/使用量確認・T3 起動を接続できます（既定は変わりません）。
@@ -52,6 +53,18 @@ npm run sync:skills
 npm run check:skills
 ```
 
+他のプロジェクトへ導入する場合は、インストーラーを使います（既存ファイルを破壊せず、再実行しても安全で、台帳に基づいて元へ戻せます）。詳細は **[インストールガイド](docs/manual/install-guide.md)**。
+
+```bash
+# 計画だけを表示（何も書かない）→ 導入 → 状態確認 → 削除。<mochiya> はこのリポジトリ、<project> は対象プロジェクト
+node <mochiya>/scripts/install.ts install --project <project> --dry-run
+node <mochiya>/scripts/install.ts install --project <project>
+node <mochiya>/scripts/install.ts status --project <project>
+node <mochiya>/scripts/install.ts uninstall --project <project>
+```
+
+別内容の既存ファイルは `--yes` を付けるまで上書きせず（差分サマリを表示。上書き時は必ず `.mochiya/backups/<timestamp>/` へ退避）、アンインストールは台帳に記録され現行の配布ファイルに含まれる未変更のファイルだけを削除します。配置先がホームディレクトリ自身のプロジェクト内導入は拒否します。グローバル導入（`--global --yes`）は利用者自身が明示したときだけの任意機能で、エージェントは代行しません。
+
 T3 Code 上で **Restart agent session** 後、以下のように明示起動します（単体 CLI では Claude / Antigravity は `/mochiya`、Codex は `$mochiya`）。詳細は **[Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md)** を参照してください。
 
 - `$mochiya <開発指示>` — 標準（分析 → モード判定 → モデル選定 → 実行・検証）
@@ -63,7 +76,7 @@ T3 Code 上で **Restart agent session** 後、以下のように明示起動し
 ### 3. Controller CLI（環境診断と判断の記録）
 
 ```bash
-# 環境診断（t3 バイナリ・設定・Skill 同期・課金証拠・カタログ・使用枠の状態）
+# 環境診断（OS・Node 版・t3/claude/codex/agy の解決・設定と版・Skill 同期・導入台帳・課金証拠・カタログ・使用枠の状態）
 node src/cli/index.ts doctor
 
 # 個人用設定を使う場合（.mochiya/ は .gitignore 済み。個人の契約情報はコミットしない）
@@ -71,6 +84,11 @@ node src/cli/index.ts doctor --models .mochiya/models.yaml
 
 # 判断だけを記録する（外部起動なし）
 node src/cli/index.ts plan --dry-run --input plan.yaml --models .mochiya/models.yaml
+```
+
+```bash
+# 設定の版検出と既知の改名の移行（既定は dry-run。--write で <file>.bak-<timestamp> へ退避してから書き換え）
+node src/cli/index.ts config migrate --models .mochiya/models.yaml
 ```
 
 個人用設定は [config/models.example.yaml](config/models.example.yaml) をコピーし、T3 Code の `orchestrator_capabilities` で確認した実在のモデル ID だけを書きます。
@@ -110,13 +128,13 @@ node src/cli/index.ts mcp --live --models .mochiya/models.yaml
 | 領域 | ドキュメント |
 |---|---|
 | 仕様正本（GitHub Issues） | [ISSUE_BACKLOG.md（AO-001〜AO-016 索引・ロードマップ）](ISSUE_BACKLOG.md) |
-| 利用マニュアル | [Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md) / [実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md) / [実績・統計ガイド（`mochiya stats`）](docs/manual/statistics-guide.md) |
+| 利用マニュアル | [Phase 1 Skill 利用ガイド](docs/manual/phase1-skill-guide.md) / [インストール・診断・アンインストールガイド](docs/manual/install-guide.md) / [実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md) / [実績・統計ガイド（`mochiya stats`）](docs/manual/statistics-guide.md) / [他基盤アダプター追加ガイド](docs/manual/adapter-guide.md) |
 | 技術仕様 | [AO-001 全体設計原則（確定）](docs/specs/AO-001-design-principles.md) / [AO-004 タスク分析・実行モード](docs/specs/AO-004-task-analysis-and-modes.md) / [AO-005 ルーティング・使用枠管理](docs/specs/AO-005-routing-and-quota.md) |
 | アーキテクチャ決定 | [ADR-001 T3 Code 統合方式](docs/adr/001-t3-integration.md) |
 | 開発ガイド | [AGENTS.md](AGENTS.md) |
 | 設定テンプレート（匿名） | [policies.yaml](config/policies.yaml) / [models.example.yaml](config/models.example.yaml) / [task-packet.template.yaml](config/task-packet.template.yaml) |
 | 検証・レビュー証跡 | [Phase 0 判定一覧](docs/research/REPORT.md) / [Phase 1 実機検証](docs/research/phase1-skill-verification.md) / [委譲確認票・独立レビュー](docs/research/dispatch.md) / [利用条件](docs/research/providers.md) |
-| 公開準備・回帰ゲート | [公開前最終チェックリスト（AO-015）](docs/release/public-readiness-checklist.md) / [Phase 2 必須回帰ゲート（HIGH 7 件）](poc/phase2-regression-gates/README.md) |
+| 公開準備・回帰ゲート | [公開前最終チェックリスト（AO-015。配布物衛生・証跡コマンド・未確認の無人経路の既定無効は §4）](docs/release/public-readiness-checklist.md) / [Phase 2 必須回帰ゲート（HIGH 7 件）](poc/phase2-regression-gates/README.md) |
 
 ---
 

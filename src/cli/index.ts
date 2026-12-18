@@ -8,6 +8,7 @@
  *   mochiya task show <file> [--json] [--repo <dir>] [--policy <path>] [--models <path>]
  *   mochiya report --input <file> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
  *   mochiya status --run <runId> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+ *   mochiya config migrate [--models <file>] [--policy <file>] [--write] [--json]
  *   mochiya stats [--json] [--db <path>] [--kind <taskKind>] [--route <routeId>] [--min-sample <n>] [--policies] [--repo <dir>] [--policy <path>]
  *
  * - `plan --dry-run` / `run` は `--input <file>`（plan / run の既存形式）のかわりに `--task <file>`（タスク 1 件分の最小入力、AO-019）を
@@ -35,7 +36,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { parseDocument, parse as parseYaml, stringify as stringifyYaml } from 'yaml';
@@ -44,6 +45,8 @@ import type { BinaryResolver, ProcessRunner } from '../core/contracts/ports.ts';
 import { TaskKindSchema } from '../core/contracts/schemas.ts';
 import type { AttemptRecord, DispatchIntentRecord, ModelsConfig, PolicyConfig, RunRecord, TaskRecord } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
+import { NotRegularFileError, migrateConfigFile, summarizeMigration } from '../core/config/migrate.ts';
+import type { MigratableConfigKind, MigrateFileResult } from '../core/config/migrate.ts';
 import { redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
 import type { PoolObservation, RouterRoute } from '../core/router/router.ts';
 import { isTerminalDispatchIntentStatus } from '../core/state-machine/state-machine.ts';
@@ -68,6 +71,7 @@ export const USAGE = `usage:
   mochiya mcp [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya report --input <file> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya status --run <runId> [--json] [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya config migrate [--models <file>] [--policy <file>] [--write] [--json]
   mochiya stats [--json] [--db <path>] [--kind <taskKind>] [--route <routeId>] [--min-sample <n>] [--policies] [--repo <dir>] [--policy <path>]
   mochiya --help
 
@@ -77,6 +81,8 @@ export const USAGE = `usage:
   --task     タスク 1 件分の最小入力。plan と packet を 1 か所から生成する（--input とは同時に使えない）
   report の --input は report_result の引数（runId / taskId / attemptId / outcome / externalTerminationConfirmed / evidence? / failure?）
   --run      status 用。get_run_status で要約する Run の ID
+  config migrate は models.yaml の schemaVersion / policies.yaml の policyVersion を検出し、既知の改名だけを移行する
+             （既定は dry-run。--write で <file>.bak-<timestamp> へ退避してから書き換える。未知のキーは推測せず報告する）
   stats      確定した試行の実績を、種別 × 複雑さの帯 × ルートへ層別して表示する（読み取り専用）。--policies はポリシー調整履歴
              --route は正規ルート ID（rt_<32 hex>）か <provider>::<model>::<effort> だけ。結果の filters には一致した正規ルート ID（無ければ unmatched）を出す
 `;
@@ -162,9 +168,11 @@ class UsageError extends Error {
 }
 
 interface ParsedArgs {
-  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'task' | 'report' | 'status' | 'stats' | 'help';
+  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'task' | 'report' | 'status' | 'config' | 'stats' | 'help';
   json: boolean;
   dryRun: boolean;
+  /** `config migrate --write`。 */
+  write: boolean;
   input: string | null;
   /** `--task <file>`、または `task show <file>` のファイル。 */
   task: string | null;
@@ -194,6 +202,7 @@ const VALUE_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
   task: ['--repo', '--policy', '--models'],
   report: ['--input', '--db', '--repo', '--policy', '--models', '--catalog'],
   status: ['--run', '--db', '--repo', '--policy', '--models', '--catalog'],
+  config: ['--policy', '--models'],
   stats: ['--db', '--repo', '--policy', '--kind', '--route', '--min-sample'],
   help: [],
 };
@@ -205,19 +214,20 @@ const BOOL_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
   task: ['--json'],
   report: ['--json', '--live'],
   status: ['--json', '--live'],
+  config: ['--json', '--write'],
   stats: ['--json', '--policies'],
   help: [],
 };
 
 function blankArgs(command: ParsedArgs['command']): ParsedArgs {
-  return { command, json: false, dryRun: false, input: null, task: null, run: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null, kind: null, route: null, minSample: null, policies: false };
+  return { command, json: false, dryRun: false, write: false, input: null, task: null, run: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null, kind: null, route: null, minSample: null, policies: false };
 }
 
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (argv.length === 0) throw new UsageError('missing command');
   if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') return blankArgs('help');
   const command = argv[0];
-  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp' && command !== 'task' && command !== 'report' && command !== 'status' && command !== 'stats') {
+  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp' && command !== 'task' && command !== 'report' && command !== 'status' && command !== 'config' && command !== 'stats') {
     throw new UsageError('unknown command');
   }
   const out = blankArgs(command);
@@ -230,6 +240,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     out.task = file;
     start = 3;
   }
+  if (command === 'config') {
+    if (argv[1] !== 'migrate') throw new UsageError('unknown config subcommand (expected: config migrate)');
+    start = 2;
+  }
   for (let i = start; i < argv.length; i += 1) {
     const arg = argv[i] as string;
     const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
@@ -238,6 +252,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       if (flag === '--json') out.json = true;
       if (flag === '--dry-run') out.dryRun = true;
       if (flag === '--live') out.live = true;
+      if (flag === '--write') out.write = true;
       if (flag === '--policies') out.policies = true;
       continue;
     }
@@ -264,6 +279,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if ((command === 'plan' || command === 'run') && out.input === null && out.task === null) throw new UsageError('missing --input <file> or --task <file>');
   if (command === 'report' && out.input === null) throw new UsageError('missing --input <file> (report_result arguments)');
   if (command === 'status' && out.run === null) throw new UsageError('missing --run <runId>');
+  if (command === 'config' && out.models === null && out.policy === null) throw new UsageError('config migrate requires --models <file> and/or --policy <file>');
   if (out.kind !== null && !TaskKindSchema.safeParse(out.kind).success) throw new UsageError(`--kind must be one of: ${TaskKindSchema.options.join(', ')}`);
   // R1-5: 自由入力は受け付けない（人名などが統計出力へ出ないようにする）。入力値はエラーにも含めない
   if (out.route !== null && !isValidRouteFilter(out.route)) throw new UsageError('--route must be a canonical route id (rt_<32 hex>) or <provider>::<model>::<effort>');
@@ -684,6 +700,59 @@ async function cmdStatus(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promi
   });
 }
 
+/**
+ * `config migrate`（AO-014）: `models.yaml` / `policies.yaml` の版検出と既知の改名の移行。
+ * 既定は dry-run。`--write` のときだけ、バックアップ（`<file>.bak-<timestamp>`）を取ってから書き換える。
+ * 出力にはファイル名（ディレクトリは含めない）・規則名・設定内パスだけを出し、設定値は出さない。
+ * 終了コード: 0 = 未解決なしで移行後に読める / 1 = 未解決（未知キー・衝突・新しすぎる版等）が残る・ファイルが読めない。
+ */
+function cmdConfigMigrate(args: ParsedArgs, deps: CliDeps, out: CliWriter): number {
+  const cwd = deps.cwd ?? process.cwd();
+  const targets: Array<{ kind: MigratableConfigKind; path: string }> = [
+    ...(args.models === null ? [] : [{ kind: 'models' as const, path: resolve(cwd, args.models) }]),
+    ...(args.policy === null ? [] : [{ kind: 'policy' as const, path: resolve(cwd, args.policy) }]),
+  ];
+  const results: Array<{ file: string } & ReturnType<typeof summarizeMigration>> = [];
+  let allOk = true;
+  const lines = [`mochiya config migrate (${args.write ? 'write' : 'dry-run'})`];
+  for (const target of targets) {
+    const file = basename(target.path);
+    let result: MigrateFileResult;
+    try {
+      result = migrateConfigFile(target.kind, target.path, { write: args.write, ...(deps.now === undefined ? {} : { now: deps.now }) });
+    } catch (error) {
+      const code = error instanceof Error ? (error as { code?: unknown }).code : undefined;
+      lines.push(
+        error instanceof NotRegularFileError
+          ? `${target.kind} (${file}): refusing to write: the target is not a regular file (symbolic link or special file); nothing was written`
+          : `${target.kind} (${file}): cannot read or write (${typeof code === 'string' ? code : 'error'})`,
+      );
+      allOk = false;
+      continue;
+    }
+    const summary = summarizeMigration(result);
+    results.push({ file, ...summary });
+    if (!result.ok) allOk = false;
+    const from = result.fromVersion === null ? (result.versionSource === 'invalid' ? 'invalid' : 'absent') : String(result.fromVersion);
+    lines.push(`${target.kind} (${file}): ${VERSION_LABEL[target.kind]} ${from} -> ${result.toVersion}`);
+    for (const c of result.changes) lines.push(`  change: ${c.rule} ${c.path} (${c.detail})`);
+    for (const u of result.unresolved) lines.push(`  unresolved${u.blocking ? ' (blocking)' : ''}: ${u.rule} ${u.path} (${u.detail})`);
+    if (!result.valid && result.issues.length > 0) lines.push(`  invalid after migration: ${result.issues.join(', ')}`);
+    const state = result.written
+      ? `migrated (backup: ${result.backup ?? '-'})`
+      : result.needsMigration
+        ? args.write
+          ? 'not written (blocking issue)'
+          : 'migration pending (re-run with --write)'
+        : 'up to date';
+    lines.push(`  result: ${state}; valid=${result.valid ? 'yes' : 'no'}`);
+  }
+  if (args.json) out.write(`${JSON.stringify({ dryRun: !args.write, ok: allOk, files: results }, null, 2)}\n`);
+  else out.write(`${redactText(lines.join('\n'))}\n`);
+  return allOk ? EXIT.ok : EXIT.error;
+}
+
+const VERSION_LABEL: Record<MigratableConfigKind, string> = { models: 'schemaVersion', policy: 'policyVersion' };
 // ---------------------------------------------------------------------------
 // stats（AO-012）
 // ---------------------------------------------------------------------------
@@ -859,6 +928,8 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
         return await cmdReport(args, deps, out);
       case 'status':
         return await cmdStatus(args, deps, out);
+      case 'config':
+        return cmdConfigMigrate(args, deps, out);
       case 'stats':
         return await cmdStats(args, deps, out);
     }

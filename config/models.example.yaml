@@ -37,10 +37,21 @@ bindings:
     accountPoolId: claude_max
   - match: { providerInstanceId: codex }
     accountPoolId: chatgpt_plus
-  - match: { providerInstanceId: antigravity, quotaGroup: "Gemini Models" }
+  # 同じプロバイダーに複数の quotaGroup（別プール）があるときは、modelIds で「どのモデルがどのグループか」を書く。
+  # modelIds を書かないと、そのプロバイダーのルートはプールが決まらず pool-unbound として自動委譲されない。
+  # 同じモデル ID を同じプロバイダーの複数の binding に書くことはできない（設定エラー）。
+  # 同じプロバイダーの quotaGroup ごとに別の accountPoolId にする（同じプールを複数の quotaGroup で共有すると設定エラー）。
+  - match: { providerInstanceId: antigravity, quotaGroup: "Gemini Models", modelIds: ["<model-id-g>"] }
     accountPoolId: antigravity_gemini
-  - match: { providerInstanceId: antigravity, quotaGroup: "Claude and GPT models" }
+    # billingAttestation: subscription-no-overflow   # 申告（下記）。ご自身で確認したうえで、各 binding に自分で書く
+  - match: { providerInstanceId: antigravity, quotaGroup: "Claude and GPT models", modelIds: ["<model-id-a-3p>"] }
     accountPoolId: antigravity_3p
+    # billingAttestation: subscription-no-overflow
+  # Antigravity の課金申告: Google OAuth のログインは Pay As You Go / 購入済み AI credits の消費と両立し得るため、
+  # 「OAuth でログイン済み + 使用量グループが報告された」だけでは追加課金が無いと分かりません。
+  # 「このアカウントは上限超過時に AI credits / Pay As You Go を消費しない設定である」ことをご自身で確認した場合だけ、
+  # 上のコメントを外して `billingAttestation: subscription-no-overflow` を書きます。書かない binding のプールは課金 unknown になり、
+  # そのプロバイダーのルートは自動委譲されません。公開テンプレートでは申告しません（エージェントが代わりに書かないでください）。
 
 # ---- モデル固有枠の対応付け（例）----
 # 使用量の取得結果に出るスコープ表示名を modelId へ結び付ける。

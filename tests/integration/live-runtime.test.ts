@@ -7,6 +7,8 @@
  * - 起動直前のゲート（カタログ再検証）・起動後の実行先不一致での停止（`T3AgentRunner` 結線）
  * - 秘密値非残留: 課金確認コマンドの出力に含まれるメールアドレス・トークン様の文字列が、CLI の stdout / stderr、MCP 応答、
  *   ログ、SQLite（WAL を含む）のどこにも残らない
+ * - AO-024: Antigravity（`agy login --status` の認証方式確認 + `bindings[].match.modelIds` によるモデル → プールの対応付け）の
+ *   E2E と、ログインコマンドの出力に含まれるアカウント識別子の非残留
  *
  * 実 LLM・実 CLI・ネットワーク・プロバイダー認証・契約使用量は使わない（モックの ProcessRunner / BinaryResolver のみ）。
  * プロバイダー ID・プール ID・モデル ID はすべて匿名の合成値。
@@ -79,7 +81,10 @@ const CREDIT_DESC_MARKER = 'CREDITDESCMARKER017abcdef012';
 const LIMIT_NAME_MARKER = 'LIMITNAMEMARKER017abcdef0123';
 const MODEL_SLUG_MARKER = 'MODELSLUGMARKER017abcdef0123';
 const APP_SERVER_MARKERS = [ACCOUNT_ID_MARKER, CREDIT_ID_MARKER, CREDIT_TITLE_MARKER, CREDIT_DESC_MARKER, LIMIT_NAME_MARKER, MODEL_SLUG_MARKER] as const;
-const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT, PLAN_MARKER, LIMIT_KEY_MARKER, SCOPE_LABEL_MARKER, MALFORMED_KEY_MARKER, ...APP_SERVER_MARKERS] as const;
+/** AO-024: `agy login --status` の成功行に含まれるアカウント識別子（実機はメールアドレス）。永続化・出力されないこと。 */
+const AGY_ACCOUNT_MARKER = 'agy.account.marker024@example.invalid';
+const AGY_LOGIN_SUCCESS = `Signed in as ${AGY_ACCOUNT_MARKER} (Google OAuth).`;
+const SECRET_MARKERS = [EMAIL, TOKEN, ORG, BEARER, BAD_INPUT, PLAN_MARKER, LIMIT_KEY_MARKER, SCOPE_LABEL_MARKER, MALFORMED_KEY_MARKER, AGY_ACCOUNT_MARKER, ...APP_SERVER_MARKERS] as const;
 
 // ---------------------------------------------------------------------------
 // 設定・fixture
@@ -109,7 +114,7 @@ const modelsPath = (() => {
   return p;
 })();
 
-const KINDS = { 'provider-a': 'claude', 'provider-b': 'codex' } as const;
+const KINDS = { 'provider-a': 'claude', 'provider-b': 'codex', 'provider-g': 'antigravity' } as const;
 
 interface CapsOptions {
   /** provider-b を有効にするか（既定: 無効。選択されるルートを provider-a に限定する）。 */
@@ -164,7 +169,7 @@ function env(): ExecutionEnvironment {
   };
 }
 
-function analysis(taskId: string): TaskAnalysis {
+function analysis(taskId: string, poolId = 'pool-a'): TaskAnalysis {
   return {
     schemaVersion: 1,
     taskId,
@@ -179,8 +184,8 @@ function analysis(taskId: string): TaskAnalysis {
     requiredCapabilities: [],
     acceptanceCriteria: ['tests pass'],
     estimatedDemand: {
-      entries: [{ poolId: 'pool-a', role: 'parent-analysis', unit: 'window-percent', low: 0.1, high: 0.5, uncertainty: 'low', basis: 'heuristic' }],
-      totalUpperByPool: { 'pool-a': 1 },
+      entries: [{ poolId, role: 'parent-analysis', unit: 'window-percent', low: 0.1, high: 0.5, uncertainty: 'low', basis: 'heuristic' }],
+      totalUpperByPool: { [poolId]: 1 },
     },
     assumptions: [],
     analysis: { method: 'parent-ai', stage: 'S0', analyzedAt: T0.toISOString() },
@@ -239,6 +244,10 @@ interface Behavior {
   observedProvider?: string;
   /** t3 の起動後に `configure` が返す推論強度オプションの値。 */
   observedEffort?: string;
+  /** `agy login --status` の出力（既定: stdout が実機形式の成功行 1 行・stderr 空・終了コード 0）。 */
+  agyLogin?: { stdout: string; stderr?: string; exitCode?: number };
+  /** `agy usage --json` の残量（0〜1。既定 0.9）。テスト中に書き換えて外部の消費を再現する。 */
+  agyRemaining?: number;
   /** `configure`（設定参照）が失敗する（推論強度が取れない部分観測: `show` だけで判明したプロバイダー・モデルが残る）。 */
   configureFails?: boolean;
 }
@@ -305,6 +314,18 @@ function codexChunks(planType = 'plus', extra: { limitKey?: string; malformedKey
     `${response.slice(half)}\n`,
     `${notification}\n`,
   ];
+}
+
+/** `agy usage --json` の匿名 fixture（実機と同形: `command.data.groups[].buckets[]`）。2 グループとも同じ残量。 */
+function agyUsageStdout(remaining = 0.9): string {
+  const buckets = [
+    { id: 'weekly-bucket', window: 'weekly', remaining_fraction: remaining, reset_time: '2026-12-24T19:33:01Z' },
+    { id: 'five-hour-bucket', window: '5h', remaining_fraction: remaining, reset_time: '2026-12-18T03:00:00Z' },
+  ];
+  return JSON.stringify({
+    status: 'SUCCESS',
+    command: { name: 'usage', data: { groups: ['Group Alpha', 'Group Beta'].map((name) => ({ name, description: 'synthetic', buckets })) } },
+  });
 }
 
 class World {
@@ -417,6 +438,13 @@ class World {
         const login = this.behavior.codexLogin ?? { stdout: 'Logged in using ChatGPT', stderr: '' };
         return this.#reply({ stdout: login.stdout, stderr: login.stderr });
       }
+    }
+    if (command.endsWith('/agy')) {
+      if (args[0] === 'login' && args[1] === '--status') {
+        const login = this.behavior.agyLogin ?? { stdout: AGY_LOGIN_SUCCESS };
+        return this.#reply({ stdout: login.stdout, stderr: login.stderr ?? '', exitCode: login.exitCode ?? 0 });
+      }
+      if (args[0] === 'usage') return this.#reply({ stdout: agyUsageStdout(this.behavior.agyRemaining) });
     }
     if (command.endsWith('/t3')) return this.#handleT3(args);
     return this.#reply({ exitCode: 1, stderr: `unsupported ${EMAIL}` });
@@ -1599,3 +1627,297 @@ describe('秘密値非残留: 課金確認コマンドの出力（メール・�
     assertNoSecrets('malformed sqlite bytes (closed)', dbBytes(dbPath));
   });
 });
+
+// ---------------------------------------------------------------------------
+// AO-024: Antigravity（agy login --status + modelIds）
+// ---------------------------------------------------------------------------
+
+const AGY_MODELS: ModelsConfig = {
+  pools: [
+    { id: 'pool-gem', requiredWindowIds: ['five_hour', 'weekly'] },
+    { id: 'pool-3p', requiredWindowIds: ['five_hour', 'weekly'] },
+  ],
+  bindings: [
+    { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group Alpha', modelIds: ['model-g1'] }, accountPoolId: 'pool-gem', billingAttestation: 'subscription-no-overflow' },
+    { match: { providerInstanceId: 'provider-g', quotaGroup: 'Group Beta', modelIds: ['model-g2'] }, accountPoolId: 'pool-3p', billingAttestation: 'subscription-no-overflow' },
+  ],
+  scopeAliases: [],
+  routes: { defaults: { allowedInvocations: ['interactive'] } },
+  profiles: [
+    { providerInstanceId: 'provider-g', modelId: 'model-g1', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 80 } },
+    { providerInstanceId: 'provider-g', modelId: 'model-g2', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 60 } },
+  ],
+  estimatePriors: MODELS.estimatePriors,
+  preferences: { prefer: [] },
+};
+const agyModelsPath = (() => {
+  const p = join(tempRoot, 'models-agy.yaml');
+  writeFileSync(p, stringify(AGY_MODELS));
+  return p;
+})();
+const AGY_COMMON = ['--repo', repoRoot, '--policy', policyPath, '--models', agyModelsPath];
+
+/** Antigravity だけを提供する匿名の `orchestrator_capabilities` 生出力（model-g1 / model-g2 は別グループのモデル）。 */
+function capsAgy(): Record<string, unknown> {
+  return {
+    providers: [
+      {
+        providerInstanceId: 'provider-g',
+        driverKind: 'antigravity',
+        displayName: ORG,
+        models: ['model-g1', 'model-g2'].map((id) => ({ id, options: [{ id: 'effort', values: ['low', 'medium', 'high'] }] })),
+        runtimeModes: ['full-access'],
+        canRunChildTask: true,
+        canRunCrossProviderChildTask: true,
+        constraints: [],
+      },
+    ],
+    features: {},
+  };
+}
+
+describe('AO-024: Antigravity は agy login --status で課金が確認でき、modelIds で対応付けたモデルのルートが正しいプールで選択・起動される', () => {
+  it('E2E: ルートがモデルごとに別プール（pool-gem / pool-3p）へ結び付き、subscription-verified で選択 → t3 起動。login --status は 0 トークンの 1 回だけ', async () => {
+    const world = new World();
+    const client = new McpClient();
+    const stderr = new Sink();
+    const done = runCli(['mcp', '--live', '--db', ':memory:', ...AGY_COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr, stdout: new Sink() }));
+    await client.request('initialize', {});
+    await client.call('submit_catalog_snapshot', { capabilities: capsAgy(), capturedAt: world.clock().toISOString() });
+    const caps2 = await client.call('get_capabilities', {});
+    const routes = caps2.s.routes as Array<{ routeId: string; usagePool?: unknown; billing?: { class?: string } }>;
+    assert.deepEqual(routes.map((r) => r.routeId).sort(), [
+      'provider-g::model-g1::high',
+      'provider-g::model-g1::low',
+      'provider-g::model-g1::medium',
+      'provider-g::model-g2::high',
+      'provider-g::model-g2::low',
+      'provider-g::model-g2::medium',
+    ]);
+    const quota = await client.call('get_quota_status', { refresh: true });
+    const pools = quota.s.pools as Array<{ poolId: string; windows: Array<{ windowId: string; fresh: boolean }> }>;
+    assert.deepEqual(pools.map((p) => p.poolId).sort(), ['pool-3p', 'pool-gem']);
+    for (const pool of pools) assert.deepEqual(pool.windows.map((w) => w.windowId).sort(), ['five_hour', 'weekly']);
+
+    for (const [model, pool] of [['model-g1', 'pool-gem'], ['model-g2', 'pool-3p']] as const) {
+      const plan = (await client.call('plan_task', { analysis: analysis(`task-${model}`, pool), environment: env(), requestedRouteId: `provider-g::${model}::high`, refreshQuota: true })).s;
+      assert.equal(plan.outcome, 'selected', JSON.stringify(exclusionReasons(plan)));
+      const dispatched = (await client.call('dispatch_task', { runId: plan.runId, taskId: `task-${model}`, planId: plan.planId, idempotencyKey: `agy-${model}`, packet: packet(`task-${model}`) })).s;
+      assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+      assert.equal(dispatched.routeCheck, 'match');
+    }
+    const starts = world.t3Calls('start');
+    assert.deepEqual(
+      starts.map((c) => [c.args[c.args.indexOf('--provider') + 1], c.args[c.args.indexOf('--model') + 1]]),
+      [['provider-g', 'model-g1'], ['provider-g', 'model-g2']],
+    );
+    const loginCalls = world.calls.filter((c) => c.command.endsWith('/agy') && c.args[0] === 'login');
+    assert.ok(loginCalls.length >= 1 && loginCalls.every((c) => c.args.join(' ') === 'login --status'));
+    assert.equal(world.calls.filter((c) => c.command.endsWith('/agy') && c.args[0] !== 'login' && c.args[0] !== 'usage').length, 0, 'agy は 0 トークンの 2 コマンドだけ');
+    client.input.end();
+    assert.equal(await done, 0);
+  });
+
+  const unknownLogins: Array<[string, { stdout: string; stderr?: string; exitCode?: number }]> = [
+    ['未ログイン（終了コード 1）', { stdout: '', stderr: 'Not signed in', exitCode: 1 }],
+    ['API キー表記', { stdout: `Signed in as ${AGY_ACCOUNT_MARKER} (API key).` }],
+    ['付記', { stdout: `${AGY_LOGIN_SUCCESS} (revoked)` }],
+    ['複数行', { stdout: `${AGY_LOGIN_SUCCESS}\nplan: example` }],
+  ];
+  for (const [label, agyLogin] of unknownLogins) {
+    it(`認証方式を確認できない（${label}）なら、課金は unknown でルートは作られず選択も起動もされない。アカウント識別子は出力に出ない`, async () => {
+      const world = new World({ agyLogin });
+      await withAgy(world, async (s) => {
+        await s.submit(capsAgy());
+        const routes = (await s.client.call('get_capabilities', {})).s.routes as unknown[];
+        assert.deepEqual(routes, []);
+        const plan = await s.plan('task-unknown', { refreshQuota: true });
+        assert.notEqual(plan.outcome, 'selected');
+        assert.equal(world.t3Calls('start').length, 0);
+        assertNoSecrets('agy unknown responses', s.client.raw);
+      });
+      const doctor = await cli(['doctor', '--live', '--json', ...AGY_COMMON], world);
+      assertNoSecrets('agy unknown doctor', doctor.out + doctor.err);
+    });
+  }
+
+  it('R1-2: 課金申告（billingAttestation）が無い設定は、OAuth・使用量報告があってもルートが作られず選択・起動されない。doctor --live は申告の必要性を固定文言で案内する', async () => {
+    const dir = tempDir('agy unattested');
+    const noAttestPath = join(dir, 'models-unattested.yaml');
+    writeFileSync(noAttestPath, stringify({ ...AGY_MODELS, bindings: AGY_MODELS.bindings.map(({ billingAttestation: _omitted, ...rest }) => rest) }));
+    const common = ['--repo', repoRoot, '--policy', policyPath, '--models', noAttestPath];
+    const world = new World();
+    const client = new McpClient();
+    const done = runCli(['mcp', '--live', '--db', ':memory:', ...common], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr: new Sink(), stdout: new Sink() }));
+    await client.request('initialize', {});
+    await client.call('submit_catalog_snapshot', { capabilities: capsAgy(), capturedAt: world.clock().toISOString() });
+    assert.deepEqual((await client.call('get_capabilities', {})).s.routes, []);
+    const plan = (await client.call('plan_task', { analysis: analysis('task-unattested', 'pool-gem'), environment: env(), refreshQuota: true })).s;
+    assert.notEqual(plan.outcome, 'selected');
+    assert.equal(world.t3Calls('start').length, 0);
+    client.input.end();
+    assert.equal(await done, 0);
+
+    const file = join(dir, 'caps.json');
+    writeCatalogFile(file, JSON.stringify({ capabilities: capsAgy(), capturedAt: world.clock().toISOString() }));
+    const res = await cli(['doctor', '--live', '--json', '--catalog', file, ...common], world);
+    const billing = (JSON.parse(res.out) as { checks: Array<{ id: string; status: string; details: string[] }> }).checks.find((c) => c.id === 'billing');
+    assert.equal(billing?.status, 'warn');
+    assert.ok(billing?.details.includes('provider-g: UNKNOWN billing — excluded from routing'), JSON.stringify(billing?.details));
+    assert.ok(billing?.details.some((d) => d.startsWith('provider-g: ') && d.includes('billingAttestation: subscription-no-overflow')), JSON.stringify(billing?.details));
+    assertNoSecrets('agy unattested doctor', res.out + res.err);
+  });
+
+  it('R1-1: 異なる quotaGroup が同じ accountPoolId を共有する設定は読込時に拒否され、doctor / mcp --live は起動も選択もしない', async () => {
+    const dir = tempDir('agy shared pool');
+    const sharedPath = join(dir, 'models-shared.yaml');
+    writeFileSync(sharedPath, stringify({ ...AGY_MODELS, bindings: AGY_MODELS.bindings.map((b) => ({ ...b, accountPoolId: 'pool-gem' })) }));
+    const common = ['--repo', repoRoot, '--policy', policyPath, '--models', sharedPath];
+    const world = new World();
+    const doctor = await cli(['doctor', '--live', '--json', ...common], world);
+    assert.equal(doctor.code, 1);
+    assert.equal(doctor.out, '');
+    assert.match(doctor.err, /path[\s\S]*bindings[\s\S]*accountPoolId/);
+    assert.ok(doctor.err.includes('is shared by different quotaGroups'), doctor.err);
+    const mcp = await cli(['mcp', '--live', '--db', ':memory:', ...common], world);
+    assert.notEqual(mcp.code, 0);
+    assert.equal(world.t3Calls('start').length, 0);
+    assert.equal(world.calls.filter((c) => c.command.endsWith('/agy') && c.args[0] === 'usage').length, 0, '設定エラーでは使用量も取得しない');
+  });
+
+  it('doctor --live: Antigravity の課金は subscription-verified・使用量は 2 プールとも fresh。modelIds が無い従来の設定は pool-unbound を警告する', async () => {
+    const dir = tempDir('agy doctor');
+    const world = new World();
+    const file = join(dir, 'caps.json');
+    writeCatalogFile(file, JSON.stringify({ capabilities: capsAgy(), capturedAt: world.clock().toISOString() }));
+    const res = await cli(['doctor', '--live', '--json', '--catalog', file, ...AGY_COMMON], world);
+    const checks = (JSON.parse(res.out) as { checks: Array<{ id: string; status: string; details: string[] }> }).checks;
+    const byId = Object.fromEntries(checks.map((c) => [c.id, c]));
+    assert.deepEqual(byId.billing?.details, ['provider-g: subscription-verified']);
+    assert.deepEqual(byId.liveQuota?.details, ['pool-gem: fresh (ok)', 'pool-3p: fresh (ok)']);
+    assert.equal(byId.catalog?.status, 'ok');
+    assertNoSecrets('agy doctor json', res.out + res.err);
+
+    // modelIds を外した従来の設定: 同じプロバイダーに 2 グループがあるとモデルとの対応が決まらず、doctor が警告する
+    const legacyPath = join(dir, 'models-legacy.yaml');
+    writeFileSync(legacyPath, stringify({ ...AGY_MODELS, bindings: AGY_MODELS.bindings.map((b) => ({ ...b, match: { providerInstanceId: b.match.providerInstanceId, quotaGroup: b.match.quotaGroup } })) }));
+    const legacy = await cli(['doctor', '--live', '--json', '--catalog', file, '--repo', repoRoot, '--policy', policyPath, '--models', legacyPath], world);
+    const legacyCatalog = (JSON.parse(legacy.out) as { checks: Array<{ id: string; status: string; details: string[] }> }).checks.find((c) => c.id === 'catalog');
+    assert.equal(legacyCatalog?.status, 'warn');
+    assert.ok(legacyCatalog?.details.some((d) => d.startsWith('pool-unbound: provider-g/model-g1')), JSON.stringify(legacyCatalog?.details));
+  });
+});
+
+describe('AO-024: 秘密値非残留 — agy login --status のアカウント識別子が出力・ログ・SQLite（WAL を含む全テーブル）のどこにも残らない', () => {
+  it('フルフロー（提出 → 計画 → 起動 → 結果報告 → 使用量変動）の全出力と DB を、接続を開いたまま（WAL を含む）と閉じた後の両方で走査する', async () => {
+    const dir = tempDir('agy residue');
+    const dbPath = join(dir, 'state db.sqlite');
+    const world = new World();
+    const transcript: string[] = [];
+    const client = new McpClient();
+    const stderr = new Sink();
+    const stdout = new Sink();
+    const done = runCli(['mcp', '--live', '--db', dbPath, ...AGY_COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr, stdout }));
+    await client.request('initialize', {});
+    await client.call('submit_catalog_snapshot', { capabilities: capsAgy(), capturedAt: world.clock().toISOString() });
+    await client.call('submit_catalog_snapshot', { capabilities: { providers: BAD_INPUT }, capturedAt: world.clock().toISOString() });
+    transcript.push(JSON.stringify((await client.call('get_quota_status', { refresh: true })).s));
+    const plan = (await client.call('plan_task', { analysis: analysis('task-s', 'pool-gem'), environment: env(), requestedRouteId: 'provider-g::model-g1::high', refreshQuota: true })).s;
+    assert.equal(plan.outcome, 'selected', JSON.stringify(exclusionReasons(plan)));
+    const dispatched = (await client.call('dispatch_task', { runId: plan.runId, taskId: 'task-s', planId: plan.planId, idempotencyKey: 'agy-residue-key', packet: packet('task-s') })).s;
+    assert.equal(dispatched.launched, true, JSON.stringify(dispatched));
+    const attempt = rec(dispatched.attempt);
+    await client.call('report_result', {
+      runId: plan.runId,
+      taskId: 'task-s',
+      attemptId: attempt.attemptId,
+      outcome: 'completed',
+      externalTerminationConfirmed: true,
+      evidence: { checks: [{ name: 'unit', result: 'pass' }], reviewed: true },
+    });
+    transcript.push(JSON.stringify((await client.call('get_run_status', { runId: plan.runId })).s));
+    // 全テーブルに 1 行以上入れる: 未登録ルートの明示指定（needs-approval → approvals）と、予約のない窓の使用量減少（unattributed_drift）
+    const needsApproval = (await client.call('plan_task', { analysis: analysis('task-na', 'pool-gem'), environment: env(), requestedRouteId: 'provider-z::model-z::high' })).s;
+    assert.equal(needsApproval.outcome, 'needs-approval');
+    world.advance(MAX_AGE + 10);
+    world.behavior.agyRemaining = 0.3;
+    transcript.push(JSON.stringify((await client.call('get_quota_status', { refresh: true })).s));
+    transcript.push(JSON.stringify((await client.call('get_capabilities', {})).s));
+
+    const walPath = `${dbPath}-wal`;
+    assert.ok(existsSync(walPath), '接続中は WAL ファイルが存在する');
+    assert.ok(readFileSync(walPath).length > 0, 'WAL ファイルは空でない（コミット済みの書込みを含む）');
+    assertNoSecrets('agy sqlite bytes (open, incl. WAL)', dbBytes(dbPath));
+    assertNoSecrets('agy wal bytes (open)', readFileSync(walPath).toString('latin1'));
+    const openCounts = tableRowCounts(dbPath);
+    const emptyTables = Object.entries(openCounts).filter(([, n]) => n < 1).map(([name]) => name);
+    assert.deepEqual(emptyTables, [], '全ての永続テーブルに 1 行以上ある状態で走査する（空のテーブルは何も検証できない）');
+
+    client.input.end();
+    assert.equal(await done, 0);
+
+    // マーカーを含む出力を実際に受け取っている（走査が空振りしていない）
+    const loginCall = world.calls.find((c) => c.command.endsWith('/agy') && c.args[0] === 'login');
+    assert.ok(loginCall, 'agy login --status が実行された');
+    assert.ok(AGY_LOGIN_SUCCESS.includes(AGY_ACCOUNT_MARKER));
+    assertNoSecrets('agy mcp responses', client.raw);
+    assertNoSecrets('agy mcp transcript', transcript.join('\n'));
+    assertNoSecrets('agy mcp log (stderr)', stderr.text);
+    assertNoSecrets('agy cli stdout', stdout.text);
+    assertNoSecrets('agy sqlite bytes (closed)', dbBytes(dbPath));
+    assert.deepEqual(tableRowCounts(dbPath), { ...openCounts, writer_lease: 0 }, '閉じた後も同じ行数（走査対象が変わっていない）。リース行だけ解放で消える');
+    // 課金根拠は区分と固定ラベルだけが残る（認証方式の表記・アカウントは残らない）
+    assert.ok(!dbBytes(dbPath).includes('Google OAuth'), '成功行の文言（出力の断片）も DB に残らない');
+  });
+
+  it('認証方式を確認できなかったときの出力（アカウント識別子入りの API キー表記・stderr）も、応答・ログ・CLI 出力・DB のどこにも残らない', async () => {
+    const dir = tempDir('agy residue unknown');
+    const dbPath = join(dir, 'state db.sqlite');
+    const world = new World({ agyLogin: { stdout: `Signed in as ${AGY_ACCOUNT_MARKER} (API key).`, stderr: `warning: ${AGY_ACCOUNT_MARKER}`, exitCode: 1 } });
+    const client = new McpClient();
+    const stderr = new Sink();
+    const stdout = new Sink();
+    const done = runCli(['mcp', '--live', '--db', dbPath, ...AGY_COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr, stdout }));
+    await client.request('initialize', {});
+    await client.call('submit_catalog_snapshot', { capabilities: capsAgy(), capturedAt: world.clock().toISOString() });
+    const quota = await client.call('get_quota_status', { refresh: true });
+    const caps2 = await client.call('get_capabilities', {});
+    const plan = (await client.call('plan_task', { analysis: analysis('task-u', 'pool-gem'), environment: env(), refreshQuota: true })).s;
+    assert.notEqual(plan.outcome, 'selected');
+    assert.ok(world.calls.some((c) => c.command.endsWith('/agy') && c.args[0] === 'login'), 'login --status が実行された');
+    assertNoSecrets('agy unknown responses', client.raw + JSON.stringify(quota.s) + JSON.stringify(caps2.s));
+    const walPath = `${dbPath}-wal`;
+    if (existsSync(walPath)) assertNoSecrets('agy unknown wal (open)', readFileSync(walPath).toString('latin1'));
+    assertNoSecrets('agy unknown sqlite (open)', dbBytes(dbPath));
+    client.input.end();
+    assert.equal(await done, 0);
+    assertNoSecrets('agy unknown cli', stdout.text + stderr.text);
+    assertNoSecrets('agy unknown sqlite (closed)', dbBytes(dbPath));
+    const doctor = await cli(['doctor', '--live', '--json', ...AGY_COMMON], world);
+    assertNoSecrets('agy unknown doctor', doctor.out + doctor.err);
+  });
+});
+
+/** `mochiya mcp --live`（Antigravity 用の設定）を起動して fn を実行する。 */
+async function withAgy<T>(world: World, fn: (s: Session) => Promise<T>): Promise<T> {
+  const client = new McpClient();
+  const stderr = new Sink();
+  const stdout = new Sink();
+  const done = runCli(['mcp', '--live', '--db', ':memory:', ...AGY_COMMON], baseDeps(world, { mcpInput: client.input, mcpOutput: client.output, stderr, stdout }));
+  await client.request('initialize', {});
+  const session: Session = {
+    client,
+    world,
+    stderr,
+    stdout,
+    plan: async (taskId, extra = {}) => (await client.call('plan_task', { analysis: analysis(taskId, 'pool-gem'), environment: env(), ...extra })).s,
+    dispatch: async (plan, taskId, key) => (await client.call('dispatch_task', { runId: plan.runId, taskId, planId: plan.planId, idempotencyKey: key, packet: packet(taskId) })).s,
+    submit: (raw = capsAgy(), capturedAt = world.clock().toISOString()) => client.call('submit_catalog_snapshot', { capabilities: raw, capturedAt }),
+  };
+  try {
+    return await fn(session);
+  } finally {
+    client.input.end();
+    assert.equal(await done, 0);
+  }
+}

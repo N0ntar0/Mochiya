@@ -1679,6 +1679,115 @@ describe('cleanupWorktree', () => {
         rmSync(extLock, { force: true });
       }
     }
+
+    // R16-1 & R16-2: 原子的 linkSync 復元（上書き禁止）と排他 worktree lock（退避後ロック遮断・所有権検証・復元時解除）
+    {
+      // R16-2 (a): 退避後 diff-index 完了直後の `git worktree lock --reason keep` は排他 worktree lock により exit !== 0 で拒否される
+      const fx = await makeRepo();
+      const w = await makeWorktree(fx, 'r162-wt-lock');
+      let stagingDir = '';
+      let lockExit: number | null = null;
+      const r162Runner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir === '') {
+            stagingDir = args[args.length - 1] ?? '';
+          }
+          const out = await runner.run(command, args, opts);
+          if (lockExit === null && args.includes('diff-index') && stagingDir !== '') {
+            const lk = await runner.run('git', ['worktree', 'lock', '--reason', 'keep', stagingDir], { cwd: fx.repo, timeoutMs: 10_000 });
+            lockExit = lk.exitCode;
+          }
+          return out;
+        },
+      };
+      const res = await cleanupWorktree({ runner: r162Runner, repoDir: fx.repo, worktreeDir: w.dir, writerStopped: true });
+      assert.notEqual(lockExit, 0, '退避後の並行 git worktree lock は排他 locked ファイルで拒否される');
+      assert.equal(res.removed, true, JSON.stringify(res));
+
+      // R16-2 (b): 復元経路に入ったときは cleanup 自身が取得した worktree lock だけを解除し、worktree はアンロック状態で復元される
+      const w2 = await makeWorktree(fx, 'r162-restore-unlock');
+      let stagingDir2 = '';
+      let dirtied2 = false;
+      const r162RestoreRunner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir2 === '') {
+            stagingDir2 = args[args.length - 1] ?? '';
+          }
+          const out = await runner.run(command, args, opts);
+          if (!dirtied2 && gitSubcommand(args) === 'ls-tree' && stagingDir2 !== '') {
+            dirtied2 = true;
+            write(stagingDir2, 'app/index.ts', 'DIRTY_TRIGGER_RESTORE\n');
+          }
+          return out;
+        },
+      };
+      const kept2 = await cleanupWorktree({ runner: r162RestoreRunner, repoDir: fx.repo, worktreeDir: w2.dir, writerStopped: true });
+      assert.equal(kept2.removed, false);
+      assert.equal(kept2.preservedDirty, true);
+      const linkedDir2 = await g(w2.dir, 'rev-parse', '--absolute-git-dir');
+      assert.equal(existsSync(join(linkedDir2, 'locked')), false, '自身が取得した worktree lock は復元時に解除されている');
+
+      // R16-2 (c): 外部プロセスがロックを差し替えた（unlock -> lock --reason keep）場合は外部ロックを削除せず worktree も保全する
+      const w3 = await makeWorktree(fx, 'r162-stolen-lock');
+      let stagingDir3 = '';
+      let replacedLock = false;
+      const r162ReplacedRunner: ProcessRunner = {
+        async run(command, args, opts) {
+          if (gitSubcommand(args) === 'worktree' && args.includes('move') && stagingDir3 === '') {
+            stagingDir3 = args[args.length - 1] ?? '';
+          }
+          const out = await runner.run(command, args, opts);
+          if (!replacedLock && args.includes('diff-index') && stagingDir3 !== '') {
+            replacedLock = true;
+            await runner.run('git', ['worktree', 'unlock', stagingDir3], { cwd: fx.repo, timeoutMs: 10_000 });
+            await runner.run('git', ['worktree', 'lock', '--reason', 'keep', stagingDir3], { cwd: fx.repo, timeoutMs: 10_000 });
+          }
+          return out;
+        },
+      };
+      const kept3 = await cleanupWorktree({ runner: r162ReplacedRunner, repoDir: fx.repo, worktreeDir: w3.dir, writerStopped: true });
+      assert.equal(replacedLock, true);
+      assert.equal(kept3.removed, false);
+      assert.equal(kept3.preservedDirty, true);
+      const linkedDir3 = await g(stagingDir3, 'rev-parse', '--absolute-git-dir');
+      assert.equal(readFileSync(join(linkedDir3, 'locked'), 'utf8').trim(), 'keep', '外部取得の locked ファイルは絶対に削除しない');
+      await runner.run('git', ['worktree', 'unlock', stagingDir3], { cwd: fx.repo, timeoutMs: 10_000 });
+
+      // R16-1: シンボリックリンクを含む追跡ファイル復元時の競合でも、symlinkSync が既存先を上書きせず RESTORE_CONFLICT で双方保全する
+      if (process.platform !== 'win32') {
+        const fxSym = await makeRepo();
+        try {
+          symlinkSync('index.ts', join(fxSym.repo, 'app/link.ts'));
+        } catch {
+          // symlink 非対応環境はスキップ
+        }
+        if (existsSync(join(fxSym.repo, 'app/link.ts'))) {
+          fxSym.base = await commitAll(fxSym.repo, 'add symlink');
+          const wSym = await makeWorktree(fxSym, 'r161-sym-conflict');
+          let symStaging = '';
+          let injectedSymConflict = false;
+          const symRunner: ProcessRunner = {
+            async run(command, args, opts) {
+              if (gitSubcommand(args) === 'worktree' && args.includes('move') && symStaging === '') {
+                symStaging = args[args.length - 1] ?? '';
+              }
+              const out = await runner.run(command, args, opts);
+              if (!injectedSymConflict && args.includes('diff-index') && symStaging !== '') {
+                injectedSymConflict = true;
+                write(symStaging, 'app/link.ts', 'REGULAR_SECOND\n');
+              }
+              return out;
+            },
+          };
+          const symRes = await cleanupWorktree({ runner: symRunner, repoDir: fxSym.repo, worktreeDir: wSym.dir, writerStopped: true });
+          assert.equal(injectedSymConflict, true);
+          assert.equal(symRes.removed, false);
+          assert.equal(symRes.preservedDirty, true);
+          assert.equal(symRes.code, 'RESTORE_CONFLICT');
+          assert.equal(readFileSync(join(wSym.dir, 'app/link.ts'), 'utf8'), 'REGULAR_SECOND\n', '既存の REGULAR_SECOND は symlinkSync で上書きされない');
+        }
+      }
+    }
   });
 
   it('ベースリポジトリ・未登録パス・相対パスは対象にしない', async () => {

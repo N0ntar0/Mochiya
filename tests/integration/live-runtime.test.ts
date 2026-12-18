@@ -988,6 +988,22 @@ describe('R2-3: codex 認証方式は出力全体が許可リストに一致し�
     });
   });
 
+  it('AO-017: 実機形式（stdout 空・stderr に成功行 1 行）でも課金は subscription-verified で、ルートが選択・起動できる', async () => {
+    const dir = tempDir('ao017 stderr login');
+    const world = new World({ codexLogin: { stdout: '', stderr: 'Logged in using ChatGPT\n' } });
+    const file = join(dir, 'caps.json');
+    writeCatalogFile(file, JSON.stringify({ capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() }));
+    const report = JSON.parse((await cli(['doctor', '--live', '--json', '--catalog', file, ...COMMON], world)).out) as { checks: Array<{ id: string; details: string[] }> };
+    assert.ok(report.checks.find((c) => c.id === 'billing')?.details.includes('provider-b: subscription-verified'));
+    await withMcp(world, { live: true }, async (s) => {
+      await s.submit(caps({ bEnabled: true }));
+      await s.client.call('get_capabilities', {});
+      const selected = await s.plan('task-ao017', { refreshQuota: true, requestedRouteId: CODEX_ROUTE });
+      assert.equal(selected.outcome, 'selected', JSON.stringify(exclusionReasons(selected)));
+      assert.equal((await s.dispatch(selected, 'task-ao017', 'ao017-key')).launched, true);
+    });
+  });
+
   for (const [label, login] of variants) {
     it(`${label}: 課金は unknown になり、codex のルートは現れず選択も起動もされない（t3 start ゼロ）`, async () => {
       const dir = tempDir('r23 variant');

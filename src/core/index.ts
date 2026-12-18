@@ -17,3 +17,7 @@ export * from './quota/index.ts';
 // 表示用ルート ID は quota（消費推定の routeId 照合）と router の両方から公開されるため、明示的に一本化する
 export { displayRouteId } from './quota/index.ts';
 export * from './router/index.ts';
+export * from './worktree/index.ts';
+export * from './quality-gate/index.ts';
+export * from './failover/index.ts';
+export * from './orchestrator/index.ts';

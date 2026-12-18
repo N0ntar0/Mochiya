@@ -1,0 +1,1214 @@
+/**
+ * AO-010 Wave 1B 単体テスト: 使用制限フェイルオーバー・タスク DAG ランナー・親モデル切替・再起動復旧。
+ *
+ * - フェイルオーバー: 作業保全チェックポイント + 該当プールの一時除外 + 別サブスクプールへの安全切替、
+ *   paid-api / unknown 課金しか無い場合の PAUSED、汎用クラッシュの非誤認、合算リトライ上限、終了未確認時の排他保持
+ * - 親モデル切替: アイドル時の checkpoint → configure → send、非アイドル即拒否（デッドロックなし）、切替上限、実行後ルート不一致停止
+ * - DAG: Mode D 自動抑止フォールバック、循環拒否、並列上限、承認ゲート、再委譲事後監査、品質ゲート、モード遷移
+ * - 再起動復旧の二重起動ゼロ
+ *
+ * プール・モデル・プロバイダー ID はすべて匿名の合成値。実 LLM・認証・使用量は使わない（モックと :memory: / 一時 DB のみ）。
+ * 実行: node --test tests/unit/failover-and-dag-runner.test.ts
+ */
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { loadPolicyConfig } from '../../src/core/config/loader.ts';
+import type { AgentLaunchRequest, AgentLaunchResult, AgentLookupResult, AgentRunner, QuotaSource } from '../../src/core/contracts/ports.ts';
+import type {
+  ConsumptionEstimate,
+  ExecutionPlanCandidate,
+  Handoff,
+  PolicyConfig,
+  PoolSnapshot,
+  QuotaWindow,
+  RouteKey,
+  TaskPacket,
+} from '../../src/core/contracts/schemas.ts';
+import { ControllerCore } from '../../src/core/controller.ts';
+import { handleQuotaFailover, unsafeBillingReasons } from '../../src/core/failover/index.ts';
+import type { QuotaFailoverInput } from '../../src/core/failover/index.ts';
+import {
+  AutonomousDagRunner,
+  DEFAULT_HANDOFF_PROMPT_MAX_CHARS,
+  PARENT_MODEL_SWITCH_REASON,
+  PARENT_SWITCH_ROUTE_MISMATCH_REASON,
+  buildPortableHandoffPrompt,
+  switchParentModel,
+  validateDag,
+} from '../../src/core/orchestrator/index.ts';
+import type {
+  DagStep,
+  DelegationAuditCheckPort,
+  ParentThreadControlPort,
+  ParentThreadState,
+  QualityGateCheckPort,
+  QualityGateVerdict,
+  StepExecutionContext,
+  StepExecutionOutcome,
+  StepExecutorPort,
+  WorktreeEligibility,
+} from '../../src/core/orchestrator/index.ts';
+import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
+import { QuotaReservationManager } from '../../src/core/quota/reservation.ts';
+import { displayRouteId } from '../../src/core/router/router.ts';
+import type { RouterRoute, RouterTask } from '../../src/core/router/router.ts';
+import { SqliteStorage } from '../../src/storage/index.ts';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const policy: PolicyConfig = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
+const T0 = Date.parse('2026-12-18T00:00:00.000Z');
+const iso = (offsetSeconds: number): string => new Date(T0 + offsetSeconds * 1000).toISOString();
+const now = (): Date => new Date(T0);
+const SECRET = 'synthFailoverSecretValue1234567890';
+
+const tempDirs: string[] = [];
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// モック
+// ---------------------------------------------------------------------------
+
+class MockRunner implements AgentRunner {
+  readonly launches: AgentLaunchRequest[] = [];
+  readonly lookups: string[] = [];
+  behavior: 'ok' | 'throw' = 'ok';
+
+  launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
+    this.launches.push(request);
+    if (this.behavior === 'throw') return Promise.reject(new Error(`socket hang up Authorization: Bearer ${SECRET}`));
+    return Promise.resolve({ externalRunId: `ext-${this.launches.length}`, observedRoute: request.route, startedAt: iso(0) });
+  }
+
+  lookup(idempotencyKeyHash: string): Promise<AgentLookupResult> {
+    this.lookups.push(idempotencyKeyHash);
+    return Promise.resolve({ found: true, externalRunId: 'ext-recovered', state: 'running', observedRoute: null });
+  }
+
+  cancel(): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// フィクスチャ
+// ---------------------------------------------------------------------------
+
+const WINDOWS = ['session', 'weekly'] as const;
+
+function w(windowId: string, remaining: number): Omit<QuotaWindow, 'poolId'> {
+  return {
+    windowId,
+    kind: windowId === 'weekly' ? 'weekly' : 'session',
+    scope: 'account',
+    remainingPercent: remaining,
+    resetsAt: iso(6 * 3600),
+    observedAt: iso(0),
+    source: 'synthetic-source',
+    confidence: 'verified',
+    required: false,
+    planEpoch: 0,
+  };
+}
+
+let seq = 0;
+function snapshot(poolId: string, remaining = 80): PoolSnapshot {
+  seq += 1;
+  return {
+    snapshotId: `snap-f-${seq}`,
+    poolId,
+    planEpoch: 0,
+    observedPlanIdentity: null,
+    observedAt: iso(0),
+    source: 'synthetic-source',
+    completeness: 'full',
+    schemaStatus: 'ok',
+    windows: WINDOWS.map((id) => ({ ...w(id, remaining), poolId })),
+    errors: [],
+  };
+}
+
+function route(providerInstanceId: string, modelId: string, poolId: string, billing?: RouterRoute['billing']): RouterRoute {
+  const key: RouteKey = { providerInstanceId, modelId, reasoningEffort: 'high' };
+  return {
+    ...key,
+    routeId: displayRouteId(key),
+    providerOptions: { effort: 'high' },
+    usagePool: { accountPoolId: poolId, modelScopedPoolIds: [] },
+    billing: billing ?? { class: 'subscription-verified', evidence: ['auth-status:subscription'], verifiedAt: iso(0) },
+    allowedInvocations: ['interactive'],
+    profile: { tier: 3, capabilities: ['db', 'ui'], suitabilityPriors: { feature: 50 }, providerInstanceId },
+    catalogVersion: 'catalog-test',
+    availability: { inLiveCatalog: true, providerEnabled: true, authenticated: true, optionValuesSupported: true },
+  };
+}
+
+function keyOf(r: RouteKey): RouteKey {
+  return { providerInstanceId: r.providerInstanceId, modelId: r.modelId, reasoningEffort: r.reasoningEffort };
+}
+
+function estimate(r: RouterRoute): ConsumptionEstimate {
+  return {
+    routeId: r.routeId,
+    basis: 'prior',
+    sampleSize: 0,
+    perWindow: WINDOWS.map((windowId) => ({
+      poolId: r.usagePool.accountPoolId ?? 'none',
+      windowId,
+      lowerPercent: 1,
+      expectedPercent: 2,
+      upperPercent: 4,
+    })),
+  };
+}
+
+function plan(r: RouterRoute): ExecutionPlanCandidate {
+  return {
+    planId: `plan-${r.providerInstanceId}`,
+    mode: 'A',
+    maxConcurrentChildren: 0,
+    steps: [{ stepId: `step-${r.providerInstanceId}`, role: 'implement', routeId: r.routeId, estimate: estimate(r), expectedMinutes: 10, dependsOn: [] }],
+  };
+}
+
+const ROUTER_TASK: RouterTask = { kind: 'feature', risk: 'normal', minTier: 2, requiredCapabilities: [], invocation: 'interactive' };
+
+const R_A = route('prov-a', 'model-a', 'pool-a');
+const R_B = route('prov-b', 'model-b', 'pool-b');
+const R_PAID = route('prov-paid', 'model-a', 'pool-paid', { class: 'paid-api', evidence: ['init.apiKeySource=api-key'], verifiedAt: iso(0), budgetCapConfigured: true });
+const R_UNKNOWN = route('prov-unk', 'model-x', 'pool-unk', { class: 'unknown', evidence: [], verifiedAt: null });
+
+function packet(taskId: string): TaskPacket {
+  return {
+    schemaVersion: 1,
+    taskId,
+    objective: 'sample objective',
+    baseCommit: 'abc1234',
+    allowedPaths: ['src/a'],
+    readOnlyPaths: [],
+    excludedPaths: [],
+    constraints: [],
+    acceptanceCriteria: ['tests pass'],
+    requiredChecks: [],
+    dependencies: [],
+    permissions: { delegate: false, deploy: false, push: false },
+    handoff: { decisions: [], changedFiles: [], testResults: [], unresolved: [] },
+  };
+}
+
+interface Harness {
+  storage: SqliteStorage;
+  runner: MockRunner;
+  controller: ControllerCore;
+  quotaManager: QuotaReservationManager;
+  runId: string;
+  policy: PolicyConfig;
+}
+
+function harness(opts: { policy?: PolicyConfig; dbPath?: string; runStatus?: 'PLANNED' | 'RUNNING' } = {}): Harness {
+  const p = opts.policy ?? policy;
+  const storage = new SqliteStorage({ dbPath: opts.dbPath ?? ':memory:' });
+  const runner = new MockRunner();
+  const controller = new ControllerCore({ storage, policy: p, runner, now });
+  const quotaManager = new QuotaReservationManager({ storage, policy: p, now });
+  quotaManager.registerPools(['pool-a', 'pool-b', 'pool-paid', 'pool-unk'].map((poolId) => ({ poolId, requiredWindowIds: [...WINDOWS] })));
+  for (const poolId of ['pool-a', 'pool-b', 'pool-paid', 'pool-unk']) quotaManager.ingestSnapshot(snapshot(poolId));
+  const run = controller.createRun({ modifier: 'default' });
+  controller.transitionRun(run.runId, 'ANALYZED');
+  controller.transitionRun(run.runId, 'PLANNED');
+  if (opts.runStatus === 'RUNNING') {
+    controller.transitionRun(run.runId, 'RESERVED');
+    controller.transitionRun(run.runId, 'RUNNING');
+  }
+  return { storage, runner, controller, quotaManager, runId: run.runId, policy: p };
+}
+
+let keySeq = 0;
+async function dispatch(h: Harness, taskId: string, r: RouteKey, internalRetryCount = 0): Promise<string> {
+  keySeq += 1;
+  const res = await h.controller.dispatchTaskAttempt({
+    runId: h.runId,
+    taskId,
+    idempotencyKey: `key-${keySeq}`,
+    route: keyOf(r),
+    packet: packet(taskId),
+    internalRetryCount,
+  });
+  assert.equal(res.launched, true, JSON.stringify(res));
+  if (!res.launched) throw new Error('not launched');
+  return res.attempt.attemptId;
+}
+
+const QUOTA_SIGNAL = { errorCode: 'rate_limit_exceeded', rateLimitResetAt: iso(3600), message: `429 Authorization: Bearer ${SECRET}` };
+
+function failoverInput(h: Harness, taskId: string, attemptId: string, extra: Partial<QuotaFailoverInput> = {}): QuotaFailoverInput {
+  return {
+    runId: h.runId,
+    taskId,
+    attemptId,
+    signal: QUOTA_SIGNAL,
+    externalTerminationConfirmed: true,
+    affectedPoolId: 'pool-a',
+    routes: [R_A, R_B],
+    plans: [plan(R_A), plan(R_B)],
+    routerTask: ROUTER_TASK,
+    catalogVersion: 'catalog-test',
+    storage: h.storage,
+    policy: h.policy,
+    quotaManager: h.quotaManager,
+    controller: h.controller,
+    now,
+    ...extra,
+  };
+}
+
+function allPersistedText(h: Harness): string {
+  return JSON.stringify([h.storage.checkpoints.listByRun(h.runId), h.storage.decisions.listByRun(h.runId), h.storage.approvals.listByRun(h.runId)]);
+}
+
+// ---------------------------------------------------------------------------
+// フェイルオーバー
+// ---------------------------------------------------------------------------
+
+describe('handleQuotaFailover: 使用制限時の安全フェイルオーバー', () => {
+  it('quota_rate_limit で作業保全チェックポイントを残し、枯渇プールを providerBlocked にして別サブスクプールへ切替する', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+    const attemptId = await dispatch(h, task.taskId, R_A);
+    // 実枠の再取得（1 つは取得成功、1 つは例外。例外は飲み込む）
+    const refresher = new QuotaRefreshCoordinator({ quota: h.policy.quota, sink: (snaps) => snaps.forEach((s) => h.quotaManager.ingestSnapshot(s)), now });
+    const okSource: QuotaSource = { sourceId: 'src-b', fetchSnapshots: () => Promise.resolve([snapshot('pool-b', 70)]) };
+    const badSource: QuotaSource = { sourceId: 'src-a', fetchSnapshots: () => Promise.reject(new Error(`boom token=${SECRET}`)) };
+
+    const res = await handleQuotaFailover(failoverInput(h, task.taskId, attemptId, { refresher, quotaSources: [okSource, badSource] }));
+
+    assert.equal(res.action, 'reroute');
+    if (res.action !== 'reroute') return;
+    assert.deepEqual(res.nextRoute, keyOf(R_B));
+    assert.equal(res.blockedPoolId, 'pool-a');
+    assert.equal(res.preservedCheckpoint.reason, 'quota-failover-reroute');
+    assert.equal(res.runStatus, 'REPLAN');
+    assert.equal(res.budget.allowed, true);
+    assert.deepEqual(res.refreshes.map((r) => r.status), ['fetched', 'failed']);
+    const pool = h.quotaManager.getPool('pool-a');
+    assert.equal(pool?.providerBlocked, true);
+    assert.equal(pool?.blockedUntil, iso(3600));
+    assert.equal(h.quotaManager.getPool('pool-b')?.providerBlocked, false);
+    assert.equal(h.storage.attempts.get(attemptId)?.status, 'FAILED');
+    assert.equal(h.storage.attempts.get(attemptId)?.failureKind, 'quota_rate_limit');
+    assert.ok(h.storage.checkpoints.listByRun(h.runId).some((c) => c.reason === 'quota-failover-reroute'));
+    // 代替ルートで次の attempt を起動できる（REPLAN は起動可能な状態）
+    await dispatch(h, task.taskId, res.nextRoute);
+    assert.ok(!allPersistedText(h).includes(SECRET), '秘密値が永続化されていない');
+    assert.ok(!JSON.stringify(res).includes(SECRET), '秘密値が返却されていない');
+    h.storage.close();
+  });
+
+  it('代替が paid-api（allowPaidApi: false）と unknown 課金しか無ければ自動切替せず PAUSED（NO_SAFE_SUBSCRIPTION_POOL）', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+    const attemptId = await dispatch(h, task.taskId, R_A);
+    const routes = [R_A, R_PAID, R_UNKNOWN];
+    const res = await handleQuotaFailover(failoverInput(h, task.taskId, attemptId, { routes, plans: routes.map(plan) }));
+
+    assert.equal(res.action, 'paused');
+    if (res.action !== 'paused') return;
+    assert.equal(res.reason, 'NO_SAFE_SUBSCRIPTION_POOL');
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.equal(res.preservedCheckpoint.reason, 'failover-paused-no-safe-pool');
+    const reasons = res.exclusions.map((e) => `${e.routeId}=${e.filter}:${e.reason}`);
+    assert.ok(reasons.includes(`${R_PAID.routeId}=HF-2:billing-paid-api-not-allowed`), reasons.join(' | '));
+    assert.ok(reasons.includes(`${R_UNKNOWN.routeId}=HF-2:billing-unknown`), reasons.join(' | '));
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    assert.equal(h.quotaManager.getPool('pool-a')?.providerBlocked, true);
+    h.storage.close();
+  });
+
+  it('allowPaidApi: true でも unknown 課金へは退避しない（二重確認でも拒否）', async () => {
+    const paidPolicy: PolicyConfig = { ...policy, allowPaidApi: true };
+    const h = harness({ runStatus: 'RUNNING', policy: paidPolicy });
+    const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+    const attemptId = await dispatch(h, task.taskId, R_A);
+    const routes = [R_A, R_UNKNOWN];
+    const res = await handleQuotaFailover(failoverInput(h, task.taskId, attemptId, { routes, plans: routes.map(plan) }));
+    assert.equal(res.action, 'paused');
+    // 二重確認ヘルパー単体: unknown・未登録ルート・未許可 paid-api を拒否し、サブスクと許可済み paid-api を通す
+    assert.deepEqual(unsafeBillingReasons(plan(R_UNKNOWN), [R_UNKNOWN], paidPolicy, now()), ['unsafe-billing:billing-unknown']);
+    assert.deepEqual(unsafeBillingReasons(plan(R_B), [], paidPolicy, now()), ['unsafe-billing:route-unknown']);
+    assert.deepEqual(unsafeBillingReasons(plan(R_PAID), [R_PAID], policy, now()), ['unsafe-billing:billing-paid-api-not-allowed']);
+    assert.deepEqual(unsafeBillingReasons(plan(R_PAID), [R_PAID], paidPolicy, now()), []);
+    assert.deepEqual(unsafeBillingReasons(plan(R_B), [R_B], policy, now()), []);
+    h.storage.close();
+  });
+
+  it('汎用クラッシュ（unknown）を quota_rate_limit と誤認せず、切替もプール除外もしない', async () => {
+    for (const signal of [{ exitCode: 1, message: 'Segmentation fault (core dumped)' }, { exitCode: 1, rateLimitResetAt: iso(600) }]) {
+      const h = harness({ runStatus: 'RUNNING' });
+      const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+      const attemptId = await dispatch(h, task.taskId, R_A);
+      const res = await handleQuotaFailover(failoverInput(h, task.taskId, attemptId, { signal }));
+      assert.equal(res.action, 'inspect');
+      assert.equal(res.classification.kind, 'unknown');
+      if (res.action !== 'inspect') return;
+      assert.equal(res.runStatus, 'PAUSED');
+      assert.equal(res.preservedCheckpoint.reason, 'failover-inspect-unknown');
+      assert.equal(h.quotaManager.getPool('pool-a')?.providerBlocked, false);
+      assert.ok(!h.storage.checkpoints.listByRun(h.runId).some((c) => c.reason === 'quota-failover-reroute'));
+      h.storage.close();
+    }
+  });
+
+  it('ControllerCore 試行回数 + T3 内部再試行回数 + replanCount の合算が上限を超えたら停止する', async () => {
+    // 対照: 内部再試行なし・replan 1 回なら切替できる
+    const control = harness({ runStatus: 'RUNNING' });
+    for (const s of ['REPLAN', 'PLANNED', 'RESERVED', 'RUNNING'] as const) control.controller.transitionRun(control.runId, s);
+    const ct = control.controller.createTask({ runId: control.runId, objective: 'implement' });
+    const ca = await dispatch(control, ct.taskId, R_A);
+    assert.equal((await handleQuotaFailover(failoverInput(control, ct.taskId, ca))).action, 'reroute');
+    control.storage.close();
+
+    // 内部再試行 2 回: (1 + 2) + replan 1 + 次の 1 = 5 > maxAttemptsPerTask 4
+    const h = harness({ runStatus: 'RUNNING' });
+    for (const s of ['REPLAN', 'PLANNED', 'RESERVED', 'RUNNING'] as const) h.controller.transitionRun(h.runId, s);
+    const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+    const attemptId = await dispatch(h, task.taskId, R_A);
+    const res = await handleQuotaFailover(failoverInput(h, task.taskId, attemptId, { internalRetryCount: 2 }));
+    assert.equal(res.action, 'retry_limit_exceeded');
+    if (res.action !== 'retry_limit_exceeded') return;
+    assert.equal(res.budget.exceededLimit, 'maxAttemptsPerTask');
+    assert.equal(res.budget.counts.effectiveAttempts, 5);
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.equal(res.preservedCheckpoint.reason, 'failover-retry-limit-exceeded');
+    // 内部再試行回数は失敗 attempt に永続化され、再起動後も合算に残る
+    assert.equal(h.storage.attempts.get(attemptId)?.internalRetryCount, 2);
+    h.storage.close();
+  });
+
+  it('同一失敗の累積（maxSameFailureRetries）超過でも停止する', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+    const first = await dispatch(h, task.taskId, R_A);
+    const r1 = await handleQuotaFailover(failoverInput(h, task.taskId, first));
+    assert.equal(r1.action, 'reroute');
+    if (r1.action !== 'reroute') return;
+    const second = await dispatch(h, task.taskId, r1.nextRoute);
+    const r2 = await handleQuotaFailover(failoverInput(h, task.taskId, second, { affectedPoolId: 'pool-b' }));
+    assert.equal(r2.action, 'retry_limit_exceeded');
+    if (r2.action === 'retry_limit_exceeded') assert.equal(r2.budget.exceededLimit, 'maxSameFailureRetries');
+    h.storage.close();
+  });
+
+  it('終了未確認（externalTerminationConfirmed: false）では予約・排他を解放せず await_termination を返す', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+    const reserved = h.quotaManager.reserve({
+      runId: h.runId,
+      taskId: task.taskId,
+      route: keyOf(R_A),
+      usagePool: R_A.usagePool,
+      estimate: estimate(R_A),
+      billing: R_A.billing,
+    });
+    assert.equal(reserved.ok, true, JSON.stringify(reserved));
+    if (!reserved.ok) return;
+    const attemptId = await dispatch(h, task.taskId, R_A);
+
+    const res = await handleQuotaFailover(failoverInput(h, task.taskId, attemptId, { externalTerminationConfirmed: false }));
+    assert.equal(res.action, 'await_termination');
+    assert.equal(res.classification.kind, 'quota_rate_limit');
+    const attempt = h.storage.attempts.get(attemptId);
+    assert.equal(attempt?.endedAt, null);
+    assert.notEqual(attempt?.status, 'FAILED');
+    assert.equal(h.quotaManager.getReservation(reserved.reservation.reservationId)?.status, 'held');
+    assert.equal(h.quotaManager.getPool('pool-a')?.providerBlocked, false, '終了確認前は切替判断をしない');
+    assert.notEqual(h.storage.runs.get(h.runId)?.status, 'REPLAN');
+    // タスク排他を保持している
+    const again = await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId: task.taskId, idempotencyKey: 'key-again', route: keyOf(R_B), packet: packet(task.taskId) });
+    assert.equal(again.launched, false);
+    if (!again.launched) assert.equal(again.reason, 'TASK_HAS_UNRESOLVED_ATTEMPT');
+    h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 親モデル切替
+// ---------------------------------------------------------------------------
+
+class FakeThreadControl implements ParentThreadControlPort {
+  readonly calls: string[] = [];
+  readonly messages: string[] = [];
+  state: ParentThreadState = { status: 'idle', activeRunId: null, pendingRequestCount: 0, runtimeMode: 'approval-required', providerInstanceId: 'prov-a', model: 'model-a' };
+  configureMatched = true;
+  sendMatched = true;
+  observed: RouteKey | null = null;
+
+  show(): Promise<ParentThreadState> {
+    this.calls.push('show');
+    return Promise.resolve({ ...this.state });
+  }
+
+  configure(): Promise<{ routeMatched: boolean }> {
+    this.calls.push('configure');
+    return Promise.resolve({ routeMatched: this.configureMatched });
+  }
+
+  send(_threadId: string, input: { message: string; route: RouteKey }): Promise<{ status: string; routeMatched: boolean; observedRoute: RouteKey | null }> {
+    this.calls.push('send');
+    this.messages.push(input.message);
+    return Promise.resolve({ status: 'running', routeMatched: this.sendMatched, observedRoute: this.observed ?? input.route });
+  }
+}
+
+const HANDOFF: Handoff = {
+  decisions: ['Use outbox before launch', `Rotate credential Authorization: Bearer ${SECRET}`],
+  changedFiles: ['src/core/orchestrator/dag-runner.ts'],
+  testResults: [
+    { command: 'npm run test:unit', result: 'pass' },
+    { command: 'npm run test:integration', result: 'not-run' },
+    { command: 'npm run typecheck', result: 'fail', evidence: 'TS2345' },
+  ],
+  unresolved: ['Confirm worktree cleanup policy'],
+};
+
+describe('親モデル切替（外部 Controller 主導）', () => {
+  function switchInput(h: Harness, threadControl: ParentThreadControlPort) {
+    return {
+      runId: h.runId,
+      threadId: 'thread-parent',
+      targetRoute: keyOf(R_B),
+      providerOptions: { effort: 'high' },
+      handoff: HANDOFF,
+      objective: 'finish AO-010',
+      controller: h.controller,
+      storage: h.storage,
+      policy: h.policy,
+      threadControl,
+    };
+  }
+
+  it('アイドル時は checkpoint 保存 → configure → Portable Handoff 再提示 send の順で成功する', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const tc = new FakeThreadControl();
+    const res = await switchParentModel(switchInput(h, tc));
+    assert.equal(res.ok, true, JSON.stringify(res));
+    if (!res.ok) return;
+    assert.deepEqual(tc.calls, ['show', 'configure', 'send']);
+    assert.equal(res.checkpoint.reason, PARENT_MODEL_SWITCH_REASON);
+    assert.equal(res.switchCount, 1);
+    const message = tc.messages[0] ?? '';
+    assert.match(message, /重要な決定/);
+    assert.match(message, /Use outbox before launch/);
+    assert.match(message, /未解決事項[\s\S]*Confirm worktree cleanup policy/);
+    assert.match(message, /\[NOT-RUN\] npm run test:integration/);
+    assert.match(message, /\[FAIL\] npm run typecheck/);
+    assert.match(message, /src\/core\/orchestrator\/dag-runner\.ts/);
+    assert.ok(!message.includes(SECRET), 'ハンドオフ再提示は伏せ字化済み');
+    assert.ok(!allPersistedText(h).includes(SECRET), 'チェックポイントは伏せ字化済み');
+    h.storage.close();
+  });
+
+  it('非アイドルなら自己待機せず即拒否する（configure / send を呼ばず、チェックポイントも残さない）', async () => {
+    for (const state of [
+      { activeRunId: 'turn-1' },
+      { pendingRequestCount: 1 },
+      { status: 'running' },
+    ] satisfies Array<Partial<ParentThreadState>>) {
+      const h = harness({ runStatus: 'RUNNING' });
+      const tc = new FakeThreadControl();
+      tc.state = { ...tc.state, ...state };
+      const res = await switchParentModel(switchInput(h, tc));
+      assert.equal(res.ok, false);
+      if (res.ok) return;
+      assert.equal(res.reason, 'THREAD_NOT_IDLE');
+      assert.deepEqual(tc.calls, ['show']);
+      assert.equal(h.storage.checkpoints.listByRun(h.runId).filter((c) => c.reason === PARENT_MODEL_SWITCH_REASON).length, 0);
+      assert.equal(h.storage.runs.get(h.runId)?.status, 'RUNNING');
+      h.storage.close();
+    }
+  });
+
+  it('累積切替が maxModelSwitches に達したら事前拒否する（show も呼ばない）', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const tc = new FakeThreadControl();
+    for (let i = 0; i < h.policy.maxModelSwitches; i += 1) assert.equal((await switchParentModel(switchInput(h, tc))).ok, true);
+    const callsBefore = tc.calls.length;
+    const res = await switchParentModel(switchInput(h, tc));
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.reason, 'MODEL_SWITCH_LIMIT_EXCEEDED');
+    assert.equal(tc.calls.length, callsBefore);
+    h.storage.close();
+  });
+
+  it('send 後の実行先が要求と不一致なら停止チェックポイントを残して Run を PAUSED にする', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const tc = new FakeThreadControl();
+    tc.sendMatched = false;
+    tc.observed = keyOf(R_A);
+    const res = await switchParentModel(switchInput(h, tc));
+    assert.equal(res.ok, false);
+    if (res.ok) return;
+    assert.equal(res.reason, 'ROUTE_MISMATCH');
+    assert.equal(res.stage, 'send');
+    assert.equal(res.haltCheckpoint?.reason, PARENT_SWITCH_ROUTE_MISMATCH_REASON);
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    h.storage.close();
+  });
+
+  it('configure でルート不一致なら send せずに停止する', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const tc = new FakeThreadControl();
+    tc.configureMatched = false;
+    const res = await switchParentModel(switchInput(h, tc));
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.stage, 'configure');
+    assert.deepEqual(tc.calls, ['show', 'configure']);
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    h.storage.close();
+  });
+
+  it('Portable Handoff は上限（既定 12,000 文字）内に収め、省略件数を示す', () => {
+    const big: Handoff = {
+      decisions: Array.from({ length: 400 }, (_, i) => `decision ${i} ${'x'.repeat(80)}`),
+      changedFiles: Array.from({ length: 400 }, (_, i) => `src/file-${i}.ts`),
+      testResults: [{ command: 'npm test', result: 'not-run' }],
+      unresolved: ['open question'],
+    };
+    const out = buildPortableHandoffPrompt(big);
+    assert.ok(out.prompt.length <= DEFAULT_HANDOFF_PROMPT_MAX_CHARS, String(out.prompt.length));
+    assert.equal(out.truncated, true);
+    assert.ok(out.omitted.decisions > 0);
+    assert.match(out.prompt, /open question/, '未解決事項は変更ファイルより優先して残す');
+    assert.match(out.prompt, /NOT-RUN/);
+    assert.match(out.prompt, /件は上限のため省略/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DAG ランナー
+// ---------------------------------------------------------------------------
+
+class FakeExecutor implements StepExecutorPort {
+  readonly calls: Array<{ stepId: string; context: StepExecutionContext }> = [];
+  active = 0;
+  maxActive = 0;
+  handler: (step: DagStep, context: StepExecutionContext) => Promise<StepExecutionOutcome> | StepExecutionOutcome = () => ({ status: 'succeeded' });
+
+  async execute(step: DagStep, context: StepExecutionContext): Promise<StepExecutionOutcome> {
+    this.calls.push({ stepId: step.stepId, context });
+    this.active += 1;
+    this.maxActive = Math.max(this.maxActive, this.active);
+    try {
+      await new Promise((r) => setTimeout(r, 5));
+      return await this.handler(step, context);
+    } finally {
+      this.active -= 1;
+    }
+  }
+}
+
+class FakeQualityGate implements QualityGateCheckPort {
+  verdict: QualityGateVerdict = { passed: true, reasons: [] };
+  calls = 0;
+  evaluate(): Promise<QualityGateVerdict> {
+    this.calls += 1;
+    return Promise.resolve(this.verdict);
+  }
+}
+
+class FakeAudit implements DelegationAuditCheckPort {
+  readonly audited: string[] = [];
+  violateOn = new Set<string>();
+  audit(context: { step: DagStep }): Promise<{ violated: boolean; violations: string[] }> {
+    this.audited.push(context.step.stepId);
+    const violated = this.violateOn.has(context.step.stepId);
+    return Promise.resolve({ violated, violations: violated ? [`delegate_task call detected token=${SECRET}`] : [] });
+  }
+}
+
+interface DagHarness extends Harness {
+  executor: FakeExecutor;
+  gate: FakeQualityGate;
+  audit: FakeAudit;
+  dag: AutonomousDagRunner;
+}
+
+function dagHarness(opts: { policy?: PolicyConfig; eligibility?: WorktreeEligibility | null; failover?: boolean } = {}): DagHarness {
+  const h = harness(opts.policy === undefined ? {} : { policy: opts.policy });
+  const executor = new FakeExecutor();
+  const gate = new FakeQualityGate();
+  const audit = new FakeAudit();
+  const eligibility = opts.eligibility === undefined ? { eligible: true, suppressions: [] } : opts.eligibility;
+  const dag = new AutonomousDagRunner({
+    controller: h.controller,
+    storage: h.storage,
+    policy: h.policy,
+    executor,
+    qualityGate: gate,
+    delegationAudit: audit,
+    ...(eligibility === null ? {} : { worktreePrecheck: { checkEligibility: () => Promise.resolve(eligibility) } }),
+    ...(opts.failover === true ? { failover: { storage: h.storage, quotaManager: h.quotaManager } } : {}),
+    now,
+  });
+  return { ...h, executor, gate, audit, dag };
+}
+
+function independentSteps(h: Harness, n: number): DagStep[] {
+  return Array.from({ length: n }, (_, i) => ({
+    stepId: `s${i + 1}`,
+    taskId: h.controller.createTask({ runId: h.runId, objective: `unit ${i + 1}` }).taskId,
+    dependsOn: [],
+  }));
+}
+
+function chain(h: Harness, n: number): DagStep[] {
+  return independentSteps(h, n).map((s, i) => ({ ...s, dependsOn: i === 0 ? [] : [`s${i}`] }));
+}
+
+describe('AutonomousDagRunner: DAG 検証・並列上限・Mode D 抑止', () => {
+  it('循環依存・未知依存・重複 stepId を事前拒否する（実行も状態遷移もしない）', async () => {
+    const h = dagHarness();
+    const t = h.controller.createTask({ runId: h.runId, objective: 'x' }).taskId;
+    const cases: DagStep[][] = [
+      [{ stepId: 'a', taskId: t, dependsOn: ['b'] }, { stepId: 'b', taskId: t, dependsOn: ['a'] }],
+      [{ stepId: 'a', taskId: t, dependsOn: ['missing'] }],
+      [{ stepId: 'a', taskId: t, dependsOn: [] }, { stepId: 'a', taskId: t, dependsOn: [] }],
+      [{ stepId: 'a', taskId: t, dependsOn: ['a'] }],
+    ];
+    for (const steps of cases) {
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps });
+      assert.equal(res.status, 'rejected');
+      assert.equal(res.reason, 'INVALID_DAG');
+    }
+    const cyclic = validateDag(cases[0] ?? []);
+    assert.equal(cyclic.ok, false);
+    if (!cyclic.ok) assert.match(cyclic.errors.join(' '), /^cycle:a,b$/);
+    assert.equal(h.executor.calls.length, 0);
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PLANNED');
+    h.storage.close();
+  });
+
+  it('依存順を守って実行し、品質ゲート通過で SUCCEEDED', async () => {
+    const h = dagHarness();
+    const steps = independentSteps(h, 3).map((s) => (s.stepId === 's3' ? { ...s, dependsOn: ['s1', 's2'] } : s));
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps });
+    assert.equal(res.status, 'succeeded', JSON.stringify(res));
+    assert.equal(h.executor.calls.at(-1)?.stepId, 's3');
+    assert.deepEqual(h.audit.audited.sort(), ['s1', 's2', 's3']);
+    assert.equal(h.gate.calls, 1);
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'SUCCEEDED');
+    h.storage.close();
+  });
+
+  it('Mode D の並列度は policy 既定 2、設定上限 3 を超えない', async () => {
+    const h2 = dagHarness();
+    const r2 = await h2.dag.run({ runId: h2.runId, mode: 'D', steps: independentSteps(h2, 5) });
+    assert.equal(r2.status, 'succeeded');
+    assert.equal(r2.concurrencyLimit, 2);
+    assert.equal(h2.executor.maxActive, 2);
+    h2.storage.close();
+
+    const h3 = dagHarness({ policy: { ...policy, maxChildConcurrency: 3 } });
+    const r3 = await h3.dag.run({ runId: h3.runId, mode: 'D', steps: independentSteps(h3, 6) });
+    assert.equal(r3.status, 'succeeded');
+    assert.equal(h3.executor.maxActive, 3);
+    h3.storage.close();
+
+    // スキーマを迂回した過大な設定値でも絶対上限 3 に丸める
+    const h9 = dagHarness({ policy: { ...policy, maxChildConcurrency: 9 } });
+    assert.equal(h9.dag.concurrencyFor('D'), 3);
+    assert.equal(h9.dag.concurrencyFor('C'), 1);
+    h9.storage.close();
+  });
+
+  it('Mode D の worktree 事前検査が不適格なら抑止チェックポイントを残して並列度 1（Mode C 相当）へ降格する', async () => {
+    for (const eligibility of [{ eligible: false, suppressions: ['DIRTY_BASE_REPO' as const] }, null]) {
+      const h = dagHarness({ eligibility });
+      const res = await h.dag.run({ runId: h.runId, mode: 'D', steps: independentSteps(h, 4) });
+      assert.equal(res.status, 'succeeded');
+      assert.equal(res.effectiveMode, 'C');
+      assert.equal(res.concurrencyLimit, 1);
+      assert.equal(h.executor.maxActive, 1);
+      assert.ok(h.executor.calls.every((c) => c.context.mode === 'C'));
+      const cp = h.storage.checkpoints.listByRun(h.runId).find((c) => c.reason === 'mode-d-suppressed');
+      assert.ok(cp !== undefined);
+      assert.equal(cp.fromMode, 'D');
+      assert.equal(cp.toMode, 'C');
+      assert.match(cp.summary, eligibility === null ? /WORKTREE_UNAVAILABLE/ : /DIRTY_BASE_REPO/);
+      h.storage.close();
+    }
+  });
+});
+
+describe('AutonomousDagRunner: 承認ゲート・品質ゲート・再委譲事後監査', () => {
+  it('G-PLAN 未承認なら実行せず承認要求を発行して PAUSED。承認後に再開できる', async () => {
+    const h = dagHarness();
+    const steps = chain(h, 2);
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps, approvalGates: ['G-PLAN'] });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.reason, 'APPROVAL_REQUIRED');
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.equal(res.approval?.gate, 'G-PLAN');
+    assert.equal(res.approval?.status, 'pending');
+    assert.equal(h.executor.calls.length, 0);
+
+    // PAUSED のままでは再実行できない（REPLAN を経由させる）
+    assert.equal((await h.dag.run({ runId: h.runId, mode: 'C', steps, approvalGates: ['G-PLAN'] })).reason, 'RUN_NOT_RUNNABLE');
+    h.controller.decideApproval(res.approval?.approvalId ?? '', 'approved');
+    h.controller.transitionRun(h.runId, 'REPLAN');
+    const resumed = await h.dag.run({ runId: h.runId, mode: 'C', steps, approvalGates: ['G-PLAN'] });
+    assert.equal(resumed.status, 'succeeded', JSON.stringify(resumed));
+    assert.equal(h.executor.calls.length, 2);
+    h.storage.close();
+  });
+
+  it('G-OPERATE が却下済みなら再要求せず停止する', async () => {
+    const h = dagHarness();
+    const approval = h.controller.requestApproval({ runId: h.runId, gate: 'G-OPERATE' });
+    h.controller.decideApproval(approval.approvalId, 'rejected');
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 1), approvalGates: ['G-OPERATE'] });
+    assert.equal(res.reason, 'APPROVAL_REJECTED');
+    assert.equal(h.storage.approvals.listByRun(h.runId).length, 1);
+    assert.equal(h.executor.calls.length, 0);
+    h.storage.close();
+  });
+
+  it('G-RESULT 未承認なら SUCCEEDED へ進めず承認待ちで停止し（VERIFYING に留まる）、承認後は再実行なしで完了する', async () => {
+    const h = dagHarness();
+    const steps = chain(h, 2);
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps, approvalGates: ['G-RESULT'] });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.reason, 'APPROVAL_REQUIRED');
+    assert.equal(res.approval?.gate, 'G-RESULT');
+    assert.equal(res.runStatus, 'VERIFYING');
+    assert.notEqual(h.storage.runs.get(h.runId)?.status, 'SUCCEEDED');
+    assert.equal(h.executor.calls.length, 2);
+
+    h.controller.decideApproval(res.approval?.approvalId ?? '', 'approved');
+    const done = await h.dag.run({ runId: h.runId, mode: 'C', steps, approvalGates: ['G-RESULT'], completedStepIds: res.completedStepIds });
+    assert.equal(done.status, 'succeeded', JSON.stringify(done));
+    assert.equal(h.executor.calls.length, 2, '完了済みステップを再実行しない');
+    h.storage.close();
+  });
+
+  it('Mode E は G-PLAN / G-RESULT を常に要求する', async () => {
+    const h = dagHarness();
+    const res = await h.dag.run({ runId: h.runId, mode: 'E', steps: chain(h, 1) });
+    assert.equal(res.reason, 'APPROVAL_REQUIRED');
+    assert.equal(res.approval?.gate, 'G-PLAN');
+    h.storage.close();
+  });
+
+  it('品質ゲート不合格なら SUCCEEDED へ遷移させず PAUSED', async () => {
+    const h = dagHarness();
+    h.gate.verdict = { passed: false, reasons: ['npm run test:integration not-run'] };
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 2) });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    h.storage.close();
+  });
+
+  it('子ステップ終了後の再委譲事後監査で違反を検知したら後続を起動せず、承認要求付きで PAUSED', async () => {
+    const h = dagHarness();
+    h.audit.violateOn.add('s1');
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 3) });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.reason, 'DELEGATION_AUDIT_VIOLATION');
+    assert.equal(res.stepId, 's1');
+    assert.deepEqual(h.executor.calls.map((c) => c.stepId), ['s1']);
+    assert.equal(res.approval?.gate, 'G-OPERATE');
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    assert.ok(h.storage.checkpoints.listByRun(h.runId).some((c) => c.reason === 'dag-paused:DELEGATION_AUDIT_VIOLATION'));
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    assert.ok(!JSON.stringify(res.details).includes(SECRET));
+    h.storage.close();
+  });
+
+  it('並列実行中の違反でも新規起動を止め、実行中の子の終了は待って監査する', async () => {
+    const h = dagHarness();
+    h.audit.violateOn.add('s1');
+    const res = await h.dag.run({ runId: h.runId, mode: 'D', steps: independentSteps(h, 5) });
+    assert.equal(res.reason, 'DELEGATION_AUDIT_VIOLATION');
+    assert.deepEqual(h.executor.calls.map((c) => c.stepId), ['s1', 's2']);
+    assert.deepEqual(h.audit.audited.sort(), ['s1', 's2']);
+    h.storage.close();
+  });
+
+  it('監査ポートの例外は違反として扱う（検査不能で先へ進まない）', async () => {
+    const h = dagHarness();
+    h.audit.audit = () => Promise.reject(new Error('audit down'));
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 2) });
+    assert.equal(res.reason, 'DELEGATION_AUDIT_VIOLATION');
+    assert.equal(h.executor.calls.length, 1);
+    h.storage.close();
+  });
+});
+
+describe('AutonomousDagRunner: ステップ失敗のフェイルオーバー・モード遷移', () => {
+  /** ControllerCore で実際に attempt を起動するエグゼキューター。 */
+  function dispatchingHandler(h: DagHarness, failFirst: (attempt: number) => StepExecutionOutcome | null) {
+    return async (step: DagStep, context: StepExecutionContext): Promise<StepExecutionOutcome> => {
+      const attemptId = await dispatch(h, step.taskId, context.route ?? keyOf(R_A));
+      const failure = failFirst(context.attempt);
+      if (failure !== null && failure.status === 'failed') return { ...failure, attemptId };
+      const intentKey = `key-${keySeq}`;
+      h.controller.reconcileIntent(intentKey, { state: 'completed' });
+      return { status: 'succeeded', attemptId };
+    };
+  }
+
+  it('使用制限で別サブスクプールへ切り替えて同じステップを再実行し、完了まで進む', async () => {
+    const h = dagHarness({ failover: true });
+    const taskId = h.controller.createTask({ runId: h.runId, objective: 'x' }).taskId;
+    const steps: DagStep[] = [
+      { stepId: 's1', taskId, dependsOn: [], route: keyOf(R_A), failover: { routes: [R_A, R_B], plans: [plan(R_A), plan(R_B)], routerTask: ROUTER_TASK, catalogVersion: 'catalog-test' } },
+    ];
+    h.executor.handler = dispatchingHandler(h, (n) =>
+      n === 1 ? { status: 'failed', attemptId: '', signal: QUOTA_SIGNAL, externalTerminationConfirmed: true, affectedPoolId: 'pool-a' } : null,
+    );
+    const res = await h.dag.run({ runId: h.runId, mode: 'A', steps });
+    assert.equal(res.status, 'succeeded', JSON.stringify(res));
+    assert.deepEqual(h.executor.calls.map((c) => c.context.route), [keyOf(R_A), keyOf(R_B)]);
+    assert.equal(h.quotaManager.getPool('pool-a')?.providerBlocked, true);
+    assert.ok(h.storage.checkpoints.listByRun(h.runId).some((c) => c.reason === 'quota-failover-reroute'));
+    h.storage.close();
+  });
+
+  it('使用制限で安全な代替が無ければ PAUSED（NO_SAFE_SUBSCRIPTION_POOL）、フェイルオーバー設定が無ければ自動退避しない', async () => {
+    const h = dagHarness({ failover: true });
+    const taskId = h.controller.createTask({ runId: h.runId, objective: 'x' }).taskId;
+    const routes = [R_A, R_PAID, R_UNKNOWN];
+    h.executor.handler = dispatchingHandler(h, () => ({ status: 'failed', attemptId: '', signal: QUOTA_SIGNAL, externalTerminationConfirmed: true, affectedPoolId: 'pool-a' }));
+    const res = await h.dag.run({
+      runId: h.runId,
+      mode: 'A',
+      steps: [{ stepId: 's1', taskId, dependsOn: [], failover: { routes, plans: routes.map(plan), routerTask: ROUTER_TASK, catalogVersion: 'catalog-test' } }],
+    });
+    assert.equal(res.reason, 'NO_SAFE_SUBSCRIPTION_POOL');
+    assert.equal(h.executor.calls.length, 1);
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    h.storage.close();
+
+    const g = dagHarness();
+    const t2 = g.controller.createTask({ runId: g.runId, objective: 'x' }).taskId;
+    g.executor.handler = dispatchingHandler(g, () => ({ status: 'failed', attemptId: '', signal: QUOTA_SIGNAL, externalTerminationConfirmed: true }));
+    const r2 = await g.dag.run({ runId: g.runId, mode: 'A', steps: [{ stepId: 's1', taskId: t2, dependsOn: [] }] });
+    assert.equal(r2.reason, 'FAILOVER_UNAVAILABLE');
+    assert.equal(g.executor.calls.length, 1);
+    g.storage.close();
+  });
+
+  it('設計品質の失敗は Mode C → B へ昇格（チェックポイント + replanCount 加算）して再実行する', async () => {
+    const h = dagHarness();
+    const taskId = h.controller.createTask({ runId: h.runId, objective: 'x' }).taskId;
+    h.executor.handler = dispatchingHandler(h, (n) =>
+      n === 1 ? { status: 'failed', attemptId: '', signal: { errorCode: 'quality_gate_rejected' }, externalTerminationConfirmed: true } : null,
+    );
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: [{ stepId: 's1', taskId, dependsOn: [] }] });
+    assert.equal(res.status, 'succeeded', JSON.stringify(res));
+    assert.equal(res.effectiveMode, 'B');
+    assert.deepEqual(h.executor.calls.map((c) => c.context.mode), ['C', 'B']);
+    const cp = h.storage.checkpoints.listByRun(h.runId).find((c) => c.reason === 'mode-transition');
+    assert.equal(cp?.fromMode, 'C');
+    assert.equal(cp?.toMode, 'B');
+    assert.equal(h.storage.runs.get(h.runId)?.replanCount, 1);
+    h.storage.close();
+  });
+
+  it('モード遷移は replanCount を含む累積上限を超えるなら拒否する', () => {
+    const h = dagHarness();
+    h.controller.transitionRun(h.runId, 'RESERVED');
+    h.controller.transitionRun(h.runId, 'RUNNING');
+    for (let i = 0; i < 4; i += 1) {
+      for (const s of ['REPLAN', 'PLANNED', 'RESERVED', 'RUNNING'] as const) h.controller.transitionRun(h.runId, s);
+    }
+    const taskId = h.controller.createTask({ runId: h.runId, objective: 'x' }).taskId;
+    const res = h.dag.transitionMode({ runId: h.runId, taskId, from: 'C', to: 'B', reason: 'test' });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.reason, 'RETRY_LIMIT_EXCEEDED');
+      assert.equal(res.checkpoint?.reason, 'mode-transition-rejected');
+    }
+    assert.equal(h.storage.runs.get(h.runId)?.replanCount, 4);
+    h.storage.close();
+  });
+
+  it('Mode E への昇格は G-PLAN 未承認なら承認要求を出して PAUSED', () => {
+    const h = dagHarness();
+    h.controller.transitionRun(h.runId, 'RESERVED');
+    h.controller.transitionRun(h.runId, 'RUNNING');
+    const res = h.dag.transitionMode({ runId: h.runId, from: 'B', to: 'E', reason: 'auth change discovered' });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.reason, 'APPROVAL_REQUIRED');
+      assert.equal(res.approval?.gate, 'G-PLAN');
+    }
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    h.storage.close();
+  });
+
+  it('エグゼキューターの例外は結果不明として停止し、再実行しない', async () => {
+    const h = dagHarness();
+    h.executor.handler = () => Promise.reject(new Error(`lost response Bearer ${SECRET}`));
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 2) });
+    assert.equal(res.reason, 'STEP_OUTCOME_UNKNOWN');
+    assert.equal(h.executor.calls.length, 1);
+    assert.ok(!JSON.stringify(res).includes(SECRET));
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    h.storage.close();
+  });
+});
+
+describe('AutonomousDagRunner: 再起動復旧', () => {
+  it('再起動後の recoverOnRestart は照合のみで二重起動ゼロ（relaunched === 0）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mochiya ao010 '));
+    tempDirs.push(dir);
+    const dbPath = join(dir, 'state db.sqlite');
+    const h = harness({ dbPath, runStatus: 'RUNNING' });
+    const taskId = h.controller.createTask({ runId: h.runId, objective: 'x' }).taskId;
+    h.runner.behavior = 'throw';
+    const lost = await h.controller.dispatchTaskAttempt({ runId: h.runId, taskId, idempotencyKey: 'key-lost', route: keyOf(R_A), packet: packet(taskId) });
+    assert.equal(lost.launched, false);
+    if (!lost.launched) assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    h.storage.close();
+
+    // 再起動
+    const storage = new SqliteStorage({ dbPath });
+    const runner = new MockRunner();
+    const controller = new ControllerCore({ storage, policy, runner, now });
+    const dag = new AutonomousDagRunner({
+      controller,
+      storage,
+      policy,
+      executor: new FakeExecutor(),
+      qualityGate: new FakeQualityGate(),
+      delegationAudit: new FakeAudit(),
+      now,
+    });
+    const report = await dag.recoverOnRestart();
+    assert.equal(report.relaunched, 0);
+    assert.ok(report.inspected >= 1);
+    assert.equal(runner.launches.length, 0, '二重起動しない');
+    assert.equal(runner.lookups.length, report.inspected);
+    const again = await dag.recoverOnRestart();
+    assert.equal(again.relaunched, 0);
+    assert.equal(runner.launches.length, 0);
+    storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 独立レビュー Round 1 回帰（R1-6 / R1-7 / R1-9 / R1-10 / R1-11 / R1-12）
+// ---------------------------------------------------------------------------
+
+describe('AO-010 独立レビュー Round 1 回帰', () => {
+  function parentSwitchInput(h: Harness, threadControl: ParentThreadControlPort, extra: { runId?: string; threadId?: string; maxPromptChars?: number } = {}) {
+    return {
+      runId: extra.runId ?? h.runId,
+      threadId: extra.threadId ?? 'thread-parent',
+      targetRoute: keyOf(R_B),
+      providerOptions: { effort: 'high' },
+      handoff: HANDOFF,
+      controller: h.controller,
+      storage: h.storage,
+      policy: h.policy,
+      threadControl,
+      ...(extra.maxPromptChars === undefined ? {} : { maxPromptChars: extra.maxPromptChars }),
+    };
+  }
+
+  it('R1-6: プール除外の記録に失敗しても影響プールは再ルーティングから除外され、同一プールの別モデルへ戻らない', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const task = h.controller.createTask({ runId: h.runId, objective: 'implement' });
+    const attemptId = await dispatch(h, task.taskId, R_A);
+    h.quotaManager.reportProviderBlocked = () => {
+      throw new Error(`pool store down token=${SECRET}`);
+    };
+    const R_A_OTHER = route('prov-a2', 'model-a2', 'pool-a');
+    const routes = [R_A, R_A_OTHER];
+    const res = await handleQuotaFailover(failoverInput(h, task.taskId, attemptId, { routes, plans: routes.map(plan) }));
+
+    assert.equal(res.action, 'paused', JSON.stringify(res));
+    if (res.action !== 'paused') return;
+    assert.equal(res.reason, 'NO_SAFE_SUBSCRIPTION_POOL');
+    assert.equal(res.blockedPoolId, null, '記録できていないプールを blocked と報告しない');
+    assert.ok(res.details.includes('affected-pool-block-record-failed'), res.details.join(','));
+    assert.ok(res.exclusions.some((e) => e.routeId === R_A_OTHER.routeId && e.filter === 'HF-7'), JSON.stringify(res.exclusions));
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.ok(!h.storage.checkpoints.listByRun(h.runId).some((c) => c.reason === 'quota-failover-reroute'));
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    assert.ok(!JSON.stringify(res).includes(SECRET));
+    h.storage.close();
+  });
+
+  it('R1-7: 同一 runId・threadId への Promise.all 同時切替は 1 件だけ成功し、configure / send は各 1 回、以後は上限超過で拒否する', async () => {
+    const h = harness({ runStatus: 'RUNNING', policy: { ...policy, maxModelSwitches: 1 } });
+    const tc = new FakeThreadControl();
+    const results = await Promise.all([switchParentModel(parentSwitchInput(h, tc)), switchParentModel(parentSwitchInput(h, tc))]);
+
+    assert.equal(results.filter((r) => r.ok).length, 1, JSON.stringify(results));
+    const rejected = results.find((r) => !r.ok);
+    assert.ok(rejected !== undefined && !rejected.ok);
+    assert.equal(rejected.reason, 'SWITCH_IN_PROGRESS');
+    assert.equal(rejected.stage, 'precheck');
+    assert.equal(rejected.checkpoint, null);
+    assert.deepEqual(tc.calls, ['show', 'configure', 'send']);
+    assert.equal(h.storage.checkpoints.listByRun(h.runId).filter((c) => c.reason === PARENT_MODEL_SWITCH_REASON).length, 1);
+
+    // ロック解放後の呼出しは永続チェックポイント件数で上限超過を検出する（ポートを呼ばない）
+    const after = await switchParentModel(parentSwitchInput(h, tc));
+    assert.equal(after.ok, false);
+    if (!after.ok) assert.equal(after.reason, 'MODEL_SWITCH_LIMIT_EXCEEDED');
+    assert.equal(tc.calls.length, 3);
+    h.storage.close();
+  });
+
+  it('R1-7: 同一 runId（別スレッド）・同一 threadId（別 Run）の並行切替も即拒否し、例外時もロックを解放する', async () => {
+    const h = harness({ runStatus: 'RUNNING' });
+    const other = harness({ runStatus: 'RUNNING' });
+    const tc = new FakeThreadControl();
+    const sameRun = await Promise.all([
+      switchParentModel(parentSwitchInput(h, tc, { threadId: 'thread-x' })),
+      switchParentModel(parentSwitchInput(h, tc, { threadId: 'thread-y' })),
+    ]);
+    assert.deepEqual(sameRun.map((r) => (r.ok ? 'ok' : r.reason)), ['ok', 'SWITCH_IN_PROGRESS']);
+    const otherTc = new FakeThreadControl();
+    const sameThread = await Promise.all([
+      switchParentModel(parentSwitchInput(other, otherTc, { threadId: 'thread-z' })),
+      switchParentModel(parentSwitchInput(h, otherTc, { threadId: 'thread-z' })),
+    ]);
+    assert.deepEqual(sameThread.map((r) => (r.ok ? 'ok' : r.reason)), ['ok', 'SWITCH_IN_PROGRESS']);
+    assert.deepEqual(otherTc.calls, ['show', 'configure', 'send']);
+
+    // 例外（Run 不明・不正な上限指定）でもロックはリークしない
+    await assert.rejects(switchParentModel(parentSwitchInput(h, tc, { runId: 'run-missing', threadId: 'thread-leak' })), /run not found/);
+    await assert.rejects(switchParentModel(parentSwitchInput(other, tc, { threadId: 'thread-leak', maxPromptChars: Number.NaN })), RangeError);
+    const callsBefore = tc.calls.length;
+    const retry = await switchParentModel(parentSwitchInput(other, tc, { threadId: 'thread-leak' }));
+    assert.equal(retry.ok, true, JSON.stringify(retry));
+    assert.deepEqual(tc.calls.slice(callsBefore), ['show', 'configure', 'send']);
+    h.storage.close();
+    other.storage.close();
+  });
+
+  it('R1-9: 並列停止後に終了・監査通過したステップも completedStepIds に含める', async () => {
+    const h = dagHarness();
+    h.audit.violateOn.add('s1');
+    h.executor.handler = async (step) => {
+      if (step.stepId === 's2') await new Promise((r) => setTimeout(r, 30));
+      return { status: 'succeeded' };
+    };
+    const res = await h.dag.run({ runId: h.runId, mode: 'D', steps: independentSteps(h, 2) });
+    assert.equal(res.reason, 'DELEGATION_AUDIT_VIOLATION');
+    assert.equal(res.stepId, 's1');
+    assert.deepEqual(h.audit.audited, ['s1', 's2']);
+    assert.deepEqual([...res.completedStepIds].sort(), ['s1', 's2']);
+    h.storage.close();
+  });
+
+  it('R1-10: executor.execute() の同期例外も STEP_OUTCOME_UNKNOWN で PAUSED にし、秘密値を残さない', async () => {
+    const h = dagHarness();
+    let invoked = 0;
+    h.executor.execute = () => {
+      invoked += 1;
+      throw new Error(`sync boom Authorization: Bearer ${SECRET}`);
+    };
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 2) });
+    assert.equal(res.status, 'paused');
+    assert.equal(res.reason, 'STEP_OUTCOME_UNKNOWN');
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    assert.equal(invoked, 1, '結果不明のステップを再実行しない');
+    assert.ok(!JSON.stringify(res).includes(SECRET));
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    h.storage.close();
+  });
+
+  it('R1-10: 品質ゲート・再委譲監査・worktree 事前検査の同期例外も安全側で捕捉する', async () => {
+    const g = dagHarness();
+    g.gate.evaluate = () => {
+      throw new Error(`gate boom ${SECRET}`);
+    };
+    const gr = await g.dag.run({ runId: g.runId, mode: 'C', steps: chain(g, 1) });
+    assert.equal(gr.reason, 'QUALITY_GATE_FAILED');
+    assert.ok(!JSON.stringify(gr).includes(SECRET));
+    g.storage.close();
+
+    const a = dagHarness();
+    a.audit.audit = () => {
+      throw new Error(`audit boom ${SECRET}`);
+    };
+    const ar = await a.dag.run({ runId: a.runId, mode: 'C', steps: chain(a, 2) });
+    assert.equal(ar.reason, 'DELEGATION_AUDIT_VIOLATION');
+    assert.equal(a.executor.calls.length, 1);
+    a.storage.close();
+
+    const h = harness();
+    const executor = new FakeExecutor();
+    const dag = new AutonomousDagRunner({
+      controller: h.controller,
+      storage: h.storage,
+      policy: h.policy,
+      executor,
+      qualityGate: new FakeQualityGate(),
+      delegationAudit: new FakeAudit(),
+      worktreePrecheck: {
+        checkEligibility: () => {
+          throw new Error(`worktree boom ${SECRET}`);
+        },
+      },
+      now,
+    });
+    const wr = await dag.run({ runId: h.runId, mode: 'D', steps: independentSteps(h, 2) });
+    assert.equal(wr.status, 'succeeded', JSON.stringify(wr));
+    assert.equal(wr.effectiveMode, 'C');
+    assert.equal(executor.maxActive, 1);
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    h.storage.close();
+  });
+
+  it('R1-11: 承認は selectLatestApproval で最新要求を判定する（古い approved < 新しい pending、タイムゾーン差・入力順逆転）', async () => {
+    // 新しい pending（+09:00 表記）を先に、古い approved（Z 表記）を後に挿入
+    const h = dagHarness();
+    h.storage.approvals.insert({ approvalId: 'appr-new-pending', runId: h.runId, gate: 'G-PLAN', status: 'pending', requestedAt: '2026-12-18T09:00:30+09:00', decidedAt: null, note: null });
+    h.storage.approvals.insert({ approvalId: 'appr-old-approved', runId: h.runId, gate: 'G-PLAN', status: 'approved', requestedAt: iso(-60), decidedAt: iso(-30), note: null });
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 1), approvalGates: ['G-PLAN'] });
+    assert.equal(res.reason, 'APPROVAL_REQUIRED');
+    assert.equal(res.approval?.approvalId, 'appr-new-pending', '既存の最新 pending を再利用する');
+    assert.equal(h.storage.approvals.listByRun(h.runId).length, 2, '承認要求を重複発行しない');
+    assert.equal(h.executor.calls.length, 0);
+    h.storage.close();
+
+    // 古い pending（+09:00 表記で文字列比較だと新しく見える）より新しい approved（Z 表記）が優先される
+    const g = dagHarness();
+    g.storage.approvals.insert({ approvalId: 'appr-new-approved', runId: g.runId, gate: 'G-PLAN', status: 'approved', requestedAt: iso(30), decidedAt: iso(40), note: null });
+    g.storage.approvals.insert({ approvalId: 'appr-old-pending', runId: g.runId, gate: 'G-PLAN', status: 'pending', requestedAt: '2026-12-18T08:59:00+09:00', decidedAt: null, note: null });
+    const ok = await g.dag.run({ runId: g.runId, mode: 'C', steps: chain(g, 1), approvalGates: ['G-PLAN'] });
+    assert.equal(ok.status, 'succeeded', JSON.stringify(ok));
+    assert.equal(g.executor.calls.length, 1);
+    g.storage.close();
+  });
+
+  it('R1-12: Portable Handoff は 12,000 文字をハード上限とし、不正な上限指定を拒否する', () => {
+    const big: Handoff = {
+      decisions: Array.from({ length: 400 }, (_, i) => `decision ${i} ${'x'.repeat(80)}`),
+      changedFiles: Array.from({ length: 400 }, (_, i) => `src/file-${i}.ts`),
+      testResults: [{ command: 'npm test', result: 'not-run' }],
+      unresolved: ['open question'],
+    };
+    const out = buildPortableHandoffPrompt(big, { maxChars: 20_000 });
+    assert.ok(out.prompt.length <= DEFAULT_HANDOFF_PROMPT_MAX_CHARS, String(out.prompt.length));
+    assert.equal(out.truncated, true);
+    assert.ok(buildPortableHandoffPrompt(big, { maxChars: 3000 }).prompt.length <= 3000);
+    for (const maxChars of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1]) {
+      assert.throws(() => buildPortableHandoffPrompt(big, { maxChars }), RangeError, String(maxChars));
+    }
+    assert.throws(() => buildPortableHandoffPrompt(big, { maxItemChars: Number.NaN }), RangeError);
+  });
+});

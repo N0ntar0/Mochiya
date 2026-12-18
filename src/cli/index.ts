@@ -5,7 +5,11 @@
  *   mochiya plan --dry-run [--json] [--live [--catalog <file>]] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
  *   mochiya run [--json] [--live [--catalog <file>]] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
  *   mochiya mcp [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+ *   mochiya task show <file> [--json] [--repo <dir>] [--policy <path>] [--models <path>]
  *
+ * - `plan --dry-run` / `run` は `--input <file>`（plan / run の既存形式）のかわりに `--task <file>`（タスク 1 件分の最小入力、AO-019）を
+ *   取れる。`--task` は目的・taskId・基準コミット・パス境界を 1 か所から生成し、計画とパケットを必ず一致させる（`task-input.ts`）。
+ *   `--task` と `--input` は排他（使い方の誤り: 終了コード 2）。`task show` は生成結果（`run --input` と同じ形）を出すだけで、何も起動しない。
  * - `plan --dry-run` は外部起動を一切行わず、`DecisionRecord` と強制範囲外通知を出力する。
  * - `run` は `MochiyaOrchestratorService`（`plan_task` → `dispatch_task`）経由の管理実行だけを行い、
  *   承認待ち・安全停止・実行先不一致停止を構造化して出力する（終了コード 3）。
@@ -24,7 +28,8 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { parse as parseYaml } from 'yaml';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
+import { SafeProcessRunner } from '../adapters/platform/process-runner.ts';
 import type { BinaryResolver, ProcessRunner } from '../core/contracts/ports.ts';
 import type { ModelsConfig, PolicyConfig } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
@@ -39,16 +44,22 @@ import { formatDoctorReport, runDoctor } from './doctor.ts';
 import type { DoctorCatalog } from './doctor.ts';
 import { createLiveRuntime } from './live-runtime.ts';
 import type { LiveDiagnostics, LiveRuntime, LiveRuntimeOptions } from './live-runtime.ts';
+import { readGitEnvironment } from './task-environment.ts';
+import { TaskInputError, buildRunInput, loadTaskFile } from './task-input.ts';
+import type { GeneratedRunInput } from './task-input.ts';
 
 export const USAGE = `usage:
   mochiya doctor [--json] [--live [--catalog <file>]] [--repo <dir>] [--policy <path>] [--models <path>]
-  mochiya plan --dry-run [--json] [--live [--catalog <file>]] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
-  mochiya run [--json] [--live [--catalog <file>]] [--input <file>] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya plan --dry-run [--json] [--live [--catalog <file>]] (--input <file> | --task <file>) [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya run [--json] [--live [--catalog <file>]] (--input <file> | --task <file>) [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
+  mochiya task show <file> [--json] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya mcp [--live [--catalog <file>]] [--db <path>] [--repo <dir>] [--policy <path>] [--models <path>]
   mochiya --help
 
   --live     明示 opt-in。T3 のライブカタログ・0 トークンの課金/使用量確認・T3 起動を接続する（既定は何も起動しない）
   --catalog  --live 用。orchestrator_capabilities の出力ファイル（MCP 経由なら submit_catalog_snapshot で渡す）
+  --input    plan / run の入力（plan_task の引数、または { plan, packet, idempotencyKey? }）
+  --task     タスク 1 件分の最小入力。plan と packet を 1 か所から生成する（--input とは同時に使えない）
 `;
 
 /** `--live` で、同じ DB の起動可能ライターのリースを別のプロセスが保持しているときに stderr へ出す案内（R6）。 */
@@ -105,6 +116,8 @@ export interface CliDeps {
   createLiveRuntime?: (options: LiveRuntimeOptions) => LiveRuntime | Promise<LiveRuntime>;
   /** `--live` の外部プロセス実行（既定は `SafeProcessRunner`）。 */
   processRunner?: ProcessRunner;
+  /** `--task` / `task show` が作業ツリーの Git 状態を読むための実行器（既定は `SafeProcessRunner`）。 */
+  gitRunner?: ProcessRunner;
   mcpInput?: Readable;
   mcpOutput?: Writable;
 }
@@ -121,10 +134,12 @@ class UsageError extends Error {
 }
 
 interface ParsedArgs {
-  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'help';
+  command: 'doctor' | 'plan' | 'run' | 'mcp' | 'task' | 'help';
   json: boolean;
   dryRun: boolean;
   input: string | null;
+  /** `--task <file>`、または `task show <file>` のファイル。 */
+  task: string | null;
   repo: string | null;
   policy: string | null;
   models: string | null;
@@ -135,9 +150,10 @@ interface ParsedArgs {
 
 const VALUE_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
   doctor: ['--repo', '--policy', '--models', '--catalog'],
-  plan: ['--input', '--db', '--repo', '--policy', '--models', '--catalog'],
-  run: ['--input', '--db', '--repo', '--policy', '--models', '--catalog'],
+  plan: ['--input', '--task', '--db', '--repo', '--policy', '--models', '--catalog'],
+  run: ['--input', '--task', '--db', '--repo', '--policy', '--models', '--catalog'],
   mcp: ['--db', '--repo', '--policy', '--models', '--catalog'],
+  task: ['--repo', '--policy', '--models'],
   help: [],
 };
 const BOOL_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
@@ -145,18 +161,30 @@ const BOOL_FLAGS: Record<ParsedArgs['command'], readonly string[]> = {
   plan: ['--json', '--dry-run', '--live'],
   run: ['--json', '--live'],
   mcp: ['--live'],
+  task: ['--json'],
   help: [],
 };
 
+function blankArgs(command: ParsedArgs['command']): ParsedArgs {
+  return { command, json: false, dryRun: false, input: null, task: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null };
+}
+
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (argv.length === 0) throw new UsageError('missing command');
-  if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
-    return { command: 'help', json: false, dryRun: false, input: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null };
-  }
+  if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') return blankArgs('help');
   const command = argv[0];
-  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp') throw new UsageError('unknown command');
-  const out: ParsedArgs = { command, json: false, dryRun: false, input: null, repo: null, policy: null, models: null, db: null, live: false, catalog: null };
-  for (let i = 1; i < argv.length; i += 1) {
+  if (command !== 'doctor' && command !== 'plan' && command !== 'run' && command !== 'mcp' && command !== 'task') throw new UsageError('unknown command');
+  const out = blankArgs(command);
+  let start = 1;
+  if (command === 'task') {
+    // `task show <file>`: サブコマンドとファイルは位置引数（それ以降はフラグ）
+    if (argv[1] !== 'show') throw new UsageError('unknown task subcommand (expected: task show <file>)');
+    const file = argv[2];
+    if (file === undefined || file === '' || file.startsWith('-')) throw new UsageError('missing <file> for task show');
+    out.task = file;
+    start = 3;
+  }
+  for (let i = start; i < argv.length; i += 1) {
     const arg = argv[i] as string;
     const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
     const flag = eq > 0 ? arg.slice(0, eq) : arg;
@@ -174,7 +202,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         i += 1;
       }
       if (value === undefined || value === '' || (eq < 0 && value.startsWith('--'))) throw new UsageError(`missing value for ${flag}`);
-      const key = flag.slice(2) as 'input' | 'repo' | 'policy' | 'models' | 'db' | 'catalog';
+      const key = flag.slice(2) as 'input' | 'task' | 'repo' | 'policy' | 'models' | 'db' | 'catalog';
       out[key] = value;
       continue;
     }
@@ -182,7 +210,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   }
   if (out.catalog !== null && !out.live) throw new UsageError('--catalog requires --live');
   if (command === 'plan' && !out.dryRun) throw new UsageError('plan requires --dry-run (use `mochiya run` for managed execution)');
-  if ((command === 'plan' || command === 'run') && out.input === null) throw new UsageError('missing --input <file>');
+  if (out.task !== null && out.input !== null) throw new UsageError('--task and --input are mutually exclusive');
+  if ((command === 'plan' || command === 'run') && out.input === null && out.task === null) throw new UsageError('missing --input <file> or --task <file>');
   return out;
 }
 
@@ -284,17 +313,28 @@ async function openLiveRuntime(
   return runtime;
 }
 
+/** `--repo` / `--policy` / `--models` の解決（既定は `<repo>/config/` の匿名テンプレート）。 */
+function resolveConfigPaths(args: ParsedArgs, deps: CliDeps): { cwd: string; repoRoot: string; policyPath: string; modelsPath: string } {
+  const cwd = deps.cwd ?? process.cwd();
+  const repoRoot = resolve(cwd, args.repo ?? '.');
+  return {
+    cwd,
+    repoRoot,
+    policyPath: resolve(cwd, args.policy ?? join(repoRoot, 'config', 'policies.yaml')),
+    modelsPath: resolve(cwd, args.models ?? join(repoRoot, 'config', 'models.example.yaml')),
+  };
+}
+
 async function withRuntime<T>(deps: CliDeps, args: ParsedArgs, fn: (runtime: CliRuntime) => Promise<T>): Promise<T> {
   // 起動直後の照合は、状態を変える常駐・実行コマンド（`mcp` / `run`）だけ。`plan --dry-run` は DB を変更しない
   const recoverOnStartup = args.command === 'mcp' || args.command === 'run';
-  const cwd = deps.cwd ?? process.cwd();
-  const repoRoot = resolve(cwd, args.repo ?? '.');
+  const { cwd, repoRoot, policyPath, modelsPath } = resolveConfigPaths(args, deps);
   const env = deps.env ?? process.env;
   const runtimeOptions: CliRuntimeOptions = {
     repoRoot,
     dbPath: args.db === null ? (env.MOCHIYA_DB_PATH ?? ':memory:') : args.db === ':memory:' ? ':memory:' : resolve(cwd, args.db),
-    policyPath: resolve(cwd, args.policy ?? join(repoRoot, 'config', 'policies.yaml')),
-    modelsPath: resolve(cwd, args.models ?? join(repoRoot, 'config', 'models.example.yaml')),
+    policyPath,
+    modelsPath,
   };
   const runtime = args.live ? await openLiveRuntime(deps, args, runtimeOptions, cwd, env, recoverOnStartup) : await (deps.createRuntime ?? createDefaultRuntime)(runtimeOptions);
   try {
@@ -345,8 +385,35 @@ async function cmdDoctor(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promi
   return report.ok ? EXIT.ok : EXIT.error;
 }
 
+/**
+ * `--task` / `task show`: タスクファイルと作業ツリーの Git 状態から、整合した `plan` / `packet` / 冪等キーを組み立てる（AO-019）。
+ * 外部起動も DB 書込みもしない（Git は読み取りのみ）。`taskId` と冪等キーは呼び出しごとに新しく採番される。
+ * 不正なタスクファイル・読めない設定は `TaskInputError`（固定文言。使い方の誤りとして終了コード 2）。
+ */
+async function buildTaskRunInput(args: ParsedArgs, deps: CliDeps): Promise<GeneratedRunInput> {
+  const { cwd, repoRoot, policyPath, modelsPath } = resolveConfigPaths(args, deps);
+  const task = loadTaskFile(resolve(cwd, args.task as string));
+  let policy: PolicyConfig;
+  let models: ModelsConfig;
+  try {
+    policy = loadPolicyConfig(policyPath);
+    models = loadModelsConfig(modelsPath);
+  } catch {
+    throw new TaskInputError('the policy or models config could not be loaded (check --policy / --models)');
+  }
+  const now = (deps.now ?? (() => new Date()))();
+  const git = await readGitEnvironment(deps.gitRunner ?? new SafeProcessRunner(), repoRoot);
+  // 並行数は設定の上限（モード判定側の上限との小さい方）。実際の空きスロットはサービスが管理する
+  const maxChildConcurrency = Math.min(policy.maxChildConcurrency, policy.modePolicy.maxChildConcurrency);
+  return buildRunInput(task, {
+    environment: { ...git, freeChildSlots: maxChildConcurrency, maxChildConcurrency, observedAt: now.toISOString() },
+    poolIds: models.pools.map((pool) => pool.id),
+    now,
+  });
+}
+
 async function cmdPlan(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
-  const input = readInputFile(resolve(deps.cwd ?? process.cwd(), args.input as string));
+  const input: unknown = args.task !== null ? (await buildTaskRunInput(args, deps)).plan : readInputFile(resolve(deps.cwd ?? process.cwd(), args.input as string));
   if (!isRecord(input)) throw new UsageError('--input must contain a plan_task object');
   return withRuntime(deps, args, async (runtime) => {
     const result = await runtime.service.callTool('plan_task', { ...input, dryRun: true });
@@ -364,7 +431,7 @@ async function cmdPlan(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise
 type RunStatusLabel = 'launched' | 'approval-required' | 'paused' | 'halted-route-mismatch' | 'unknown-outcome' | 'rejected';
 
 async function cmdRun(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
-  const input = readInputFile(resolve(deps.cwd ?? process.cwd(), args.input as string));
+  const input: unknown = args.task !== null ? await buildTaskRunInput(args, deps) : readInputFile(resolve(deps.cwd ?? process.cwd(), args.input as string));
   if (!isRecord(input) || !isRecord(input.plan) || input.packet === undefined) {
     throw new UsageError('--input must contain { plan: <plan_task args>, packet: <TaskPacket>, idempotencyKey?, stepId? }');
   }
@@ -400,6 +467,17 @@ async function cmdRun(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<
     ]);
     return status === 'launched' ? EXIT.ok : EXIT.halted;
   });
+}
+
+/** `task show <file>`: 生成される `{ plan, packet, idempotencyKey }`（`run --input` と同じ形）を出力する。何も起動せず DB も使わない。 */
+async function cmdTaskShow(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promise<number> {
+  const generated = await buildTaskRunInput(args, deps);
+  emit(out, args.json, { ...generated }, [
+    '# task show: タスクファイルから生成した run 入力（`run --input` と同じ形。何も起動していません）',
+    '# taskId / idempotencyKey は実行のたびに採番されます。`run --task` は毎回新しい値を使うので、この出力はそのまま渡さず確認用に使ってください',
+    stringifyYaml({ ...generated }, { aliasDuplicateObjects: false }).trimEnd(),
+  ]);
+  return EXIT.ok;
 }
 
 async function cmdMcp(args: ParsedArgs, deps: CliDeps, err: CliWriter): Promise<number> {
@@ -440,8 +518,14 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
         return await cmdRun(args, deps, out);
       case 'mcp':
         return await cmdMcp(args, deps, err);
+      case 'task':
+        return await cmdTaskShow(args, deps, out);
     }
   } catch (error) {
+    if (error instanceof TaskInputError) {
+      err.write(`mochiya: ${redactText(error.message)}\n`);
+      return EXIT.usage;
+    }
     if (error instanceof UsageError) {
       err.write(`mochiya: ${redactText(error.message)}\n${USAGE}`);
       return EXIT.usage;

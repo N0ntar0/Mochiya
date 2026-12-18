@@ -161,6 +161,8 @@ describe('readGitEnvironment', () => {
   it('R1-3: 進行中の操作を判定できない（rev-parse --git-path の失敗・出力不足）ときは、クリーンと表示せず dirty とみなす', async () => {
     for (const mode of ['fail', 'short'] as const) {
       const { root } = makeRepo(`op-${mode}`);
+      // 既知の変更があっても、判定できないときは一部の変更パスだけを示さない（R2-1）
+      put(root, 'docs/foo.md', 'changed');
       const broken: ProcessRunner = {
         async run(command, args, options) {
           if (args.includes('--git-path')) {

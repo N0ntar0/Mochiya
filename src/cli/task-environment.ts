@@ -117,7 +117,8 @@ export async function readGitEnvironment(runner: ProcessRunner, repoRoot: string
     hasInitialCommit: baseCommit !== null,
     baseCommit,
     dirty,
-    dirtyPaths,
+    // 進行中の操作を判定できないときは、変更パスを列挙しない（一部だけを示すと、書込み範囲との重なりを否定できてしまう。R2-1）
+    dirtyPaths: detected === 'unknown' ? [] : dirtyPaths,
     inProgressOperation,
     worktreeAvailable: worktrees?.ok === true,
   };

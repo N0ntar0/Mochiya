@@ -1,0 +1,83 @@
+# 旧形式フィクスチャ（AO-014）: policyVersion なし。移行後は現行スキーマで読める。
+# Mochiya ポリシー設定テンプレート（匿名・公開可）
+#
+# 正本: REQUIREMENTS.md §12 / AO-004 §7.5 / AO-005 §12
+# Phase 1（Skill MVP）では、この値は「親モデルが従う助言上の基準」です。
+# プログラムによる強制は Phase 2（Controller）で実装されます。
+#
+# 変更してよいのは「より厳しくする」方向のみです。次の値を緩める変更は無効です:
+#   allowPaidApi の有効化 / maxChildConcurrency の 3 超過 / allowNestedDelegation の有効化 /
+#   safetyBufferPercent の引下げ / pressureBands の引下げ / permissions の許可
+strategy: utilization-aware
+
+# 追加課金経路（paid-api）は既定で無効。true にしても課金区分が unknown の経路は常に除外されます。
+allowPaidApi: false
+
+# 子の同時実行数の上限（独立レビュアーと分析子を含む）。既定 2、最大 3。
+maxChildConcurrency: 2
+maxAttemptsPerTask: 4
+maxModelSwitches: 2
+maxSameFailureRetries: 1
+maxRunMinutes: 60
+
+# 子からの再委譲は禁止（Phase 1 は助言のみ。強制は不可のため事後確認する）。
+allowNestedDelegation: false
+
+quota:
+  maxAgeSeconds: 300                 # 観測がこれより古い窓は unknown
+  minRefetchIntervalSeconds: 60      # 同一の取得経路への最小再取得間隔
+  refetchFailureBackoffSeconds: [60, 120, 300]
+  reflectionLagSeconds: 600
+  safetyBufferPercent: 10            # 全適用ウィンドウで「残量 − 上側見積り ≥ この値」
+  pressureBands: { normal: 50, conserve: 25, preserve: 10 }   # b>50 / 25<b≤50 / 10<b≤25 / b≤10 は新規割当停止
+  unknownAction: pause_or_manual     # pause_or_manual | pause。残量不明を 100% とみなすことは決してない
+
+# AO-004 §7.5 モードポリシー（数値は初期仮説。実績で調整する）
+modePolicy:
+  version: 1
+  specialistMinComplexity: 4         # Mode B の下限
+  delegationMinLoad: 3               # Mode C の実装負荷下限
+  delegationMinGap: 2                # |complexity − implementationLoad|
+  maxChildConcurrency: 2             # 既定 2、最大 3（超過は無効）
+  maxAnalysisSubagents: 1
+  maxDelegationDepth: 1
+  minConsumptionSaving: 0.15         # C/D 採用の最小改善幅（拘束プールの上側消費の削減率）
+  minWallClockSavingForParallel: 0.30
+  modeSwitchCooldownTurns: 1
+  maxRunMinutes: 60
+  economy:
+    minConsumptionSaving: 0.25
+  quality:
+    specialistMinComplexity: 3
+  # complexity ごとの最低抽象推論強度（AO-004 §3。数値ではなく強度の初期仮説で、実績で調整する）。
+  # HF-5 で下回るルートを除外するため、コスト係数が安くても覆せない。高い complexity ほど下がってはならない。
+  # `quality` 修飾子は 1 段階引き上げる（表の最大値まで）。省略した表は「下限なし」。
+  minEffortByComplexity: { 1: low, 2: low, 3: medium, 4: high, 5: high }
+
+routing:
+  weightPreset: default
+  weightPresets:                     # 合計 1.0。ハードフィルタを通過した計画にのみ適用する
+    default: { suitability: 0.35, quotaOpportunity: 0.30, consumptionEfficiency: 0.20, latencyScore: 0.10, contextContinuity: 0.05 }
+    economy: { suitability: 0.25, quotaOpportunity: 0.30, consumptionEfficiency: 0.30, latencyScore: 0.10, contextContinuity: 0.05 }
+    quality: { suitability: 0.55, quotaOpportunity: 0.20, consumptionEfficiency: 0.10, latencyScore: 0.10, contextContinuity: 0.05 }
+  directPreferenceMargin: 5          # 委譲・並列が直接実行をこの点数以上上回らない限り直接実行
+  preferenceBonus: 3
+  tieEpsilon: 0.5
+  switching: { minImprovementMargin: 10, cooldownSeconds: 900 }
+  autoEffortLevels: [low, medium, high, xhigh, max]   # プロバイダー固有の追加値は自動選定しない
+  # 相対コスト係数（AO-005 §6.2。数値は初期仮説で、実績（AO-012）で調整する）。
+  # 事前見積りの窓別 expected に tier × 推論強度の積を掛け、同じ作業量でも低 tier・低推論強度ほど期待消費を小さくする。
+  # 高 tier・高推論強度ほど小さくならないこと（単調非減少）が必須。省略した表・キーは 1.0。
+  # 使用枠のハードフィルタが使う上側推定（upper）は max(1, 係数) を掛けるため、係数では緩まない。
+  costMultipliers:
+    tier: { 0: 0.25, 1: 0.5, 2: 0.75, 3: 1.0, 4: 1.5 }
+    effort: { low: 0.7, medium: 1.0, high: 1.3, xhigh: 1.6, max: 2.0 }
+
+review:
+  independentFor: [high, critical]   # 独立レビューを必須とするリスク区分
+
+# 承認なしでは許可しない操作（変更は別手続き。実行時の口頭指示では有効化しない）
+permissions:
+  allowPush: false
+  allowDeploy: false
+  allowDestructive: false

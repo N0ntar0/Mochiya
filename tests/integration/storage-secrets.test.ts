@@ -1,8 +1,10 @@
 /**
- * AO-007 Wave 2: 全永続テーブルの秘密値非残留テスト（Phase 0 HIGH-6 / Phase 1 H1–H3）
+ * AO-007 Wave 2 / AO-008: 全永続テーブルの秘密値非残留テスト（Phase 0 HIGH-6 / Phase 1 H1–H3）
  *
- * 7 つのドメインテーブル（runs / tasks / attempts / dispatch_intents / decisions / checkpoints / approvals）の
- * すべてに 1 行以上の実データを入れ、すべての書込み経路へ書込み経路ごとに異なる合成秘密値を注入する。
+ * 全ドメインテーブル（runs / tasks / attempts / dispatch_intents / decisions / checkpoints / approvals、
+ * schema v6 の quota_pools / quota_snapshots / quota_windows / quota_reservations / quota_reservation_windows /
+ * execution_slots / quota_reflection_ledger / unattributed_drift）のすべてに 1 行以上の実データを入れ、
+ * すべての書込み経路へ書込み経路ごとに異なる合成秘密値を注入する。
  * その後、全テーブルの全行と DB ファイル（WAL を含む）の生バイトに、合成秘密値が 1 つも残っていないことを検証する。
  * WAL は close 前（チェックポイント前）にも走査する（M5）。H1 の合成ベクター（引用符内の改行・ログ行中の Cookie・
  * 三重 JSON エスケープの client_secret・`idk_` 形式を装った生の冪等キー）も含める。
@@ -29,6 +31,7 @@ import type {
   DecisionRecord,
   DispatchIntentRecord,
   PolicyConfig,
+  PoolSnapshot,
   RouteKey,
   RunRecord,
   TaskAnalysis,
@@ -38,6 +41,7 @@ import type {
 import { ControllerCore } from '../../src/core/controller.ts';
 import type { DispatchTaskAttemptInput } from '../../src/core/controller.ts';
 import { level5 } from '../../src/core/mode-planner/planner.ts';
+import { QuotaReservationManager } from '../../src/core/quota/reservation.ts';
 import { canonicalRouteId } from '../../src/core/recovery/failure-classifier.ts';
 import { hashIdempotencyKey } from '../../src/core/redaction/redact.ts';
 import { DOMAIN_TABLES, SqliteStorage, StorageValidationError } from '../../src/storage/index.ts';
@@ -473,6 +477,149 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
   storage.approvals.insert(withUnlisted(directApproval, 'approval'));
   storage.approvals.decide('approval-direct', 'rejected', NOW, blob('approvaldecide2'));
 
+  // --- quota tables（AO-008 schema v6）---------------------------------------
+  const quotaClock = { t: Date.parse(NOW) };
+  const quotaAt = (offsetSeconds: number) => new Date(Date.parse(NOW) + offsetSeconds * 1000).toISOString();
+  const quota = new QuotaReservationManager({ storage, policy, now: () => new Date(quotaClock.t) });
+  const QUOTA_POOL = 'pool-secret';
+  const quotaBinding = { accountPoolId: QUOTA_POOL, modelScopedPoolIds: [] };
+  quota.registerPools([{ poolId: QUOTA_POOL, requiredWindowIds: ['session', 'weekly_all'] }]);
+  // 識別子として永続化できない値（秘密値を含むスナップショット ID・スコープのモデル ID）は保存せずに置き換える
+  const secretSnapshotId = 'snap-ghp_synthSnapIdQuota0123456789ABCDEF';
+  const secretScopeModel = 'model sk-ant-api03-synthScopeModelQuota0123456789';
+  ALL_SECRETS.push('synthSnapIdQuota0123456789ABCDEF', 'synthScopeModelQuota0123456789');
+  const quotaWindow = (windowId: string, remaining: number, tag: string, extra: Record<string, unknown> = {}) => ({
+    poolId: QUOTA_POOL,
+    windowId,
+    kind: windowId.startsWith('weekly') ? ('weekly' as const) : ('session' as const),
+    scope: 'account' as const,
+    remainingPercent: remaining,
+    resetsAt: quotaAt(6 * 3600),
+    observedAt: quotaAt(0),
+    source: blob(tag),
+    confidence: 'verified' as const,
+    required: true,
+    planEpoch: 0,
+    ...extra,
+  });
+  const quotaSnapshot = (tag: string, windows: PoolSnapshot['windows'], observedAt = quotaAt(0)): PoolSnapshot => ({
+    snapshotId: secretSnapshotId,
+    poolId: QUOTA_POOL,
+    planEpoch: 0,
+    observedPlanIdentity: blob(`${tag}ident`),
+    observedAt,
+    source: blob(`${tag}source`),
+    completeness: 'full',
+    schemaStatus: 'ok',
+    windows,
+    errors: [blob(`${tag}error`), h1Vectors(`${tag}error`)],
+  });
+  const ingestFirst = quota.ingestSnapshot(
+    quotaSnapshot('qsnap1', [
+      quotaWindow('session', 80, 'qwin1'),
+      quotaWindow('weekly_all', 90, 'qwin2'),
+      quotaWindow('weekly_scoped', 70, 'qwin3', { scope: 'model', appliesToModels: [secretScopeModel] }),
+    ]),
+  );
+  // 許可リスト外のプロパティ付きスナップショットは見出しの厳格検証で invalid として記録され、窓は変更されない
+  const ingestUnlisted = quota.ingestSnapshot(withUnlisted(quotaSnapshot('qsnap2', [quotaWindow('session', 1, 'qwin4')]), 'qsnapunlisted'));
+  const quotaEstimate = (upper: number) => ({
+    routeId: 'provider-a::model-a::high',
+    basis: 'prior',
+    sampleSize: 0,
+    perWindow: ['session', 'weekly_all', 'weekly_scoped'].map((windowId) => ({
+      poolId: QUOTA_POOL,
+      windowId,
+      lowerPercent: upper / 4,
+      expectedPercent: upper / 2,
+      upperPercent: upper,
+    })),
+  });
+  const quotaBilling = () => ({ class: 'subscription-verified' as const, verifiedAt: new Date(quotaClock.t).toISOString() });
+  const reserveQuota = (taskId: string, upper: number) => {
+    const result = quota.reserve({ runId: run.runId, taskId, route: ROUTE, usagePool: quotaBinding, estimate: quotaEstimate(upper), billing: quotaBilling() });
+    if (!result.ok) throw new Error(`reserve failed: ${result.reasons.join()}`);
+    return result.reservation.reservationId;
+  };
+  const claimQuota = (reservationId: string) => {
+    const result = quota.claimLaunch({ reservationId, route: ROUTE, usagePool: quotaBinding, billing: quotaBilling() });
+    if (!result.ok) throw new Error(`claim failed: ${result.reasons.join()}`);
+  };
+  // 予約 → クレーム（スロット・反映台帳）→ 起動 → 精算 → 大きな観測減少（未帰属ドリフト）
+  const settledReservation = reserveQuota('task-quota-1', 10);
+  claimQuota(settledReservation);
+  quota.markActive(settledReservation);
+  quota.settle(settledReservation);
+  quotaClock.t = Date.parse(NOW) + 11 * 60 * 1000;
+  quota.ingestSnapshot({
+    ...quotaSnapshot('qsnap3', [
+      quotaWindow('session', 40, 'qwin5', { observedAt: quotaAt(660) }),
+      quotaWindow('weekly_all', 90, 'qwin6', { observedAt: quotaAt(660) }),
+      quotaWindow('weekly_scoped', 70, 'qwin10', { scope: 'model', observedAt: quotaAt(660) }),
+    ], quotaAt(660)),
+    observedPlanIdentity: null,
+  });
+  // 明示解放（理由は自由文として伏せ字化）
+  const releasedReservation = reserveQuota('task-quota-2', 2);
+  quota.release(releasedReservation, blob('qrelease'));
+  // 起動中（スロット・台帳を保持）
+  quotaClock.t = Date.parse(NOW) + 12 * 60 * 1000;
+  quota.ingestSnapshot({
+    ...quotaSnapshot('qsnap4', [
+      quotaWindow('session', 40, 'qwin7', { observedAt: quotaAt(720) }),
+      quotaWindow('weekly_all', 90, 'qwin8', { observedAt: quotaAt(720) }),
+      quotaWindow('weekly_scoped', 70, 'qwin9', { scope: 'model', observedAt: quotaAt(720) }),
+    ], quotaAt(720)),
+    observedPlanIdentity: null,
+  });
+  const activeReservation = reserveQuota('task-quota-3', 2);
+  claimQuota(activeReservation);
+  quota.markActive(activeReservation);
+  // 直接書込み（許可リスト外プロパティ付き）
+  storage.quota.insertDrift(
+    withUnlisted(
+      {
+        driftId: 'drift-direct',
+        poolId: QUOTA_POOL,
+        windowId: 'session',
+        scopeKey: '*',
+        kind: 'unattributed-consumption' as const,
+        periodResetsAt: null,
+        observedAt: NOW,
+        observedDeltaPercent: 5,
+        attributedPercent: 1,
+        excessPercent: 4,
+        snapshotId: null,
+        note: blob('qdriftnote'),
+        recordedAt: NOW,
+      },
+      'qdrift',
+    ),
+  );
+  storage.quota.insertSnapshot(
+    withUnlisted(
+      {
+        snapshotId: 'snap-direct',
+        poolId: QUOTA_POOL,
+        planEpoch: 0,
+        observedPlanIdentity: blob('qdirectident'),
+        observedAt: NOW,
+        source: blob('qdirectsource'),
+        completeness: 'partial' as const,
+        schemaStatus: 'invalid' as const,
+        windowCount: 0,
+        errors: [blob('qdirecterror')],
+        ingestedAt: NOW,
+      },
+      'qdirectsnap',
+    ),
+  );
+  const directPool = storage.quota.getPool(QUOTA_POOL);
+  if (directPool === null) throw new Error('pool missing');
+  storage.quota.upsertPool(withUnlisted({ ...directPool, poolId: 'pool-secret-direct', observedPlanIdentity: blob('qpoolident') }, 'qpool'));
+  // プラン変更（新プラン識別子は自由文として伏せ字化）
+  const quotaPlanChange = quota.reportPlanChange(QUOTA_POOL, { newPlanIdentity: blob('qplanchange') });
+
   it('Controller の応答喪失は UNKNOWN_OUTCOME だけを記録し、呼び出し元へ返すエラーも伏せ字化済み', () => {
     assert.equal(lost.launched, false);
     if (lost.launched) throw new Error('unexpected');
@@ -537,7 +684,23 @@ describe('全永続テーブルの秘密値非残留（ホワイトリスト保�
     for (const req of runner.launches) assert.match(req.idempotencyKeyHash, /^idk_[0-9a-f]{32}$/);
   });
 
-  it('7 つのドメインテーブルすべてに 1 行以上の実データがあり、合成秘密値が 1 つも残らない', () => {
+  it('使用枠テーブル: 識別子に使えない値は置き換え、許可リスト外プロパティは保存しない（AO-008）', () => {
+    assert.equal(ingestFirst.accepted, true);
+    assert.notEqual(ingestFirst.snapshotId, secretSnapshotId);
+    assert.match(ingestFirst.snapshotId ?? '', /^snap_[0-9a-f]{24}$/);
+    assert.ok(ingestFirst.errors.some((e) => e.startsWith('scope-models-unpersistable:')));
+    assert.equal(ingestUnlisted.accepted, true);
+    assert.ok(ingestUnlisted.errors.includes('snapshot-schema-invalid'));
+    assert.equal(storage.quota.getWindow({ poolId: QUOTA_POOL, windowId: 'session', scopeKey: '*' })?.remainingPercent, 40);
+    assert.equal(storage.quota.getReservation(releasedReservation)?.status, 'released');
+    assert.match(storage.quota.getReservation(releasedReservation)?.releaseReason ?? '', /\[REDACTED/);
+    assert.equal(storage.quota.listDrift(QUOTA_POOL).filter((d) => d.driftId !== 'drift-direct').length >= 1, true);
+    assert.deepEqual(quotaPlanChange.retainedReservationIds.includes(activeReservation), true);
+    assert.equal(storage.quota.getPool(QUOTA_POOL)?.lifecycle, 'plan-change-pending');
+    assert.ok(!('stderr' in (storage.quota.getSnapshot('snap-direct') ?? {})));
+  });
+
+  it('全ドメインテーブル（schema v6 の使用枠テーブルを含む）すべてに 1 行以上の実データがあり、合成秘密値が 1 つも残らない', () => {
     const tables = storage.inspectPersistedTablesForTest();
     assert.deepEqual(Object.keys(tables).sort(), [...DOMAIN_TABLES].sort());
     for (const table of DOMAIN_TABLES) {

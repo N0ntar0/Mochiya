@@ -1,0 +1,652 @@
+/**
+ * 6 軸 Model Router（AO-005 §2 / §5 / §6 / AO-008）。
+ *
+ * - ルートは `(providerInstanceId, modelId, reasoningEffort)` 単位で評価する。同じモデルが別プロバイダー経路に
+ *   あっても、能力・課金・使用枠・失敗除外を経路ごとに独立に評価し、`modelId` だけで統合しない（R-1 / §2.3）。
+ * - ハードフィルタ HF-1〜HF-7 を AO-005 §5.1 の順序で評価し、ソフトスコアは通過した計画にのみ適用する（R-4）。
+ *   計画中の 1 ステップでも除外されれば計画全体を除外する。通過 0 件なら `paused`（R-6）。
+ * - ソフトスコアは実行計画単位（親の分析・レビュー・切替・統合・再試行を含む）で比較し、重みは設定の
+ *   `routing.weightPresets` から読む。直接実行優先・切替ヒステリシス・決定的タイブレークを適用する。
+ * - 契約名・モデル ID・個人優先順位はすべて入力（設定・ライブカタログ・Quota Manager）から受け取る。
+ */
+import { randomBytes } from 'node:crypto';
+import { DecisionRecordSchema } from '../contracts/schemas.ts';
+import type {
+  DecisionRecord,
+  ExecutionPlanCandidate,
+  InvocationKind,
+  PolicyConfig,
+  RiskLevel,
+  RouteCandidate,
+  RouteKey,
+  TaskKind,
+} from '../contracts/schemas.ts';
+import { bandFactor, pressureBand, validateConsumptionEstimate, windowCapacityReason, windowKeyString } from '../quota/cache.ts';
+import type { EffectiveWindow, RouteQuotaAssessment } from '../quota/cache.ts';
+import { billingRejectReason } from '../quota/reservation.ts';
+import { canonicalRouteId } from '../recovery/failure-classifier.ts';
+
+// ---------------------------------------------------------------------------
+// 型
+// ---------------------------------------------------------------------------
+
+export type HardFilterId = 'HF-1' | 'HF-2' | 'HF-3' | 'HF-4' | 'HF-5' | 'HF-6' | 'HF-7';
+
+/** 表示用ルート ID（`<providerInstanceId>::<modelId>::<reasoningEffort>`）。永続化の主キーには `canonicalRouteId` を使う。 */
+export function displayRouteId(route: RouteKey): string {
+  return `${route.providerInstanceId}::${route.modelId}::${route.reasoningEffort}`;
+}
+
+/** ライブカタログ・認証の照合結果（HF-1）。 */
+export interface RouteAvailability {
+  inLiveCatalog: boolean;
+  providerEnabled: boolean;
+  authenticated: boolean;
+  /** ルートのオプション値（推論強度の写像を含む）がライブカタログに存在するか。 */
+  optionValuesSupported: boolean;
+}
+
+export interface RouterRoute extends Omit<RouteCandidate, 'billing'> {
+  billing: RouteCandidate['billing'] & { budgetCapConfigured?: boolean };
+  availability: RouteAvailability;
+  /** 起動経路で指定可能な runtimeMode（未指定なら HF-4 の runtimeMode 照合を行わない）。 */
+  runtimeModes?: string[];
+}
+
+export interface RouterTask {
+  kind: TaskKind;
+  risk: RiskLevel;
+  minTier: 0 | 1 | 2 | 3 | 4;
+  requiredCapabilities: readonly string[];
+  invocation: InvocationKind;
+  /** タスクが要する runtimeMode（HF-4）。 */
+  runtimeMode?: string;
+  /** 子からの再委譲要求（常に拒否: HF-4）。 */
+  nestedDelegation?: boolean;
+  /** 独立レビューを必須とするか。省略時は `policy.review.independentFor` にリスク区分が含まれるか。 */
+  independentReviewRequired?: boolean;
+}
+
+export interface CurrentAssignment {
+  planId: string;
+  routeIds: readonly string[];
+  /** 直前にルート／計画を切り替えた時刻（UTC ISO）。クールダウン判定に使う。 */
+  lastSwitchAt: string | null;
+}
+
+export interface LimitedExecutionInput {
+  /** ユーザーの明示承認があるか（手動入力値のみでは不可: AO-005 §5.3）。 */
+  approved: boolean;
+  approvalRef?: string;
+  /** 表示用ルート ID → 手動入力窓による評価（`QuotaReservationManager.assessRouteWithManualWindows`）。 */
+  assessments: ReadonlyMap<string, RouteQuotaAssessment>;
+}
+
+export interface RouterInput {
+  runId: string;
+  taskId: string;
+  attemptId?: string | null;
+  decisionId?: string;
+  now: Date;
+  policy: PolicyConfig;
+  catalogVersion: string;
+  task: RouterTask;
+  routes: readonly RouterRoute[];
+  plans: readonly ExecutionPlanCandidate[];
+  /** 表示用ルート ID → 使用枠評価。未登録のルートは `pool-unbound`。 */
+  quota: ReadonlyMap<string, RouteQuotaAssessment>;
+  /** 保持中の永続同時実行スロット数。 */
+  activeSlots: number;
+  failureExclusions?: { routeIds?: readonly string[]; poolIds?: readonly string[] };
+  retryBudget?: { attemptsExhausted?: boolean; switchesExhausted?: boolean };
+  weightPreset?: string;
+  requested?: { routeId: string };
+  current?: CurrentAssignment;
+  /** ハードフィルタ通過後の候補間でのみ使う個人優先（ルート ID・プロバイダー・プール ID）。 */
+  preferences?: readonly string[];
+  /** プール ID → 予定需要比（0–1）。quotaOpportunity の `futureDemandShare`。 */
+  futureDemandShare?: Readonly<Record<string, number>>;
+  limitedExecution?: LimitedExecutionInput;
+}
+
+export interface RouteExclusion {
+  routeId: string;
+  filter: HardFilterId;
+  reason: string;
+}
+
+export interface ScoreComponents {
+  suitability: number;
+  quotaOpportunity: number;
+  consumptionEfficiency: number;
+  latencyScore: number;
+  contextContinuity: number;
+  preferenceBonus: number;
+}
+
+export interface ScoredPlan {
+  plan: ExecutionPlanCandidate;
+  routeIds: string[];
+  score: number;
+  components: ScoreComponents;
+  /** 手動入力窓による限定実行を使う計画か。 */
+  limited: boolean;
+}
+
+export interface RouterResult {
+  outcome: DecisionRecord['outcome'];
+  decision: DecisionRecord;
+  selected: ScoredPlan | null;
+  scored: ScoredPlan[];
+  exclusions: RouteExclusion[];
+  /** 選定理由（直接実行優先・ヒステリシス・タイブレーク等）。 */
+  notes: string[];
+}
+
+// ---------------------------------------------------------------------------
+// ルート単位のハードフィルタ
+// ---------------------------------------------------------------------------
+
+interface RouteEvaluation {
+  route: RouterRoute;
+  exclusion: RouteExclusion | null;
+  assessment: RouteQuotaAssessment;
+  limited: boolean;
+  needsApproval: boolean;
+}
+
+function isIndependentReviewRequired(task: RouterTask, policy: PolicyConfig): boolean {
+  return task.independentReviewRequired ?? policy.review.independentFor.includes(task.risk);
+}
+
+/** HF-1〜HF-5 と HF-6 のプール状態・U-1〜U-8、HF-7 の失敗除外（ルート単位）。残量の充足は計画単位で検査する。 */
+function evaluateRoute(route: RouterRoute, input: RouterInput, isRequested: boolean): RouteEvaluation {
+  const { policy, task, now } = input;
+  const id = route.routeId;
+  const exclude = (filter: HardFilterId, reason: string, assessment: RouteQuotaAssessment, needsApproval = false): RouteEvaluation => ({
+    route,
+    exclusion: { routeId: id, filter, reason },
+    assessment,
+    limited: false,
+    needsApproval,
+  });
+  const assessment: RouteQuotaAssessment = input.quota.get(id) ?? { status: 'blocked', reason: 'pool-unbound', pools: [] };
+
+  // HF-1 ライブカタログ・認証（推論強度の写像・自動選定可能な強度を含む）
+  const a = route.availability;
+  if (!a.inLiveCatalog) return exclude('HF-1', 'catalog-missing', assessment);
+  if (!a.providerEnabled) return exclude('HF-1', 'provider-disabled', assessment);
+  if (!a.authenticated) return exclude('HF-1', 'not-authenticated', assessment);
+  if (!a.optionValuesSupported) return exclude('HF-1', 'option-unsupported', assessment);
+  if (!isRequested && !policy.routing.autoEffortLevels.includes(route.reasoningEffort)) {
+    return exclude('HF-1', 'effort-not-auto-selectable', assessment);
+  }
+
+  // HF-2 課金（unknown は常に除外、paid-api は allowPaidApi + 予算上限のみ）
+  const billing = billingRejectReason(route.billing, policy, now);
+  if (billing !== null) return exclude('HF-2', billing, assessment);
+
+  // HF-3 規約・起動形態
+  if (!route.allowedInvocations.includes(task.invocation)) return exclude('HF-3', `invocation-not-permitted:${task.invocation}`, assessment);
+
+  // HF-4 権限・runtimeMode・再委譲禁止
+  if (task.nestedDelegation === true) return exclude('HF-4', 'nested-delegation-forbidden', assessment);
+  if (task.runtimeMode !== undefined && route.runtimeModes !== undefined && !route.runtimeModes.includes(task.runtimeMode)) {
+    return exclude('HF-4', 'runtime-mode-incompatible', assessment);
+  }
+
+  // HF-5 Tier・能力・品質下限
+  const profile = route.profile;
+  if (profile === null) return exclude('HF-5', 'profile-missing', assessment);
+  if (profile.tier < task.minTier) return exclude('HF-5', 'below-min-tier', assessment);
+  for (const cap of task.requiredCapabilities) {
+    if (!profile.capabilities.includes(cap)) return exclude('HF-5', `capability-missing:${cap}`, assessment);
+  }
+  if ((task.risk === 'high' || task.risk === 'critical') && profile.tier < 3) return exclude('HF-5', 'below-quality-floor', assessment);
+
+  // HF-6 プール状態・U-1〜U-8（残量充足は計画単位）
+  let effective = assessment;
+  let limited = false;
+  if (assessment.status !== 'ok') {
+    const manual = input.limitedExecution?.assessments.get(id);
+    const manualUsable = assessment.status === 'unknown' && manual?.status === 'ok' && route.billing.class === 'subscription-verified';
+    if (!manualUsable) return exclude('HF-6', assessment.reason, assessment);
+    if (input.limitedExecution?.approved !== true) return exclude('HF-6', `${assessment.reason};manual-approval-required`, assessment, true);
+    effective = manual;
+    limited = true;
+  }
+
+  // HF-7 失敗除外（並列スロットは計画単位）
+  const failed = input.failureExclusions;
+  if (failed?.routeIds?.includes(id) === true || failed?.routeIds?.includes(canonicalRouteId(route)) === true) {
+    return exclude('HF-7', 'route-failure-excluded', effective);
+  }
+  const pools = [route.usagePool.accountPoolId, ...route.usagePool.modelScopedPoolIds].filter((p): p is string => p !== null);
+  if (pools.some((p) => failed?.poolIds?.includes(p) === true)) return exclude('HF-7', 'route-failure-excluded', effective);
+  if (input.retryBudget?.attemptsExhausted === true) return exclude('HF-7', 'attempts-exhausted', effective);
+
+  return { route, exclusion: null, assessment: effective, limited, needsApproval: false };
+}
+
+// ---------------------------------------------------------------------------
+// 計画単位のハードフィルタとソフトスコア
+// ---------------------------------------------------------------------------
+
+interface PlanWindowLoad {
+  window: EffectiveWindow;
+  upper: number;
+  expected: number;
+  routeIds: Set<string>;
+}
+
+interface PlanEvaluation {
+  plan: ExecutionPlanCandidate;
+  exclusions: RouteExclusion[];
+  loads: PlanWindowLoad[];
+  expectedTotal: number;
+  minutes: number;
+  limited: boolean;
+}
+
+function criticalPathMinutes(plan: ExecutionPlanCandidate): number {
+  const byId = new Map(plan.steps.map((s) => [s.stepId, s]));
+  const memo = new Map<string, number>();
+  const visit = (stepId: string, stack: Set<string>): number => {
+    const cached = memo.get(stepId);
+    if (cached !== undefined) return cached;
+    const step = byId.get(stepId);
+    if (step === undefined) return 0;
+    if (stack.has(stepId)) return Number.POSITIVE_INFINITY; // 循環は計画不正として扱う
+    stack.add(stepId);
+    let before = 0;
+    for (const dep of step.dependsOn) before = Math.max(before, visit(dep, stack));
+    stack.delete(stepId);
+    const total = before + step.expectedMinutes;
+    memo.set(stepId, total);
+    return total;
+  };
+  let max = 0;
+  for (const s of plan.steps) max = Math.max(max, visit(s.stepId, new Set()));
+  return max;
+}
+
+function evaluatePlan(plan: ExecutionPlanCandidate, routes: ReadonlyMap<string, RouteEvaluation>, input: RouterInput): PlanEvaluation {
+  const exclusions: RouteExclusion[] = [];
+  const loads = new Map<string, PlanWindowLoad>();
+  let expectedTotal = 0;
+  let limited = false;
+  const { policy, task } = input;
+
+  for (const step of plan.steps) {
+    const ev = routes.get(step.routeId);
+    if (ev === undefined) {
+      exclusions.push({ routeId: step.routeId, filter: 'HF-1', reason: 'catalog-missing' });
+      continue;
+    }
+    if (ev.exclusion !== null) {
+      exclusions.push(ev.exclusion);
+      continue;
+    }
+    if (ev.assessment.status !== 'ok') continue;
+    limited ||= ev.limited;
+    const check = validateConsumptionEstimate(step.estimate, ev.assessment.windows.map((w) => w.key));
+    if (!check.ok) {
+      for (const reason of check.reasons) exclusions.push({ routeId: step.routeId, filter: 'HF-6', reason });
+      continue;
+    }
+    const byKey = new Map(ev.assessment.windows.map((w) => [windowKeyString(w.key), w]));
+    for (const e of check.perWindow) {
+      const k = windowKeyString(e.key);
+      const w = byKey.get(k);
+      if (w === undefined) continue;
+      const load = loads.get(k) ?? { window: w, upper: 0, expected: 0, routeIds: new Set<string>() };
+      load.upper += e.upperPercent;
+      load.expected += e.expectedPercent;
+      load.routeIds.add(step.routeId);
+      loads.set(k, load);
+      expectedTotal += e.expectedPercent;
+    }
+  }
+
+  // HF-6（計画単位）: 同じ窓に掛かる全ステップの上側推定を合算して、全窓で安全バッファ・stop バンドを検査する
+  if (exclusions.length === 0) {
+    for (const load of loads.values()) {
+      const reason = windowCapacityReason(load.window, load.upper, policy.quota);
+      if (reason !== null) for (const r of [...load.routeIds].sort()) exclusions.push({ routeId: r, filter: 'HF-6', reason });
+    }
+  }
+
+  // HF-5（計画単位）: 高リスクは独立レビュー（実装とは別モデル）を含む
+  const firstRoute = plan.steps[0]?.routeId ?? plan.planId;
+  if (exclusions.length === 0 && isIndependentReviewRequired(task, policy)) {
+    const implementers = new Set(
+      plan.steps
+        .filter((s) => s.role === 'implement' || s.role === 'design')
+        .map((s) => routes.get(s.routeId)?.route.modelId)
+        .filter((m): m is string => m !== undefined),
+    );
+    const independent = plan.steps.some((s) => {
+      if (s.role !== 'review') return false;
+      const m = routes.get(s.routeId)?.route.modelId;
+      return m !== undefined && !implementers.has(m);
+    });
+    if (!independent) exclusions.push({ routeId: firstRoute, filter: 'HF-5', reason: 'below-quality-floor:independent-review-missing' });
+  }
+
+  // HF-7（計画単位）: 並列上限・永続スロットの空き・切替上限
+  if (exclusions.length === 0) {
+    const limit = Math.min(policy.maxChildConcurrency, 3);
+    if (plan.maxConcurrentChildren > limit || input.activeSlots + plan.maxConcurrentChildren > limit) {
+      exclusions.push({ routeId: firstRoute, filter: 'HF-7', reason: 'concurrency-exhausted' });
+    } else if (input.retryBudget?.switchesExhausted === true && input.current !== undefined) {
+      const same = plan.steps.every((s) => input.current?.routeIds.includes(s.routeId) === true);
+      if (!same) exclusions.push({ routeId: firstRoute, filter: 'HF-7', reason: 'switches-exhausted' });
+    }
+  }
+  if (limited && plan.steps.length > 0 && new Set(plan.steps.map((s) => s.routeId)).size > 1) {
+    // 限定実行は 1 タスク・単一ルートのみ（AO-005 §5.3）
+    exclusions.push({ routeId: firstRoute, filter: 'HF-6', reason: 'limited-execution-single-route-only' });
+  }
+
+  return { plan, exclusions, loads: [...loads.values()], expectedTotal, minutes: criticalPathMinutes(plan), limited };
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+function quotaOpportunity(ev: PlanEvaluation, input: RouterInput): number {
+  const { safetyBufferPercent, pressureBands } = input.policy.quota;
+  let min = Number.POSITIVE_INFINITY;
+  for (const load of ev.loads) {
+    const w = load.window;
+    const headroom = clamp((w.effectiveRemaining - load.upper - safetyBufferPercent) / (100 - safetyBufferPercent), 0, 1);
+    let proximity = 0;
+    if (w.resetsAt !== null && w.durationMinutes !== undefined) {
+      const left = Date.parse(w.resetsAt) - input.now.getTime();
+      proximity = clamp(1 - left / (w.durationMinutes * 60_000), 0, 1);
+    }
+    const demand = clamp(input.futureDemandShare?.[w.poolId] ?? 0, 0, 1);
+    const opp = clamp(100 * headroom * (1 + 0.5 * proximity) * (1 - 0.5 * demand), 0, 100) * bandFactor(pressureBand(w.effectiveRemaining, pressureBands, w.confidence));
+    min = Math.min(min, opp);
+  }
+  return Number.isFinite(min) ? min : 0;
+}
+
+function suitability(ev: PlanEvaluation, routes: ReadonlyMap<string, RouteEvaluation>, kind: TaskKind): number {
+  const main = ev.plan.steps.filter((s) => s.role === 'implement' || s.role === 'design');
+  const steps = main.length > 0 ? main : ev.plan.steps;
+  let weighted = 0;
+  let total = 0;
+  for (const s of steps) {
+    const prior = routes.get(s.routeId)?.route.profile?.suitabilityPriors[kind] ?? 50;
+    const weight = Math.max(s.estimate.perWindow.reduce((sum, w) => sum + w.expectedPercent, 0), 1e-6);
+    weighted += prior * weight;
+    total += weight;
+  }
+  return total > 0 ? weighted / total : 50;
+}
+
+function contextContinuity(plan: ExecutionPlanCandidate): number {
+  return plan.contextContinuity ?? (plan.mode === 'A' ? 100 : 50);
+}
+
+function round(v: number): number {
+  return Math.round(v * 1000) / 1000;
+}
+
+// ---------------------------------------------------------------------------
+// 選定
+// ---------------------------------------------------------------------------
+
+function isCurrent(p: ScoredPlan, current: CurrentAssignment | undefined): boolean {
+  if (current === undefined) return false;
+  return p.plan.planId === current.planId;
+}
+
+/** スコア差が tieEpsilon 以内なら ① contextContinuity ② 現行と同じ ③ planId 辞書順（乱数なし）。 */
+function pickBest(plans: readonly ScoredPlan[], eps: number, current: CurrentAssignment | undefined): ScoredPlan | null {
+  if (plans.length === 0) return null;
+  const top = Math.max(...plans.map((p) => p.score));
+  const tied = plans.filter((p) => p.score >= top - eps);
+  tied.sort(
+    (a, b) =>
+      b.components.contextContinuity - a.components.contextContinuity ||
+      Number(isCurrent(b, current)) - Number(isCurrent(a, current)) ||
+      a.plan.planId.localeCompare(b.plan.planId),
+  );
+  return tied[0] ?? null;
+}
+
+function defaultIdFactory(prefix: string): string {
+  return `${prefix}_${randomBytes(12).toString('hex')}`;
+}
+
+/**
+ * ルーティングを実行する。ハードフィルタ（ルート単位 → 計画単位）→ ソフトスコア → 直接実行優先 →
+ * 切替ヒステリシス → タイブレークの順に適用し、`DecisionRecord`（スキーマ検証済み）を返す。
+ */
+export function routeTask(input: RouterInput): RouterResult {
+  const { policy, now } = input;
+  const notes: string[] = [];
+  const presetName = input.weightPreset ?? policy.routing.weightPreset;
+  const weights = policy.routing.weightPresets[presetName];
+  if (weights === undefined) throw new Error(`weight preset '${presetName}' is not defined in routing.weightPresets`);
+
+  // 1) ルート単位（表示用ルート ID ごとに独立評価。modelId だけで統合しない）
+  const routeEvals = new Map<string, RouteEvaluation>();
+  for (const route of input.routes) {
+    if (routeEvals.has(route.routeId)) throw new Error(`duplicate routeId '${route.routeId}'`);
+    routeEvals.set(route.routeId, evaluateRoute(route, input, input.requested?.routeId === route.routeId));
+  }
+
+  // 2) 計画単位
+  const planEvals = input.plans.map((plan) => evaluatePlan(plan, routeEvals, input));
+  const passing = planEvals.filter((e) => e.exclusions.length === 0);
+  const minExpected = Math.min(...passing.map((e) => e.expectedTotal));
+  const minMinutes = Math.min(...passing.map((e) => e.minutes));
+  const preferences = new Set(input.preferences ?? []);
+
+  const scored: ScoredPlan[] = passing.map((ev) => {
+    const components: ScoreComponents = {
+      suitability: suitability(ev, routeEvals, input.task.kind),
+      quotaOpportunity: quotaOpportunity(ev, input),
+      consumptionEfficiency: ev.expectedTotal <= 0 ? 100 : (100 * minExpected) / ev.expectedTotal,
+      latencyScore: ev.minutes <= 0 ? 100 : Number.isFinite(ev.minutes) ? (100 * minMinutes) / ev.minutes : 0,
+      contextContinuity: contextContinuity(ev.plan),
+      preferenceBonus: 0,
+    };
+    const preferred = ev.plan.steps.some((s) => {
+      const r = routeEvals.get(s.routeId)?.route;
+      return r !== undefined && (preferences.has(r.routeId) || preferences.has(r.providerInstanceId) || (r.usagePool.accountPoolId !== null && preferences.has(r.usagePool.accountPoolId)));
+    });
+    if (preferred) components.preferenceBonus = policy.routing.preferenceBonus;
+    const score =
+      weights.suitability * components.suitability +
+      weights.quotaOpportunity * components.quotaOpportunity +
+      weights.consumptionEfficiency * components.consumptionEfficiency +
+      weights.latencyScore * components.latencyScore +
+      weights.contextContinuity * components.contextContinuity +
+      components.preferenceBonus;
+    return {
+      plan: ev.plan,
+      routeIds: [...new Set(ev.plan.steps.map((s) => s.routeId))],
+      score: round(score),
+      components: {
+        suitability: round(components.suitability),
+        quotaOpportunity: round(components.quotaOpportunity),
+        consumptionEfficiency: round(components.consumptionEfficiency),
+        latencyScore: round(components.latencyScore),
+        contextContinuity: round(components.contextContinuity),
+        preferenceBonus: round(components.preferenceBonus),
+      },
+      limited: ev.limited,
+    };
+  });
+
+  // 除外理由（ルート単位の除外は 1 回だけ記録し、計画単位の理由を加える）
+  const exclusions: RouteExclusion[] = [];
+  const seen = new Set<string>();
+  const pushExclusion = (e: RouteExclusion): void => {
+    const k = `${e.routeId}\u0000${e.filter}\u0000${e.reason}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    exclusions.push(e);
+  };
+  for (const ev of routeEvals.values()) if (ev.exclusion !== null) pushExclusion(ev.exclusion);
+  for (const ev of planEvals) for (const e of ev.exclusions) pushExclusion(e);
+
+  // 3) 選定
+  const eps = policy.routing.tieEpsilon;
+  let selected = pickBest(scored, eps, input.current);
+  if (selected !== null && selected.plan.mode !== 'A') {
+    const direct = pickBest(scored.filter((p) => p.plan.mode === 'A'), eps, input.current);
+    if (direct !== null && selected.score < direct.score + policy.routing.directPreferenceMargin) {
+      notes.push(`direct-preferred: ${selected.plan.planId} +${round(selected.score - direct.score)} < margin ${policy.routing.directPreferenceMargin}`);
+      selected = direct;
+    }
+  }
+  const current = input.current === undefined ? undefined : scored.find((p) => p.plan.planId === input.current?.planId);
+  if (selected !== null && current !== undefined && selected.plan.planId !== current.plan.planId) {
+    const since = input.current?.lastSwitchAt === null || input.current?.lastSwitchAt === undefined ? null : Date.parse(input.current.lastSwitchAt);
+    const cooling = since !== null && now.getTime() - since < policy.routing.switching.cooldownSeconds * 1000;
+    if (cooling) {
+      notes.push('switch-cooldown: keep current plan');
+      selected = current;
+    } else if (selected.score < current.score + policy.routing.switching.minImprovementMargin) {
+      notes.push(`switch-hysteresis: +${round(selected.score - current.score)} < ${policy.routing.switching.minImprovementMargin}`);
+      selected = current;
+    }
+  } else if (input.current !== undefined && current === undefined && selected !== null) {
+    notes.push('forced-replan: current plan no longer passes hard filters');
+  }
+
+  // 4) 結果
+  const requestedEval = input.requested === undefined ? undefined : routeEvals.get(input.requested.routeId);
+  const needsManualApproval = [...routeEvals.values()].some((e) => e.needsApproval);
+  let outcome: DecisionRecord['outcome'] = selected === null ? 'paused' : 'selected';
+  if (requestedEval !== undefined && requestedEval.exclusion !== null) {
+    // ユーザー明示指定が不合格: 黙って置換せず、代替案を提示して確認を求める（AO-005 §6.5）
+    notes.push(`requested-route-excluded: ${requestedEval.exclusion.filter} ${requestedEval.exclusion.reason}`);
+    outcome = 'needs-approval';
+  } else if (selected === null && needsManualApproval) {
+    outcome = 'needs-approval';
+  }
+  if (selected?.limited === true) notes.push(`limited-execution: manual windows approved${input.limitedExecution?.approvalRef === undefined ? '' : ` (${input.limitedExecution.approvalRef})`}`);
+
+  const selectedRoute = selected === null ? null : routeEvals.get(selected.routeIds[0] ?? '')?.route ?? null;
+  const billingPath: DecisionRecord['billingPath'] =
+    outcome === 'selected' && selectedRoute !== null
+      ? {
+          class: selectedRoute.billing.class,
+          verification: selectedRoute.billing.class === 'unknown' ? 'unverified' : 'verified',
+          evidence: [...selectedRoute.billing.evidence],
+        }
+      : { class: 'unknown', verification: 'unverified', evidence: [] };
+
+  const planEpochs: Record<string, number> = {};
+  const snapshotIds = new Set<string>();
+  const touched = outcome === 'selected' && selected !== null ? selected.routeIds : [...routeEvals.keys()];
+  for (const routeId of touched) {
+    const ev = routeEvals.get(routeId);
+    if (ev === undefined) continue;
+    for (const p of ev.assessment.pools) {
+      planEpochs[p.poolId] = p.planEpoch;
+      if (p.latestSnapshotId !== null) snapshotIds.add(p.latestSnapshotId);
+    }
+    if (ev.assessment.status === 'ok') for (const w of ev.assessment.windows) if (w.snapshotId !== null) snapshotIds.add(w.snapshotId);
+  }
+
+  const decision = DecisionRecordSchema.parse({
+    decisionId: input.decisionId ?? defaultIdFactory('decision'),
+    runId: input.runId,
+    taskId: input.taskId,
+    attemptId: input.attemptId ?? null,
+    decidedAt: now.toISOString(),
+    policyVersion: policy.policyVersion,
+    catalogVersion: input.catalogVersion,
+    weightPreset: presetName,
+    snapshotIds: [...snapshotIds].sort(),
+    planEpochs,
+    requested: { routeId: input.requested?.routeId ?? null, source: input.requested === undefined ? 'router' : 'user' },
+    selected: outcome === 'selected' && selected !== null ? { planId: selected.plan.planId, routeIds: selected.routeIds, score: selected.score } : null,
+    executed: 'pending',
+    billingPath,
+    candidates: planEvals.map((ev) => {
+      const s = scored.find((p) => p.plan.planId === ev.plan.planId);
+      return s === undefined
+        ? { planId: ev.plan.planId, score: null }
+        : { planId: s.plan.planId, score: s.score, components: { ...s.components } };
+    }),
+    exclusions,
+    outcome,
+    summary: summarize(outcome, selected, exclusions, notes),
+  });
+
+  return { outcome, decision, selected: outcome === 'selected' ? selected : null, scored, exclusions, notes };
+}
+
+function summarize(outcome: DecisionRecord['outcome'], selected: ScoredPlan | null, exclusions: readonly RouteExclusion[], notes: readonly string[]): string {
+  const lines: string[] = [];
+  if (outcome === 'selected' && selected !== null) {
+    lines.push(`計画: Mode ${selected.plan.mode} ${selected.plan.planId}（score ${selected.score}）`);
+    lines.push(`ルート: ${selected.routeIds.join(', ')}`);
+  } else if (outcome === 'paused') {
+    lines.push('PAUSED: ハードフィルタを通過する候補なし（作業を保全し、課金・不明経路へ自動退避しない）');
+  } else {
+    lines.push('NEEDS-APPROVAL: 明示指定ルートの不合格または手動入力による限定実行の承認待ち');
+  }
+  if (exclusions.length > 0) {
+    lines.push(`除外: ${exclusions.slice(0, 6).map((e) => `${e.routeId}=${e.filter}:${e.reason}`).join(' / ')}${exclusions.length > 6 ? ' …' : ''}`);
+  }
+  if (notes.length > 0) lines.push(`注記: ${notes.join(' / ')}`);
+  return lines.slice(0, 5).join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 診断フック（AO-005 §3.1: 同一アカウントの別インスタンス重複の可能性）
+// ---------------------------------------------------------------------------
+
+export interface PoolObservation {
+  providerInstanceId: string;
+  poolId: string;
+  windows: ReadonlyArray<{ windowId: string; remainingPercent: number | null; resetsAt: string | null }>;
+}
+
+export interface DuplicatePoolWarning {
+  poolIds: [string, string];
+  providerInstanceIds: [string, string];
+  matchingWindows: string[];
+  message: string;
+}
+
+/**
+ * 別インスタンス・別プールの観測で、同一値・同一 `resetsAt` の窓が見つかった場合に
+ * 「同一アカウントを共有している可能性」を警告する。自動統合はしない（ユーザー設定で明示的にバインドする）。
+ */
+export function detectDuplicatePoolRisk(observations: readonly PoolObservation[]): DuplicatePoolWarning[] {
+  const warnings: DuplicatePoolWarning[] = [];
+  const sorted = [...observations].sort((a, b) => a.poolId.localeCompare(b.poolId) || a.providerInstanceId.localeCompare(b.providerInstanceId));
+  for (let i = 0; i < sorted.length; i += 1) {
+    for (let j = i + 1; j < sorted.length; j += 1) {
+      const a = sorted[i];
+      const b = sorted[j];
+      if (a === undefined || b === undefined || a.poolId === b.poolId || a.providerInstanceId === b.providerInstanceId) continue;
+      const matching: string[] = [];
+      for (const wa of a.windows) {
+        if (wa.resetsAt === null || wa.remainingPercent === null) continue;
+        const hit = b.windows.some((wb) => wb.resetsAt === wa.resetsAt && wb.remainingPercent === wa.remainingPercent);
+        if (hit) matching.push(wa.windowId);
+      }
+      if (matching.length > 0) {
+        warnings.push({
+          poolIds: [a.poolId, b.poolId],
+          providerInstanceIds: [a.providerInstanceId, b.providerInstanceId],
+          matchingWindows: matching.sort(),
+          message: `pools '${a.poolId}' and '${b.poolId}' report identical windows (${matching.join(', ')}); they may share one account — bind them to the same accountPoolId if so`,
+        });
+      }
+    }
+  }
+  return warnings;
+}

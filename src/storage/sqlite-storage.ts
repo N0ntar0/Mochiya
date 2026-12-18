@@ -22,8 +22,11 @@ import type {
   CheckpointRepository,
   DecisionRepository,
   DispatchIntentRepository,
+  QuotaRepository,
+  QuotaStorage,
+  QuotaWindowKey,
+  ReservationWindowView,
   RunRepository,
-  Storage,
   TaskRepository,
 } from '../core/contracts/ports.ts';
 import {
@@ -36,13 +39,23 @@ import {
   DispatchIntentRecordSchema,
   DispatchIntentStatusSchema,
   ExecutionModeSchema,
+  ExecutionSlotRecordSchema,
+  ExecutionSlotStatusSchema,
   FailureKindSchema,
+  PoolLifecycleSchema,
+  QuotaReservationRecordSchema,
+  QuotaSnapshotRecordSchema,
+  ReflectionLedgerRecordSchema,
   ReservationStatusSchema,
+  ReservationWindowSchema,
   RunRecordSchema,
   RunStatusSchema,
   SkillModifierSchema,
+  StoredQuotaWindowSchema,
   TaskRecordSchema,
   TaskStatusSchema,
+  UnattributedDriftRecordSchema,
+  UsagePoolStateSchema,
 } from '../core/contracts/schemas.ts';
 import type {
   ApprovalRecord,
@@ -51,11 +64,21 @@ import type {
   DecisionRecord,
   DispatchIntentRecord,
   DispatchIntentStatus,
+  ExecutionSlotRecord,
+  ExecutionSlotStatus,
+  QuotaReservationRecord,
+  QuotaSnapshotRecord,
+  ReflectionLedgerRecord,
   ReservationStatus,
+  ReservationWindow,
   RunRecord,
   RunStatus,
+  StoredQuotaWindow,
   TaskRecord,
+  UnattributedDriftRecord,
+  UsagePoolState,
 } from '../core/contracts/schemas.ts';
+import { scopeKeyOf } from '../core/quota/cache.ts';
 import { isIdempotencyKeyHash, isSensitiveKey, redactText, redactValue } from '../core/redaction/redact.ts';
 import {
   InvalidStateTransitionError,
@@ -312,12 +335,199 @@ WHEN (
 BEGIN SELECT RAISE(ABORT, 'cannot attach a new reservation to a finished attempt'); END;
 `;
 
+const UNRESOLVED_RESERVATIONS = sqlList(['held', 'claimed', 'active', 'unknown_outcome']);
+
+/**
+ * v6（AO-008）: 使用枠・原子予約・永続同時実行スロット・反映台帳・未帰属ドリフト。
+ * - 予約は同一タスクで未解決 1 件まで（部分 UNIQUE）。終端（settled / released）の再オープンと経路変更を拒否する。
+ * - 予約の未反映量は増加しない（反映判定は減算のみ）。planEpoch は単調増加。
+ * - スロットは index 0..2 を `status = 'held'` の間だけ占有し、上限（slot_limit）超過・同一タスク二重取得を SQLite 側でも拒否する。
+ */
+const SCHEMA_V6 = `
+CREATE TABLE IF NOT EXISTS quota_pools (
+  pool_id                    TEXT PRIMARY KEY,
+  layer                      TEXT NOT NULL CHECK (layer IN ('account', 'model-scoped')),
+  parent_account_pool_id     TEXT,
+  lifecycle                  TEXT NOT NULL CHECK (lifecycle IN (${sqlList(PoolLifecycleSchema.options)})),
+  provider_blocked           INTEGER NOT NULL CHECK (provider_blocked IN (0, 1)),
+  blocked_until              TEXT,
+  plan_epoch                 INTEGER NOT NULL CHECK (plan_epoch >= 0),
+  observed_plan_identity     TEXT,
+  required_window_ids_json   TEXT NOT NULL,
+  sticky_scoped_windows_json TEXT NOT NULL,
+  epoch_started_at           TEXT,
+  plan_change_detected_at    TEXT,
+  plan_confirmed             INTEGER NOT NULL CHECK (plan_confirmed IN (0, 1)),
+  latest_snapshot_id         TEXT,
+  latest_schema_status       TEXT CHECK (latest_schema_status IS NULL OR latest_schema_status IN ('ok', 'invalid')),
+  updated_at                 TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS quota_pools_plan_epoch_monotonic
+BEFORE UPDATE OF plan_epoch ON quota_pools
+WHEN NEW.plan_epoch < OLD.plan_epoch
+BEGIN SELECT RAISE(ABORT, 'plan epoch cannot decrease'); END;
+
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+  snapshot_id            TEXT PRIMARY KEY,
+  pool_id                TEXT NOT NULL,
+  plan_epoch             INTEGER NOT NULL CHECK (plan_epoch >= 0),
+  observed_plan_identity TEXT,
+  observed_at            TEXT NOT NULL,
+  source                 TEXT NOT NULL,
+  completeness           TEXT NOT NULL CHECK (completeness IN ('full', 'partial')),
+  schema_status          TEXT NOT NULL CHECK (schema_status IN ('ok', 'invalid')),
+  window_count           INTEGER NOT NULL CHECK (window_count >= 0),
+  errors_json            TEXT NOT NULL,
+  ingested_at            TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS quota_windows (
+  pool_id                TEXT NOT NULL,
+  window_id              TEXT NOT NULL,
+  scope_key              TEXT NOT NULL,
+  kind                   TEXT NOT NULL CHECK (kind IN ('session', 'weekly', 'monthly', 'other')),
+  scope                  TEXT NOT NULL CHECK (scope IN ('account', 'model')),
+  remaining_percent      REAL CHECK (remaining_percent IS NULL OR (remaining_percent >= 0 AND remaining_percent <= 100)),
+  resets_at              TEXT,
+  duration_minutes       REAL CHECK (duration_minutes IS NULL OR duration_minutes > 0),
+  observed_at            TEXT NOT NULL,
+  source                 TEXT NOT NULL,
+  confidence             TEXT NOT NULL CHECK (confidence IN ('verified', 'estimated', 'unknown')),
+  applies_to_models_json TEXT,
+  required               INTEGER NOT NULL CHECK (required IN (0, 1)),
+  plan_epoch             INTEGER NOT NULL CHECK (plan_epoch >= 0),
+  snapshot_id            TEXT,
+  PRIMARY KEY (pool_id, window_id, scope_key)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS quota_reservations (
+  reservation_id   TEXT PRIMARY KEY,
+  run_id           TEXT NOT NULL,
+  task_id          TEXT NOT NULL,
+  attempt_id       TEXT,
+  route_id         TEXT NOT NULL,
+  status           TEXT NOT NULL CHECK (status IN (${sqlList(ReservationStatusSchema.options)})),
+  pool_ids_json    TEXT NOT NULL,
+  plan_epochs_json TEXT NOT NULL,
+  snapshot_ids_json TEXT NOT NULL,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL,
+  expires_at       TEXT,
+  claimed_at       TEXT,
+  active_at        TEXT,
+  settled_at       TEXT,
+  released_at      TEXT,
+  release_reason   TEXT
+) STRICT;
+
+-- AO-005 §7.1: 同一タスクの未解決予約は高々 1 件
+CREATE UNIQUE INDEX IF NOT EXISTS quota_reservations_one_unresolved_per_task
+  ON quota_reservations(task_id) WHERE status IN (${UNRESOLVED_RESERVATIONS});
+
+CREATE INDEX IF NOT EXISTS quota_reservations_by_status ON quota_reservations(status);
+
+CREATE TRIGGER IF NOT EXISTS quota_reservations_no_terminal_reopen
+BEFORE UPDATE OF status ON quota_reservations
+WHEN OLD.status IN ('settled', 'released') AND NEW.status IS NOT OLD.status
+BEGIN SELECT RAISE(ABORT, 'terminal reservation cannot be reopened'); END;
+
+CREATE TRIGGER IF NOT EXISTS quota_reservations_route_id_immutable
+BEFORE UPDATE OF route_id ON quota_reservations
+WHEN NEW.route_id IS NOT OLD.route_id
+BEGIN SELECT RAISE(ABORT, 'reservation route_id is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS quota_reservation_windows (
+  reservation_id             TEXT NOT NULL REFERENCES quota_reservations(reservation_id),
+  pool_id                    TEXT NOT NULL,
+  window_id                  TEXT NOT NULL,
+  scope_key                  TEXT NOT NULL,
+  applies_to_models_json     TEXT,
+  lower_percent              REAL NOT NULL,
+  expected_percent           REAL NOT NULL,
+  upper_percent              REAL NOT NULL,
+  unreflected_percent        REAL NOT NULL,
+  baseline_remaining_percent REAL CHECK (baseline_remaining_percent IS NULL OR (baseline_remaining_percent >= 0 AND baseline_remaining_percent <= 100)),
+  period_resets_at           TEXT,
+  CHECK (lower_percent >= 0 AND lower_percent <= expected_percent AND expected_percent <= upper_percent AND upper_percent <= 100),
+  CHECK (unreflected_percent >= 0 AND unreflected_percent <= upper_percent),
+  PRIMARY KEY (reservation_id, pool_id, window_id, scope_key)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS quota_reservation_windows_by_window
+  ON quota_reservation_windows(pool_id, window_id, scope_key);
+
+-- AO-005 §9.2: 未反映量は観測で裏付けられた分だけ減る（増やして過去の控除を復活させない）
+CREATE TRIGGER IF NOT EXISTS quota_reservation_windows_unreflected_monotonic
+BEFORE UPDATE OF unreflected_percent ON quota_reservation_windows
+WHEN NEW.unreflected_percent > OLD.unreflected_percent
+BEGIN SELECT RAISE(ABORT, 'unreflected amount cannot increase'); END;
+
+CREATE TABLE IF NOT EXISTS execution_slots (
+  slot_id        TEXT PRIMARY KEY,
+  slot_index     INTEGER NOT NULL,
+  slot_limit     INTEGER NOT NULL CHECK (slot_limit >= 1 AND slot_limit <= 3),
+  reservation_id TEXT NOT NULL UNIQUE REFERENCES quota_reservations(reservation_id),
+  task_id        TEXT NOT NULL,
+  attempt_id     TEXT,
+  status         TEXT NOT NULL CHECK (status IN (${sqlList(ExecutionSlotStatusSchema.options)})),
+  acquired_at    TEXT NOT NULL,
+  ended_at       TEXT,
+  CHECK (slot_index >= 0 AND slot_index < slot_limit)
+) STRICT;
+
+-- RG-SLOT: 保持中スロットは index ごとに 1 件・タスクごとに 1 件
+CREATE UNIQUE INDEX IF NOT EXISTS execution_slots_one_holder_per_index
+  ON execution_slots(slot_index) WHERE status = 'held';
+CREATE UNIQUE INDEX IF NOT EXISTS execution_slots_one_per_task
+  ON execution_slots(task_id) WHERE status = 'held';
+
+CREATE TRIGGER IF NOT EXISTS execution_slots_limit
+BEFORE INSERT ON execution_slots
+WHEN NEW.status = 'held' AND (SELECT count(*) FROM execution_slots WHERE status = 'held') >= NEW.slot_limit
+BEGIN SELECT RAISE(ABORT, 'execution slot limit exceeded'); END;
+
+CREATE TRIGGER IF NOT EXISTS execution_slots_no_reopen
+BEFORE UPDATE OF status ON execution_slots
+WHEN OLD.status IN ('settled', 'released') AND NEW.status IS NOT OLD.status
+BEGIN SELECT RAISE(ABORT, 'ended execution slot cannot be reopened'); END;
+
+CREATE TABLE IF NOT EXISTS quota_reflection_ledger (
+  pool_id                    TEXT NOT NULL,
+  window_id                  TEXT NOT NULL,
+  scope_key                  TEXT NOT NULL,
+  period_resets_at           TEXT,
+  baseline_remaining_percent REAL NOT NULL CHECK (baseline_remaining_percent >= 0 AND baseline_remaining_percent <= 100),
+  credited_percent           REAL NOT NULL CHECK (credited_percent >= 0),
+  baseline_observed_at       TEXT NOT NULL,
+  plan_epoch                 INTEGER NOT NULL CHECK (plan_epoch >= 0),
+  PRIMARY KEY (pool_id, window_id, scope_key)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS unattributed_drift (
+  drift_id               TEXT PRIMARY KEY,
+  pool_id                TEXT NOT NULL,
+  window_id              TEXT NOT NULL,
+  scope_key              TEXT NOT NULL,
+  kind                   TEXT NOT NULL CHECK (kind IN ('unattributed-consumption', 'observed-increase')),
+  period_resets_at       TEXT,
+  observed_at            TEXT NOT NULL,
+  observed_delta_percent REAL NOT NULL,
+  attributed_percent     REAL NOT NULL CHECK (attributed_percent >= 0),
+  excess_percent         REAL NOT NULL,
+  snapshot_id            TEXT,
+  note                   TEXT,
+  recorded_at            TEXT NOT NULL
+) STRICT;
+`;
+
 const MIGRATIONS: readonly { version: number; sql: string }[] = [
   { version: 1, sql: SCHEMA_V1 },
   { version: 2, sql: SCHEMA_V2 },
   { version: 3, sql: SCHEMA_V3 },
   { version: 4, sql: SCHEMA_V4 },
   { version: 5, sql: SCHEMA_V5 },
+  { version: 6, sql: SCHEMA_V6 },
 ];
 
 interface TransactionAsyncContext {
@@ -337,6 +547,14 @@ export const DOMAIN_TABLES = [
   'decisions',
   'checkpoints',
   'approvals',
+  'quota_pools',
+  'quota_snapshots',
+  'quota_windows',
+  'quota_reservations',
+  'quota_reservation_windows',
+  'execution_slots',
+  'quota_reflection_ledger',
+  'unattributed_drift',
 ] as const;
 export type DomainTable = (typeof DOMAIN_TABLES)[number];
 
@@ -562,6 +780,202 @@ function pickDecision(d: DecisionRecord): DecisionRecord {
 }
 
 // ---------------------------------------------------------------------------
+// 使用枠（AO-008）: 値の整形・行 ↔ レコード
+// ---------------------------------------------------------------------------
+
+/** 識別子の配列（JSON 列）。各要素を識別子として検査し、伏せ字化で変わる値は保存しない。 */
+function safeIdList(values: readonly string[], field: string): string {
+  return JSON.stringify(values.map((v) => safeId(v, field)));
+}
+
+function safeIdListOrNull(values: readonly string[] | undefined, field: string): string | null {
+  return values === undefined ? null : safeIdList(values, field);
+}
+
+/** `poolId → planEpoch` のマップ（キーは識別子として検査する）。 */
+function safeEpochMap(map: Readonly<Record<string, number>>): string {
+  const out: Record<string, number> = {};
+  for (const [key, value] of Object.entries(map)) {
+    Object.defineProperty(out, safeId(key, 'planEpochs key'), { value, enumerable: true, writable: true, configurable: true });
+  }
+  return JSON.stringify(out);
+}
+
+function parseJson(row: Row, column: string): unknown {
+  return JSON.parse(str(row, column));
+}
+
+function parseJsonOrNull(row: Row, column: string): unknown {
+  const value = strOrNull(row, column);
+  return value === null ? null : JSON.parse(value);
+}
+
+function num(row: Row, column: string): number {
+  const value = row[column];
+  if (typeof value === 'number') return value;
+  if (typeof value === 'bigint') return Number(value);
+  throw new StorageValidationError(`unexpected value in column ${column}`);
+}
+
+function numOrNull(row: Row, column: string): number | null {
+  const value = row[column];
+  if (value === null || value === undefined) return null;
+  return num(row, column);
+}
+
+function stringArray(value: unknown, column: string): string[] {
+  if (!Array.isArray(value) || !value.every((v) => typeof v === 'string')) {
+    throw new StorageValidationError(`unexpected value in column ${column}`);
+  }
+  return value as string[];
+}
+
+function toPool(row: Row): UsagePoolState {
+  return {
+    poolId: str(row, 'pool_id'),
+    layer: str(row, 'layer') as UsagePoolState['layer'],
+    parentAccountPoolId: strOrNull(row, 'parent_account_pool_id'),
+    lifecycle: str(row, 'lifecycle') as UsagePoolState['lifecycle'],
+    providerBlocked: int(row, 'provider_blocked') === 1,
+    blockedUntil: strOrNull(row, 'blocked_until'),
+    planEpoch: int(row, 'plan_epoch'),
+    observedPlanIdentity: strOrNull(row, 'observed_plan_identity'),
+    requiredWindowIds: stringArray(parseJson(row, 'required_window_ids_json'), 'required_window_ids_json'),
+    stickyScopedWindows: parseJson(row, 'sticky_scoped_windows_json') as UsagePoolState['stickyScopedWindows'],
+    epochStartedAt: strOrNull(row, 'epoch_started_at'),
+    planChangeDetectedAt: strOrNull(row, 'plan_change_detected_at'),
+    planConfirmed: int(row, 'plan_confirmed') === 1,
+    latestSnapshotId: strOrNull(row, 'latest_snapshot_id'),
+    latestSchemaStatus: strOrNull(row, 'latest_schema_status') as UsagePoolState['latestSchemaStatus'],
+    updatedAt: str(row, 'updated_at'),
+  };
+}
+
+function toSnapshot(row: Row): QuotaSnapshotRecord {
+  return {
+    snapshotId: str(row, 'snapshot_id'),
+    poolId: str(row, 'pool_id'),
+    planEpoch: int(row, 'plan_epoch'),
+    observedPlanIdentity: strOrNull(row, 'observed_plan_identity'),
+    observedAt: str(row, 'observed_at'),
+    source: str(row, 'source'),
+    completeness: str(row, 'completeness') as QuotaSnapshotRecord['completeness'],
+    schemaStatus: str(row, 'schema_status') as QuotaSnapshotRecord['schemaStatus'],
+    windowCount: int(row, 'window_count'),
+    errors: stringArray(parseJson(row, 'errors_json'), 'errors_json'),
+    ingestedAt: str(row, 'ingested_at'),
+  };
+}
+
+function toWindow(row: Row): StoredQuotaWindow {
+  const models = parseJsonOrNull(row, 'applies_to_models_json');
+  const duration = numOrNull(row, 'duration_minutes');
+  return {
+    poolId: str(row, 'pool_id'),
+    windowId: str(row, 'window_id'),
+    kind: str(row, 'kind') as StoredQuotaWindow['kind'],
+    scope: str(row, 'scope') as StoredQuotaWindow['scope'],
+    remainingPercent: numOrNull(row, 'remaining_percent'),
+    resetsAt: strOrNull(row, 'resets_at'),
+    ...(duration === null ? {} : { durationMinutes: duration }),
+    observedAt: str(row, 'observed_at'),
+    source: str(row, 'source'),
+    confidence: str(row, 'confidence') as StoredQuotaWindow['confidence'],
+    ...(models === null ? {} : { appliesToModels: stringArray(models, 'applies_to_models_json') }),
+    required: int(row, 'required') === 1,
+    planEpoch: int(row, 'plan_epoch'),
+    snapshotId: strOrNull(row, 'snapshot_id'),
+  };
+}
+
+function toReservationWindow(row: Row): ReservationWindow {
+  const models = parseJsonOrNull(row, 'applies_to_models_json');
+  return {
+    poolId: str(row, 'pool_id'),
+    windowId: str(row, 'window_id'),
+    ...(models === null ? {} : { appliesToModels: stringArray(models, 'applies_to_models_json') }),
+    lowerPercent: num(row, 'lower_percent'),
+    expectedPercent: num(row, 'expected_percent'),
+    upperPercent: num(row, 'upper_percent'),
+    unreflectedPercent: num(row, 'unreflected_percent'),
+    baselineRemainingPercent: numOrNull(row, 'baseline_remaining_percent'),
+    periodResetsAt: strOrNull(row, 'period_resets_at'),
+  };
+}
+
+function toReservation(row: Row, windows: ReservationWindow[]): QuotaReservationRecord {
+  return {
+    reservationId: str(row, 'reservation_id'),
+    runId: str(row, 'run_id'),
+    taskId: str(row, 'task_id'),
+    attemptId: strOrNull(row, 'attempt_id'),
+    routeId: str(row, 'route_id'),
+    status: str(row, 'status') as ReservationStatus,
+    poolIds: stringArray(parseJson(row, 'pool_ids_json'), 'pool_ids_json'),
+    planEpochs: parseJson(row, 'plan_epochs_json') as Record<string, number>,
+    snapshotIds: stringArray(parseJson(row, 'snapshot_ids_json'), 'snapshot_ids_json'),
+    windows,
+    createdAt: str(row, 'created_at'),
+    updatedAt: str(row, 'updated_at'),
+    expiresAt: strOrNull(row, 'expires_at'),
+    claimedAt: strOrNull(row, 'claimed_at'),
+    activeAt: strOrNull(row, 'active_at'),
+    settledAt: strOrNull(row, 'settled_at'),
+    releasedAt: strOrNull(row, 'released_at'),
+    releaseReason: strOrNull(row, 'release_reason'),
+  };
+}
+
+function toSlot(row: Row): ExecutionSlotRecord {
+  return {
+    slotId: str(row, 'slot_id'),
+    slotIndex: int(row, 'slot_index'),
+    slotLimit: int(row, 'slot_limit'),
+    reservationId: str(row, 'reservation_id'),
+    taskId: str(row, 'task_id'),
+    attemptId: strOrNull(row, 'attempt_id'),
+    status: str(row, 'status') as ExecutionSlotStatus,
+    acquiredAt: str(row, 'acquired_at'),
+    endedAt: strOrNull(row, 'ended_at'),
+  };
+}
+
+function toLedger(row: Row): ReflectionLedgerRecord {
+  return {
+    poolId: str(row, 'pool_id'),
+    windowId: str(row, 'window_id'),
+    scopeKey: str(row, 'scope_key'),
+    periodResetsAt: strOrNull(row, 'period_resets_at'),
+    baselineRemainingPercent: num(row, 'baseline_remaining_percent'),
+    creditedPercent: num(row, 'credited_percent'),
+    baselineObservedAt: str(row, 'baseline_observed_at'),
+    planEpoch: int(row, 'plan_epoch'),
+  };
+}
+
+function toDrift(row: Row): UnattributedDriftRecord {
+  return {
+    driftId: str(row, 'drift_id'),
+    poolId: str(row, 'pool_id'),
+    windowId: str(row, 'window_id'),
+    scopeKey: str(row, 'scope_key'),
+    kind: str(row, 'kind') as UnattributedDriftRecord['kind'],
+    periodResetsAt: strOrNull(row, 'period_resets_at'),
+    observedAt: str(row, 'observed_at'),
+    observedDeltaPercent: num(row, 'observed_delta_percent'),
+    attributedPercent: num(row, 'attributed_percent'),
+    excessPercent: num(row, 'excess_percent'),
+    snapshotId: strOrNull(row, 'snapshot_id'),
+    note: strOrNull(row, 'note'),
+    recordedAt: str(row, 'recorded_at'),
+  };
+}
+
+function placeholders(count: number): string {
+  return Array.from({ length: count }, () => '?').join(', ');
+}
+
+// ---------------------------------------------------------------------------
 // SqliteStorage
 // ---------------------------------------------------------------------------
 
@@ -570,7 +984,7 @@ export interface SqliteStorageOptions {
   dbPath: string;
 }
 
-export class SqliteStorage implements Storage {
+export class SqliteStorage implements QuotaStorage {
   readonly runs: RunRepository;
   readonly tasks: TaskRepository;
   readonly attempts: AttemptRepository;
@@ -578,6 +992,7 @@ export class SqliteStorage implements Storage {
   readonly decisions: DecisionRepository;
   readonly checkpoints: CheckpointRepository;
   readonly approvals: ApprovalRepository;
+  readonly quota: QuotaRepository;
 
   readonly #db: DatabaseSync;
   #depth = 0;
@@ -597,6 +1012,7 @@ export class SqliteStorage implements Storage {
     this.decisions = this.#decisionRepository();
     this.checkpoints = this.#checkpointRepository();
     this.approvals = this.#approvalRepository();
+    this.quota = this.#quotaRepository();
   }
 
   /**
@@ -1227,6 +1643,490 @@ export class SqliteStorage implements Storage {
           this.#run('UPDATE approvals SET status = ?, decided_at = ?, note = ? WHERE approval_id = ?', s, at, n, approvalId);
         });
       },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // quota（AO-008）
+  // -------------------------------------------------------------------------
+
+  #quotaRepository(): QuotaRepository {
+    const reservationWindows = (reservationId: string): ReservationWindow[] =>
+      this.#all(
+        'SELECT * FROM quota_reservation_windows WHERE reservation_id = ? ORDER BY pool_id, window_id, scope_key',
+        reservationId,
+      ).map(toReservationWindow);
+    const reservation = (row: Row): QuotaReservationRecord => toReservation(row, reservationWindows(str(row, 'reservation_id')));
+    const keyParams = (key: QuotaWindowKey): [string, string, string] => [key.poolId, key.windowId, key.scopeKey];
+
+    return {
+      upsertPool: (pool) => {
+        const p = validate(UsagePoolStateSchema, {
+          poolId: safeId(pool.poolId, 'poolId'),
+          layer: pool.layer,
+          parentAccountPoolId: safeIdOrNull(pool.parentAccountPoolId, 'parentAccountPoolId'),
+          lifecycle: pool.lifecycle,
+          providerBlocked: pool.providerBlocked,
+          blockedUntil: pool.blockedUntil,
+          planEpoch: pool.planEpoch,
+          observedPlanIdentity: pool.observedPlanIdentity,
+          requiredWindowIds: pool.requiredWindowIds,
+          stickyScopedWindows: pool.stickyScopedWindows.map((w) => ({
+            poolId: w.poolId,
+            windowId: w.windowId,
+            ...(w.appliesToModels === undefined ? {} : { appliesToModels: [...w.appliesToModels] }),
+          })),
+          epochStartedAt: pool.epochStartedAt,
+          planChangeDetectedAt: pool.planChangeDetectedAt,
+          planConfirmed: pool.planConfirmed,
+          latestSnapshotId: safeIdOrNull(pool.latestSnapshotId, 'latestSnapshotId'),
+          latestSchemaStatus: pool.latestSchemaStatus,
+          updatedAt: pool.updatedAt,
+        }, 'usage pool');
+        const sticky = JSON.stringify(
+          p.stickyScopedWindows.map((w) => ({
+            poolId: safeId(w.poolId, 'sticky poolId'),
+            windowId: safeId(w.windowId, 'sticky windowId'),
+            ...(w.appliesToModels === undefined ? {} : { appliesToModels: JSON.parse(safeIdList(w.appliesToModels, 'appliesToModels')) as string[] }),
+          })),
+        );
+        this.#run(
+          `INSERT INTO quota_pools (pool_id, layer, parent_account_pool_id, lifecycle, provider_blocked, blocked_until, plan_epoch,
+                                    observed_plan_identity, required_window_ids_json, sticky_scoped_windows_json, epoch_started_at,
+                                    plan_change_detected_at, plan_confirmed, latest_snapshot_id, latest_schema_status, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(pool_id) DO UPDATE SET
+             layer = excluded.layer, parent_account_pool_id = excluded.parent_account_pool_id, lifecycle = excluded.lifecycle,
+             provider_blocked = excluded.provider_blocked, blocked_until = excluded.blocked_until, plan_epoch = excluded.plan_epoch,
+             observed_plan_identity = excluded.observed_plan_identity, required_window_ids_json = excluded.required_window_ids_json,
+             sticky_scoped_windows_json = excluded.sticky_scoped_windows_json, epoch_started_at = excluded.epoch_started_at,
+             plan_change_detected_at = excluded.plan_change_detected_at, plan_confirmed = excluded.plan_confirmed,
+             latest_snapshot_id = excluded.latest_snapshot_id, latest_schema_status = excluded.latest_schema_status,
+             updated_at = excluded.updated_at`,
+          p.poolId,
+          p.layer,
+          p.parentAccountPoolId,
+          p.lifecycle,
+          p.providerBlocked ? 1 : 0,
+          p.blockedUntil,
+          p.planEpoch,
+          safeTextOrNull(p.observedPlanIdentity),
+          safeIdList(p.requiredWindowIds, 'requiredWindowIds'),
+          sticky,
+          p.epochStartedAt,
+          p.planChangeDetectedAt,
+          p.planConfirmed ? 1 : 0,
+          p.latestSnapshotId,
+          p.latestSchemaStatus,
+          p.updatedAt,
+        );
+      },
+      getPool: (poolId) => {
+        const row = this.#get('SELECT * FROM quota_pools WHERE pool_id = ?', poolId);
+        return row === undefined ? null : toPool(row);
+      },
+      listPools: () => this.#all('SELECT * FROM quota_pools ORDER BY pool_id').map(toPool),
+
+      insertSnapshot: (record) => {
+        const r = validate(QuotaSnapshotRecordSchema, {
+          snapshotId: safeId(record.snapshotId, 'snapshotId'),
+          poolId: safeId(record.poolId, 'poolId'),
+          planEpoch: record.planEpoch,
+          observedPlanIdentity: record.observedPlanIdentity,
+          observedAt: record.observedAt,
+          source: record.source,
+          completeness: record.completeness,
+          schemaStatus: record.schemaStatus,
+          windowCount: record.windowCount,
+          errors: [...record.errors],
+          ingestedAt: record.ingestedAt,
+        }, 'quota snapshot');
+        this.#run(
+          `INSERT INTO quota_snapshots (snapshot_id, pool_id, plan_epoch, observed_plan_identity, observed_at, source, completeness,
+                                        schema_status, window_count, errors_json, ingested_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          r.snapshotId,
+          r.poolId,
+          r.planEpoch,
+          safeTextOrNull(r.observedPlanIdentity),
+          r.observedAt,
+          safeText(r.source),
+          r.completeness,
+          r.schemaStatus,
+          r.windowCount,
+          JSON.stringify(r.errors.map((e) => redactText(e))),
+          r.ingestedAt,
+        );
+      },
+      getSnapshot: (snapshotId) => {
+        const row = this.#get('SELECT * FROM quota_snapshots WHERE snapshot_id = ?', snapshotId);
+        return row === undefined ? null : toSnapshot(row);
+      },
+
+      getWindow: (key) => {
+        const row = this.#get('SELECT * FROM quota_windows WHERE pool_id = ? AND window_id = ? AND scope_key = ?', ...keyParams(key));
+        return row === undefined ? null : toWindow(row);
+      },
+      listWindows: (poolIds) => {
+        if (poolIds.length === 0) return [];
+        return this.#all(
+          `SELECT * FROM quota_windows WHERE pool_id IN (${placeholders(poolIds.length)}) ORDER BY pool_id, window_id, scope_key`,
+          ...poolIds,
+        ).map(toWindow);
+      },
+      upsertWindow: (window) => {
+        const w = validate(StoredQuotaWindowSchema, {
+          poolId: safeId(window.poolId, 'poolId'),
+          windowId: safeId(window.windowId, 'windowId'),
+          kind: window.kind,
+          scope: window.scope,
+          remainingPercent: window.remainingPercent,
+          resetsAt: window.resetsAt,
+          ...(window.durationMinutes === undefined ? {} : { durationMinutes: window.durationMinutes }),
+          observedAt: window.observedAt,
+          source: window.source,
+          confidence: window.confidence,
+          ...(window.appliesToModels === undefined ? {} : { appliesToModels: [...window.appliesToModels] }),
+          required: window.required,
+          planEpoch: window.planEpoch,
+          snapshotId: safeIdOrNull(window.snapshotId, 'snapshotId'),
+        }, 'quota window');
+        this.#run(
+          `INSERT INTO quota_windows (pool_id, window_id, scope_key, kind, scope, remaining_percent, resets_at, duration_minutes,
+                                      observed_at, source, confidence, applies_to_models_json, required, plan_epoch, snapshot_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(pool_id, window_id, scope_key) DO UPDATE SET
+             kind = excluded.kind, scope = excluded.scope, remaining_percent = excluded.remaining_percent,
+             resets_at = excluded.resets_at, duration_minutes = excluded.duration_minutes, observed_at = excluded.observed_at,
+             source = excluded.source, confidence = excluded.confidence, applies_to_models_json = excluded.applies_to_models_json,
+             required = excluded.required, plan_epoch = excluded.plan_epoch, snapshot_id = excluded.snapshot_id`,
+          w.poolId,
+          w.windowId,
+          scopeKeyOf(w.appliesToModels),
+          w.kind,
+          w.scope,
+          w.remainingPercent,
+          w.resetsAt,
+          w.durationMinutes ?? null,
+          w.observedAt,
+          safeText(w.source),
+          w.confidence,
+          safeIdListOrNull(w.appliesToModels, 'appliesToModels'),
+          w.required ? 1 : 0,
+          w.planEpoch,
+          w.snapshotId,
+        );
+      },
+
+      insertReservation: (record) => {
+        const r = validate(QuotaReservationRecordSchema, {
+          reservationId: safeId(record.reservationId, 'reservationId'),
+          runId: safeId(record.runId, 'runId'),
+          taskId: safeId(record.taskId, 'taskId'),
+          attemptId: safeIdOrNull(record.attemptId, 'attemptId'),
+          routeId: safeId(record.routeId, 'routeId'),
+          status: record.status,
+          poolIds: [...record.poolIds],
+          planEpochs: { ...record.planEpochs },
+          snapshotIds: [...record.snapshotIds],
+          windows: record.windows.map((w) => ({
+            poolId: w.poolId,
+            windowId: w.windowId,
+            ...(w.appliesToModels === undefined ? {} : { appliesToModels: [...w.appliesToModels] }),
+            lowerPercent: w.lowerPercent,
+            expectedPercent: w.expectedPercent,
+            upperPercent: w.upperPercent,
+            unreflectedPercent: w.unreflectedPercent,
+            baselineRemainingPercent: w.baselineRemainingPercent,
+            periodResetsAt: w.periodResetsAt,
+          })),
+          createdAt: record.createdAt,
+          updatedAt: record.updatedAt,
+          expiresAt: record.expiresAt,
+          claimedAt: record.claimedAt,
+          activeAt: record.activeAt,
+          settledAt: record.settledAt,
+          releasedAt: record.releasedAt,
+          releaseReason: record.releaseReason,
+        }, 'quota reservation');
+        if (r.status !== 'held') throw new InvalidStateTransitionError('reservation', null, r.status);
+        this.transaction(() => {
+          try {
+            this.#run(
+              `INSERT INTO quota_reservations (reservation_id, run_id, task_id, attempt_id, route_id, status, pool_ids_json, plan_epochs_json,
+                                               snapshot_ids_json, created_at, updated_at, expires_at, claimed_at, active_at, settled_at,
+                                               released_at, release_reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              r.reservationId,
+              r.runId,
+              r.taskId,
+              r.attemptId,
+              r.routeId,
+              r.status,
+              safeIdList(r.poolIds, 'poolIds'),
+              safeEpochMap(r.planEpochs),
+              safeIdList(r.snapshotIds, 'snapshotIds'),
+              r.createdAt,
+              r.updatedAt,
+              r.expiresAt,
+              r.claimedAt,
+              r.activeAt,
+              r.settledAt,
+              r.releasedAt,
+              safeTextOrNull(r.releaseReason),
+            );
+          } catch (error) {
+            if (uniqueViolationOn(error, 'quota_reservations.task_id')) {
+              throw new TaskConcurrencyConflictError(r.taskId, 'TASK_HAS_UNRESOLVED_RESERVATION');
+            }
+            throw error;
+          }
+          for (const w of r.windows) {
+            this.#run(
+              `INSERT INTO quota_reservation_windows (reservation_id, pool_id, window_id, scope_key, applies_to_models_json, lower_percent,
+                                                      expected_percent, upper_percent, unreflected_percent, baseline_remaining_percent,
+                                                      period_resets_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              r.reservationId,
+              safeId(w.poolId, 'poolId'),
+              safeId(w.windowId, 'windowId'),
+              scopeKeyOf(w.appliesToModels),
+              safeIdListOrNull(w.appliesToModels, 'appliesToModels'),
+              w.lowerPercent,
+              w.expectedPercent,
+              w.upperPercent,
+              w.unreflectedPercent,
+              w.baselineRemainingPercent,
+              w.periodResetsAt,
+            );
+          }
+        });
+      },
+      getReservation: (reservationId) => {
+        const row = this.#get('SELECT * FROM quota_reservations WHERE reservation_id = ?', reservationId);
+        return row === undefined ? null : reservation(row);
+      },
+      hasUnresolvedReservation: (taskId) =>
+        this.#get(`SELECT 1 AS found FROM quota_reservations WHERE task_id = ? AND status IN (${UNRESOLVED_RESERVATIONS})`, taskId) !==
+        undefined,
+      listReservationsByStatus: (statuses) => {
+        if (statuses.length === 0) return [];
+        return this.#all(
+          `SELECT * FROM quota_reservations WHERE status IN (${placeholders(statuses.length)}) ORDER BY created_at, reservation_id`,
+          ...statuses,
+        ).map(reservation);
+      },
+      updateReservation: (reservationId, patch) => {
+        this.transaction(() => {
+          const row = this.#get('SELECT status FROM quota_reservations WHERE reservation_id = ?', reservationId);
+          if (row === undefined) throw new StorageValidationError('reservation not found');
+          const current = str(row, 'status') as ReservationStatus;
+          const sets: string[] = ['updated_at = ?'];
+          const params: SQLInputValue[] = [validate(QuotaReservationRecordSchema.shape.updatedAt, patch.updatedAt, 'updatedAt')];
+          if (patch.status !== undefined && patch.status !== current) {
+            const next = validate(ReservationStatusSchema, patch.status, 'reservation status');
+            assertReservationTransition(current, next);
+            sets.push('status = ?');
+            params.push(next);
+          }
+          if (patch.attemptId !== undefined) {
+            sets.push('attempt_id = ?');
+            params.push(safeIdOrNull(patch.attemptId, 'attemptId'));
+          }
+          const times: [keyof typeof patch, string][] = [
+            ['claimedAt', 'claimed_at'],
+            ['activeAt', 'active_at'],
+            ['settledAt', 'settled_at'],
+            ['releasedAt', 'released_at'],
+          ];
+          for (const [field, column] of times) {
+            const value = patch[field];
+            if (value === undefined) continue;
+            sets.push(`${column} = ?`);
+            params.push(validate(QuotaReservationRecordSchema.shape.claimedAt, value, field));
+          }
+          if (patch.releaseReason !== undefined) {
+            sets.push('release_reason = ?');
+            params.push(safeTextOrNull(validate(QuotaReservationRecordSchema.shape.releaseReason, patch.releaseReason, 'releaseReason')));
+          }
+          this.#run(`UPDATE quota_reservations SET ${sets.join(', ')} WHERE reservation_id = ?`, ...params, reservationId);
+        });
+      },
+      updateReservationWindow: (reservationId, key, patch) => {
+        const sets: string[] = [];
+        const params: SQLInputValue[] = [];
+        if (patch.unreflectedPercent !== undefined) {
+          sets.push('unreflected_percent = ?');
+          params.push(validate(ReservationWindowSchema.innerType().shape.unreflectedPercent, patch.unreflectedPercent, 'unreflectedPercent'));
+        }
+        if (patch.baselineRemainingPercent !== undefined) {
+          sets.push('baseline_remaining_percent = ?');
+          params.push(
+            validate(ReservationWindowSchema.innerType().shape.baselineRemainingPercent, patch.baselineRemainingPercent, 'baselineRemainingPercent'),
+          );
+        }
+        if (patch.periodResetsAt !== undefined) {
+          sets.push('period_resets_at = ?');
+          params.push(validate(ReservationWindowSchema.innerType().shape.periodResetsAt, patch.periodResetsAt, 'periodResetsAt'));
+        }
+        if (sets.length === 0) return;
+        this.#requireChanged(
+          this.#run(
+            `UPDATE quota_reservation_windows SET ${sets.join(', ')}
+             WHERE reservation_id = ? AND pool_id = ? AND window_id = ? AND scope_key = ?`,
+            ...params,
+            reservationId,
+            ...keyParams(key),
+          ),
+          'reservation window',
+        );
+      },
+      listReservationWindows: (poolIds) => {
+        if (poolIds.length === 0) return [];
+        return this.#all(
+          `SELECT rw.*, r.task_id AS r_task_id, r.status AS r_status, r.claimed_at AS r_claimed_at, r.settled_at AS r_settled_at
+             FROM quota_reservation_windows rw JOIN quota_reservations r ON r.reservation_id = rw.reservation_id
+            WHERE r.status <> 'released' AND rw.pool_id IN (${placeholders(poolIds.length)})
+            ORDER BY r.settled_at, r.claimed_at, r.created_at, rw.reservation_id`,
+          ...poolIds,
+        ).map(
+          (row): ReservationWindowView => ({
+            ...toReservationWindow(row),
+            reservationId: str(row, 'reservation_id'),
+            taskId: str(row, 'r_task_id'),
+            status: str(row, 'r_status') as ReservationStatus,
+            scopeKey: str(row, 'scope_key'),
+            claimedAt: strOrNull(row, 'r_claimed_at'),
+            settledAt: strOrNull(row, 'r_settled_at'),
+          }),
+        );
+      },
+
+      insertSlot: (record) => {
+        const r = validate(ExecutionSlotRecordSchema, {
+          slotId: safeId(record.slotId, 'slotId'),
+          slotIndex: record.slotIndex,
+          slotLimit: record.slotLimit,
+          reservationId: safeId(record.reservationId, 'reservationId'),
+          taskId: safeId(record.taskId, 'taskId'),
+          attemptId: safeIdOrNull(record.attemptId, 'attemptId'),
+          status: record.status,
+          acquiredAt: record.acquiredAt,
+          endedAt: record.endedAt,
+        }, 'execution slot');
+        if (r.status !== 'held' || r.endedAt !== null) throw new StorageValidationError('new execution slots must be held');
+        this.#run(
+          `INSERT INTO execution_slots (slot_id, slot_index, slot_limit, reservation_id, task_id, attempt_id, status, acquired_at, ended_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          r.slotId,
+          r.slotIndex,
+          r.slotLimit,
+          r.reservationId,
+          r.taskId,
+          r.attemptId,
+          r.status,
+          r.acquiredAt,
+          r.endedAt,
+        );
+      },
+      getSlotByReservation: (reservationId) => {
+        const row = this.#get('SELECT * FROM execution_slots WHERE reservation_id = ?', reservationId);
+        return row === undefined ? null : toSlot(row);
+      },
+      listSlots: (status) =>
+        (status === undefined
+          ? this.#all('SELECT * FROM execution_slots ORDER BY acquired_at, slot_id')
+          : this.#all('SELECT * FROM execution_slots WHERE status = ? ORDER BY slot_index, slot_id', status)
+        ).map(toSlot),
+      endSlot: (slotId, status, endedAt) => {
+        const s = validate(ExecutionSlotStatusSchema.exclude(['held']), status, 'slot status');
+        const at = validate(ExecutionSlotRecordSchema.innerType().shape.acquiredAt, endedAt, 'endedAt');
+        this.#requireChanged(
+          this.#run("UPDATE execution_slots SET status = ?, ended_at = ? WHERE slot_id = ? AND status = 'held'", s, at, slotId),
+          'held execution slot',
+        );
+      },
+
+      getLedger: (key) => {
+        const row = this.#get(
+          'SELECT * FROM quota_reflection_ledger WHERE pool_id = ? AND window_id = ? AND scope_key = ?',
+          ...keyParams(key),
+        );
+        return row === undefined ? null : toLedger(row);
+      },
+      upsertLedger: (record) => {
+        const r = validate(ReflectionLedgerRecordSchema, {
+          poolId: safeId(record.poolId, 'poolId'),
+          windowId: safeId(record.windowId, 'windowId'),
+          scopeKey: safeId(record.scopeKey, 'scopeKey'),
+          periodResetsAt: record.periodResetsAt,
+          baselineRemainingPercent: record.baselineRemainingPercent,
+          creditedPercent: record.creditedPercent,
+          baselineObservedAt: record.baselineObservedAt,
+          planEpoch: record.planEpoch,
+        }, 'reflection ledger');
+        this.#run(
+          `INSERT INTO quota_reflection_ledger (pool_id, window_id, scope_key, period_resets_at, baseline_remaining_percent,
+                                                credited_percent, baseline_observed_at, plan_epoch)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(pool_id, window_id, scope_key) DO UPDATE SET
+             period_resets_at = excluded.period_resets_at, baseline_remaining_percent = excluded.baseline_remaining_percent,
+             credited_percent = excluded.credited_percent, baseline_observed_at = excluded.baseline_observed_at,
+             plan_epoch = excluded.plan_epoch`,
+          r.poolId,
+          r.windowId,
+          r.scopeKey,
+          r.periodResetsAt,
+          r.baselineRemainingPercent,
+          r.creditedPercent,
+          r.baselineObservedAt,
+          r.planEpoch,
+        );
+      },
+      deleteLedger: (key) => {
+        this.#run('DELETE FROM quota_reflection_ledger WHERE pool_id = ? AND window_id = ? AND scope_key = ?', ...keyParams(key));
+      },
+
+      insertDrift: (record) => {
+        const r = validate(UnattributedDriftRecordSchema, {
+          driftId: safeId(record.driftId, 'driftId'),
+          poolId: safeId(record.poolId, 'poolId'),
+          windowId: safeId(record.windowId, 'windowId'),
+          scopeKey: safeId(record.scopeKey, 'scopeKey'),
+          kind: record.kind,
+          periodResetsAt: record.periodResetsAt,
+          observedAt: record.observedAt,
+          observedDeltaPercent: record.observedDeltaPercent,
+          attributedPercent: record.attributedPercent,
+          excessPercent: record.excessPercent,
+          snapshotId: safeIdOrNull(record.snapshotId, 'snapshotId'),
+          note: record.note,
+          recordedAt: record.recordedAt,
+        }, 'unattributed drift');
+        this.#run(
+          `INSERT INTO unattributed_drift (drift_id, pool_id, window_id, scope_key, kind, period_resets_at, observed_at,
+                                           observed_delta_percent, attributed_percent, excess_percent, snapshot_id, note, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          r.driftId,
+          r.poolId,
+          r.windowId,
+          r.scopeKey,
+          r.kind,
+          r.periodResetsAt,
+          r.observedAt,
+          r.observedDeltaPercent,
+          r.attributedPercent,
+          r.excessPercent,
+          r.snapshotId,
+          safeTextOrNull(r.note),
+          r.recordedAt,
+        );
+      },
+      listDrift: (poolId) =>
+        (poolId === undefined
+          ? this.#all('SELECT * FROM unattributed_drift ORDER BY recorded_at, drift_id')
+          : this.#all('SELECT * FROM unattributed_drift WHERE pool_id = ? ORDER BY recorded_at, drift_id', poolId)
+        ).map(toDrift),
     };
   }
 }

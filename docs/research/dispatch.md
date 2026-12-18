@@ -238,3 +238,23 @@
 - 脅威モデル（Round 10 以降に明示）: 単一ライターのリースは、複数プロセス・パスの別名・異常終了・引き継ぎ・通常の SQLite / OS の挙動による誤用を防ぐ。動作中の SQLite ファイルを手作業で意図的に操作する行為は対象外（LOW）。
 - 既知の制約（ガイドに記載）: `--live` の DB は `--live` のプロセスだけが書く／書込みプロセス以外からの取消は不可／既定構成では実行中スレッドを中断できない／壊れた・他ホストのリース記録は手動で解消。
 - 3-OS CI（`4469192`、[run 50299490053](https://github.com/N0ntar0/Mochiya/actions/runs/50299490053)）: Linux / Windows / macOS すべて成功し、Round 12 の条件を満たして **Go**。Windows では使用中サイドカーの rename を OS が `EBUSY` で拒否したため、R9-1 の 2 テストは理由付きの `not-run`（入れ替え自体が起きない）。それ以外のハードリンク・シンボリックリンクのテストは Windows でも実行・成功。
+
+---
+
+## AO-019（Issue #28）タスクファイルから run 入力を組み立てる補助 委譲・検証・独立レビュー記録（2026-12-18）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（課題の実機観測・統合・R1/R2 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | 初回 `--live` 実行で手書き入力が 2 回拒否されたことを観測。実リポジトリで `task show` を確認。範囲照合・全テスト再実行 | Claude Max | **PASS** |
+| Wave 1（実装） | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。実行先一致を確認 | Claude Max | **PASS**（`ca6150a`） |
+| 独立レビュー Round 1（`ca6150a`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり（`reviewIndependence: independent`） | ChatGPT Plus | **Conditional Go**（HIGH 1 / MEDIUM 1 / LOW 3） |
+| 独立レビュー Round 2（`d4c09a9`） | 同上 | 独自再現で R1 の解消を確認 | ChatGPT Plus | **Conditional Go**（LOW 1） → 親が修正して条件を満たし **Go** |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (HIGH) | 未知の YAML タグで、パーサーの警告が入力行（秘密値を含み得る）をそのまま stderr に出した | **採用・親が修正**。`parseDocument` で警告・エラーを検査し固定文言で拒否。実 CLI を子プロセスで実行して stderr を検査するテストを追加 |
+| R1-2 (MEDIUM) | Git 設定（`status.showUntrackedFiles=no`）で未追跡ファイルを見落とした | **採用・親が修正**。`--untracked-files=normal --ignore-submodules=none` を明示 |
+| R1-3 (LOW) | 進行中の操作の確認失敗をクリーンと表示した | **採用・親が修正**。判定不能は dirty 扱い |
+| R1-4 (LOW) | Issue 指定の既存ガイドに使い方がない | **採用・親が修正**。`live-runtime-guide.md` に `--task` の節を追加（既存テストの禁止条件を本来の意図に絞った） |
+| R1-5 (LOW) | `task show` の出力に YAML アンカーが含まれた | **採用・親が修正** |
+| R2-1 (LOW) | 判定不能時に既知の変更パスが一部だけ残り、書込み範囲との重なりを否定できた | **採用・親が修正**。判定不能時は変更パスを列挙しない |

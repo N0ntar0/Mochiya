@@ -849,7 +849,7 @@ export class ControllerCore {
       const prefix = `attempt ${updated.ordinal} `;
       const existing = this.#storage.checkpoints
         .listByRun(updated.runId)
-        .find((c) => c.taskId === taskId && c.reason === `failure:${classification.kind}` && c.summary.startsWith(prefix));
+        .find((c) => c.taskId === taskId && c.reason === `failure:${classification.kind}` && c.summary.startsWith(prefix) && c.summary.includes('finalized=true'));
       const checkpoint =
         existing ??
         this.#insertCheckpoint({

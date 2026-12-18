@@ -19,6 +19,7 @@ import type { ProviderOptions, RouteRequest, T3AdapterPolicy, T3InterruptPort, T
 
 /** 外部 MCP の利用が未承認であることを示す。クライアントは呼ばれていない。 */
 export class ExternalMcpApprovalRequiredError extends Error {
+  readonly preLaunchRejected = true;
   constructor() {
     super('external T3 MCP use requires explicit approval (approved: false)');
     this.name = 'ExternalMcpApprovalRequiredError';
@@ -123,15 +124,22 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
       effortOptionIds: this.effortOptionIds,
     });
     const ceiling = this.ceiling();
+    // ポリシー上限・親権限自体が未知モードの場合は、runtimeMode 未指定でも起動前に拒否する。
+    if (ceiling !== undefined && runtimeModeRank(ceiling) < 0) throw new T3AdapterRejectedError('runtime-mode-unknown');
     if (input.runtimeMode !== undefined) {
       const violation = runtimeModeViolation({ actual: input.runtimeMode, max: ceiling });
       if (violation !== null) throw new T3AdapterRejectedError(violation);
       if (runtimeModeRank(input.runtimeMode) < 0) throw new T3AdapterRejectedError('runtime-mode-unknown');
     }
-    if (typeof input.project !== 'string' || input.project.trim() === '' || input.project.startsWith('-')) {
+    if (typeof input.project !== 'string' || input.project.trim() === '' || input.project.startsWith('-') || /[\0\r\n]/.test(input.project)) {
       throw new T3AdapterRejectedError('project-required');
     }
-    if (typeof input.prompt !== 'string' || input.prompt.trim() === '') throw new T3AdapterRejectedError('message-required');
+    if (typeof input.prompt !== 'string' || input.prompt.trim() === '' || input.prompt.includes('\0')) {
+      throw new T3AdapterRejectedError('message-required');
+    }
+    if (input.title !== undefined && (typeof input.title !== 'string' || input.title.trim() === '' || input.title.startsWith('-') || /[\0\r\n]/.test(input.title))) {
+      throw new T3AdapterRejectedError('unsafe-argument');
+    }
 
     const launched = LaunchResponseSchema.safeParse(
       await this.client.launchThread({
@@ -151,7 +159,7 @@ export class ExternalT3McpAdapter implements T3InterruptPort {
     const violation = runtimeModeViolation({ actual: state.runtimeMode, requested: input.runtimeMode, max: ceiling });
     if (violation !== null) {
       await this.client.interruptThread(threadId).catch(() => undefined);
-      throw new T3AdapterRejectedError(violation);
+      throw new T3AdapterRejectedError(violation, false);
     }
     return { threadId, runtimeMode: state.runtimeMode, routeMatched: stateMatchesRoute(state, route) };
   }

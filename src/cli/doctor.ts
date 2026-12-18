@@ -7,7 +7,7 @@
  *   Skill 配置だけで、何も書き込まない。
  * - 出力は伏せ字化し、実機の絶対パス（ホームディレクトリ等）を含めない（パスはリポジトリ相対またはファイル名のみ）。
  */
-import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { ZodError } from 'zod';
 import { PlatformBinaryResolver } from '../adapters/platform/binary-resolver.ts';
@@ -73,34 +73,14 @@ const SKILL_TARGETS = [
 // ---------------------------------------------------------------------------
 
 /**
- * `PATH`（Windows は `PATHEXT` も）を走査する解決器。OS ごとの区切り・拡張子規則を `platform` で切り替える。
- * WSL2 や特定のインストール先を前提にしない。
+ * `PATH`（Windows は `PATHEXT` も）を走査する解決器。`PlatformBinaryResolver` に委譲して
+ * OS ごとの区切り・拡張子規則・相対パス拒否を共通化する（WSL2 や特定インストール先を前提にしない）。
  */
 export function createPathBinaryResolver(platform: NodeJS.Platform = process.platform): BinaryResolver {
-  const windows = platform === 'win32';
-  const pathMod = windows ? win32 : posix;
-  return {
-    resolve(name: string, env: Record<string, string | undefined> = process.env): string | null {
-      const pathVar = env.PATH ?? env.Path ?? '';
-      const dirs = pathVar.split(windows ? ';' : ':').filter((d) => d.trim() !== '');
-      const exts = windows ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter((e) => e !== '') : [''];
-      const hasExt = windows && exts.some((e) => name.toLowerCase().endsWith(e.toLowerCase()));
-      for (const dir of dirs) {
-        for (const ext of hasExt ? [''] : exts) {
-          const candidate = pathMod.join(dir.replace(/^"(.*)"$/, '$1'), `${name}${ext}`);
-          try {
-            const st = statSync(candidate);
-            if (!st.isFile()) continue;
-            if (!windows && (st.mode & 0o111) === 0) continue;
-            return candidate;
-          } catch {
-            // 存在しない候補は次へ
-          }
-        }
-      }
-      return null;
-    },
-  };
+  return new PlatformBinaryResolver({
+    deps: { platform, isWsl: false },
+    extraSearchDirs: () => [],
+  });
 }
 
 // ---------------------------------------------------------------------------

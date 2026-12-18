@@ -56,13 +56,19 @@ export const DEFAULT_ENV_ALLOWLIST: readonly string[] = [
   'LOGNAME',
   'SHELL',
   'XDG_RUNTIME_DIR',
-  'MOCHIYA_*',
-  'T3_*',
+  // R1-12: MOCHIYA_* / T3_* の包括許可を廃止し、秘密値を含まない必要最小限の変数名のみ明示許可する。
+  'MOCHIYA_T3_BIN',
+  'MOCHIYA_DB_PATH',
+  'MOCHIYA_POLICY_PATH',
+  'MOCHIYA_MODELS_PATH',
+  'T3_BIN',
+  'T3_NO_COLOR',
+  'NO_COLOR',
 ];
 
-/** 秘密値らしい変数名（接頭辞一致で許可された変数にも適用）。 */
+/** 秘密値・認証情報・接続文字列らしい変数名（カスタム接頭辞許可の範囲に適用）。 */
 const SECRET_NAME =
-  /(^|_)(API_?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|COOKIES?|AUTH|BEARER|PRIVATE_?KEY|SESSION|SIGNATURE)(_|$)|COOKIE/i;
+  /(^|_)(API_?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|CRED|COOKIES?|AUTH|AUTHORIZATION|OAUTH|JWT|BEARER|PRIVATE_?KEY|KEY|SESSION|SIGNATURE|DATABASE_?URL|CONNECTION_?STRING|DSN)(_|$)|COOKIE/i;
 /** 認証情報を持ち得るプロバイダー接頭辞（接頭辞一致で拾った場合のみ除外する。完全一致の明示許可は尊重する）。 */
 const SECRET_PREFIX = /^(ANTHROPIC|OPENAI|GEMINI|GOOGLE|AWS|AZURE|GITHUB|GH|CLAUDE|CODEX|CLOUDFLARE|SUPABASE)_/i;
 
@@ -100,6 +106,8 @@ export function sanitizeSpawnEnv(
 /** 安全でないコマンド・引数（シェルメタ文字を含む）を検出したときの拒否。メッセージに値を含めない。 */
 export class UnsafeProcessArgumentError extends Error {
   readonly position: 'command' | number;
+  /** 外部プロセスを起動する前の確定拒否であることを示す（応答喪失と区別する）。 */
+  readonly preLaunchRejected = true;
   constructor(position: 'command' | number) {
     super(
       position === 'command'
@@ -113,6 +121,8 @@ export class UnsafeProcessArgumentError extends Error {
 
 /** `cmd.exe` が特別扱いする文字・制御文字。1 つでも含めば拒否する。 */
 const CMD_METACHARS = /[&|<>^%!"\r\n\0]/;
+/** Windows `cmd.exe` のコマンドライン上限（8191 文字）に対する安全側の上限。 */
+const CMD_MAX_LINE_LENGTH = 8_000;
 
 export function isWindowsShim(command: string): boolean {
   return /\.(cmd|bat)$/i.test(command);
@@ -136,20 +146,26 @@ function quoteForCmd(token: string, position: 'command' | number): string {
 
 /**
  * `.cmd` / `.bat` を `cmd.exe /d /s /c` 経由で実行する引数を組み立てる（純粋関数・テスト可能）。
- * コマンドパスまたはいずれかの引数がシェルメタ文字を含む場合は `UnsafeProcessArgumentError` を投げる。
+ * コマンドパスまたはいずれかの引数がシェルメタ文字を含む場合、または `cmd.exe` のコマンドライン長上限を
+ * 超える場合は `UnsafeProcessArgumentError` を投げる。
  */
 export function buildWindowsShimInvocation(
   command: string,
   args: readonly string[],
   comSpec: string = 'cmd.exe',
 ): WindowsShimInvocation {
+  if (comSpec === '' || comSpec.includes('\0') || /[\r\n]/.test(comSpec)) throw new UnsafeProcessArgumentError('command');
   if (command === '' || CMD_METACHARS.test(command)) throw new UnsafeProcessArgumentError('command');
   args.forEach((arg, i) => {
     if (CMD_METACHARS.test(arg)) throw new UnsafeProcessArgumentError(i);
   });
   const tokens = [quoteForCmd(command, 'command'), ...args.map((a, i) => quoteForCmd(a, i))];
+  const commandLine = `"${tokens.join(' ')}"`;
+  if (commandLine.length > CMD_MAX_LINE_LENGTH) {
+    throw new UnsafeProcessArgumentError(args.length > 0 ? args.length - 1 : 'command');
+  }
   // `/s` は先頭・末尾の引用符 1 組を剥がす。全体を 1 組の引用符で包めば内側の引用符は保持される。
-  return { command: comSpec, args: ['/d', '/s', '/c', `"${tokens.join(' ')}"`], windowsVerbatimArguments: true };
+  return { command: comSpec, args: ['/d', '/s', '/c', commandLine], windowsVerbatimArguments: true };
 }
 
 // ---------------------------------------------------------------------------

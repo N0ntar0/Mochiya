@@ -36,6 +36,8 @@ import {
   T3AgentRunner,
   T3CliError,
   T3ThreadAdapter,
+  buildWindowsShimSafePacketPrompt,
+  isPreLaunchRejection,
   isThreadIdle,
   mochiyaTitleTag,
   runtimeModeViolation,
@@ -344,13 +346,36 @@ describe('sanitizeSpawnEnv / SafeProcessRunner', () => {
   it('実プロセス: 親環境の秘密値は子プロセスへ渡らない（明示 env も許可リストで絞る）', async () => {
     const runner = new SafeProcessRunner();
     const result = await runner.run(NODE, ['-e', 'process.stdout.write(JSON.stringify(Object.keys(process.env)))'], {
-      env: { ...BASE_ENV, LC_ALL: 'C', MOCHIYA_FLAG: '1', ANTHROPIC_API_KEY: 'x', OPENAI_API_KEY: 'x', GEMINI_API_KEY: 'x', MY_SECRET: 'x', SESSION_COOKIE: 'x' },
+      env: {
+        ...BASE_ENV,
+        LC_ALL: 'C',
+        MOCHIYA_T3_BIN: '/opt/t3',
+        MOCHIYA_FLAG: '1',
+        MOCHIYA_DATABASE_URL: 'postgres://secret',
+        T3_AUTHORIZATION: 'Bearer secret',
+        ANTHROPIC_API_KEY: 'x',
+        OPENAI_API_KEY: 'x',
+        GEMINI_API_KEY: 'x',
+        MY_SECRET: 'x',
+        SESSION_COOKIE: 'x',
+      },
       timeoutMs: 20_000,
     });
     assert.equal(result.exitCode, 0);
     const keys = JSON.parse(result.stdout) as string[];
-    for (const key of ['PATH', 'LC_ALL', 'MOCHIYA_FLAG']) assert.ok(keys.includes(key), key);
-    for (const key of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'MY_SECRET', 'SESSION_COOKIE']) assert.ok(!keys.includes(key), key);
+    for (const key of ['PATH', 'LC_ALL', 'MOCHIYA_T3_BIN']) assert.ok(keys.includes(key), key);
+    for (const key of [
+      'MOCHIYA_FLAG',
+      'MOCHIYA_DATABASE_URL',
+      'T3_AUTHORIZATION',
+      'ANTHROPIC_API_KEY',
+      'OPENAI_API_KEY',
+      'GEMINI_API_KEY',
+      'MY_SECRET',
+      'SESSION_COOKIE',
+    ]) {
+      assert.ok(!keys.includes(key), key);
+    }
   });
 
   it('options.env 未指定のときは baseEnv を許可リストで絞って渡す', async () => {
@@ -1146,7 +1171,7 @@ describe('RG-HIGH-5: スレッド単位の直列化ロック', () => {
     assert.equal(sent.routeMatched, true);
     assert.deepEqual(ctx.fake.describeCalls(), [
       'show', 'configure:claude-haiku-5-5', 'show', 'configure', // configure 一式
-      'show', 'configure', 'send', 'show', 'configure', //            send 一式（事前確認 + 送信 + 観測）
+      'show', 'configure', 'show', 'send', 'show', 'configure', //  send 一式（事前確認 + 送信直前再確認 + 送信 + 観測）
     ]);
   });
 
@@ -1294,7 +1319,14 @@ describe('T3AgentRunner', () => {
     await runner.launch(launchRequest(H2));
     const [id1, id2] = [...fake.threads.keys()];
     const found = await runner.lookup(H1);
-    assert.deepEqual(found, { found: true, externalRunId: id1, state: 'running', observedRoute: route() });
+    assert.deepEqual(found, {
+      found: true,
+      externalRunId: id1,
+      state: 'running',
+      observedRoute: route(),
+      routeCheck: 'unobserved',
+      observedRuntimeMode: 'workspace-write',
+    });
     assert.equal((await runner.lookup(H2)).externalRunId, id2);
 
     const thread = fake.threads.get(id1 ?? '')!;
@@ -1495,8 +1527,179 @@ describe('親精査補強: title フラグ注入とプロバイダー固有推�
     const ctx = build();
     ctx.fake.addThread({ threadId: 'mcp:t-ultra', options: { effort: 'ultrathink' } });
     await assertRejected(
-      ctx.adapter.send('mcp:t-ultra', { message: 'hello', route: route('claude-sonnet-5-5', 'low'), providerOptions: {}, billing: SUBSCRIPTION }),
+      ctx.adapter.send('mcp:t-ultra', { message: 'hello', route: route('claude-sonnet-5-5', 'low'), providerOptions: { effort: 'low' }, billing: SUBSCRIPTION }),
       'thread-route-mismatch',
     );
+  });
+});
+
+describe('Round 1 独立レビュー回帰（R1-2 / R1-3 / R1-4 / R1-11 / R1-12 + 境界補強）', () => {
+  it('R1-2: 推論強度オプション欠落およびカタログ内プロバイダー固有値（ultrathink）を全経路で起動前に拒否する', async () => {
+    const ultraCatalog = {
+      providers: [
+        {
+          providerInstanceId: 'claudeAgent',
+          enabled: true,
+          authStatus: 'authenticated',
+          models: [{ id: 'claude-sonnet-5-5' }],
+          options: [{ id: 'effort', type: 'enum', values: ['low', 'medium', 'high', 'ultrathink'] }],
+        },
+      ],
+    };
+    const ctx = build({ catalog: () => ultraCatalog });
+    ctx.fake.addThread({ threadId: 'mcp:t-r12' });
+    for (const op of ['start', 'configure', 'send'] as const) {
+      await assertRejected(OPS[op](ctx, { route: route('claude-sonnet-5-5', 'high'), providerOptions: {} }), 'effort-option-required');
+      await assertRejected(
+        OPS[op](ctx, { route: route('claude-sonnet-5-5', 'high'), providerOptions: { effort: 'ultrathink' } }),
+        'route-option-inconsistent',
+      );
+    }
+    assert.equal(ctx.fake.calls.length, 0);
+  });
+
+  it('R1-3: モデル不一致 + 非標準 effort（ultrathink）でも unobserved に丸めず routeCheck=mismatched を返す', async () => {
+    const ctx = build();
+    ctx.fake.faults.startUses = { instanceId: 'claudeAgent', model: 'claude-haiku-5-5' };
+    const origRun = ctx.fake.run.bind(ctx.fake);
+    const runner: ProcessRunner = {
+      async run(command, args, options) {
+        const res = await origRun(command, args, options);
+        if (args[1] === 'start') {
+          for (const t of ctx.fake.threads.values()) t.options = { effort: 'ultrathink' };
+        }
+        return res;
+      },
+    };
+    const adapter = new T3ThreadAdapter({
+      runner,
+      resolver: FOUND_RESOLVER,
+      catalogSource: () => CATALOG,
+      policy: POLICY,
+      now: () => NOW,
+    });
+    const res = await adapter.start({ project: 'proj', prompt: 'hi', ...BASE });
+    assert.equal(res.observedRoute, null);
+    assert.equal(res.routeCheck, 'mismatched');
+    assert.equal(res.routeMatched, false);
+  });
+
+  it('R1-4: send の configure 読み取り中に UI 並行操作で非 idle・権限昇格が起きたら送信直前の再照合で拒否する', async () => {
+    const ctx = build();
+    ctx.fake.addThread({ threadId: 'mcp:t-r14', runtimeMode: 'workspace-write' });
+    const origRun = ctx.fake.run.bind(ctx.fake);
+    let mutated = false;
+    const gatedRunner: ProcessRunner = {
+      async run(command, args, options) {
+        const res = await origRun(command, args, options);
+        if (!mutated && args[0] === 'thread' && args[1] === 'configure' && !args.includes('--model')) {
+          mutated = true;
+          const t = ctx.fake.threads.get('mcp:t-r14')!;
+          t.activeRunId = 'ui-run';
+          t.status = 'running';
+          t.runtimeMode = 'full-access';
+        }
+        return res;
+      },
+    };
+    const adapter = new T3ThreadAdapter({
+      runner: gatedRunner,
+      resolver: FOUND_RESOLVER,
+      catalogSource: () => CATALOG,
+      policy: POLICY,
+      now: () => NOW,
+    });
+    await assertRejected(
+      adapter.send('mcp:t-r14', { message: 'hello', ...BASE, runtimeMode: 'workspace-write' }),
+      'thread-not-idle',
+    );
+    assert.ok(!ctx.fake.describeCalls().includes('send'), 'send must not be issued after concurrent UI mutation');
+  });
+
+  it('R1-11: Windows .cmd シム経由の既定 TaskPacket 起動はメタ文字を含まない base64url 形式で安全に構築できる', async () => {
+    const pkt: TaskPacket = {
+      schemaVersion: 1,
+      taskId: 't-win',
+      objective: 'fix "quoted" & piped | value\nline2',
+      baseCommit: 'abc1234',
+      allowedPaths: ['src/a.ts'],
+      readOnlyPaths: [],
+      excludedPaths: [],
+      constraints: [],
+      acceptanceCriteria: ['ok'],
+      requiredChecks: [],
+      dependencies: [],
+      permissions: { delegate: false, deploy: false, push: false },
+      handoff: { decisions: [], changedFiles: [], testResults: [], unresolved: [] },
+    };
+    const safePrompt = buildWindowsShimSafePacketPrompt(pkt);
+    const inv = buildWindowsShimInvocation('C:\\Tools\\t3.cmd', ['thread', 'start', '--provider', 'claudeAgent', '--model', 'claude-sonnet-5-5', '--option', 'effort=low', '--json', 'proj', safePrompt]);
+    assert.equal(inv.windowsVerbatimArguments, true);
+    assert.equal(inv.command, 'cmd.exe');
+
+    // 不正メタ文字エラーは起動前確定拒否（preLaunchRejected: true）として識別できる
+    let caught: unknown;
+    try {
+      buildWindowsShimInvocation('C:\\Tools\\t3.cmd', ['a & whoami']);
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught instanceof UnsafeProcessArgumentError);
+    assert.equal(isPreLaunchRejection(caught), true);
+  });
+
+  it('R1-12: sanitizeSpawnEnv は T3_AUTHORIZATION / MOCHIYA_DATABASE_URL を既定で転送しない', () => {
+    const env = sanitizeSpawnEnv({
+      PATH: '/usr/bin',
+      MOCHIYA_T3_BIN: '/opt/t3',
+      MOCHIYA_DATABASE_URL: 'postgres://user:pass@host/db',
+      T3_AUTHORIZATION: 'Bearer synthetic-auth-val',
+      T3_ACCESS_TOKEN: 'tok',
+      T3_NO_COLOR: '1',
+    });
+    assert.deepEqual(env, { PATH: '/usr/bin', MOCHIYA_T3_BIN: '/opt/t3', T3_NO_COLOR: '1' });
+  });
+
+  it('境界補強: BinaryResolver（空白のみ MOCHIYA_T3_BIN / Windows 非実行拡張子 / 拡張子付き名前）と ExternalT3McpAdapter 未知 ceiling 事前拒否', async () => {
+    const wsOverride = new PlatformBinaryResolver({
+      deps: deps('linux', { MOCHIYA_T3_BIN: '   ', PATH: '/usr/bin' }, ['/usr/bin/t3']),
+    });
+    assert.equal(wsOverride.resolve('t3'), null);
+
+    const winBadExt = new PlatformBinaryResolver({
+      deps: deps('win32', { MOCHIYA_T3_BIN: 'C:\\tools\\t3.js', PATH: 'C:\\tools' }, ['C:\\tools\\t3.js', 'C:\\tools\\t3.exe']),
+    });
+    assert.equal(winBadExt.resolve('t3'), null);
+
+    const winWithExt = new PlatformBinaryResolver({
+      deps: deps('win32', { PATH: 'C:\\tools' }, ['C:\\tools\\t3.exe']),
+    });
+    assert.equal(winWithExt.resolve('t3.exe'), 'C:\\tools\\t3.exe');
+
+    let launched = 0;
+    const client: ExternalT3McpClient = {
+      async listCapabilities() {
+        return CATALOG;
+      },
+      async launchThread() {
+        launched += 1;
+        return { threadId: 'mcp:never' };
+      },
+      async interruptThread() {},
+      async readThread() {
+        return {};
+      },
+    };
+    const ext = new ExternalT3McpAdapter({
+      client,
+      approved: true,
+      policy: { ...POLICY, maxRuntimeMode: 'bogus-mode' },
+      now: () => NOW,
+    });
+    await assertRejected(
+      ext.launchThread({ project: 'proj', prompt: 'hi', route: route('claude-sonnet-5-5', 'low'), providerOptions: { effort: 'low' }, billing: SUBSCRIPTION }),
+      'runtime-mode-unknown',
+    );
+    assert.equal(launched, 0, 'unknown ceiling must reject BEFORE launching');
   });
 });

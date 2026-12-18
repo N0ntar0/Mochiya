@@ -253,6 +253,8 @@ export class MochiyaStdioMcpServer {
   #buffer: Buffer = Buffer.alloc(0);
   /** 上限超過メッセージの読み捨て中（残りバイト数、または改行まで = -1）。 */
   #discard: { framing: Framing; remaining: number } | null = null;
+  /** 不正な `Content-Length` ヘッダー等でフレーム境界を信頼できなくなった場合は以降の入力を処理しない（R1-7）。 */
+  #fatalFramingError = false;
   #initialized = false;
   #pending = new Set<Promise<void>>();
   #started = false;
@@ -271,11 +273,12 @@ export class MochiyaStdioMcpServer {
     this.#started = true;
     return new Promise<void>((resolve, reject) => {
       this.#input.on('data', (chunk: Buffer | string) => {
+        if (this.#fatalFramingError) return;
         this.#buffer = Buffer.concat([this.#buffer, typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk]);
-        this.#drain();
+        this.#drain(false);
       });
       this.#input.on('end', () => {
-        this.#drain();
+        if (!this.#fatalFramingError) this.#drain(true);
         Promise.all([...this.#pending]).then(() => resolve(), reject);
       });
       this.#input.on('error', (error: unknown) => {
@@ -293,8 +296,15 @@ export class MochiyaStdioMcpServer {
   // フレーミング
   // -------------------------------------------------------------------------
 
-  #drain(): void {
+  #abortFraming(): void {
+    this.#fatalFramingError = true;
+    this.#buffer = Buffer.alloc(0);
+    this.#discard = null;
+  }
+
+  #drain(eof: boolean): void {
     for (;;) {
+      if (this.#fatalFramingError) return;
       if (this.#discard !== null) {
         if (!this.#skipDiscarded()) return;
         continue;
@@ -305,25 +315,31 @@ export class MochiyaStdioMcpServer {
       if (start > 0) this.#buffer = this.#buffer.subarray(start);
       if (this.#buffer.length === 0) return;
 
-      const head = this.#buffer.subarray(0, Math.min(this.#buffer.length, 16)).toString('latin1').toLowerCase();
-      if ('content-length'.startsWith(head) || head.startsWith('content-length')) {
-        if (!this.#readContentLength()) return;
-      } else if (!this.#readLine()) {
+      const b0 = this.#buffer[0] ?? 0;
+      const isAsciiLetter = (b0 >= 0x41 && b0 <= 0x5a) || (b0 >= 0x61 && b0 <= 0x7a);
+      if (isAsciiLetter) {
+        if (!this.#readContentLength(eof)) return;
+      } else if (!this.#readLine(eof)) {
         return;
       }
     }
   }
 
   /** NDJSON の 1 行を処理する。行が未完なら false。 */
-  #readLine(): boolean {
+  #readLine(eof: boolean): boolean {
     const nl = this.#buffer.indexOf(0x0a);
     if (nl < 0) {
       if (this.#buffer.length > this.#maxBytes) {
         this.#buffer = Buffer.alloc(0);
         this.#discard = { framing: 'ndjson', remaining: -1 };
         this.#send('ndjson', { jsonrpc: '2.0', id: null, error: { code: ERR.invalidRequest, message: 'message too large' } });
+        return false;
       }
-      return false;
+      if (!eof) return false;
+      const tail = this.#buffer;
+      this.#buffer = Buffer.alloc(0);
+      this.#dispatchRaw(tail.toString('utf8').replace(/\r$/, ''), 'ndjson');
+      return true;
     }
     const line = this.#buffer.subarray(0, nl);
     this.#buffer = this.#buffer.subarray(nl + 1);
@@ -335,35 +351,53 @@ export class MochiyaStdioMcpServer {
     return true;
   }
 
-  /** `Content-Length` 形式の 1 メッセージを処理する。未完なら false。 */
-  #readContentLength(): boolean {
+  /** `Content-Length` 形式の 1 メッセージを処理する。未完または致命的フレームエラー時は false。 */
+  #readContentLength(eof: boolean): boolean {
     const sep = this.#buffer.indexOf('\r\n\r\n');
     if (sep < 0) {
-      if (this.#buffer.length > MAX_HEADER_BYTES) {
-        this.#buffer = Buffer.alloc(0);
+      if (this.#buffer.length > MAX_HEADER_BYTES || eof) {
         this.#send('content-length', { jsonrpc: '2.0', id: null, error: { code: ERR.invalidRequest, message: 'invalid header' } });
+        this.#abortFraming();
       }
       return false;
     }
     const header = this.#buffer.subarray(0, sep).toString('latin1');
     let length: number | null = null;
-    let duplicateLength = false;
+    let contentLengthCount = 0;
+    let invalidHeader = false;
     for (const line of header.split('\r\n')) {
-      const m = /^content-length[ \t]*:[ \t]*(\d{1,12})[ \t]*$/i.exec(line);
-      if (m?.[1] !== undefined) {
-        if (length !== null) duplicateLength = true;
-        else length = Number(m[1]);
+      const colon = /^([A-Za-z0-9-]+)[ \t]*:[ \t]*([^\r\n]*)$/.exec(line);
+      if (colon === null) {
+        invalidHeader = true;
+        continue;
+      }
+      const headerName = (colon[1] as string).toLowerCase();
+      const headerValue = (colon[2] as string).trim();
+      if (headerName === 'content-length') {
+        contentLengthCount += 1;
+        if (/^\d{1,12}$/.test(headerValue)) {
+          if (length === null) length = Number(headerValue);
+        } else {
+          invalidHeader = true;
+        }
       }
     }
     const bodyStart = sep + 4;
-    if (duplicateLength || length === null) {
-      this.#buffer = this.#buffer.subarray(bodyStart);
+    // R1-7: ヘッダー名の重複・不正構文・欠落を厳密に拒否し、境界を信頼できないため以降のバイト列を再解釈しない。
+    if (invalidHeader || contentLengthCount !== 1 || length === null) {
+      const message =
+        contentLengthCount > 1
+          ? 'duplicate content-length'
+          : invalidHeader
+            ? 'invalid content-length'
+            : 'missing content-length';
       this.#send('content-length', {
         jsonrpc: '2.0',
         id: null,
-        error: { code: ERR.invalidRequest, message: duplicateLength ? 'duplicate content-length' : 'missing content-length' },
+        error: { code: ERR.invalidRequest, message },
       });
-      return true;
+      this.#abortFraming();
+      return false;
     }
     if (length > this.#maxBytes) {
       this.#buffer = this.#buffer.subarray(bodyStart);
@@ -371,7 +405,13 @@ export class MochiyaStdioMcpServer {
       this.#send('content-length', { jsonrpc: '2.0', id: null, error: { code: ERR.invalidRequest, message: 'message too large' } });
       return true;
     }
-    if (this.#buffer.length - bodyStart < length) return false;
+    if (this.#buffer.length - bodyStart < length) {
+      if (eof) {
+        this.#send('content-length', { jsonrpc: '2.0', id: null, error: { code: ERR.invalidRequest, message: 'truncated message' } });
+        this.#abortFraming();
+      }
+      return false;
+    }
     const body = this.#buffer.subarray(bodyStart, bodyStart + length).toString('utf8');
     this.#buffer = this.#buffer.subarray(bodyStart + length);
     this.#dispatchRaw(body, 'content-length');

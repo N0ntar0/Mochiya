@@ -13,9 +13,10 @@
  * - すべての返却値は `redactValue` を通す。生の冪等キー・生 stderr・自由文の失敗メッセージは永続化も返却もしない。
  * - Mochiya MCP を経由しない T3 の直接呼出しはプログラム強制の範囲外（`ENFORCEMENT_NOTICE`）。
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import type { AgentLaunchResult, AgentRunner, QuotaSource, QuotaStorage } from '../core/contracts/ports.ts';
+import { isPreLaunchRejection, runtimeModeViolation } from '../core/contracts/ports.ts';
+import type { AgentLaunchResult, AgentRunner, QuotaSource, QuotaStorage, RouteCheckOutcome } from '../core/contracts/ports.ts';
 import {
   DecisionRecordSchema,
   DispatchIntentStatusSchema,
@@ -28,6 +29,8 @@ import {
   TaskAnalysisSchema,
   TaskPacketSchema,
   WRITE_UNIT_ROLES,
+  isPathWithin,
+  isPathWithinInsensitive,
   normalizeRepoRelPath,
 } from '../core/contracts/schemas.ts';
 import type {
@@ -103,6 +106,8 @@ export type MochiyaToolName = (typeof MOCHIYA_TOOL_NAMES)[number];
 
 /** 実行先不一致で Run を停止したことを示すチェックポイント理由（永続化され、再起動後も追加委譲を拒否する）。 */
 export const ROUTE_MISMATCH_HALT_REASON = 'route-mismatch-halted';
+/** 起動時の要求ルート・権限モード・要求フィンガープリントを永続化するチェックポイント理由（再起動後の照合に使う）。 */
+const DISPATCH_EXPECTATION_REASON = 'dispatch-expectation';
 
 /** モデル統計で「母数不足（低信頼）」とみなす既定のサンプル数。 */
 const DEFAULT_MIN_STATISTICS_SAMPLE = 5;
@@ -303,6 +308,7 @@ export interface MochiyaToolResult {
 
 export type DispatchRejectCode =
   | 'NO_RUNNER'
+  | 'IDEMPOTENCY_KEY_CONFLICT'
   | 'PLAN_NOT_FOUND'
   | 'PLAN_NOT_APPROVED'
   | 'PLAN_DRY_RUN'
@@ -319,6 +325,7 @@ export type DispatchRejectCode =
   | 'INVALID_TASK_PACKET'
   | 'RESERVATION_REJECTED'
   | 'CLAIM_REJECTED'
+  | 'PRE_LAUNCH_REJECTED'
   | 'LAUNCH_OUTCOME_UNKNOWN';
 
 // ---------------------------------------------------------------------------
@@ -351,6 +358,14 @@ interface PlanSnapshot {
   score: number | null;
   steps: PlanStepBinding[];
   requestedRouteId: string | null;
+  requestedRuntimeMode: string | null;
+  objective: string;
+  baseCommit: string | null;
+  scope: {
+    allowedPaths: string[];
+    readOnlyPaths: string[];
+    excludedPaths: string[];
+  };
   catalogVersion: string;
   policyVersion: number;
   weightPreset: string;
@@ -364,13 +379,41 @@ function defaultIdFactory(prefix: string): string {
 /** 妥当な Git コミットハッシュ（伏せ字化の `LONG_HEX` 誤検知を `baseCommit` だけ除外する）。 */
 const GIT_COMMIT_SHA = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/;
 
+/** キー順に依存しない決定的な JSON 文字列化（要求フィンガープリント計算用・値は永続化しない）。 */
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+}
+
+/** 冪等キー衝突検出用の不可逆フィンガープリント（`fp_<32 hex>`）。秘密値を含めない。 */
+function computeDispatchFingerprint(input: ToolInput<'dispatch_task'>): string {
+  const payload = canonicalJson({
+    runId: input.runId,
+    taskId: input.taskId,
+    planId: input.planId,
+    stepId: input.stepId ?? null,
+    isolation: input.isolation ?? 'none',
+    workspaceRef: input.workspaceRef ?? null,
+    packet: input.packet,
+  });
+  return `fp_${createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 32)}`;
+}
+
+function normalizePathList(paths: readonly string[]): string[] {
+  return paths.map((p) => normalizeRepoRelPath(p) ?? p);
+}
+
 type PacketValidation = { ok: true; packet: TaskPacket } | { ok: false; issues: string[] };
 
 /**
- * 起動前の TaskPacket 実行時検証（I4 / I7 / I8 / I10）。秘密値を含むパケットは値を返さずに拒否する。
+ * 起動前の TaskPacket 実行時検証（I4 / I7 / I8 / I10 + R1-10）。秘密値を含むパケットは値を返さずに拒否する。
  * 正規化済みのリポジトリ相対 POSIX パスで返す。
  */
-function validatePacket(raw: unknown, taskId: string, modifier: SkillModifier): PacketValidation {
+function validatePacket(raw: unknown, taskId: string, modifier: SkillModifier, plan: PlanSnapshot, stepRole: string): PacketValidation {
   const parsed = TaskPacketSchema.safeParse(raw);
   if (!parsed.success) {
     return { ok: false, issues: parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}:${i.code}`).slice(0, 20) };
@@ -379,27 +422,57 @@ function validatePacket(raw: unknown, taskId: string, modifier: SkillModifier): 
   if (p.taskId !== taskId) return { ok: false, issues: ['taskId:mismatch'] };
   const forRedaction = p.baseCommit !== null && GIT_COMMIT_SHA.test(p.baseCommit) ? { ...p, baseCommit: null } : p;
   if (JSON.stringify(redactValue(forRedaction)) !== JSON.stringify(forRedaction)) return { ok: false, issues: ['(root):secret-like-value'] };
-  if (modifier === 'plan' || modifier === 'review') {
-    if (p.allowedPaths.length > 0 || p.meta === undefined || WRITE_UNIT_ROLES.includes(p.meta.role)) {
-      return { ok: false, issues: [`meta.role:read-only-run-${modifier}`] };
+
+  const normalized: TaskPacket = {
+    ...p,
+    allowedPaths: normalizePathList(p.allowedPaths),
+    readOnlyPaths: normalizePathList(p.readOnlyPaths),
+    excludedPaths: normalizePathList(p.excludedPaths),
+  };
+
+  const readOnlyEnforced = modifier === 'plan' || modifier === 'review' || stepRole === 'review';
+  if (readOnlyEnforced) {
+    if (normalized.allowedPaths.length > 0 || normalized.meta === undefined || WRITE_UNIT_ROLES.includes(normalized.meta.role)) {
+      return { ok: false, issues: [`meta.role:read-only-run-${stepRole === 'review' ? 'review' : modifier}`] };
     }
-    if (modifier === 'review' && p.meta.role !== 'review') {
+    if ((modifier === 'review' || stepRole === 'review') && normalized.meta.role !== 'review') {
       return { ok: false, issues: ['meta.role:review-run-requires-review'] };
     }
   }
-  return {
-    ok: true,
-    packet: {
-      ...p,
-      allowedPaths: p.allowedPaths.map((x) => normalizeRepoRelPath(x) ?? x),
-      readOnlyPaths: p.readOnlyPaths.map((x) => normalizeRepoRelPath(x) ?? x),
-      excludedPaths: p.excludedPaths.map((x) => normalizeRepoRelPath(x) ?? x),
-    },
-  };
-}
 
-function sameRoute(a: RouteKey, b: RouteKey): boolean {
-  return a.providerInstanceId === b.providerInstanceId && a.modelId === b.modelId && a.reasoningEffort === b.reasoningEffort;
+  // R1-10: 計画時に評価した目的・基準コミット・作業範囲（allowed / readOnly / excluded）との整合性を検証する。
+  const planIssues: string[] = [];
+  if (normalized.objective !== plan.objective) planIssues.push('objective:plan-mismatch');
+  if (plan.baseCommit !== null && normalized.baseCommit !== plan.baseCommit) planIssues.push('baseCommit:plan-mismatch');
+  for (const allowed of normalized.allowedPaths) {
+    if (plan.scope.allowedPaths.length === 0 || !plan.scope.allowedPaths.some((pa) => isPathWithin(allowed, pa))) {
+      planIssues.push('allowedPaths:outside-plan-scope');
+      break;
+    }
+    if (plan.scope.readOnlyPaths.some((pr) => isPathWithinInsensitive(allowed, pr))) {
+      planIssues.push('allowedPaths:overlaps-plan-readOnly');
+      break;
+    }
+    if (plan.scope.excludedPaths.some((pe) => isPathWithinInsensitive(allowed, pe))) {
+      planIssues.push('allowedPaths:overlaps-plan-excluded');
+      break;
+    }
+  }
+  for (const ro of plan.scope.readOnlyPaths) {
+    if (!normalized.readOnlyPaths.some((pr) => isPathWithinInsensitive(ro, pr))) {
+      planIssues.push('readOnlyPaths:missing-plan-restriction');
+      break;
+    }
+  }
+  for (const ex of plan.scope.excludedPaths) {
+    if (!normalized.excludedPaths.some((pe) => isPathWithinInsensitive(ex, pe))) {
+      planIssues.push('excludedPaths:missing-plan-restriction');
+      break;
+    }
+  }
+  if (planIssues.length > 0) return { ok: false, issues: planIssues };
+
+  return { ok: true, packet: normalized };
 }
 
 /** 意図の状態 → attempt の状態と終了要否。 */
@@ -661,20 +734,25 @@ export class MochiyaOrchestratorService {
     const refresh = input.refreshQuota === true ? await this.#refreshQuota() : [];
     const dryRunRequested = input.dryRun === true;
 
-    // Run / Task の用意（停止済み・終端の Run には計画を積まない）
+    // Run / Task の用意（停止済み・終端の Run には計画を積まない。dryRun は DB へ一切書き込まない: R1-8）
     const runId = input.runId ?? this.#newId('run');
-    let run = this.#storage.runs.get(runId);
-    if (run !== null) {
+    const existingRun = this.#storage.runs.get(runId);
+    let modifier: SkillModifier = input.modifier ?? 'default';
+    if (existingRun !== null) {
       if (this.#isHalted(runId)) return this.#result('plan_task', false, { reason: 'RUN_HALTED_ROUTE_MISMATCH', runId });
-      if (isTerminalRunStatus(run.status)) return this.#result('plan_task', false, { reason: 'RUN_TERMINAL', runId, runStatus: run.status });
-    } else {
-      run = this.#controller.createRun({ runId, modifier: input.modifier ?? 'default', catalogVersion: catalog.catalogVersion });
+      if (isTerminalRunStatus(existingRun.status)) return this.#result('plan_task', false, { reason: 'RUN_TERMINAL', runId, runStatus: existingRun.status });
+      modifier = existingRun.modifier;
     }
     const existingTask = this.#storage.tasks.get(analysis.taskId);
-    if (existingTask !== null && existingTask.runId !== runId) {
+    if (!dryRunRequested && existingTask !== null && existingTask.runId !== runId) {
       return this.#result('plan_task', false, { reason: 'TASK_RUN_MISMATCH', runId, taskId: analysis.taskId });
     }
-    if (existingTask === null) this.#controller.createTask({ runId, taskId: analysis.taskId, objective: analysis.objective });
+    if (!dryRunRequested) {
+      if (existingRun === null) {
+        this.#controller.createRun({ runId, modifier, catalogVersion: catalog.catalogVersion });
+      }
+      if (existingTask === null) this.#controller.createTask({ runId, taskId: analysis.taskId, objective: analysis.objective });
+    }
 
     // モード判定
     const at = this.#iso();
@@ -683,7 +761,7 @@ export class MochiyaOrchestratorService {
       analysis,
       environment: input.environment,
       policy: this.#policy,
-      modifier: run.modifier,
+      modifier,
       quotaHeadroomOk: input.quotaHeadroomOk ?? false,
       ...(input.planMetrics === undefined ? {} : { planMetrics: input.planMetrics }),
       decidedAt: at,
@@ -705,6 +783,14 @@ export class MochiyaOrchestratorService {
       policyVersion: this.#policy.policyVersion,
       weightPreset: input.weightPreset ?? this.#policy.routing.weightPreset,
       requestedRouteId: input.requestedRouteId ?? null,
+      requestedRuntimeMode: input.task?.runtimeMode ?? null,
+      objective: analysis.objective,
+      baseCommit: input.environment.baseCommit,
+      scope: {
+        allowedPaths: normalizePathList(analysis.scope.allowedPaths),
+        readOnlyPaths: normalizePathList(analysis.scope.readOnlyPaths),
+        excludedPaths: normalizePathList(analysis.scope.excludedPaths),
+      },
       invalidatedReason: null,
     };
 
@@ -808,17 +894,19 @@ export class MochiyaOrchestratorService {
       if (mode.dryRunOnly) notes.push('plan-modifier:dry-run-only');
     }
 
-    // 永続化（dry-run は Run の状態を変えない）
-    this.#storage.transaction(() => {
-      this.#storage.decisions.insert(record);
-      if (snapshot.dryRun) return;
-      if (snapshot.outcome === 'needs-approval') {
-        this.#controller.requestApproval({ runId, gate: 'G-PLAN', note: `plan ${planId}` });
-      }
-      this.#advanceRun(runId, snapshot.outcome === 'selected' ? 'PLANNED' : 'ANALYZED');
-    });
+    // 永続化（dryRunRequested は DB を一切変更せず、後続の正式計画を妨げない: R1-8）
+    if (!dryRunRequested) {
+      this.#storage.transaction(() => {
+        this.#storage.decisions.insert(record);
+        if (snapshot.dryRun) return;
+        if (snapshot.outcome === 'needs-approval') {
+          this.#controller.requestApproval({ runId, gate: 'G-PLAN', note: `plan ${planId}` });
+        }
+        this.#advanceRun(runId, snapshot.outcome === 'selected' ? 'PLANNED' : 'ANALYZED');
+      });
+    }
     this.#plans.set(planId, snapshot);
-    const stored = this.#storage.decisions.get(decisionId) ?? record;
+    const stored = dryRunRequested ? record : (this.#storage.decisions.get(decisionId) ?? record);
     const dispatchable = snapshot.outcome === 'selected' && !snapshot.dryRun;
     return this.#result('plan_task', true, {
       dryRun: snapshot.dryRun,
@@ -933,11 +1021,12 @@ export class MochiyaOrchestratorService {
     if (this.#storage.isInTransaction()) throw new Error('dispatch_task cannot run inside an outer transaction');
     // 生の冪等キーはここで 1 回だけハッシュ化する
     const idempotencyKeyHash = hashIdempotencyKey(input.idempotencyKey);
+    const requestFp = computeDispatchFingerprint(input);
 
-    // 1. 冪等: 既存の意図があれば予約も起動もせずに返す
+    // 1. 冪等: 既存の意図があれば要求一致を確認し、同一要求のみ成功扱い・異なる要求は衝突拒否する（R1-9）
     const existing = this.#storage.dispatchIntents.getByIdempotencyKeyHash(idempotencyKeyHash);
     if (existing !== null) {
-      return this.#result('dispatch_task', true, { launched: false, duplicate: true, reason: 'IDEMPOTENCY_KEY_EXISTS', intent: existing, attempt: this.#storage.attempts.get(existing.attemptId) });
+      return this.#idempotentReplayOrConflict(existing, input, requestFp);
     }
 
     // 2. 実行先不一致で停止した Run への追加委譲は即時拒否
@@ -961,7 +1050,7 @@ export class MochiyaOrchestratorService {
     // 4. Run / Task / パケット / 排他 / 累積上限（予約の前に検査する）
     const run = this.#storage.runs.get(input.runId);
     if (run === null) return this.#reject('RUN_NOT_FOUND');
-    const packetCheck = validatePacket(input.packet, input.taskId, run.modifier);
+    const packetCheck = validatePacket(input.packet, input.taskId, run.modifier, plan, step.role);
     if (!packetCheck.ok) return this.#reject('INVALID_TASK_PACKET', { issues: packetCheck.issues });
     const packet = packetCheck.packet;
     const pre = this.#dispatchPrecheck(input.runId, input.taskId, step.route);
@@ -1024,6 +1113,17 @@ export class MochiyaOrchestratorService {
             createdAt: at,
             updatedAt: at,
           });
+          // R1-5 / R1-9: 要求ルート・権限モード・要求フィンガープリントを同一トランザクションで永続化する。
+          this.#storage.checkpoints.insert({
+            checkpointId: this.#newId('checkpoint'),
+            runId: input.runId,
+            taskId: input.taskId,
+            reason: DISPATCH_EXPECTATION_REASON,
+            fromMode: null,
+            toMode: null,
+            summary: `intent=${intentId} attempt=${attemptId} route=${routeId} routeLabel=${step.routeId} runtimeMode=${plan.requestedRuntimeMode ?? 'none'} fp=${requestFp}`,
+            createdAt: at,
+          });
           this.#advanceRun(input.runId, 'RESERVED');
         },
       });
@@ -1031,16 +1131,10 @@ export class MochiyaOrchestratorService {
       // クレーム全体はロールバック済み（予約は held のまま）。未起動確定として明示解放する
       this.#releaseIfHeld(reservationId, 'dispatch-aborted');
       if (error instanceof DispatchAbort) return this.#reject(error.reason);
-      // 競合で同一冪等キーが先に確定していた場合は重複起動せず既存意図を返す
+      // 競合で同一冪等キーが先に確定していた場合も要求一致を検証し、異なれば衝突拒否する（R1-9）
       const raced = this.#storage.dispatchIntents.getByIdempotencyKeyHash(idempotencyKeyHash);
       if (raced !== null) {
-        return this.#result('dispatch_task', true, {
-          launched: false,
-          duplicate: true,
-          reason: 'IDEMPOTENCY_KEY_EXISTS',
-          intent: raced,
-          attempt: this.#storage.attempts.get(raced.attemptId),
-        });
+        return this.#idempotentReplayOrConflict(raced, input, requestFp);
       }
       throw error;
     }
@@ -1061,24 +1155,30 @@ export class MochiyaOrchestratorService {
         attemptId,
         route: step.route,
         providerOptions: step.providerOptions,
+        ...(plan.requestedRuntimeMode === null ? {} : { runtimeMode: plan.requestedRuntimeMode }),
         packet,
         isolation: input.isolation ?? 'none',
         workspaceRef: input.workspaceRef ?? null,
       });
     } catch (error) {
       this.#inflight.delete(intentId);
+      // R1-11: 外部プロセス起動前に確定した拒否は未起動と証明できるため、意図を取消し予約・スロットを解放する。
+      if (isPreLaunchRejection(error)) {
+        return this.#preLaunchRejected(intent, reservationId, summarizeError(error));
+      }
       return this.#launchOutcomeUnknown(intent, reservationId, summarizeError(error));
     }
     this.#inflight.delete(intentId);
 
-    // 8. 起動確認・実行先照合・決定ログ（不一致なら Run を停止）
+    // 8. 起動確認・実行先照合・権限モード照合・決定ログ（不一致なら Run を停止: R1-1 / R1-3）
     try {
-      const observed = launch.observedRoute === null ? null : RouteKeySchema.safeParse(launch.observedRoute);
-      const observedRoute = observed !== null && observed.success ? observed.data : null;
-      const malformedObserved = launch.observedRoute !== null && observedRoute === null;
-      const mismatch = malformedObserved || (observedRoute !== null && !sameRoute(observedRoute, step.route));
-      const unobserved = launch.observedRoute === null;
-      const executedRouteLabel = observedRoute !== null ? displayRouteId(observedRoute) : 'invalid-observed-route';
+      const check = this.#evaluateObservedExecution({
+        expectedRouteId: routeId,
+        expectedRuntimeMode: plan.requestedRuntimeMode,
+        observedRoute: launch.observedRoute,
+        routeCheck: launch.routeCheck,
+        observedRuntimeMode: launch.observedRuntimeMode,
+      });
       const reservation = this.#quota.getReservation(reservationId);
       const decision: DecisionRecord = DecisionRecordSchema.parse({
         decisionId: this.#newId('decision'),
@@ -1093,18 +1193,27 @@ export class MochiyaOrchestratorService {
         planEpochs: reservation?.planEpochs ?? {},
         requested: { routeId: step.routeId, source: plan.requestedRouteId === null ? 'router' : 'user' },
         selected: { planId: plan.candidatePlanId ?? plan.planId, routeIds: [step.routeId], score: plan.score ?? 0 },
-        executed: unobserved ? 'unobserved' : { routeId: executedRouteLabel, observedVia: mismatch ? 'runner-launch:mismatch' : 'runner-launch' },
-        billingPath: mismatch
+        executed: check.unobserved
+          ? 'unobserved'
+          : {
+              routeId: check.executedRouteLabel,
+              observedVia: check.mismatch
+                ? check.runtimeViolation !== null
+                  ? `runner-launch:${check.runtimeViolation}`
+                  : 'runner-launch:mismatch'
+                : 'runner-launch',
+            },
+        billingPath: check.mismatch
           ? { class: 'unknown', verification: 'unverified', evidence: [] }
           : {
               class: step.billing.class,
-              verification: unobserved || step.billing.class === 'unknown' ? 'unverified' : 'verified',
+              verification: check.unobserved || step.billing.class === 'unknown' ? 'unverified' : 'verified',
               evidence: [...step.billing.evidence],
             },
         candidates: [],
         exclusions: [],
         outcome: 'selected',
-        summary: `kind=${plan.kind} dispatch plan=${plan.planId} step=${step.stepId} executed=${unobserved ? 'unobserved' : mismatch ? 'mismatch' : 'match'}`,
+        summary: `kind=${plan.kind} dispatch plan=${plan.planId} step=${step.stepId} executed=${check.unobserved ? 'unobserved' : check.mismatch ? 'mismatch' : 'match'}${check.runtimeViolation === null ? '' : ` runtimeMode=${check.runtimeViolation}`}`,
       });
       const halted = this.#storage.transaction(() => {
         this.#applyIntent(intent, 'DISPATCHED', { externalRunId: launch.externalRunId, startedAt: launch.startedAt });
@@ -1114,15 +1223,15 @@ export class MochiyaOrchestratorService {
         const task = this.#storage.tasks.get(input.taskId);
         if (task !== null && task.status === 'PENDING') this.#storage.tasks.update(input.taskId, { status: 'RUNNING', updatedAt: this.#iso() });
         this.#storage.decisions.insert(decision);
-        if (!mismatch) return false;
-        this.#controller.recordCheckpoint({
+        if (!check.mismatch) return false;
+        this.#haltRunForMismatch({
           runId: input.runId,
           taskId: input.taskId,
-          reason: ROUTE_MISMATCH_HALT_REASON,
-          summary: `requested=${step.routeId} executed=${executedRouteLabel} attempt=${attemptId}; further delegation halted`,
+          attemptId,
+          requestedLabel: step.routeId,
+          executedLabel: check.executedRouteLabel,
+          runtimeViolation: check.runtimeViolation,
         });
-        const current = this.#storage.runs.get(input.runId);
-        if (current !== null && canTransitionRun(current.status, 'PAUSED')) this.#storage.runs.updateStatus(input.runId, 'PAUSED', this.#iso());
         return true;
       });
       return this.#result('dispatch_task', !halted, {
@@ -1134,7 +1243,7 @@ export class MochiyaOrchestratorService {
         reservation: this.#quota.getReservation(reservationId),
         decision: this.#storage.decisions.get(decision.decisionId),
         externalRunId: launch.externalRunId,
-        routeCheck: unobserved ? 'unobserved' : mismatch ? 'mismatch' : 'match',
+        routeCheck: check.unobserved ? 'unobserved' : check.mismatch ? 'mismatch' : 'match',
       });
     } catch (error) {
       // 起動後の記録に失敗: 起動済みか確定できないものとして扱い、照合まで排他を保持する
@@ -1198,6 +1307,34 @@ export class MochiyaOrchestratorService {
     });
   }
 
+  /** 起動前確定拒否（外部プロセス未起動）: 意図を CANCELLED にし、予約とスロットを解放する（R1-11）。 */
+  #preLaunchRejected(intent: DispatchIntentRecord, reservationId: string, error: { name: string; message: string }): MochiyaToolResult {
+    this.#storage.transaction(() => {
+      const current = this.#requireIntent(intent.idempotencyKeyHash);
+      if (current.status === 'INTENT_RECORDED') {
+        this.#applyIntent(current, 'CANCELLED', {});
+      }
+      const r = this.#quota.getReservation(reservationId);
+      if (r !== null && (r.status === 'held' || r.status === 'claimed')) {
+        this.#quota.release(reservationId, 'pre-launch-rejected');
+        this.#storage.attempts.update(intent.attemptId, { reservationStatus: 'released' });
+      }
+      this.#controller.recordCheckpoint({
+        runId: intent.runId,
+        taskId: intent.taskId,
+        reason: 'pre-launch-rejected',
+        summary: `attempt ${intent.attemptId}: pre-launch rejection confirmed (${error.name}); reservation and slot released`,
+      });
+    });
+    return this.#reject('PRE_LAUNCH_REJECTED', {
+      launched: false,
+      intent: this.#requireIntent(intent.idempotencyKeyHash),
+      attempt: this.#storage.attempts.get(intent.attemptId),
+      reservation: this.#quota.getReservation(reservationId),
+      error,
+    });
+  }
+
   #releaseIfHeld(reservationId: string, reason: string): void {
     const r = this.#quota.getReservation(reservationId);
     if (r !== null && r.status === 'held') this.#quota.release(reservationId, reason);
@@ -1209,9 +1346,16 @@ export class MochiyaOrchestratorService {
 
   /**
    * 再起動時の照合。未解決の意図を `AgentRunner.lookup` で照合し（起動は一切しない）、確定した意図に合わせて
-   * 予約・スロット・attempt の予約状態を進める（完了・失敗は精算、未起動の取消は解放、照合不能は保持）。
+   * 予約・スロット・attempt の予約状態を進める（完了・失敗は精算、起動済みの取消も精算、照合不能は保持）。
+   * また、照合で観測した実ルート・権限モードを希望値と照合し、不一致なら Run を停止する（R1-5）。
    */
-  async recoverOnRestart(): Promise<{ inspected: number; relaunched: 0; reconciliations: unknown[]; reservations: Array<{ reservationId: string; from: string; to: string }> }> {
+  async recoverOnRestart(): Promise<{
+    inspected: number;
+    relaunched: 0;
+    reconciliations: unknown[];
+    reservations: Array<{ reservationId: string; from: string; to: string }>;
+    haltedRuns: string[];
+  }> {
     const report = await this.#controller.recoverOnRestart();
     const reservations: Array<{ reservationId: string; from: string; to: string }> = [];
     for (const r of this.#storage.quota.listReservationsByStatus(['claimed', 'active', 'unknown_outcome'])) {
@@ -1219,7 +1363,28 @@ export class MochiyaOrchestratorService {
       const to = this.#syncReservation(r.attemptId);
       if (to !== null && to !== r.status) reservations.push({ reservationId: r.reservationId, from: r.status, to });
     }
-    return { inspected: report.inspected, relaunched: 0, reconciliations: redactValue(report.reconciliations) as unknown[], reservations };
+    const haltedRuns = new Set<string>();
+    for (const rec of report.reconciliations) {
+      if (!rec.found) continue;
+      const halted = this.#verifyReconciledExecution({
+        runId: rec.runId,
+        taskId: rec.taskId,
+        attemptId: rec.attemptId,
+        expectedRouteId: rec.routeId,
+        observedRoute: rec.observedRoute,
+        routeCheck: rec.routeCheck,
+        observedRuntimeMode: rec.observedRuntimeMode,
+        observedVia: 'recovery-lookup',
+      });
+      if (halted) haltedRuns.add(rec.runId);
+    }
+    return {
+      inspected: report.inspected,
+      relaunched: 0,
+      reconciliations: redactValue(report.reconciliations) as unknown[],
+      reservations,
+      haltedRuns: [...haltedRuns],
+    };
   }
 
   /** 意図の確定状態に予約を合わせる（同一トランザクション）。変更後の予約状態を返す。 */
@@ -1256,8 +1421,8 @@ export class MochiyaOrchestratorService {
           break;
         case 'CANCELLED': {
           const status = this.#quota.getReservation(reservation.reservationId)?.status;
-          if (attempt.startedAt === null && (status === 'claimed' || status === 'unknown_outcome' || status === 'held')) {
-            // 起動されていない（startedAt 未記録）取消だけを解放する。起動済みは消費の可能性があるため精算で控除を保つ
+          // R1-6: 未起動が積極的に証明された `held` のみを解放する。起動済み・応答喪失経由の取消は消費の可能性があるため精算で控除を保つ。
+          if (status === 'held') {
             this.#quota.release(reservation.reservationId, 'cancelled-before-launch');
             setAttempt('released');
           } else {
@@ -1472,14 +1637,35 @@ export class MochiyaOrchestratorService {
       }
       let externalRunId = intent.externalRunId;
       let observed: 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown' | 'not-found' = intent.status === 'DISPATCHED' ? 'running' : 'unknown';
+      let foundExternal = intent.status === 'DISPATCHED' || intent.externalRunId !== null;
+      let observedRoute: RouteKey | null = null;
+      let routeCheck: RouteCheckOutcome | undefined;
+      let observedRuntimeMode: string | null | undefined;
       if (this.#runner !== null) {
         try {
           const found = await this.#runner.lookup(intent.idempotencyKeyHash);
           observed = found.found ? found.state : 'not-found';
+          if (found.found) foundExternal = true;
           if (found.externalRunId !== null) externalRunId = found.externalRunId;
+          observedRoute = found.observedRoute;
+          routeCheck = found.routeCheck;
+          observedRuntimeMode = found.observedRuntimeMode;
         } catch {
           observed = intent.status === 'DISPATCHED' ? 'running' : 'unknown';
         }
+      }
+      // R1-5: 取消時の照合でも実ルート・権限モード不一致を検知・記録する
+      if (foundExternal) {
+        this.#verifyReconciledExecution({
+          runId: intent.runId,
+          taskId: intent.taskId,
+          attemptId: intent.attemptId,
+          expectedRouteId: intent.routeId,
+          observedRoute,
+          routeCheck,
+          observedRuntimeMode,
+          observedVia: 'cancel-lookup',
+        });
       }
       let target: DispatchIntentStatus | null = null;
       if (observed === 'completed') target = 'RECONCILED_COMPLETED';
@@ -1500,7 +1686,13 @@ export class MochiyaOrchestratorService {
         const t = target;
         this.#storage.transaction(() => {
           const current = this.#requireIntent(intent.idempotencyKeyHash);
-          if (!isTerminalDispatchIntentStatus(current.status)) this.#applyIntent(current, t, { externalRunId: externalRunId ?? undefined, ...(t === 'RECONCILED_FAILED' ? { failureKind: 'unknown' as const } : {}) });
+          if (!isTerminalDispatchIntentStatus(current.status)) {
+            this.#applyIntent(current, t, {
+              externalRunId: externalRunId ?? undefined,
+              launchedConfirmed: foundExternal,
+              ...(t === 'RECONCILED_FAILED' ? { failureKind: 'unknown' as const } : {}),
+            });
+          }
         });
         this.#syncReservation(intent.attemptId);
         cancelled.push(intent.intentId);
@@ -1609,6 +1801,170 @@ export class MochiyaOrchestratorService {
     return this.#storage.checkpoints.listByRun(runId).some((c) => c.reason === ROUTE_MISMATCH_HALT_REASON);
   }
 
+  /** 永続化された起動時期待値（ルート表示名・要求 runtimeMode・要求フィンガープリント）を読み出す。 */
+  #readDispatchExpectation(runId: string, attemptId: string): { routeLabel: string | null; runtimeMode: string | null; fp: string | null } {
+    const marker = `attempt=${attemptId} `;
+    const found = this.#storage.checkpoints.listByRun(runId).find((c) => c.reason === DISPATCH_EXPECTATION_REASON && c.summary.includes(marker));
+    if (found === undefined) return { routeLabel: null, runtimeMode: null, fp: null };
+    const grab = (key: string): string | null => {
+      const m = new RegExp(`\\b${key}=([^\\s]+)`).exec(found.summary);
+      return m?.[1] ?? null;
+    };
+    const rm = grab('runtimeMode');
+    return {
+      routeLabel: grab('routeLabel'),
+      runtimeMode: rm === null || rm === 'none' ? null : rm,
+      fp: grab('fp'),
+    };
+  }
+
+  /** 既存冪等キーの再送か衝突かを検証する（R1-9）。同一要求のみ成功、異なる要求は衝突拒否。 */
+  #idempotentReplayOrConflict(existing: DispatchIntentRecord, input: ToolInput<'dispatch_task'>, requestFp: string): MochiyaToolResult {
+    const expectation = this.#readDispatchExpectation(existing.runId, existing.attemptId);
+    const sameTarget = existing.runId === input.runId && existing.taskId === input.taskId;
+    const sameFingerprint = expectation.fp === null || expectation.fp === requestFp;
+    if (!sameTarget || !sameFingerprint) {
+      return this.#reject('IDEMPOTENCY_KEY_CONFLICT', {
+        existingIntentId: existing.intentId,
+        existingRunId: existing.runId,
+        existingTaskId: existing.taskId,
+      });
+    }
+    return this.#result('dispatch_task', true, {
+      launched: false,
+      duplicate: true,
+      reason: 'IDEMPOTENCY_KEY_EXISTS',
+      intent: existing,
+      attempt: this.#storage.attempts.get(existing.attemptId),
+    });
+  }
+
+  /** 通常起動・再起動照合・取消時照合で共通の実行先／権限モード検証（R1-1 / R1-3 / R1-5）。 */
+  #evaluateObservedExecution(params: {
+    expectedRouteId: string;
+    expectedRuntimeMode: string | null;
+    observedRoute: RouteKey | null;
+    routeCheck?: RouteCheckOutcome | undefined;
+    observedRuntimeMode?: string | null | undefined;
+  }): {
+    mismatch: boolean;
+    unobserved: boolean;
+    routeMismatch: boolean;
+    runtimeViolation: string | null;
+    parsedObserved: RouteKey | null;
+    executedRouteLabel: string;
+  } {
+    const parsed = params.observedRoute === null ? null : RouteKeySchema.safeParse(params.observedRoute);
+    const parsedObserved = parsed !== null && parsed.success ? parsed.data : null;
+    const malformedObserved = params.observedRoute !== null && parsedObserved === null;
+    const routeMismatch =
+      params.routeCheck === 'mismatched' ||
+      malformedObserved ||
+      (parsedObserved !== null && canonicalRouteId(parsedObserved) !== params.expectedRouteId);
+    const runtimeViolation =
+      params.expectedRuntimeMode === null
+        ? null
+        : runtimeModeViolation({ actual: params.observedRuntimeMode ?? null, requested: params.expectedRuntimeMode });
+    const mismatch = routeMismatch || runtimeViolation !== null;
+    const unobserved =
+      !mismatch && (params.routeCheck === 'unobserved' || (params.routeCheck === undefined && params.observedRoute === null));
+    const executedRouteLabel =
+      parsedObserved !== null
+        ? displayRouteId(parsedObserved)
+        : params.routeCheck === 'mismatched'
+          ? 'mismatched-route'
+          : 'invalid-observed-route';
+    return { mismatch, unobserved, routeMismatch, runtimeViolation, parsedObserved, executedRouteLabel };
+  }
+
+  /** 実行先または権限モード不一致時に Run 停止チェックポイントを永続化し Run を PAUSED にする（トランザクション内で呼ぶ）。 */
+  #haltRunForMismatch(params: {
+    runId: string;
+    taskId: string;
+    attemptId: string;
+    requestedLabel: string;
+    executedLabel: string;
+    runtimeViolation: string | null;
+  }): void {
+    this.#controller.recordCheckpoint({
+      runId: params.runId,
+      taskId: params.taskId,
+      reason: ROUTE_MISMATCH_HALT_REASON,
+      summary: `requested=${params.requestedLabel} executed=${params.executedLabel}${params.runtimeViolation === null ? '' : ` runtimeMode=${params.runtimeViolation}`} attempt=${params.attemptId}; further delegation halted`,
+    });
+    const current = this.#storage.runs.get(params.runId);
+    if (current !== null && canTransitionRun(current.status, 'PAUSED')) {
+      this.#storage.runs.updateStatus(params.runId, 'PAUSED', this.#iso());
+    }
+  }
+
+  /** 再起動照合・取消時照合で観測した実ルート／権限モードを検証し、決定ログ更新と不一致停止を行う（R1-5）。 */
+  #verifyReconciledExecution(params: {
+    runId: string;
+    taskId: string;
+    attemptId: string;
+    expectedRouteId: string;
+    observedRoute: RouteKey | null;
+    routeCheck?: RouteCheckOutcome | undefined;
+    observedRuntimeMode?: string | null | undefined;
+    observedVia: 'recovery-lookup' | 'cancel-lookup';
+  }): boolean {
+    const expectation = this.#readDispatchExpectation(params.runId, params.attemptId);
+    const check = this.#evaluateObservedExecution({
+      expectedRouteId: params.expectedRouteId,
+      expectedRuntimeMode: expectation.runtimeMode,
+      observedRoute: params.observedRoute,
+      routeCheck: params.routeCheck,
+      observedRuntimeMode: params.observedRuntimeMode,
+    });
+    if (check.unobserved && !check.mismatch) return false;
+    const requestedLabel = expectation.routeLabel ?? params.expectedRouteId;
+    const run = this.#storage.runs.get(params.runId);
+    const reservation = this.#storage.quota
+      .listReservationsByStatus(ReservationStatusSchema.options)
+      .find((r) => r.attemptId === params.attemptId);
+    const decision = DecisionRecordSchema.parse({
+      decisionId: this.#newId('decision'),
+      runId: params.runId,
+      taskId: params.taskId,
+      attemptId: params.attemptId,
+      decidedAt: this.#iso(),
+      policyVersion: this.#policy.policyVersion,
+      catalogVersion: run?.catalogVersion ?? 'unknown',
+      weightPreset: this.#policy.routing.weightPreset,
+      snapshotIds: reservation?.snapshotIds ?? [],
+      planEpochs: reservation?.planEpochs ?? {},
+      requested: { routeId: requestedLabel, source: 'router' },
+      selected: null,
+      executed: {
+        routeId: check.executedRouteLabel,
+        observedVia: check.mismatch
+          ? check.runtimeViolation !== null
+            ? `${params.observedVia}:${check.runtimeViolation}`
+            : `${params.observedVia}:mismatch`
+          : params.observedVia,
+      },
+      billingPath: { class: 'unknown', verification: 'unverified', evidence: [] },
+      candidates: [],
+      exclusions: [],
+      outcome: 'selected',
+      summary: `reconcile via=${params.observedVia} attempt=${params.attemptId} executed=${check.mismatch ? 'mismatch' : 'match'}${check.runtimeViolation === null ? '' : ` runtimeMode=${check.runtimeViolation}`}`,
+    });
+    return this.#storage.transaction(() => {
+      this.#storage.decisions.insert(decision);
+      if (!check.mismatch) return false;
+      this.#haltRunForMismatch({
+        runId: params.runId,
+        taskId: params.taskId,
+        attemptId: params.attemptId,
+        requestedLabel,
+        executedLabel: check.executedRouteLabel,
+        runtimeViolation: check.runtimeViolation,
+      });
+      return true;
+    });
+  }
+
   /** Run を正常系の順序で `target` まで前進させる（`PAUSED`・終端・既に先にいる場合は何もしない）。 */
   #advanceRun(runId: string, target: RunStatus): void {
     const goal = RUN_FORWARD.indexOf(target);
@@ -1631,7 +1987,11 @@ export class MochiyaOrchestratorService {
    * 意図と attempt を一緒に遷移する（トランザクション内で呼ぶ）。`INTENT_RECORDED` から完了・失敗へは
    * 起動されていた事実を反映して `DISPATCHED` を経由する（遷移表を飛び越えない）。
    */
-  #applyIntent(intent: DispatchIntentRecord, target: DispatchIntentStatus, options: { externalRunId?: string | undefined; startedAt?: string; failureKind?: FailureKind }): void {
+  #applyIntent(
+    intent: DispatchIntentRecord,
+    target: DispatchIntentStatus,
+    options: { externalRunId?: string | undefined; startedAt?: string; failureKind?: FailureKind; launchedConfirmed?: boolean },
+  ): void {
     if (intent.status === 'INTENT_RECORDED' && (target === 'RECONCILED_COMPLETED' || target === 'RECONCILED_FAILED')) {
       this.#applyIntentStep(intent, 'DISPATCHED', { externalRunId: options.externalRunId });
       this.#applyIntentStep(this.#requireIntent(intent.idempotencyKeyHash), target, options);
@@ -1640,7 +2000,11 @@ export class MochiyaOrchestratorService {
     this.#applyIntentStep(intent, target, options);
   }
 
-  #applyIntentStep(intent: DispatchIntentRecord, target: DispatchIntentStatus, options: { externalRunId?: string | undefined; startedAt?: string; failureKind?: FailureKind }): void {
+  #applyIntentStep(
+    intent: DispatchIntentRecord,
+    target: DispatchIntentStatus,
+    options: { externalRunId?: string | undefined; startedAt?: string; failureKind?: FailureKind; launchedConfirmed?: boolean },
+  ): void {
     assertDispatchIntentTransition(intent.status, target);
     const at = this.#iso();
     this.#storage.dispatchIntents.updateStatus(intent.intentId, target, at, options.externalRunId);
@@ -1648,7 +2012,9 @@ export class MochiyaOrchestratorService {
     if (attempt === null) return;
     const outcome = attemptOutcomeFor(target);
     const patch: Partial<Omit<AttemptRecord, 'attemptId' | 'runId' | 'taskId'>> = { status: outcome.status };
-    if (target === 'DISPATCHED' && attempt.startedAt === null) patch.startedAt = options.startedAt ?? at;
+    if ((target === 'DISPATCHED' || options.launchedConfirmed === true) && attempt.startedAt === null) {
+      patch.startedAt = options.startedAt ?? at;
+    }
     if (target === 'RECONCILED_FAILED') patch.failureKind = options.failureKind ?? attempt.failureKind ?? 'unknown';
     if (target === 'CANCELLED') patch.failureKind = 'cancelled';
     if (target === 'RECONCILED_COMPLETED') patch.failureKind = null;

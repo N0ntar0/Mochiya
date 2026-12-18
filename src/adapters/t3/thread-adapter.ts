@@ -17,6 +17,12 @@
  * 実 LLM・実 T3 には接続しない設計（テストは `ProcessRunner` のモックで行う）。`poc/` のコードは流用していない。
  */
 import { z } from 'zod';
+import {
+  RUNTIME_MODES,
+  isPreLaunchRejection,
+  runtimeModeRank,
+  runtimeModeViolation,
+} from '../../core/contracts/ports.ts';
 import type {
   AgentLaunchRequest,
   AgentLaunchResult,
@@ -26,66 +32,38 @@ import type {
   BinaryResolver,
   ProcessRunResult,
   ProcessRunner,
+  RouteCheckOutcome,
+  RuntimeMode,
 } from '../../core/contracts/ports.ts';
 import { ReasoningEffortSchema, RouteKeySchema } from '../../core/contracts/schemas.ts';
 import type { BillingEvidence, PolicyConfig, ReasoningEffort, RouteKey, TaskPacket } from '../../core/contracts/schemas.ts';
 import { billingRejectReason } from '../../core/quota/reservation.ts';
 import { isIdempotencyKeyHash, redactText } from '../../core/redaction/redact.ts';
 import { PlatformBinaryResolver } from '../platform/binary-resolver.ts';
+import { isWindowsShim } from '../platform/process-runner.ts';
 import { LiveCatalogSchema, validateRouteAgainstCatalog } from './catalog.ts';
 import type { LiveCatalog } from './catalog.ts';
 
 // ---------------------------------------------------------------------------
-// 権限モード（runtimeMode）
+// 権限モード（runtimeMode）— ポート定義の正本を再公開
 // ---------------------------------------------------------------------------
 
-/** 既知の権限モード。配列の順序が権限の強さ（昇順）。 */
-export const RUNTIME_MODES = ['read-only', 'approval-required', 'auto-accept-edits', 'workspace-write', 'full-access'] as const;
-export type RuntimeMode = (typeof RUNTIME_MODES)[number];
-
-/** 既知モードのランク（大きいほど強い権限）。未知・非文字列は -1。 */
-export function runtimeModeRank(mode: unknown): number {
-  return typeof mode === 'string' ? (RUNTIME_MODES as readonly string[]).indexOf(mode) : -1;
-}
-
-/**
- * 実スレッドの権限モードを、要求値・ポリシー上限と照合する。違反が無ければ `null`。
- * - `runtime-mode-unknown`: 実値・要求値・上限のいずれかが未知
- * - `runtime-mode-escalation`: 実値または要求値が上限を超える、または実値が要求値を超える
- * - `runtime-mode-mismatch`: 実値が要求値より弱い（要求した権限で動かない）
- */
-export function runtimeModeViolation(input: { actual: unknown; requested?: string | undefined; max?: string | undefined }): string | null {
-  const { actual, requested, max } = input;
-  if (requested === undefined && max === undefined) return null;
-  const actualRank = runtimeModeRank(actual);
-  if (actualRank < 0) return 'runtime-mode-unknown';
-  let maxRank = Number.POSITIVE_INFINITY;
-  if (max !== undefined) {
-    maxRank = runtimeModeRank(max);
-    if (maxRank < 0) return 'runtime-mode-unknown';
-    if (actualRank > maxRank) return 'runtime-mode-escalation';
-  }
-  if (requested !== undefined) {
-    const requestedRank = runtimeModeRank(requested);
-    if (requestedRank < 0) return 'runtime-mode-unknown';
-    if (requestedRank > maxRank) return 'runtime-mode-escalation';
-    if (actualRank > requestedRank) return 'runtime-mode-escalation';
-    if (actualRank < requestedRank) return 'runtime-mode-mismatch';
-  }
-  return null;
-}
+export { RUNTIME_MODES, isPreLaunchRejection, runtimeModeRank, runtimeModeViolation };
+export type { RuntimeMode };
 
 // ---------------------------------------------------------------------------
 // エラー
 // ---------------------------------------------------------------------------
 
-/** ゲート違反による拒否。`reason` は固定コード（入力値を含まない）。拒否時に `t3` は起動されていない。 */
+/** ゲート違反による拒否。`reason` は固定コード（入力値を含まない）。`preLaunchRejected` が true なら `t3` は起動されていない。 */
 export class T3AdapterRejectedError extends Error {
   readonly reason: string;
-  constructor(reason: string) {
+  readonly preLaunchRejected: boolean;
+  constructor(reason: string, preLaunchRejected = true) {
     super(`t3 adapter rejected: ${reason}`);
     this.name = 'T3AdapterRejectedError';
     this.reason = reason;
+    this.preLaunchRejected = preLaunchRejected;
   }
 }
 
@@ -102,19 +80,21 @@ export class T3CliError extends Error {
   readonly kind: T3CliErrorKind;
   readonly exitCode: number | null;
   readonly detail: string;
-  constructor(kind: T3CliErrorKind, exitCode: number | null, rawDetail = '') {
+  readonly preLaunchRejected: boolean;
+  constructor(kind: T3CliErrorKind, exitCode: number | null, rawDetail = '', preLaunchRejected = false) {
     super(`t3 command failed: ${kind}${exitCode === null ? '' : ` (exit ${exitCode})`}`);
     this.name = 'T3CliError';
     this.kind = kind;
     this.exitCode = exitCode;
     this.detail = redactText(rawDetail).replace(/\s+/g, ' ').trim().slice(0, DETAIL_MAX_LENGTH);
+    this.preLaunchRejected = preLaunchRejected;
   }
 }
 
 const DETAIL_MAX_LENGTH = 160;
 
-function reject(reason: string): never {
-  throw new T3AdapterRejectedError(reason);
+function reject(reason: string, preLaunchRejected = true): never {
+  throw new T3AdapterRejectedError(reason, preLaunchRejected);
 }
 
 // ---------------------------------------------------------------------------
@@ -190,16 +170,19 @@ export async function admitRoute(request: Partial<RouteRequest> | undefined, ctx
   const verdict = validateRouteAgainstCatalog(catalog.data, route, providerOptions);
   if (!verdict.ok) return reject(verdict.reason);
 
-  // 推論強度を表すオプションがルートの推論強度と食い違う指示は曖昧なので拒否する。
-  for (const id of ctx.effortOptionIds) {
-    const value = providerOptions[id];
-    if (value !== undefined && ReasoningEffortSchema.safeParse(value).success && value !== route.reasoningEffort) {
-      return reject('route-option-inconsistent');
-    }
-  }
-
   const tokens = [route.providerInstanceId, route.modelId, ...Object.keys(providerOptions), ...Object.values(providerOptions).map(String)];
   if (!tokens.every((t) => SAFE_TOKEN.test(t))) return reject('unsafe-argument');
+
+  // R1-2: 推論強度オプションは必須かつルートの推論強度と完全一致しなければならない。
+  // カタログに存在するプロバイダー固有値（例: ultrathink）も含め、標準推論強度と食い違う値・欠落を全経路で拒否する。
+  let hasMatchingEffort = false;
+  for (const id of ctx.effortOptionIds) {
+    if (!Object.hasOwn(providerOptions, id)) continue;
+    const value = providerOptions[id];
+    if (value !== route.reasoningEffort) return reject('route-option-inconsistent');
+    hasMatchingEffort = true;
+  }
+  if (!hasMatchingEffort) return reject('effort-option-required');
   return { route, providerOptions };
 }
 
@@ -262,9 +245,13 @@ export interface ObservedThreadRoute {
 
 export interface RouteObservation {
   observed: ObservedThreadRoute | null;
-  /** 推論強度を観測できた場合のみ非 null。 */
+  /** 推論強度を標準レベルで観測できた場合のみ非 null。 */
   observedRoute: RouteKey | null;
-  /** 観測できなかった場合は `false`。 */
+  /** 観測できた権限モード（観測失敗時は null）。 */
+  observedRuntimeMode: string | null;
+  /** 判別可能な照合結果。モデルやオプションの不一致を `unobserved` に丸めない（R1-3）。 */
+  routeCheck: RouteCheckOutcome;
+  /** 観測できなかった場合および不一致時は `false`。 */
   routeMatched: boolean;
 }
 
@@ -458,13 +445,15 @@ export class T3ThreadAdapter {
 
       const result = await this.exec(['thread', 'configure', ...modelArgs(route, providerOptions), '--json', id]);
       const config = this.parseData(result, ThreadConfigSchema);
-      if (!this.configMatches(config, route, providerOptions)) reject('configure-reflection-mismatch');
+      if (!this.configMatches(config, route, providerOptions)) reject('configure-reflection-mismatch', false);
 
       const state = (await this.showState(id));
       const reconfirmed = await this.getConfig(id);
       if (!this.stateMatches(state, route) || !this.configMatches(reconfirmed, route, providerOptions)) {
-        reject('configure-reflection-mismatch');
+        reject('configure-reflection-mismatch', false);
       }
+      const postViolation = runtimeModeViolation({ actual: state.runtimeMode, requested: input.runtimeMode, max: this.policy.maxRuntimeMode });
+      if (postViolation !== null) reject(postViolation, false);
       return { threadId: id, config: reconfirmed, ...this.toObservation(state, reconfirmed, route, providerOptions) };
     });
   }
@@ -487,6 +476,10 @@ export class T3ThreadAdapter {
       const state = await this.assertIdleAndPermitted(id, input.runtimeMode);
       const config = await this.getConfig(id);
       if (!this.stateMatches(state, route) || !this.configMatches(config, route, providerOptions)) reject('thread-route-mismatch');
+      // R1-4: 設定取得中に UI 等の外部操作で非 idle・権限昇格・モデル変更が起きた場合を送信直前に再検証する。
+      // （CLI 自体に条件付き送信がないため、送信直前の再照合と送信後の事後観測を組み合わせて競合窓を最小化する。）
+      const preSendState = await this.assertIdleAndPermitted(id, input.runtimeMode);
+      if (!this.stateMatches(preSendState, route)) reject('thread-route-mismatch');
 
       const startedAt = this.now().toISOString();
       const args = ['thread', 'send'];
@@ -521,6 +514,11 @@ export class T3ThreadAdapter {
       if (item.success && threadId !== undefined) items.push({ threadId, title: item.data.title ?? null });
     }
     return items;
+  }
+
+  /** 解決される `t3` バイナリパスを事前確認する（読み取り専用・未解決なら null）。 */
+  peekResolvedBinary(): string | null {
+    return this.resolver.resolve('t3');
   }
 
   /** スレッドの状態と実ルートの観測（読み取り専用。進行中の `configure` / `send` と直列化する）。 */
@@ -590,42 +588,83 @@ export class T3ThreadAdapter {
     return undefined;
   }
 
-  /** 実行後の実モデル照合。観測自体が失敗しても実行結果は失わず、`routeMatched: false` で返す。 */
+  /** 実行後の実モデル照合。観測自体が失敗しても実行結果は失わず、`show` で判明した不一致は保持する（R1-3）。 */
   private async observe(threadId: string, route: RouteKey, providerOptions: ProviderOptions): Promise<RouteObservation> {
+    let state: ThreadState;
     try {
-      const state = await this.showState(threadId);
-      const config = await this.getConfig(threadId);
-      return this.toObservation(state, config, route, providerOptions);
+      state = await this.showState(threadId);
     } catch {
-      return { observed: null, observedRoute: null, routeMatched: false };
+      return { observed: null, observedRoute: null, observedRuntimeMode: null, routeCheck: 'unobserved', routeMatched: false };
     }
+    let config: ThreadConfig | null = null;
+    try {
+      config = await this.getConfig(threadId);
+    } catch {
+      config = null;
+    }
+    return this.toObservation(state, config, route, providerOptions);
   }
 
-  /** `expected` が null のときは照合せず観測値だけを返す（`routeMatched` は false）。 */
+  /**
+   * 観測結果から判別可能な `routeCheck`（`matched` / `mismatched` / `unobserved`）を組み立てる。
+   * 推論強度が非標準値（`ultrathink` 等）で `observedRoute` が null になっても、モデル・オプション不一致は
+   * `mismatched` として保持し、決して `unobserved` に丸めない（R1-3）。
+   */
   private toObservation(
     state: ThreadState,
     config: ThreadConfig | null,
     expected: RouteKey | null,
     providerOptions: ProviderOptions,
   ): RouteObservation {
-    if (config === null) return { observed: null, observedRoute: null, routeMatched: false };
+    const observedRuntimeMode = state.runtimeMode;
+    if (config === null) {
+      const stateMismatch = expected !== null && !this.stateMatches(state, expected);
+      return {
+        observed: { providerInstanceId: state.providerInstanceId, model: state.model, options: {} },
+        observedRoute: null,
+        observedRuntimeMode,
+        routeCheck: stateMismatch ? 'mismatched' : 'unobserved',
+        routeMatched: false,
+      };
+    }
     const options = stringifyOptions(config.options);
     const observed: ObservedThreadRoute = { providerInstanceId: state.providerInstanceId, model: state.model, options };
+    const stateConfigDisagree = state.providerInstanceId !== config.instanceId || state.model !== config.model;
+    const hasNonStandardEffort = this.effortOptionIds.some(
+      (id) => options[id] !== undefined && !ReasoningEffortSchema.safeParse(options[id]).success,
+    );
     const effort = this.deriveEffort(options);
     const observedRoute: RouteKey | null =
-      effort === undefined ? null : { providerInstanceId: state.providerInstanceId, modelId: state.model, reasoningEffort: effort };
-    const routeMatched =
-      expected !== null &&
-      state.providerInstanceId === config.instanceId &&
-      state.model === config.model &&
+      stateConfigDisagree || hasNonStandardEffort || effort === undefined
+        ? null
+        : { providerInstanceId: state.providerInstanceId, modelId: state.model, reasoningEffort: effort };
+
+    if (expected === null) {
+      return {
+        observed,
+        observedRoute,
+        observedRuntimeMode,
+        routeCheck: stateConfigDisagree || hasNonStandardEffort ? 'mismatched' : 'unobserved',
+        routeMatched: false,
+      };
+    }
+    const matched =
+      !stateConfigDisagree &&
+      !hasNonStandardEffort &&
       this.stateMatches(state, expected) &&
       this.configMatches(config, expected, providerOptions);
-    return { observed, observedRoute, routeMatched };
+    return {
+      observed,
+      observedRoute,
+      observedRuntimeMode,
+      routeCheck: matched ? 'matched' : 'mismatched',
+      routeMatched: matched,
+    };
   }
 
   private resolveBinary(): string {
     const bin = this.resolver.resolve('t3');
-    if (bin === null) throw new T3CliError('binary-not-found', null);
+    if (bin === null) throw new T3CliError('binary-not-found', null, '', true);
     return bin;
   }
 
@@ -635,7 +674,7 @@ export class T3ThreadAdapter {
     try {
       result = await this.runner.run(bin, args, { timeoutMs: this.timeoutMs, maxOutputBytes: this.maxOutputBytes });
     } catch (error) {
-      throw new T3CliError('spawn-rejected', null, error instanceof Error ? error.name : 'NonError');
+      throw new T3CliError('spawn-rejected', null, error instanceof Error ? error.name : 'NonError', isPreLaunchRejection(error));
     }
     if (result.timedOut) throw new T3CliError('timeout', result.exitCode, result.stderr);
     if (result.truncated) throw new T3CliError('output-truncated', result.exitCode, result.stderr);
@@ -713,6 +752,15 @@ export function buildPacketPrompt(packet: TaskPacket): string {
   return `Mochiya task packet (JSON):\n${JSON.stringify(packet, null, 2)}`;
 }
 
+/**
+ * Windows `.cmd` / `.bat` シム向けの安全な 1 行プロンプト（R1-11）。
+ * `cmd.exe` メタ文字（`& | < > ^ % ! " \r \n \0`）を一切含まない base64url JSON として符号化する。
+ */
+export function buildWindowsShimSafePacketPrompt(packet: TaskPacket): string {
+  const encoded = Buffer.from(JSON.stringify(packet), 'utf8').toString('base64url');
+  return `Mochiya task packet (base64url-json): ${encoded}`;
+}
+
 function toRunState(state: ThreadState): AgentRunState {
   if (state.activeRunId !== null || state.pendingRequestCount > 0 || state.status === 'running') return 'running';
   switch (state.status.toLowerCase()) {
@@ -737,7 +785,7 @@ export class T3AgentRunner implements AgentRunner {
   private readonly project: string;
   private readonly billingProvider: T3AgentRunnerOptions['billingProvider'];
   private readonly resolveProject: (workspaceRef: string | null) => string;
-  private readonly promptBuilder: (packet: TaskPacket) => string;
+  private readonly promptBuilder: ((packet: TaskPacket) => string) | undefined;
   private readonly interrupt: T3InterruptPort | undefined;
   private readonly now: () => Date;
 
@@ -746,7 +794,7 @@ export class T3AgentRunner implements AgentRunner {
     this.project = options.project;
     this.billingProvider = options.billingProvider;
     this.resolveProject = options.resolveProject ?? (() => options.project);
-    this.promptBuilder = options.promptBuilder ?? buildPacketPrompt;
+    this.promptBuilder = options.promptBuilder;
     this.interrupt = options.interrupt;
     this.now = options.now ?? (() => new Date());
   }
@@ -754,16 +802,30 @@ export class T3AgentRunner implements AgentRunner {
   async launch(request: AgentLaunchRequest): Promise<AgentLaunchResult> {
     const title = mochiyaTitleTag(request.idempotencyKeyHash);
     const billing = await this.billingProvider(request.route);
+    const resolvedBin = this.adapter.peekResolvedBinary();
+    const prompt =
+      this.promptBuilder !== undefined
+        ? this.promptBuilder(request.packet)
+        : resolvedBin !== null && isWindowsShim(resolvedBin)
+          ? buildWindowsShimSafePacketPrompt(request.packet)
+          : buildPacketPrompt(request.packet);
     const started = await this.adapter.start({
       project: this.resolveProject(request.workspaceRef),
-      prompt: this.promptBuilder(request.packet),
+      prompt,
       route: request.route,
       providerOptions: request.providerOptions,
       billing,
       title,
       wait: false,
+      ...(request.runtimeMode === undefined ? {} : { runtimeMode: request.runtimeMode }),
     });
-    return { externalRunId: started.threadId, observedRoute: started.observedRoute, startedAt: started.startedAt };
+    return {
+      externalRunId: started.threadId,
+      observedRoute: started.observedRoute,
+      routeCheck: started.routeCheck,
+      observedRuntimeMode: started.observedRuntimeMode,
+      startedAt: started.startedAt,
+    };
   }
 
   async lookup(idempotencyKeyHash: string): Promise<AgentLookupResult> {
@@ -775,7 +837,14 @@ export class T3AgentRunner implements AgentRunner {
     if (rest.length > 0) return reject('lookup-ambiguous');
     try {
       const { state, observation } = await this.adapter.inspect(match.threadId);
-      return { found: true, externalRunId: match.threadId, state: toRunState(state), observedRoute: observation.observedRoute };
+      return {
+        found: true,
+        externalRunId: match.threadId,
+        state: toRunState(state),
+        observedRoute: observation.observedRoute,
+        routeCheck: observation.routeCheck,
+        observedRuntimeMode: observation.observedRuntimeMode,
+      };
     } catch {
       return { found: true, externalRunId: match.threadId, state: 'unknown', observedRoute: null };
     }

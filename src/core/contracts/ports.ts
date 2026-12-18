@@ -80,10 +80,55 @@ export interface AgentLaunchRequest {
   route: RouteKey;
   /** ルート別オプション（例: 推論強度に対応するオプション ID と値）。暗黙継承に依存しない。 */
   providerOptions: Record<string, string | boolean>;
+  /** 要求された権限モード（指定時は起動前・起動後の両方で照合し、保証できない経路は拒否する）。 */
+  runtimeMode?: string;
   packet: TaskPacket;
   isolation: 'worktree' | 'none';
   /** 作業ディレクトリの論理参照（絶対パスは永続化しない）。 */
   workspaceRef: string | null;
+}
+
+export type RouteCheckOutcome = 'matched' | 'mismatched' | 'unobserved';
+
+/** 既知の権限モード。配列の順序が権限の強さ（昇順）。 */
+export const RUNTIME_MODES = ['read-only', 'approval-required', 'auto-accept-edits', 'workspace-write', 'full-access'] as const;
+export type RuntimeMode = (typeof RUNTIME_MODES)[number];
+
+/** 既知モードのランク（大きいほど強い権限）。未知・非文字列は -1。 */
+export function runtimeModeRank(mode: unknown): number {
+  return typeof mode === 'string' ? (RUNTIME_MODES as readonly string[]).indexOf(mode) : -1;
+}
+
+/**
+ * 実スレッドの権限モードを、要求値・ポリシー上限と照合する。違反が無ければ `null`。
+ * - `runtime-mode-unknown`: 実値・要求値・上限のいずれかが未知
+ * - `runtime-mode-escalation`: 実値または要求値が上限を超える、または実値が要求値を超える
+ * - `runtime-mode-mismatch`: 実値が要求値より弱い（要求した権限で動かない）
+ */
+export function runtimeModeViolation(input: { actual: unknown; requested?: string | undefined; max?: string | undefined }): string | null {
+  const { actual, requested, max } = input;
+  if (requested === undefined && max === undefined) return null;
+  const actualRank = runtimeModeRank(actual);
+  if (actualRank < 0) return 'runtime-mode-unknown';
+  let maxRank = Number.POSITIVE_INFINITY;
+  if (max !== undefined) {
+    maxRank = runtimeModeRank(max);
+    if (maxRank < 0) return 'runtime-mode-unknown';
+    if (actualRank > maxRank) return 'runtime-mode-escalation';
+  }
+  if (requested !== undefined) {
+    const requestedRank = runtimeModeRank(requested);
+    if (requestedRank < 0) return 'runtime-mode-unknown';
+    if (requestedRank > maxRank) return 'runtime-mode-escalation';
+    if (actualRank > requestedRank) return 'runtime-mode-escalation';
+    if (actualRank < requestedRank) return 'runtime-mode-mismatch';
+  }
+  return null;
+}
+
+/** 外部プロセスを起動する前の確定拒否か（`T3AdapterRejectedError` / `UnsafeProcessArgumentError` 等）。 */
+export function isPreLaunchRejection(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { preLaunchRejected?: unknown }).preLaunchRejected === true;
 }
 
 export interface AgentLaunchResult {
@@ -91,6 +136,14 @@ export interface AgentLaunchResult {
   externalRunId: string;
   /** 起動後に観測した実際の実行先。観測できなければ null。 */
   observedRoute: RouteKey | null;
+  /**
+   * 起動後のルート照合結果（任意。未指定時は `observedRoute` の一致・null から判定する）。
+   * 推論強度が非標準値（例: `ultrathink`）で `observedRoute` が null の場合でも、モデル不一致等を
+   * `'mismatched'` として保持するために使う（RG-HIGH-5）。
+   */
+  routeCheck?: RouteCheckOutcome;
+  /** 起動後に観測した権限モード（観測できなければ null / undefined）。 */
+  observedRuntimeMode?: string | null;
   startedAt: string;
 }
 
@@ -101,6 +154,10 @@ export interface AgentLookupResult {
   externalRunId: string | null;
   state: AgentRunState;
   observedRoute: RouteKey | null;
+  /** 照合時のルート整合（`show` と `configure` の相互不一致等を `'mismatched'` として伝える）。 */
+  routeCheck?: RouteCheckOutcome;
+  /** 照合時に観測した権限モード。 */
+  observedRuntimeMode?: string | null;
 }
 
 export interface AgentRunner {

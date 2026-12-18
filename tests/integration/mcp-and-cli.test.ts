@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -870,17 +870,22 @@ describe('mochiya doctor: Linux / Windows / macOS モック環境 + 空白入り
     assert.equal(await runCli(['doctor', '--repo', bad], { stdout: new Capture(), stderr: err, binaryResolver: fixedResolver(null) }), 1);
   });
 
-  it('既定の PATH 解決器は空白入りディレクトリの実行ファイルを見つける（POSIX）', () => {
+  it('既定の PATH 解決器は空白入りディレクトリの実行ファイルを見つける（OS 共通）', () => {
     const bin = tempDir('bin dir');
-    const exe = join(bin, 't3');
-    writeFileSync(exe, '#!/bin/sh\n');
-    chmodSync(exe, 0o755);
-    const resolver = createPathBinaryResolver('linux');
-    assert.equal(resolver.resolve('t3', { PATH: `/nonexistent:${bin}` }), exe);
-    assert.equal(resolver.resolve('t3', { PATH: '/nonexistent' }), null);
-    writeFileSync(join(bin, 'noexec'), 'x');
-    chmodSync(join(bin, 'noexec'), 0o644);
-    assert.equal(resolver.resolve('noexec', { PATH: bin }), null);
+    const isWin = process.platform === 'win32';
+    const exeName = isWin ? 't3.cmd' : 't3';
+    const exe = join(bin, exeName);
+    writeFileSync(exe, isWin ? '@echo off\r\n' : '#!/bin/sh\n');
+    if (!isWin) chmodSync(exe, 0o755);
+    const missingDir = isWin ? 'C:\\__mochiya_nonexistent__' : '/nonexistent';
+    const resolver = createPathBinaryResolver(process.platform);
+    assert.equal(resolver.resolve('t3', { PATH: `${missingDir}${delimiter}${bin}` }), exe);
+    assert.equal(resolver.resolve('t3', { PATH: missingDir }), null);
+    if (!isWin) {
+      writeFileSync(join(bin, 'noexec'), 'x');
+      chmodSync(join(bin, 'noexec'), 0o644);
+      assert.equal(resolver.resolve('noexec', { PATH: bin }), null);
+    }
   });
 });
 
@@ -921,8 +926,10 @@ describe('mochiya plan --dry-run / run / mcp', () => {
     assert.equal(json.result.enforcementNotice, ENFORCEMENT_NOTICE);
     assert.equal(rec(json.result.decision).decisionId !== undefined, true);
     assert.equal(h.runner.launches.length, 0);
-    assert.ok(h.storage.decisions.listByRun(str(json.result.runId)).length >= 1, 'decision is persisted');
-    assert.equal(h.storage.runs.get(str(json.result.runId))?.status, 'RECEIVED', 'dry-run does not advance the run');
+    // R1-8: dry-run は SQLite（runs / tasks / decisions）を変更せず、後続の正式計画を妨げない
+    assert.equal(h.storage.runs.get(str(json.result.runId)), null, 'dry-run does not mutate runs table');
+    assert.equal(h.storage.tasks.get('task-cli-dry'), null, 'dry-run does not mutate tasks table');
+    assert.equal(h.storage.decisions.listByRun(str(json.result.runId)).length, 0, 'dry-run does not mutate decisions table');
     h.storage.close();
   });
 
@@ -1339,5 +1346,369 @@ describe('Wave 1A ↔ Wave 1B フルスタック結合 E2E（Stdio MCP ↔ Servi
     });
     const binCheck = report.checks.find((c) => c.id === 'binary');
     assert.equal(binCheck?.status, 'warn');
+  });
+});
+
+describe('Round 1 独立レビュー回帰（R1-1〜R1-11 結合テスト）', () => {
+  it('R1-1: 要求された runtimeMode が計画から起動ポートへ伝播し、CLI 不可は起動前拒否（予約解放）・起動後の権限昇格も即停止する', async () => {
+    // 1) CLI 経路（T3AgentRunner）は runtimeMode 指定時に起動前確定拒否し、予約・スロットを解放する
+    const dir = tempDir('r1-1-cli');
+    const storage = new SqliteStorage({ dbPath: join(dir, 'r11.sqlite') });
+    let spawned = 0;
+    const procRunner: ProcessRunner = {
+      async run() {
+        spawned += 1;
+        return { exitCode: 0, signal: null, stdout: '{}', stderr: '', timedOut: false, truncated: false, durationMs: 1 };
+      },
+    };
+    const liveCatalog: LiveCatalog = {
+      providers: [
+        {
+          providerInstanceId: 'provider-a',
+          enabled: true,
+          authStatus: 'authenticated',
+          options: [{ id: 'effort', type: 'enum', values: ['low', 'medium', 'high'] }],
+          models: [{ id: 'model-a' }],
+        },
+      ],
+    };
+    const adapter = new T3ThreadAdapter({
+      runner: procRunner,
+      resolver: { resolve: () => '/opt/t3' },
+      catalogSource: () => liveCatalog,
+      policy: { allowPaidApi: false, quota: { maxAgeSeconds: 300 } },
+      now: () => new Date(T0),
+    });
+    const runner = new T3AgentRunner({
+      adapter,
+      project: 'proj',
+      billingProvider: () => ({ class: 'subscription-verified', verifiedAt: T0, evidence: ['auth-status:subscription'] }),
+      now: () => new Date(T0),
+    });
+    const routeW = { ...routerRoute(ROUTE_A), runtimeModes: ['workspace-write'] };
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      runner,
+      catalog: { getCatalog: () => ({ catalogVersion: 'cat-1', routes: [routeW], runtimeModes: ['workspace-write'] }) },
+      now: () => new Date(T0),
+    });
+    service.quotaManager.ingestSnapshot(snapshot());
+    const planned = await service.planTask(planArgs('task-r11-cli', { task: { runtimeMode: 'workspace-write' } }));
+    assert.equal(planned.outcome, 'selected');
+    const disp = await service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-r11-cli',
+      planId: planned.planId,
+      idempotencyKey: 'r11-cli-1',
+      packet: packet('task-r11-cli'),
+    });
+    assert.equal(disp.ok, false);
+    assert.equal(disp.reason, 'PRE_LAUNCH_REJECTED');
+    assert.equal(spawned, 0, 'CLI must not be spawned when runtimeMode is unsupported');
+    assert.equal(service.quotaManager.activeSlotCount(), 0, 'pre-launch rejection releases slot');
+    storage.close();
+
+    // 2) 承認済み外部経路等で起動後の observedRuntimeMode が権限昇格（workspace-write 要求 → full-access 観測）したら Run を停止する
+    const escRunner: AgentRunner = {
+      async launch(req) {
+        assert.equal(req.runtimeMode, 'workspace-write');
+        return { externalRunId: 'ext-esc', observedRoute: req.route, routeCheck: 'matched', observedRuntimeMode: 'full-access', startedAt: T0 };
+      },
+      async lookup() {
+        return { found: false, externalRunId: null, state: 'unknown', observedRoute: null };
+      },
+      async cancel() {},
+    };
+    const escStorage = new SqliteStorage({ dbPath: ':memory:' });
+    const escService = new MochiyaOrchestratorService({
+      storage: escStorage,
+      policy,
+      models: MODELS,
+      runner: escRunner,
+      catalog: { getCatalog: () => ({ catalogVersion: 'cat-1', routes: [routeW], runtimeModes: ['workspace-write'] }) },
+      now: () => new Date(T0),
+    });
+    escService.quotaManager.ingestSnapshot(snapshot());
+    const p2 = await escService.planTask(planArgs('task-r11-esc', { task: { runtimeMode: 'workspace-write' } }));
+    const d2 = await escService.dispatchTask({
+      runId: p2.runId,
+      taskId: 'task-r11-esc',
+      planId: p2.planId,
+      idempotencyKey: 'r11-esc-1',
+      packet: packet('task-r11-esc'),
+    });
+    assert.equal(d2.ok, false);
+    assert.equal(d2.halted, true);
+    assert.equal(d2.reason, 'ROUTE_MISMATCH_HALTED');
+    escStorage.close();
+  });
+
+  it('R1-3: T3 show が別モデル + 非標準 effort（ultrathink）を返しても unobserved に落とさず Run を停止する', async () => {
+    const dir = tempDir('r1-3');
+    const storage = new SqliteStorage({ dbPath: join(dir, 'r13.sqlite') });
+    const procRunner: ProcessRunner = {
+      async run(_cmd, args) {
+        if (args[1] === 'start') {
+          return { exitCode: 0, signal: null, stdout: JSON.stringify({ threadId: 'mcp:r13', runId: 'r1', status: 'started' }), stderr: '', timedOut: false, truncated: false, durationMs: 1 };
+        }
+        if (args[1] === 'show') {
+          return {
+            exitCode: 0,
+            signal: null,
+            stdout: JSON.stringify({
+              thread: { threadId: 'mcp:r13', status: 'running', activeRunId: 'r1', providerInstanceId: 'provider-a', model: 'model-b', runtimeMode: 'workspace-write', pendingRequestCount: 0 },
+            }),
+            stderr: '',
+            timedOut: false,
+            truncated: false,
+            durationMs: 1,
+          };
+        }
+        return {
+          exitCode: 0,
+          signal: null,
+          stdout: JSON.stringify({ instanceId: 'provider-a', model: 'model-b', options: [{ id: 'effort', value: 'ultrathink' }] }),
+          stderr: '',
+          timedOut: false,
+          truncated: false,
+          durationMs: 1,
+        };
+      },
+    };
+    const liveCatalog: LiveCatalog = {
+      providers: [
+        {
+          providerInstanceId: 'provider-a',
+          enabled: true,
+          authStatus: 'authenticated',
+          options: [{ id: 'effort', type: 'enum', values: ['low', 'medium', 'high'] }],
+          models: [{ id: 'model-a' }, { id: 'model-b' }],
+        },
+      ],
+    };
+    const adapter = new T3ThreadAdapter({
+      runner: procRunner,
+      resolver: { resolve: () => '/opt/t3' },
+      catalogSource: () => liveCatalog,
+      policy: { allowPaidApi: false, quota: { maxAgeSeconds: 300 } },
+      now: () => new Date(T0),
+    });
+    const runner = new T3AgentRunner({
+      adapter,
+      project: 'proj',
+      billingProvider: () => ({ class: 'subscription-verified', verifiedAt: T0, evidence: ['auth-status:subscription'] }),
+      now: () => new Date(T0),
+    });
+    const service = new MochiyaOrchestratorService({
+      storage,
+      policy,
+      models: MODELS,
+      runner,
+      catalog: catalogOf([routerRoute(ROUTE_A), routerRoute(ROUTE_B)]),
+      now: () => new Date(T0),
+    });
+    service.quotaManager.ingestSnapshot(snapshot());
+    const planned = await service.planTask(planArgs('task-r13'));
+    const res = await service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-r13',
+      planId: planned.planId,
+      idempotencyKey: 'r13-1',
+      packet: packet('task-r13'),
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.halted, true);
+    assert.equal(res.routeCheck, 'mismatch');
+    assert.equal(res.reason, 'ROUTE_MISMATCH_HALTED');
+    storage.close();
+  });
+
+  it('R1-5: 応答喪失後の recoverOnRestart で lookup が別ルートを観測したら Run を停止し後続委譲を拒否する', async () => {
+    const runner = new MockRunner('throw');
+    const h = harness({ runner });
+    const planned = await h.service.planTask(planArgs('task-r15'));
+    const lost = await h.service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-r15',
+      planId: planned.planId,
+      idempotencyKey: 'r15-key',
+      packet: packet('task-r15'),
+    });
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    const keyHash = str(rec(lost.intent).idempotencyKeyHash);
+    runner.lookupResults.set(keyHash, { found: true, externalRunId: 'ext-wrong', state: 'running', observedRoute: ROUTE_B });
+
+    const recov = await h.service.recoverOnRestart();
+    assert.deepEqual(recov.haltedRuns, [str(planned.runId)]);
+    const status = h.service.getRunStatus({ runId: planned.runId });
+    assert.equal(status.halted, true);
+    assert.equal(rec(status.run).status, 'PAUSED');
+    // 後続の plan_task / dispatch_task は即座に RUN_HALTED_ROUTE_MISMATCH で拒否
+    const blocked = await h.service.planTask(planArgs('task-r15-next', { runId: planned.runId }));
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, 'RUN_HALTED_ROUTE_MISMATCH');
+    h.storage.close();
+  });
+
+  it('R1-6: 応答喪失後に lookup が起動済みを確認した cancelRun は予約を released ではなく settled にして控除を維持する', async () => {
+    const runner = new MockRunner('throw');
+    const h = harness({ runner });
+    const planned = await h.service.planTask(planArgs('task-r16'));
+    const lost = await h.service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-r16',
+      planId: planned.planId,
+      idempotencyKey: 'r16-key',
+      packet: packet('task-r16'),
+    });
+    assert.equal(lost.reason, 'LAUNCH_OUTCOME_UNKNOWN');
+    const keyHash = str(rec(lost.intent).idempotencyKeyHash);
+    runner.lookupResults.set(keyHash, { found: true, externalRunId: 'ext-live', state: 'running', observedRoute: ROUTE_A });
+
+    const cancelled = await h.service.cancelRun({ runId: planned.runId, reason: 'user-stop' });
+    assert.equal(cancelled.ok, true);
+    assert.deepEqual(runner.cancels, ['ext-live']);
+    const st = h.service.getRunStatus({ runId: planned.runId });
+    const reservations = st.reservations as Array<{ status: string }>;
+    assert.equal(reservations[0]?.status, 'settled', 'launched run must be settled (not released) on cancel');
+    assert.equal(h.service.quotaManager.activeSlotCount(), 0);
+    h.storage.close();
+  });
+
+  it('R1-7: 不正/重複 Content-Length フレーム（負値併記・改行付き重複）の本文は 0 回しか実行されない', async () => {
+    // 再現 A: 負値 Content-Length + 正常 Content-Length
+    const hA = harness();
+    const inA = new PassThrough();
+    const outA = new PassThrough();
+    let rawA = '';
+    outA.on('data', (c: Buffer) => (rawA += c.toString('utf8')));
+    const srvA = new MochiyaStdioMcpServer({ service: hA.service, input: inA, output: outA, log: null });
+    const doneA = srvA.start();
+    const bodyA = JSON.stringify({ jsonrpc: '2.0', id: 22, method: 'ping' });
+    inA.write(`Content-Length: -5\r\nContent-Length: ${Buffer.byteLength(bodyA)}\r\n\r\n${bodyA}`);
+    inA.end();
+    await doneA;
+    assert.match(rawA, /duplicate content-length|invalid content-length/);
+    assert.ok(!rawA.includes('"id":22'), 'malformed Content-Length body must NEVER execute');
+    hA.storage.close();
+
+    // 再現 B: 重複 Content-Length + 本文末尾改行（NDJSON 再解釈を許さない）
+    const hB = harness();
+    const inB = new PassThrough();
+    const outB = new PassThrough();
+    let rawB = '';
+    outB.on('data', (c: Buffer) => (rawB += c.toString('utf8')));
+    const srvB = new MochiyaStdioMcpServer({ service: hB.service, input: inB, output: outB, log: null });
+    const doneB = srvB.start();
+    const bodyB = JSON.stringify({ jsonrpc: '2.0', id: 23, method: 'ping' });
+    inB.write(`Content-Length: ${Buffer.byteLength(bodyB)}\r\nContent-Length: ${Buffer.byteLength(bodyB)}\r\n\r\n${bodyB}\n`);
+    inB.end();
+    await doneB;
+    assert.match(rawB, /duplicate content-length/);
+    assert.ok(!rawB.includes('"id":23'), 'duplicate Content-Length body must NEVER be re-parsed as NDJSON');
+    hB.storage.close();
+
+    // 正常系補強: Content-Type が Content-Length より前に来ても正しく受理する
+    const hC = harness();
+    const inC = new PassThrough();
+    const outC = new PassThrough();
+    let rawC = '';
+    outC.on('data', (c: Buffer) => (rawC += c.toString('utf8')));
+    const srvC = new MochiyaStdioMcpServer({ service: hC.service, input: inC, output: outC, log: null });
+    const doneC = srvC.start();
+    const bodyC = JSON.stringify({ jsonrpc: '2.0', id: 24, method: 'ping' });
+    inC.write(`Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(bodyC)}\r\n\r\n${bodyC}`);
+    inC.end();
+    await doneC;
+    assert.ok(rawC.includes('"id":24'));
+    hC.storage.close();
+  });
+
+  it('R1-8: dryRun: true の後で同じ taskId の正式 plan_task を実行しても TASK_RUN_MISMATCH にならない', async () => {
+    const h = harness();
+    const dry = await h.service.planTask(planArgs('task-r18', { dryRun: true }));
+    assert.equal(dry.ok, true);
+    assert.equal(dry.dryRun, true);
+    const formal = await h.service.planTask(planArgs('task-r18'));
+    assert.equal(formal.ok, true);
+    assert.equal(formal.outcome, 'selected');
+    h.storage.close();
+  });
+
+  it('R1-9: 同一冪等キーでも runId / taskId / planId / packet が異なる要求は IDEMPOTENCY_KEY_CONFLICT で拒否する', async () => {
+    const h = harness();
+    const p1 = await h.service.planTask(planArgs('task-r19-a'));
+    const p2 = await h.service.planTask(planArgs('task-r19-b'));
+    const first = await h.service.dispatchTask({
+      runId: p1.runId,
+      taskId: 'task-r19-a',
+      planId: p1.planId,
+      idempotencyKey: 'shared-idem-key',
+      packet: packet('task-r19-a'),
+    });
+    assert.equal(first.ok, true);
+    // 同一要求の再送は冪等成功
+    const replay = await h.service.dispatchTask({
+      runId: p1.runId,
+      taskId: 'task-r19-a',
+      planId: p1.planId,
+      idempotencyKey: 'shared-idem-key',
+      packet: packet('task-r19-a'),
+    });
+    assert.equal(replay.ok, true);
+    assert.equal(replay.reason, 'IDEMPOTENCY_KEY_EXISTS');
+    // 異なる taskId / runId / planId での再利用は衝突拒否
+    const conflict = await h.service.dispatchTask({
+      runId: p2.runId,
+      taskId: 'task-r19-b',
+      planId: p2.planId,
+      idempotencyKey: 'shared-idem-key',
+      packet: packet('task-r19-b'),
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.launched, false);
+    assert.equal(conflict.reason, 'IDEMPOTENCY_KEY_CONFLICT');
+    assert.equal(h.runner.launches.length, 1);
+    h.storage.close();
+  });
+
+  it('R1-10: 計画と異なる allowedPaths / objective / baseCommit を持つ TaskPacket を予約前に拒否する', async () => {
+    const h = harness();
+    const planned = await h.service.planTask(planArgs('task-r110'));
+    const badPath = await h.service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-r110',
+      planId: planned.planId,
+      idempotencyKey: 'r110-1',
+      packet: { ...packet('task-r110'), allowedPaths: ['src/b'] },
+    });
+    assert.equal(badPath.ok, false);
+    assert.equal(badPath.reason, 'INVALID_TASK_PACKET');
+
+    const badCommit = await h.service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-r110',
+      planId: planned.planId,
+      idempotencyKey: 'r110-2',
+      packet: { ...packet('task-r110'), baseCommit: 'def5678' },
+    });
+    assert.equal(badCommit.ok, false);
+    assert.equal(badCommit.reason, 'INVALID_TASK_PACKET');
+
+    const badObj = await h.service.dispatchTask({
+      runId: planned.runId,
+      taskId: 'task-r110',
+      planId: planned.planId,
+      idempotencyKey: 'r110-3',
+      packet: { ...packet('task-r110'), objective: 'different objective' },
+    });
+    assert.equal(badObj.ok, false);
+    assert.equal(badObj.reason, 'INVALID_TASK_PACKET');
+
+    assert.equal(h.runner.launches.length, 0);
+    assert.equal(h.service.quotaManager.activeSlotCount(), 0);
+    h.storage.close();
   });
 });

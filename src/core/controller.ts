@@ -13,7 +13,7 @@
  * - 失敗の分類と外部実行の終了確認は分ける。終了が確認されるまで attempt を終了させず、タスク排他を保つ。
  */
 import { randomBytes } from 'node:crypto';
-import type { AgentLaunchResult, AgentLookupResult, AgentRunner, Storage } from './contracts/ports.ts';
+import type { AgentLaunchResult, AgentLookupResult, AgentRunner, RouteCheckOutcome, Storage } from './contracts/ports.ts';
 import {
   DispatchIntentStatusSchema,
   RouteKeySchema,
@@ -162,9 +162,17 @@ export interface ObservedRunState {
 
 export interface IntentReconciliation {
   intentId: string;
+  runId: string;
+  taskId: string;
+  attemptId: string;
+  routeId: string;
   from: DispatchIntentStatus;
   to: DispatchIntentStatus;
   observed: AgentLookupResult['state'] | 'not-found' | 'lookup-failed' | 'no-runner';
+  found: boolean;
+  observedRoute: RouteKey | null;
+  routeCheck?: RouteCheckOutcome | undefined;
+  observedRuntimeMode?: string | null | undefined;
 }
 
 export interface RecoveryReport {
@@ -225,6 +233,8 @@ interface IntentTransitionOptions {
   externalRunId?: string | undefined;
   startedAt?: string;
   failureKind?: FailureKind | undefined;
+  /** `lookup` 等で外部実行の起動が確認済みのとき true（`startedAt` を補完して未起動扱いを防ぐ）。 */
+  launchedConfirmed?: boolean;
 }
 
 /** 観測された外部実行状態 → 意図の遷移先。`unknown` / 未発見は `UNKNOWN_OUTCOME`。 */
@@ -613,6 +623,9 @@ export class ControllerCore {
     for (const intent of pending) {
       let observed: ObservedRunState;
       let label: IntentReconciliation['observed'];
+      let observedRoute: RouteKey | null = null;
+      let routeCheck: RouteCheckOutcome | undefined;
+      let observedRuntimeMode: string | null | undefined;
       if (this.#runner === null) {
         observed = { state: 'unknown', found: false };
         label = 'no-runner';
@@ -621,6 +634,9 @@ export class ControllerCore {
           const found = await this.#runner.lookup(intent.idempotencyKeyHash);
           observed = { state: found.state, found: found.found, externalRunId: found.externalRunId };
           label = found.found ? found.state : 'not-found';
+          observedRoute = found.observedRoute;
+          routeCheck = found.routeCheck;
+          observedRuntimeMode = found.observedRuntimeMode;
         } catch {
           observed = { state: 'unknown', found: false };
           label = 'lookup-failed';
@@ -639,10 +655,26 @@ export class ControllerCore {
         if (!canTransitionDispatchIntent(current.status, target) && !canReconcileViaDispatched) {
           return { from: current.status, to: current.status };
         }
-        this.#reconcileTo(current, target, { externalRunId: observed.externalRunId ?? undefined });
+        this.#reconcileTo(current, target, {
+          externalRunId: observed.externalRunId ?? undefined,
+          launchedConfirmed: observed.found === true,
+        });
         return { from: current.status, to: target };
       });
-      reconciliations.push({ intentId: intent.intentId, from, to, observed: label });
+      reconciliations.push({
+        intentId: intent.intentId,
+        runId: intent.runId,
+        taskId: intent.taskId,
+        attemptId: intent.attemptId,
+        routeId: intent.routeId,
+        from,
+        to,
+        observed: label,
+        found: observed.found === true,
+        observedRoute,
+        ...(routeCheck === undefined ? {} : { routeCheck }),
+        ...(observedRuntimeMode === undefined ? {} : { observedRuntimeMode }),
+      });
     }
 
     return { inspected: pending.length, reconciliations, relaunched: 0 };
@@ -871,7 +903,9 @@ export class ControllerCore {
     if (attempt === null) return;
     const outcome = attemptOutcomeFor(target);
     const patch: Partial<Omit<AttemptRecord, 'attemptId' | 'runId' | 'taskId'>> = { status: outcome.status };
-    if (target === 'DISPATCHED' && attempt.startedAt === null) patch.startedAt = options.startedAt ?? at;
+    if ((target === 'DISPATCHED' || options.launchedConfirmed === true) && attempt.startedAt === null) {
+      patch.startedAt = options.startedAt ?? at;
+    }
     if (target === 'RECONCILED_FAILED') patch.failureKind = options.failureKind ?? attempt.failureKind ?? 'unknown';
     if (target === 'CANCELLED') patch.failureKind = 'cancelled';
     if (target === 'RECONCILED_COMPLETED') patch.failureKind = null;

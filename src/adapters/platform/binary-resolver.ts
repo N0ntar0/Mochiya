@@ -121,6 +121,11 @@ function stripQuotes(dir: string): string {
   return trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1) : trimmed;
 }
 
+function hasWindowsExecutableExt(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return WINDOWS_EXECUTABLE_EXTS.some((ext) => lower.endsWith(ext));
+}
+
 /** `PlatformBinaryResolver` の実装。インスタンスは状態を持たない（毎回の解決で再探索する）。 */
 export class PlatformBinaryResolver implements BinaryResolver {
   private readonly deps: ResolveDeps;
@@ -147,9 +152,12 @@ export class PlatformBinaryResolver implements BinaryResolver {
     const p = pathFor(deps.platform);
 
     const overrideVar = overrideEnvVarName(name);
-    const override = (deps.env[overrideVar] ?? '').trim();
-    if (override !== '') {
-      return p.isAbsolute(override) && this.usable(deps, override) ? override : null;
+    const rawOverride = deps.env[overrideVar];
+    if (rawOverride !== undefined && rawOverride !== '') {
+      const override = rawOverride.trim();
+      if (override === '' || !p.isAbsolute(override)) return null;
+      if (deps.platform === 'win32' && !hasWindowsExecutableExt(override)) return null;
+      return this.usable(deps, override) ? override : null;
     }
 
     const names = this.fileNames(deps, name);
@@ -178,6 +186,7 @@ export class PlatformBinaryResolver implements BinaryResolver {
 
   private fileNames(deps: ResolveDeps, name: string): string[] {
     if (deps.platform !== 'win32') return [name];
+    if (hasWindowsExecutableExt(name)) return [name];
     return windowsExtensions(deps.env).map((ext) => `${name}${ext}`);
   }
 

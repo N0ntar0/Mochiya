@@ -138,6 +138,17 @@ export interface AdmittedRoute {
 
 /** CLI 引数・スレッド ID に使う識別子の許可文字（先頭 `-` 禁止でオプション注入を防ぐ）。 */
 const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
+/**
+ * T3 のスレッド ID（`t3 thread start` が返す `threadId`。Mochiya の `externalRunId`）の許可形式。
+ *
+ * **検査は文字種・長さだけ**（先頭は英数字・以降は英数字と `._:-`・128 文字以内）で、CLI 引数への注入を防ぐ目的に限る。
+ * 実際の T3 のスレッド ID の形式は未検証のため、これ以上は絞っていない（AO-016 R4-4）。この検査は値が秘密でないことを保証しない。
+ *
+ * **信頼境界の例外**: スレッド ID は、再起動後の照合・取消（`show` / `configure` / `cancel` の引数）で同じスレッドを指す
+ * 照合キーなので、意図の外部実行 ID として DB・応答に**平文のまま**保持する（ハッシュ化すると照合できない）。秘密値ではなく、
+ * **T3 が発行した識別子だけ**を前提とする（ユーザー入力や他ツールの出力から作った値を渡さない）。同じ流れで T3 が観測する
+ * 他の値（実 provider / model / 権限モード等）は保持せず、サービス境界で許可リスト・不可逆ハッシュに置き換わる。
+ */
 const SAFE_THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ProviderOptionsSchema = z.record(z.string(), z.union([z.string(), z.boolean()]));
 
@@ -375,6 +386,10 @@ function positional(text: string): string {
   return text.startsWith('-') ? `\n${text}` : text;
 }
 
+/**
+ * スレッド ID の文字種・長さの検査（`SAFE_THREAD_ID`）。秘密でないことの検査ではない: スレッド ID は T3 が発行した
+ * 照合キーとして平文で保持する前提の値だけを通す（信頼境界の例外。理由は `SAFE_THREAD_ID` の説明を参照）。
+ */
 function assertSafeThreadId(threadId: unknown): string {
   if (typeof threadId !== 'string' || !SAFE_THREAD_ID.test(threadId)) return reject('unsafe-argument');
   return threadId;
@@ -777,7 +792,7 @@ export interface FrozenLaunch {
   billing: BillingEvidence;
   /** 凍結済みのライブカタログ。起動の照合はこれだけを読む。 */
   catalog: unknown;
-  /** 起動の直前に同期で呼ぶ最終確認。凍結後に観測・スナップショットが変わった／鮮度が切れたなら事前拒否を投げる。 */
+  /** 起動の直前に同期で呼ぶ最終確認。凍結後に観測・スナップショットが変わった／鮮度が切れた／サービスの起動許可が撤回されたなら事前拒否を投げる。 */
   assertUnchanged: () => void;
 }
 
@@ -860,6 +875,7 @@ export class T3AgentRunner implements AgentRunner {
       ...(request.runtimeMode === undefined ? {} : { runtimeMode: request.runtimeMode }),
     });
     return {
+      // T3 が発行したスレッド ID。照合キーとして平文で保持される信頼境界の例外（`SAFE_THREAD_ID` の説明を参照）
       externalRunId: started.threadId,
       observedRoute: started.observedRoute,
       observedModel: started.observed === null ? null : { providerInstanceId: started.observed.providerInstanceId, modelId: started.observed.model },

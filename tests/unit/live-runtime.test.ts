@@ -1,0 +1,634 @@
+/**
+ * AO-016 単体テスト: T3 `orchestrator_capabilities` スナップショットの取り込みと `--live` 実行時構成。
+ *
+ * - スナップショット: 厳格検証・未知フィールドの除去・オプション分類（boolean / enum / 落とす）・authStatus の fail-closed・
+ *   鮮度（stale → catalog-missing）・固定理由コード（入力値を echo しない）・古いスナップショットでの上書き拒否
+ * - ライブ構成（`createLiveContext`）: ルート導出（snapshot × models.yaml × 課金根拠）、プローブの最小 60 秒間隔、
+ *   失敗・binary 不在・API キー環境での `unknown` / `paid-api` 除外、診断（doctor 入力）に秘密値・個人識別子が出ないこと
+ * - CLI 引数: `--live` / `--catalog`（`--catalog` 単独は使い方の誤り）
+ *
+ * 実 LLM・実 CLI・プロバイダー認証・契約使用量は使わない（モックの ProcessRunner / BinaryResolver と匿名 fixture のみ）。
+ * プロバイダー ID・プール ID・モデル ID はすべて匿名の合成値。
+ * 実行: node --test tests/unit/live-runtime.test.ts
+ */
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  CatalogSnapshotStore,
+  isSnapshotFresh,
+  parseCapabilitiesSnapshot,
+  snapshotToLiveCatalog,
+  submitCatalogSnapshot,
+} from '../../src/adapters/t3/capabilities-snapshot.ts';
+import { validateRouteAgainstCatalog } from '../../src/adapters/t3/catalog.ts';
+import { createLiveContext, LIVE_PROBE_MIN_INTERVAL_SECONDS } from '../../src/cli/live-runtime.ts';
+import type { LiveContext } from '../../src/cli/live-runtime.ts';
+import { offlineCatalog, parseArgs } from '../../src/cli/index.ts';
+import { loadPolicyConfig } from '../../src/core/config/loader.ts';
+import type { BinaryResolver, ProcessRunOptions, ProcessRunResult, ProcessRunner } from '../../src/core/contracts/ports.ts';
+import type { BillingEvidence, ModelsConfig, PolicyConfig } from '../../src/core/contracts/schemas.ts';
+import type { RouterRoute } from '../../src/core/router/router.ts';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const policy: PolicyConfig = loadPolicyConfig(join(repoRoot, 'config', 'policies.yaml'));
+const tempRoot = mkdtempSync(join(tmpdir(), 'mochiya ao016 unit '));
+after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+const T0 = new Date('2026-12-18T00:00:00.000Z');
+const MAX_AGE = policy.quota.maxAgeSeconds;
+
+// 秘密値・個人識別子マーカー（出力のどこにも出てはならない）
+const EMAIL = 'synthetic.person@example.invalid';
+const TOKEN = 'sk-ant-api03-SYNTHETICTOKEN0123456789abcdef';
+const MARK_INPUT = 'INPUTECHOMARKER0123456789';
+const MARK_DISPLAY = 'DISPLAYNAMEMARKER0123456789';
+
+// ---------------------------------------------------------------------------
+// fixture
+// ---------------------------------------------------------------------------
+
+/** 匿名の `orchestrator_capabilities` 生出力（未知フィールドを含む）。 */
+function rawCapabilities(): Record<string, unknown> {
+  return {
+    providers: [
+      {
+        providerInstanceId: 'provider-a',
+        driverKind: 'driver-a',
+        displayName: MARK_DISPLAY,
+        models: [
+          {
+            id: 'model-a',
+            label: 'Model A',
+            options: [
+              { id: 'effort', values: ['low', 'medium', 'high'], default: 'medium' },
+              { id: 'fastMode', values: [false, true] },
+              { id: 'mixed', values: ['x', true] },
+              { id: 'empty', values: [] },
+            ],
+          },
+          { id: 'model-plain' },
+        ],
+        omittedModels: 0,
+        runtimeModes: ['full-access', 'approval-required'],
+        canRunChildTask: true,
+        canRunCrossProviderChildTask: true,
+        constraints: [],
+      },
+      {
+        providerInstanceId: 'provider-b',
+        driverKind: 'driver-b',
+        displayName: 'B',
+        models: [{ id: 'model-b', options: [{ id: 'effort', values: ['low', 'high'] }] }],
+        canRunChildTask: true,
+        canRunCrossProviderChildTask: false,
+        constraints: [],
+      },
+      {
+        providerInstanceId: 'provider-c',
+        driverKind: 'driver-c',
+        displayName: 'C',
+        models: [{ id: 'model-c', options: [{ id: 'effort', values: ['low', 'high'] }] }],
+        canRunChildTask: false,
+        canRunCrossProviderChildTask: false,
+        constraints: ['Provider instance is disabled.'],
+      },
+    ],
+    features: { someFlag: true },
+    runtimeMode: 'full-access',
+  };
+}
+
+const MODELS: ModelsConfig = {
+  pools: [
+    { id: 'pool-a', requiredWindowIds: ['session', 'weekly_all'] },
+    { id: 'pool-b', requiredWindowIds: ['primary', 'secondary'] },
+  ],
+  bindings: [
+    { match: { providerInstanceId: 'provider-a' }, accountPoolId: 'pool-a' },
+    { match: { providerInstanceId: 'provider-b' }, accountPoolId: 'pool-b' },
+  ],
+  scopeAliases: [],
+  routes: { defaults: { allowedInvocations: ['interactive'] } },
+  profiles: [
+    { providerInstanceId: 'provider-a', modelId: 'model-a', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 80 } },
+    { providerInstanceId: 'provider-a', modelId: 'model-missing', tier: 3, capabilities: ['ui'], suitabilityPriors: { feature: 50 } },
+    { providerInstanceId: 'provider-a', modelId: 'model-plain', tier: 2, capabilities: [], suitabilityPriors: {} },
+    { providerInstanceId: 'provider-b', modelId: 'model-b', tier: 3, capabilities: ['db'], suitabilityPriors: { bugfix: 70 } },
+    { providerInstanceId: 'provider-c', modelId: 'model-c', tier: 3, capabilities: [], suitabilityPriors: {} },
+  ],
+  estimatePriors: { byImplementationLoad: { '1': { session: [0.5, 1, 2], weekly: [0.1, 0.2, 0.5] } } },
+  preferences: { prefer: [] },
+};
+
+const KINDS = { 'provider-a': 'claude', 'provider-b': 'codex' } as const;
+
+interface Call {
+  command: string;
+  args: readonly string[];
+  options: ProcessRunOptions | undefined;
+}
+
+type Handler = (call: Call) => Partial<ProcessRunResult> | Error;
+
+function result(overrides: Partial<ProcessRunResult>): ProcessRunResult {
+  return { exitCode: 0, signal: null, stdout: '', stderr: '', timedOut: false, truncated: false, durationMs: 1, ...overrides };
+}
+
+function mockRunner(handler: Handler): { runner: ProcessRunner; calls: Call[] } {
+  const calls: Call[] = [];
+  const runner: ProcessRunner = {
+    async run(command, args, options) {
+      const call = { command, args, options };
+      calls.push(call);
+      const reply = handler(call);
+      if (reply instanceof Error) throw reply;
+      return result(reply);
+    },
+  };
+  return { runner, calls };
+}
+
+const resolver: BinaryResolver = { resolve: (name) => (['claude', 'codex', 'agy', 't3'].includes(name) ? `/opt/bin/${name}` : null) };
+const missingResolver: BinaryResolver = { resolve: () => null };
+
+function usageEvent(): string {
+  const limits = [
+    { kind: 'session', group: 'session', percent: 2, resets_at: '2026-12-18T03:00:00+00:00', scope: null },
+    { kind: 'weekly_all', group: 'weekly', percent: 11, resets_at: '2026-12-19T22:00:00+00:00', scope: null },
+  ];
+  const events = [
+    { type: 'system', subtype: 'init', apiKeySource: 'none', model: '<synthetic>' },
+    {
+      type: 'assistant',
+      message: { model: '<synthetic>', usage: { input_tokens: 0, output_tokens: 0 } },
+      usage_report: { session: { total_cost_usd: 0 }, rate_limits: { limits, extra_usage: { is_enabled: false } } },
+    },
+  ];
+  return events.map((e) => JSON.stringify(e)).join('\n') + '\n';
+}
+
+function codexAppServer(): string {
+  const limit = {
+    limitId: 'main_limit',
+    primary: { usedPercent: 32, windowDurationMins: 300, resetsAt: 1797551028 },
+    secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: 1798069529 },
+    credits: { hasCredits: false, unlimited: false, balance: '0' },
+    planType: 'plus',
+  };
+  return [
+    JSON.stringify({ id: 1, result: { userAgent: 'synthetic/0.0.0' } }),
+    JSON.stringify({ id: 2, result: { ordinaryUsageAllowed: true, rateLimits: limit, rateLimitsByLimitId: { main_limit: limit } } }),
+  ].join('\n') + '\n';
+}
+
+interface ProviderBehavior {
+  claudeLoggedIn?: boolean;
+  codexLogin?: string;
+  failAll?: boolean;
+}
+
+/** プロバイダー CLI（0 トークンの状態確認コマンド）のモック。出力に個人識別子・秘密値を意図的に混ぜる。 */
+function providerHandler(b: ProviderBehavior = {}): Handler {
+  return ({ command, args }) => {
+    if (b.failAll === true) return Object.assign(new Error(`boom ${EMAIL} ${TOKEN}`), { code: 'ENOENT' });
+    if (command.endsWith('/claude')) {
+      if (args.includes('/usage')) return { stdout: usageEvent(), stderr: `Authorization: Bearer ${TOKEN}` };
+      if (args[0] === 'auth') {
+        return {
+          stdout: JSON.stringify(
+            b.claudeLoggedIn === false
+              ? { loggedIn: false, email: EMAIL }
+              : { loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max', email: EMAIL, orgName: MARK_DISPLAY },
+          ),
+        };
+      }
+    }
+    if (command.endsWith('/codex')) {
+      if (args[0] === 'login') return { stdout: b.codexLogin ?? `Logged in using ChatGPT (${EMAIL}) token=${TOKEN}`, stderr: '' };
+      if (args[0] === 'app-server') return { stdout: codexAppServer() };
+    }
+    return { exitCode: 1, stderr: `unsupported ${EMAIL}` };
+  };
+}
+
+/** テスト用の可変時計。 */
+function clock(start: Date = T0): { now: () => Date; advance(seconds: number): void } {
+  let t = start.getTime();
+  return { now: () => new Date(t), advance: (s) => void (t += s * 1000) };
+}
+
+function makeContext(
+  h: Handler,
+  opts: { c?: ReturnType<typeof clock>; env?: Record<string, string | undefined>; resolver?: BinaryResolver } = {},
+): { ctx: LiveContext; calls: Call[]; c: ReturnType<typeof clock> } {
+  const c = opts.c ?? clock();
+  const { runner, calls } = mockRunner(h);
+  const ctx = createLiveContext({
+    repoRoot,
+    policy,
+    models: MODELS,
+    offlineCatalog,
+    runner,
+    resolver: opts.resolver ?? resolver,
+    env: opts.env ?? {},
+    now: c.now,
+    providerKinds: KINDS,
+  });
+  return { ctx, calls, c };
+}
+
+function submit(ctx: LiveContext, c: { now: () => Date }, raw: unknown = rawCapabilities(), capturedAt: string = c.now().toISOString()): void {
+  const res = ctx.catalogSubmission.submit({ capabilities: raw, capturedAt }) as { ok: boolean };
+  assert.equal(res.ok, true, JSON.stringify(res));
+}
+
+const routeIds = (routes: RouterRoute[]): string[] => routes.map((r) => r.routeId).sort();
+const subscription = (verifiedAt = T0.toISOString()): BillingEvidence => ({ class: 'subscription-verified', verifiedAt, evidence: ['auth-status:subscription'] });
+
+// ---------------------------------------------------------------------------
+// スナップショットの取り込み
+// ---------------------------------------------------------------------------
+
+describe('capabilities-snapshot: 正規化と厳格検証', () => {
+  it('生出力を正規化する: boolean / enum は採用し、混在・空のオプションは落とす。未知フィールドは取り除く', () => {
+    const parsed = parseCapabilitiesSnapshot(rawCapabilities(), T0.toISOString(), T0);
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    const a = parsed.snapshot.providers.find((p) => p.providerInstanceId === 'provider-a');
+    assert.ok(a);
+    const modelA = a.models.find((m) => m.id === 'model-a');
+    assert.deepEqual(modelA?.options, [
+      { id: 'effort', type: 'enum', values: ['low', 'medium', 'high'] },
+      { id: 'fastMode', type: 'boolean' },
+    ]);
+    assert.deepEqual(a.models.find((m) => m.id === 'model-plain')?.options, []);
+    assert.deepEqual(a.runtimeModes, ['approval-required', 'full-access']);
+    assert.equal(parsed.snapshot.capturedAt, T0.toISOString());
+    // 表示名・機能フラグ・制約文言などの未知／不要フィールドは保持しない
+    const text = JSON.stringify(parsed.snapshot);
+    for (const dropped of [MARK_DISPLAY, 'Model A', 'someFlag', 'disabled', 'features', 'displayName']) assert.ok(!text.includes(dropped), `kept ${dropped}`);
+  });
+
+  it('無効化制約または canRunChildTask=false のプロバイダーは enabled=false', () => {
+    const parsed = parseCapabilitiesSnapshot(rawCapabilities(), undefined, T0);
+    assert.ok(parsed.ok);
+    if (!parsed.ok) return;
+    const enabled = Object.fromEntries(parsed.snapshot.providers.map((p) => [p.providerInstanceId, p.enabled]));
+    assert.deepEqual(enabled, { 'provider-a': true, 'provider-b': true, 'provider-c': false });
+
+    const raw = rawCapabilities();
+    // 制約文言だけが無効を示し canRunChildTask は true のケースも無効扱い
+    (raw.providers as Array<Record<string, unknown>>)[1] = { ...(raw.providers as Array<Record<string, unknown>>)[1], constraints: ['Provider instance is disabled.'] };
+    const second = parseCapabilitiesSnapshot(raw, undefined, T0);
+    assert.ok(second.ok);
+    if (second.ok) assert.equal(second.snapshot.providers[1]?.enabled, false);
+  });
+
+  it('authStatus: 有効かつ課金根拠が subscription-verified のプロバイダーだけ authenticated（それ以外は unknown = fail-closed）', () => {
+    const parsed = parseCapabilitiesSnapshot(rawCapabilities(), undefined, T0);
+    assert.ok(parsed.ok);
+    if (!parsed.ok) return;
+    const live = snapshotToLiveCatalog(parsed.snapshot, (id) => id === 'provider-a' || id === 'provider-c');
+    const status = Object.fromEntries(live.providers.map((p) => [p.providerInstanceId, p.authStatus]));
+    // provider-c は検証済みでも無効なので unknown、provider-b は未検証なので unknown
+    assert.deepEqual(status, { 'provider-a': 'authenticated', 'provider-b': 'unknown', 'provider-c': 'unknown' });
+    assert.deepEqual(validateRouteAgainstCatalog(live, { providerInstanceId: 'provider-b', modelId: 'model-b' }, { effort: 'low' }), { ok: false, reason: 'provider-unauthenticated' });
+    assert.deepEqual(validateRouteAgainstCatalog(live, { providerInstanceId: 'provider-c', modelId: 'model-c' }, { effort: 'low' }), { ok: false, reason: 'provider-disabled' });
+    assert.deepEqual(validateRouteAgainstCatalog(live, { providerInstanceId: 'provider-a', modelId: 'model-a' }, { effort: 'xhigh' }), { ok: false, reason: 'option-value-unsupported' });
+    assert.deepEqual(validateRouteAgainstCatalog(live, { providerInstanceId: 'provider-a', modelId: 'model-a' }, { effort: 'high' }), { ok: true });
+  });
+
+  it('不正な入力は固定の理由コードだけを返し、入力値（マーカー）を echo しない', () => {
+    const duplicate = rawCapabilities();
+    (duplicate.providers as unknown[]).push((duplicate.providers as unknown[])[0]);
+    const cases: Array<[string, unknown, string | undefined, string]> = [
+      ['非オブジェクト', `${MARK_INPUT}`, undefined, 'capabilities-invalid'],
+      ['providers が配列でない', { providers: MARK_INPUT }, undefined, 'capabilities-invalid'],
+      ['必須フィールド欠落', { providers: [{ providerInstanceId: MARK_INPUT }] }, undefined, 'capabilities-invalid'],
+      ['型違い', { providers: [{ providerInstanceId: 'p', driverKind: 'd', models: [{ id: 1 }], canRunChildTask: MARK_INPUT, constraints: [] }] }, undefined, 'capabilities-invalid'],
+      ['プロバイダー重複', duplicate, undefined, 'capabilities-invalid'],
+      ['capturedAt が日時でない', rawCapabilities(), MARK_INPUT, 'captured-at-invalid'],
+      ['capturedAt が未来', rawCapabilities(), '2026-12-18T00:00:01.000Z', 'captured-at-in-future'],
+    ];
+    for (const [name, raw, capturedAt, reason] of cases) {
+      const parsed = parseCapabilitiesSnapshot(raw, capturedAt, T0);
+      assert.deepEqual(parsed, { ok: false, reason }, name);
+      assert.ok(!JSON.stringify(parsed).includes(MARK_INPUT), `${name}: echoed input`);
+    }
+  });
+
+  it('鮮度: maxAge 以内は fresh、超過・未来は fresh ではない。ストアは鮮度切れを返さない（catalog-missing）', () => {
+    const snapshot = { capturedAt: T0.toISOString() };
+    const at = (s: number): Date => new Date(T0.getTime() + s * 1000);
+    assert.equal(isSnapshotFresh(snapshot, at(0), MAX_AGE), true);
+    assert.equal(isSnapshotFresh(snapshot, at(MAX_AGE), MAX_AGE), true);
+    assert.equal(isSnapshotFresh(snapshot, at(MAX_AGE + 1), MAX_AGE), false);
+    assert.equal(isSnapshotFresh(snapshot, at(-1), MAX_AGE), false);
+
+    const store = new CatalogSnapshotStore();
+    assert.equal(store.current(T0, MAX_AGE), null);
+    assert.deepEqual(store.submit(rawCapabilities(), T0.toISOString(), { now: T0, maxAgeSeconds: MAX_AGE }), { ok: true, capturedAt: T0.toISOString(), providerCount: 3 });
+    assert.ok(store.current(at(MAX_AGE), MAX_AGE));
+    assert.equal(store.current(at(MAX_AGE + 1), MAX_AGE), null);
+    assert.ok(store.latest(), '鮮度切れでも診断用には保持している');
+  });
+
+  it('取り込み時点で既に鮮度切れ / 保持中より古い / 不正な提出は拒否し、保持中のスナップショットを変えない', () => {
+    const store = new CatalogSnapshotStore();
+    const accept = { now: T0, maxAgeSeconds: MAX_AGE };
+    const stale = new Date(T0.getTime() - (MAX_AGE + 1) * 1000).toISOString();
+    assert.deepEqual(store.submit(rawCapabilities(), stale, accept), { ok: false, reason: 'snapshot-stale' });
+
+    const first = new Date(T0.getTime() - 10_000).toISOString();
+    assert.ok(store.submit(rawCapabilities(), first, accept).ok);
+    const older = new Date(T0.getTime() - 20_000).toISOString();
+    assert.deepEqual(store.submit(rawCapabilities(), older, accept), { ok: false, reason: 'snapshot-older-than-current' });
+    assert.deepEqual(store.submit({ providers: 'broken' }, T0.toISOString(), accept), { ok: false, reason: 'capabilities-invalid' });
+    assert.equal(store.latest()?.capturedAt, first, '失敗した提出で置き換わらない');
+  });
+
+  it('submitCatalogSnapshot: 余分なキー・欠落は arguments-invalid、成功は persisted:false と鮮度を返す（入力を echo しない）', () => {
+    const store = new CatalogSnapshotStore();
+    const accept = { now: T0, maxAgeSeconds: MAX_AGE };
+    for (const args of [{}, { capabilities: 'x' }, { capabilities: {}, extra: MARK_INPUT }, null, [MARK_INPUT]]) {
+      const res = submitCatalogSnapshot(store, args, accept);
+      assert.deepEqual(res, { ok: false, reason: 'arguments-invalid' });
+    }
+    const bad = submitCatalogSnapshot(store, { capabilities: { providers: MARK_INPUT } }, accept);
+    assert.deepEqual(bad, { ok: false, reason: 'capabilities-invalid' });
+    assert.ok(!JSON.stringify(bad).includes(MARK_INPUT));
+    const ok = submitCatalogSnapshot(store, { capabilities: rawCapabilities() }, accept);
+    assert.deepEqual(ok, { ok: true, accepted: true, capturedAt: T0.toISOString(), providerCount: 3, maxAgeSeconds: MAX_AGE, persisted: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ライブ構成: ルート導出・課金・プローブ
+// ---------------------------------------------------------------------------
+
+describe('createLiveContext: ルート導出', () => {
+  it('スナップショットなし / 鮮度切れは全ルート catalog-missing（offline）で、外部プロセスを 1 つも起動しない', async () => {
+    const { ctx, calls, c } = makeContext(providerHandler());
+    const none = await ctx.catalogProvider.getCatalog();
+    assert.equal(none.catalogVersion, 'offline');
+    assert.ok(none.routes.length > 0 && none.routes.every((r) => !r.availability.inLiveCatalog && r.billing.class === 'unknown'));
+
+    submit(ctx, c);
+    c.advance(MAX_AGE + 1);
+    const stale = await ctx.catalogProvider.getCatalog();
+    assert.equal(stale.catalogVersion, 'offline');
+    assert.ok(stale.routes.every((r) => !r.availability.inLiveCatalog));
+    assert.equal(calls.length, 0, 'スナップショットが無効なら課金・使用量プローブも起動しない');
+  });
+
+  it('モデル×推論強度のうちカタログに存在し validateRouteAgainstCatalog を通るルートだけを導出する（課金は検証済みの根拠）', async () => {
+    const { ctx, calls, c } = makeContext(providerHandler());
+    submit(ctx, c);
+    const catalog = await ctx.catalogProvider.getCatalog();
+
+    // model-a: effort enum [low, medium, high] ∩ autoEffortLevels。model-missing / model-plain（effort なし）/ provider-c（無効）は無し
+    assert.deepEqual(routeIds(catalog.routes), [
+      'provider-a::model-a::high',
+      'provider-a::model-a::low',
+      'provider-a::model-a::medium',
+      'provider-b::model-b::high',
+      'provider-b::model-b::low',
+    ]);
+    for (const r of catalog.routes) {
+      assert.deepEqual(r.providerOptions, { effort: r.reasoningEffort });
+      assert.equal(r.billing.class, 'subscription-verified');
+      assert.deepEqual(r.availability, { inLiveCatalog: true, providerEnabled: true, authenticated: true, optionValuesSupported: true });
+      assert.equal(r.catalogVersion, `t3-capabilities@${T0.toISOString()}`);
+      assert.deepEqual(r.usagePool.modelScopedPoolIds, []);
+    }
+    const a = catalog.routes.find((r) => r.routeId === 'provider-a::model-a::high');
+    assert.equal(a?.usagePool.accountPoolId, 'pool-a');
+    assert.equal(a?.profile?.tier, 3);
+    // 起動経路（CLI）で確認できない runtimeMode は公開しない
+    assert.equal(a?.runtimeModes, undefined);
+    assert.deepEqual(catalog.runtimeModes, []);
+    assert.ok(calls.length > 0, 'ライブ構成ではプローブ（0 トークンの状態確認）を実行する');
+    assert.ok(calls.every((x) => ['/opt/bin/claude', '/opt/bin/codex'].includes(x.command)));
+  });
+
+  it('カタログに無い推論強度の値・オプションが無いモデル・無効なプロバイダーのルートは作らない', async () => {
+    const raw = rawCapabilities();
+    const providers = raw.providers as Array<{ models: Array<{ options?: unknown }> }>;
+    providers[0]!.models[0]!.options = [{ id: 'effort', values: ['low'] }];
+    providers[1]!.models[0]!.options = [{ id: 'fastMode', values: [false, true] }];
+    const { ctx, c } = makeContext(providerHandler());
+    submit(ctx, c, raw);
+    assert.deepEqual(routeIds((await ctx.catalogProvider.getCatalog()).routes), ['provider-a::model-a::low']);
+  });
+
+  it('課金が unknown（未ログイン）/ paid-api（API キー環境）のプロバイダーはルートが作られず、プローブ失敗も unknown 扱い', async () => {
+    const unknown = makeContext(providerHandler({ claudeLoggedIn: false }));
+    submit(unknown.ctx, unknown.c);
+    assert.deepEqual(routeIds((await unknown.ctx.catalogProvider.getCatalog()).routes), ['provider-b::model-b::high', 'provider-b::model-b::low']);
+
+    const paid = makeContext(providerHandler(), { env: { ANTHROPIC_API_KEY: 'x', OPENAI_API_KEY: 'y' } });
+    submit(paid.ctx, paid.c);
+    assert.deepEqual((await paid.ctx.catalogProvider.getCatalog()).routes, []);
+
+    const failing = makeContext(providerHandler({ failAll: true }));
+    submit(failing.ctx, failing.c);
+    assert.deepEqual((await failing.ctx.catalogProvider.getCatalog()).routes, []);
+
+    const noBinary = makeContext(providerHandler(), { resolver: missingResolver });
+    submit(noBinary.ctx, noBinary.c);
+    assert.deepEqual((await noBinary.ctx.catalogProvider.getCatalog()).routes, []);
+    assert.equal(noBinary.calls.length, 0, 'binary 未解決なら起動しない');
+  });
+
+  it('codex: login status が API キー方式・未ログインなら subscription-verified にならない', async () => {
+    for (const login of ['Logged in using an API key', 'Not logged in']) {
+      const { ctx, c } = makeContext(providerHandler({ codexLogin: login }));
+      submit(ctx, c);
+      const ids = routeIds((await ctx.catalogProvider.getCatalog()).routes);
+      assert.ok(ids.every((id) => id.startsWith('provider-a::')), `${login}: ${ids.join(',')}`);
+    }
+  });
+
+  it('同一プロバイダーに複数のプール結び付けがある場合は使用量プールが曖昧なので pool-unbound にする', async () => {
+    const ambiguous: ModelsConfig = {
+      ...MODELS,
+      pools: [...MODELS.pools, { id: 'pool-a2', requiredWindowIds: ['session'] }],
+      bindings: [...MODELS.bindings, { match: { providerInstanceId: 'provider-a', quotaGroup: 'Group X' }, accountPoolId: 'pool-a2' }],
+    };
+    const c = clock();
+    const { runner } = mockRunner(providerHandler());
+    const ctx = createLiveContext({ repoRoot, policy, models: ambiguous, offlineCatalog, runner, resolver, env: {}, now: c.now, providerKinds: KINDS });
+    submit(ctx, c);
+    const routes = (await ctx.catalogProvider.getCatalog()).routes;
+    assert.ok(routes.every((r) => r.providerInstanceId !== 'provider-a' || r.usagePool.accountPoolId === null));
+  });
+});
+
+describe('createLiveContext: プローブの最小間隔と共有', () => {
+  it('課金根拠と QuotaSource は同じ 1 回の実行を共有し、同一プローブは 60 秒未満では再実行しない', async () => {
+    const { ctx, calls, c } = makeContext(providerHandler());
+    submit(ctx, c);
+    await ctx.catalogProvider.getCatalog();
+    const usageRuns = (): number => calls.filter((x) => x.command.endsWith('/claude') && x.args.includes('/usage')).length;
+    assert.equal(usageRuns(), 1);
+
+    // QuotaSource（サービスの refreshQuota 経路）も同じ結果を使い回す
+    const claudeSource = ctx.quotaSources.find((s) => s.sourceId === 'claude-usage-cmd');
+    assert.ok(claudeSource);
+    const snapshots = await claudeSource.fetchSnapshots();
+    assert.equal(snapshots[0]?.poolId, 'pool-a');
+    assert.equal(snapshots[0]?.schemaStatus, 'ok');
+    c.advance(LIVE_PROBE_MIN_INTERVAL_SECONDS - 1);
+    await ctx.catalogProvider.getCatalog();
+    assert.equal(usageRuns(), 1);
+
+    c.advance(2);
+    submit(ctx, c); // 鮮度内の新しいスナップショット
+    await ctx.catalogProvider.getCatalog();
+    assert.equal(usageRuns(), 2);
+  });
+
+  it('起動失敗は invalid スナップショット（窓なし）を返して課金は unknown、binary 未解決は取得失敗（例外）になる', async () => {
+    const failing = makeContext(providerHandler({ failAll: true }));
+    submit(failing.ctx, failing.c);
+    await failing.ctx.catalogProvider.getCatalog();
+    for (const source of failing.ctx.quotaSources) {
+      const snaps = await source.fetchSnapshots();
+      assert.ok(snaps.length > 0 && snaps.every((s) => s.schemaStatus === 'invalid' && s.windows.length === 0));
+      assert.ok(!JSON.stringify(snaps).includes(EMAIL) && !JSON.stringify(snaps).includes(TOKEN));
+    }
+
+    const noBinary = makeContext(providerHandler(), { resolver: missingResolver });
+    submit(noBinary.ctx, noBinary.c);
+    await noBinary.ctx.catalogProvider.getCatalog();
+    for (const source of noBinary.ctx.quotaSources) await assert.rejects(() => source.fetchSnapshots());
+  });
+
+  it('プール ID は設定の bindings からだけ作られ、QuotaSource の identity はプールごとに分かれる', () => {
+    const { ctx } = makeContext(providerHandler());
+    assert.deepEqual(
+      ctx.quotaSources.map((s) => [s.sourceId, s.instanceKey]).sort(),
+      [
+        ['claude-usage-cmd', 'pool-a'],
+        ['codex-app-server', 'pool-b'],
+      ],
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 診断（doctor 入力）とカタログファイル
+// ---------------------------------------------------------------------------
+
+describe('createLiveContext: diagnose / loadCatalogFile', () => {
+  it('diagnose: カタログ・課金区分・プール別使用量を返し、コマンド出力由来の個人識別子・秘密値を含まない', async () => {
+    const { ctx, c } = makeContext(providerHandler());
+    submit(ctx, c);
+    const d = await ctx.diagnose();
+    assert.equal(d.live.catalog.status, 'fresh');
+    assert.deepEqual(d.live.quota, [
+      { poolId: 'pool-a', status: 'fresh', reason: 'ok' },
+      { poolId: 'pool-b', status: 'fresh', reason: 'ok' },
+    ]);
+    assert.deepEqual(d.billingEvidence.map((e) => [e.routeId, e.billing.class]), [
+      ['provider-a', 'subscription-verified'],
+      ['provider-b', 'subscription-verified'],
+    ]);
+    assert.ok(d.doctorCatalog?.models.some((m) => m.providerInstanceId === 'provider-a' && m.modelId === 'model-a'));
+    assert.ok(!d.doctorCatalog?.models.some((m) => m.providerInstanceId === 'provider-c'), '無効なプロバイダーは含めない');
+    const text = JSON.stringify(d);
+    for (const secret of [EMAIL, TOKEN, MARK_DISPLAY, 'Authorization']) assert.ok(!text.includes(secret), `leaked ${secret}`);
+  });
+
+  it('diagnose: スナップショットなし → missing、鮮度切れ → stale、プローブ失敗のプールは unknown', async () => {
+    const missing = makeContext(providerHandler({ failAll: true }));
+    const m = await missing.ctx.diagnose();
+    assert.deepEqual(m.live.catalog, { status: 'missing', reason: 'no-snapshot-submitted' });
+    assert.deepEqual(m.live.quota.map((q) => [q.poolId, q.status, q.reason]), [
+      ['pool-a', 'unknown', 'snapshot-invalid'],
+      ['pool-b', 'unknown', 'snapshot-invalid'],
+    ]);
+    const noBinary = await makeContext(providerHandler(), { resolver: missingResolver }).ctx.diagnose();
+    assert.deepEqual(noBinary.live.quota.map((q) => [q.poolId, q.status, q.reason]), [
+      ['pool-a', 'unknown', 'probe-failed'],
+      ['pool-b', 'unknown', 'probe-failed'],
+    ]);
+    assert.equal(m.doctorCatalog, null);
+    assert.ok(m.billingEvidence.every((e) => e.billing.class === 'unknown'));
+
+    const { ctx, c } = makeContext(providerHandler());
+    submit(ctx, c);
+    c.advance(MAX_AGE + 1);
+    const s = await ctx.diagnose();
+    assert.deepEqual(s.live.catalog, { status: 'stale', reason: 'snapshot-stale' });
+    // 使用量も同じ時計で鮮度切れ（プローブは再実行されるため fresh）
+    assert.ok(s.live.quota.every((q) => q.status === 'fresh'));
+  });
+
+  it('diagnose: 設定にあるがソースの無いプールは no-source の unknown', async () => {
+    const c = clock();
+    const { runner } = mockRunner(providerHandler());
+    const ctx = createLiveContext({ repoRoot, policy, models: MODELS, offlineCatalog, runner, resolver, env: {}, now: c.now, providerKinds: { 'provider-a': 'claude' } });
+    const d = await ctx.diagnose();
+    assert.deepEqual(d.live.quota.map((q) => [q.poolId, q.status, q.reason]), [
+      ['pool-a', 'fresh', 'ok'],
+      ['pool-b', 'unknown', 'no-source'],
+    ]);
+  });
+
+  it('loadCatalogFile: 生出力ファイルは更新時刻、包み形式は capturedAt を取得時刻にし、古いファイル・不正なファイルは固定理由コード', () => {
+    const { ctx, c } = makeContext(providerHandler());
+    const raw = join(tempRoot, 'raw caps.json');
+    writeFileSync(raw, JSON.stringify(rawCapabilities()));
+    utimesSync(raw, T0, T0);
+    assert.deepEqual(ctx.loadCatalogFile(raw), { ok: true, capturedAt: T0.toISOString(), providerCount: 3 });
+    assert.ok(ctx.store.current(c.now(), MAX_AGE));
+
+    const old = join(tempRoot, 'old caps.json');
+    writeFileSync(old, JSON.stringify(rawCapabilities()));
+    const oldDate = new Date(T0.getTime() - (MAX_AGE + 5) * 1000);
+    utimesSync(old, oldDate, oldDate);
+    assert.deepEqual(makeContext(providerHandler()).ctx.loadCatalogFile(old), { ok: false, reason: 'snapshot-stale' });
+
+    const enveloped = join(tempRoot, 'enveloped.json');
+    writeFileSync(enveloped, JSON.stringify({ capabilities: rawCapabilities(), capturedAt: '2026-12-17T23:59:00.000Z' }));
+    assert.deepEqual(makeContext(providerHandler()).ctx.loadCatalogFile(enveloped), { ok: true, capturedAt: '2026-12-17T23:59:00.000Z', providerCount: 3 });
+
+    const broken = join(tempRoot, 'broken.json');
+    writeFileSync(broken, `{ not json ${MARK_INPUT}`);
+    const results = [makeContext(providerHandler()).ctx.loadCatalogFile(broken), makeContext(providerHandler()).ctx.loadCatalogFile(join(tempRoot, 'missing.json'))];
+    assert.deepEqual(results, [
+      { ok: false, reason: 'catalog-file-invalid' },
+      { ok: false, reason: 'catalog-file-unreadable' },
+    ]);
+    assert.ok(!JSON.stringify(results).includes(MARK_INPUT));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CLI 引数
+// ---------------------------------------------------------------------------
+
+describe('CLI 引数: --live / --catalog', () => {
+  it('--live は plan / run / mcp / doctor で受け付け、既定は false', () => {
+    assert.equal(parseArgs(['doctor']).live, false);
+    for (const argv of [['doctor', '--live'], ['mcp', '--live'], ['run', '--live', '--input', 'x.json'], ['plan', '--dry-run', '--live', '--input', 'x.json']]) {
+      const args = parseArgs(argv);
+      assert.equal(args.live, true, argv.join(' '));
+      assert.equal(args.catalog, null);
+    }
+    assert.equal(parseArgs(['doctor', '--live', '--catalog', 'caps.json']).catalog, 'caps.json');
+    assert.equal(parseArgs(['mcp', '--live', '--catalog=caps.json']).catalog, 'caps.json');
+  });
+
+  it('--catalog は --live なしでは使い方の誤り（すべてのコマンド）', () => {
+    for (const argv of [['doctor', '--catalog', 'c.json'], ['mcp', '--catalog', 'c.json'], ['run', '--catalog', 'c.json', '--input', 'x'], ['plan', '--dry-run', '--catalog', 'c.json', '--input', 'x']]) {
+      assert.throws(() => parseArgs(argv), /--catalog requires --live/, argv.join(' '));
+    }
+    assert.throws(() => parseArgs(['doctor', '--live', '--catalog']), /missing value for --catalog/);
+  });
+});

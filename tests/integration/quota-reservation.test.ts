@@ -1821,3 +1821,91 @@ describe('独立レビュー Round 3 回帰（R3-1〜R3-3）', () => {
     h.storage.close();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Round 4 独立レビュー回帰（R4-1・R4-2）
+// ---------------------------------------------------------------------------
+
+describe('独立レビュー Round 4 回帰（R4-1・R4-2）', () => {
+  it('R4-1 (HIGH): 両端点を欠く旧形式の永続台帳から再開しても消費済み区間を復活させず重複控除しない', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 80), win('weekly_all', 90)]));
+    const a = okReservation(reserveFor(h, 'tA', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, a).ok, true);
+    h.manager.markActive(a);
+
+    // 1 分: estimated 残 73 → 2〜3 分: B 起動・精算
+    h.setTime(1 * MIN);
+    h.manager.ingestSnapshot(
+      snap([win('session', 73, { observedAt: iso(1 * MIN), confidence: 'estimated' }), win('weekly_all', 90, { observedAt: iso(1 * MIN) })], {
+        observedAt: iso(1 * MIN),
+      }),
+    );
+    h.setTime(2 * MIN);
+    const b = okReservation(reserveFor(h, 'tB', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, b).ok, true);
+    h.manager.markActive(b);
+    h.setTime(3 * MIN);
+    h.manager.settle(b);
+
+    // 14 分: verified 残 70 → B に 3 帰属（未反映 4）、保留区間 [73, 80]
+    h.setTime(14 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(14 * MIN) }), win('weekly_all', 90, { observedAt: iso(14 * MIN) })], { observedAt: iso(14 * MIN) }));
+    assert.equal(unreflected(h, b, 'session'), 4);
+
+    // 旧形式の永続台帳を再現（pendingEvents から fromRemainingPercent / toRemainingPercent を除去）
+    const key = { poolId: POOL, windowId: 'session', scopeKey: '*' };
+    const ledger = h.storage.quota.getLedger(key);
+    assert.ok(ledger && ledger.pendingEvents.length === 1);
+    h.storage.quota.upsertLedger({
+      ...ledger,
+      pendingEvents: ledger.pendingEvents.map(({ amountPercent, fromObservedAt, toObservedAt }) => ({
+        amountPercent,
+        fromObservedAt,
+        toObservedAt,
+      })),
+    });
+
+    // 15 分: 同じ verified 残 70 を再観測しても旧形式保留量から重複控除しない（未反映 4 を維持）
+    h.setTime(15 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(15 * MIN) }), win('weekly_all', 90, { observedAt: iso(15 * MIN) })], { observedAt: iso(15 * MIN) }));
+    assert.equal(unreflected(h, b, 'session'), 4);
+    assert.equal(effective(h, 'session'), 59);
+    h.storage.close();
+  });
+
+  it('R4-2 (MEDIUM): 先発 A・後発 B の順に精算した場合、A に [73, 80]（7pt）・B に [70, 73]（3pt）を帰属し不要なドリフトを出さない', () => {
+    const h = harness();
+    h.manager.ingestSnapshot(snap([win('session', 80), win('weekly_all', 90)]));
+    const a = okReservation(reserveFor(h, 'tA', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, a).ok, true);
+    h.manager.markActive(a);
+
+    // 1 分: estimated 残 73 → 2 分: B 起動
+    h.setTime(1 * MIN);
+    h.manager.ingestSnapshot(
+      snap([win('session', 73, { observedAt: iso(1 * MIN), confidence: 'estimated' }), win('weekly_all', 90, { observedAt: iso(1 * MIN) })], {
+        observedAt: iso(1 * MIN),
+      }),
+    );
+    h.setTime(2 * MIN);
+    const b = okReservation(reserveFor(h, 'tB', [['session', 7], ['weekly_all', 1]]));
+    assert.equal(claim(h, b).ok, true);
+    h.manager.markActive(b);
+
+    // 3 分: A 精算 → 4 分: B 精算（FIFO は A → B）
+    h.setTime(3 * MIN);
+    h.manager.settle(a);
+    h.setTime(4 * MIN);
+    h.manager.settle(b);
+
+    // 15 分: 双方の reflectionLag 経過後に verified 残 70 → A 未反映 0・B 未反映 4・未帰属ドリフト 0
+    h.setTime(15 * MIN);
+    h.manager.ingestSnapshot(snap([win('session', 70, { observedAt: iso(15 * MIN) }), win('weekly_all', 90, { observedAt: iso(15 * MIN) })], { observedAt: iso(15 * MIN) }));
+    assert.equal(unreflected(h, a, 'session'), 0);
+    assert.equal(unreflected(h, b, 'session'), 4);
+    assert.deepEqual(h.manager.listDrift(POOL), []);
+    assert.equal(effective(h, 'session'), 66);
+    h.storage.close();
+  });
+});

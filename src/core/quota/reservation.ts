@@ -1171,9 +1171,11 @@ export class QuotaReservationManager {
     }
 
     // 割当: 減少区間 [segLow, segHigh] ごとに、その終わりより前に起動していた reflectionLag 経過済みの精算済み予約へ FIFO。
-    // H4 / R2-3 / R3-2: 予約 r（起動基準残量 b_r）は [segLow, min(segHigh, b_r)] の減少しか消費できず、
-    // 消費した分は [segLow, segLow + take] として区間から切り落とす（全予約で共有する帰属上限）。
-    // これにより任意の後発予約集合 S の合算控除量は常に max_{r in S}(b_r) - baseline 以下に保たれる。
+    // H4 / R2-3 / R3-2 / R4-1 / R4-2:
+    // - 端点（fromRemainingPercent / toRemainingPercent）を欠く旧形式イベントは帰属範囲を証明できないため控除に使わない（R4-1）。
+    // - 予約 r（起動基準残量 b_r）は [segLow, min(segHigh, b_r)] のうち上端側 [highAllowed - c, highAllowed] から消費する（R4-2）。
+    //   これにより FIFO 順と共有帰属上限（任意集合 S の合算控除 ≤ max(b_r) - baseline）を保ちつつ、
+    //   先発予約（高い b_r）が後発予約（低い b_r）の帰属可能領域を先に潰さない。
     const lagMs = this.#policy.quota.reflectionLagSeconds * 1000;
     const observedMs = Date.parse(o.observedAt);
     const unreflected = new Map(rows.map((r) => [r.reservationId, r.unreflectedPercent]));
@@ -1189,28 +1191,52 @@ export class QuotaReservationManager {
     let credited = 0;
     let pending: ReflectionEvent[] = [];
     for (const e of [...events].sort((a, b) => Date.parse(a.toObservedAt) - Date.parse(b.toObservedAt))) {
-      const toMs = Date.parse(e.toObservedAt);
-      let segLow = e.toRemainingPercent ?? Math.max(0, baseline);
-      const segHigh = e.fromRemainingPercent ?? Math.min(100, segLow + e.amountPercent);
-      for (const r of eligible) {
-        if (segHigh - segLow <= EPSILON) break;
-        const u = unreflected.get(r.reservationId) ?? 0;
-        if (u <= EPSILON || !startedBefore(r, toMs) || r.baselineRemainingPercent === null) continue;
-        const usable = Math.min(segHigh, r.baselineRemainingPercent) - segLow;
-        if (usable <= EPSILON) continue;
-        const c = Math.min(u, usable);
-        unreflected.set(r.reservationId, u - c);
-        credits.set(r.reservationId, (credits.get(r.reservationId) ?? 0) + c);
-        segLow += c;
-        credited += c;
+      // R4-1: 端点欠落の旧形式イベントは現在の残量から再構成しない（消費済み区間の復活を防ぐ）
+      if (e.fromRemainingPercent === undefined || e.toRemainingPercent === undefined || e.fromRemainingPercent <= e.toRemainingPercent + EPSILON) {
+        continue;
       }
-      if (segHigh - segLow > EPSILON) {
-        pending.push({
-          ...e,
-          amountPercent: segHigh - segLow,
-          toRemainingPercent: segLow,
-          fromRemainingPercent: segHigh,
-        });
+      const toMs = Date.parse(e.toObservedAt);
+      let pieces: Array<{ low: number; high: number }> = [{ low: e.toRemainingPercent, high: e.fromRemainingPercent }];
+      for (const r of eligible) {
+        if (pieces.length === 0) break;
+        let u = unreflected.get(r.reservationId) ?? 0;
+        if (u <= EPSILON || !startedBefore(r, toMs) || r.baselineRemainingPercent === null) continue;
+        const cap = r.baselineRemainingPercent;
+        // 高い残量側（b_r に近い側）の断片から消費し、低い残量側を後発予約へ残す
+        const nextPieces: Array<{ low: number; high: number }> = [];
+        for (let i = pieces.length - 1; i >= 0; i -= 1) {
+          const piece = pieces[i] as { low: number; high: number };
+          if (u <= EPSILON || piece.low >= cap - EPSILON) {
+            nextPieces.push(piece);
+            continue;
+          }
+          const highAllowed = Math.min(piece.high, cap);
+          const usable = highAllowed - piece.low;
+          if (usable <= EPSILON) {
+            nextPieces.push(piece);
+            continue;
+          }
+          const c = Math.min(u, usable);
+          const takeStart = highAllowed - c;
+          const takeEnd = highAllowed;
+          u -= c;
+          unreflected.set(r.reservationId, u);
+          credits.set(r.reservationId, (credits.get(r.reservationId) ?? 0) + c);
+          credited += c;
+          if (piece.high - takeEnd > EPSILON) nextPieces.push({ low: takeEnd, high: piece.high });
+          if (takeStart - piece.low > EPSILON) nextPieces.push({ low: piece.low, high: takeStart });
+        }
+        pieces = nextPieces.sort((a, b) => a.low - b.low);
+      }
+      for (const piece of pieces) {
+        if (piece.high - piece.low > EPSILON) {
+          pending.push({
+            ...e,
+            amountPercent: piece.high - piece.low,
+            toRemainingPercent: piece.low,
+            fromRemainingPercent: piece.high,
+          });
+        }
       }
     }
     for (const [reservationId, c] of credits) {
@@ -1218,8 +1244,8 @@ export class QuotaReservationManager {
       this.#repo.updateReservationWindow(reservationId, key, { unreflectedPercent: Math.max(0, before - c) });
     }
 
-    // 説明可能な残り: 各未割当区間 [segLow, segHigh] を、起動基準残量 b_r の昇順に進行中・未反映予約へ照合し、
-    // どの予約でも説明できない上位部分（[cursor, segHigh]）だけを未帰属ドリフトとして切り落とす（R3-2）。
+    // 説明可能な残り: 各未割当区間 [segLow, segHigh] を低い残量側から、起動基準残量 b_r の昇順に進行中・未反映予約へ照合し、
+    // どの予約でも説明できない上位部分（[cursor, segHigh]）だけを未帰属ドリフトとして切り落とす（R3-2 / R4-2）。
     let suddenDrop = false;
     const pendingTotal = pending.reduce((sum, e) => sum + e.amountPercent, 0);
     if (pendingTotal > EPSILON) {
@@ -1232,13 +1258,19 @@ export class QuotaReservationManager {
       const orderedRows = rows
         .filter((r) => remainingCap.has(r.reservationId))
         .sort((a, b) => (a.baselineRemainingPercent as number) - (b.baselineRemainingPercent as number) || a.reservationId.localeCompare(b.reservationId));
+      const orderedPending = [...pending].sort(
+        (a, b) => (a.toRemainingPercent as number) - (b.toRemainingPercent as number) || Date.parse(a.toObservedAt) - Date.parse(b.toObservedAt),
+      );
       const kept: ReflectionEvent[] = [];
       let explainedTotal = 0;
       let excessTotal = 0;
-      for (const e of pending) {
+      for (const e of orderedPending) {
+        if (e.fromRemainingPercent === undefined || e.toRemainingPercent === undefined || e.fromRemainingPercent <= e.toRemainingPercent + EPSILON) {
+          continue;
+        }
         const toMs = Date.parse(e.toObservedAt);
-        const segLow = e.toRemainingPercent ?? Math.max(0, baseline);
-        const segHigh = e.fromRemainingPercent ?? Math.min(100, segLow + e.amountPercent);
+        const segLow = e.toRemainingPercent;
+        const segHigh = e.fromRemainingPercent;
         let cursor = segLow;
         for (const r of orderedRows) {
           if (segHigh - cursor <= EPSILON) break;

@@ -208,6 +208,8 @@ interface Behavior {
   claudePlan?: string;
   /** Codex の `planType`（既定 `plus`）。 */
   codexPlan?: string;
+  /** `codex login status` の出力（既定: stdout が既知の成功行 `Logged in using ChatGPT`、stderr は空）。 */
+  codexLogin?: { stdout: string; stderr: string };
 }
 
 function usageStdout(used: { session: number; weekly: number } = { session: 2, weekly: 11 }): string {
@@ -229,8 +231,8 @@ function usageStdout(used: { session: number; weekly: number } = { session: 2, w
 function codexStdout(planType = 'plus'): string {
   const limit = {
     limitId: 'main_limit',
-    primary: { usedPercent: 32, windowDurationMins: 300, resetsAt: 1797551028 },
-    secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: 1798069529 },
+    primary: { usedPercent: 32, windowDurationMins: 300, resetsAt: 1797562800 },
+    secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: 1797724800 },
     credits: { hasCredits: false, unlimited: false, balance: '0' },
     planType,
   };
@@ -295,7 +297,10 @@ class World {
       }
     }
     if (command.endsWith('/codex')) {
-      if (args[0] === 'login') return this.#reply({ stdout: `Logged in using ChatGPT as ${EMAIL} (${TOKEN})` });
+      if (args[0] === 'login') {
+        const login = this.behavior.codexLogin ?? { stdout: 'Logged in using ChatGPT', stderr: '' };
+        return this.#reply({ stdout: login.stdout, stderr: login.stderr });
+      }
       if (args[0] === 'app-server') return this.#reply({ stdout: codexStdout(this.behavior.codexPlan) });
     }
     if (command.endsWith('/t3')) return this.#handleT3(args);
@@ -887,6 +892,61 @@ describe('R1-1: dispatch_task は起動直前に使用量を再取得して取�
       assert.notEqual(plan.outcome, 'selected');
     });
   });
+});
+
+describe('R2-3: codex 認証方式は出力全体が許可リストに一致しなければ unknown（自動委譲しない）', () => {
+  const CODEX_ROUTE = 'provider-b::model-b::high';
+  const variants: Array<[string, { stdout: string; stderr: string }]> = [
+    ['stderr に auth_method=unknown', { stdout: 'Logged in using ChatGPT', stderr: 'auth_method=unknown' }],
+    ['肯定行に (revoked)', { stdout: 'Logged in using ChatGPT (revoked)', stderr: '' }],
+    ['stderr に別方式（SSO）', { stdout: 'Logged in using ChatGPT', stderr: 'Logged in using SSO' }],
+    ['後置のメール・トークン様の文字列', { stdout: `Logged in using ChatGPT as ${EMAIL} (${TOKEN})`, stderr: '' }],
+    ['前置の別行', { stdout: 'warning: token refresh pending\nLogged in using ChatGPT', stderr: '' }],
+  ];
+
+  it('対照: 既知の成功行だけなら codex の課金は subscription-verified で、ルートが選択・起動できる', async () => {
+    const dir = tempDir('r23 control');
+    const world = new World();
+    const file = join(dir, 'caps.json');
+    writeCatalogFile(file, JSON.stringify({ capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() }));
+    const report = JSON.parse((await cli(['doctor', '--live', '--json', '--catalog', file, ...COMMON], world)).out) as { checks: Array<{ id: string; details: string[] }> };
+    assert.ok(report.checks.find((c) => c.id === 'billing')?.details.includes('provider-b: subscription-verified'));
+    await withMcp(world, { live: true }, async (s) => {
+      await s.submit(caps({ bEnabled: true }));
+      await s.client.call('get_capabilities', {});
+      const selected = await s.plan('task-ctl', { refreshQuota: true, requestedRouteId: CODEX_ROUTE });
+      assert.equal(selected.outcome, 'selected', JSON.stringify(exclusionReasons(selected)));
+      assert.equal((await s.dispatch(selected, 'task-ctl', 'ctl-key')).launched, true);
+      assert.equal(world.t3Calls('start').length, 1);
+    });
+  });
+
+  for (const [label, login] of variants) {
+    it(`${label}: 課金は unknown になり、codex のルートは現れず選択も起動もされない（t3 start ゼロ）`, async () => {
+      const dir = tempDir('r23 variant');
+      const world = new World({ codexLogin: login });
+      const file = join(dir, 'caps.json');
+      writeCatalogFile(file, JSON.stringify({ capabilities: caps({ bEnabled: true }), capturedAt: world.clock().toISOString() }));
+      const doctor = await cli(['doctor', '--live', '--json', '--catalog', file, ...COMMON], world);
+      const checks = (JSON.parse(doctor.out) as { checks: Array<{ id: string; status: string; details: string[] }> }).checks;
+      const details = checks.find((c) => c.id === 'billing')?.details ?? [];
+      assert.ok(details.includes('provider-a: subscription-verified'), details.join('|'));
+      assert.ok(details.some((d) => d.startsWith('provider-b: UNKNOWN billing')), details.join('|'));
+      assertNoSecrets('doctor r2-3', doctor.out + doctor.err);
+
+      await withMcp(world, { live: true }, async (s) => {
+        await s.submit(caps({ bEnabled: true }));
+        const routes = ((await s.client.call('get_capabilities', {})).s.routes as Array<{ routeId: string }>).map((r) => r.routeId);
+        assert.ok(routes.length > 0 && routes.every((id) => id.startsWith('provider-a::')), routes.join(','));
+        const plan = await s.plan('task-var', { refreshQuota: true, requestedRouteId: CODEX_ROUTE });
+        assert.notEqual(plan.outcome, 'selected');
+        const rejected = await s.dispatch(plan, 'task-var', 'var-key');
+        assert.equal(rejected.ok, false);
+        assert.notEqual(rejected.launched, true);
+      });
+      assert.equal(world.t3Calls('start').length, 0);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -282,41 +282,50 @@ class MonitoredQuotaSource implements QuotaSource {
   }
 }
 
-/** 認証方式の否定・失敗を示す語。ひとつでもあれば方式を断定しない。 */
+/** 認証方式の否定・失敗を示す語。API キー系の判定でのみ使う（API キー言及＋否定は断定せず `null`）。 */
 const AUTH_NEGATION = /\b(?:not|never|without|unauthenticated|logged out|failed|expired)\b|n't|^error\b/i;
 /** API キー系の表記（`api_key` / `API key` / `apikey` / 環境変数名など）。 */
 const API_KEY_MENTION = /api[ _-]?key/i;
-/** ChatGPT 方式の肯定表記。行頭に一致するものだけ採用する（行中の部分一致は採用しない。末尾の付記は否定語・API キー表記の検査を通る場合のみ許す）。 */
-const CHATGPT_LOGIN_LINE = /^logged in using chatgpt(?![A-Za-z0-9_])/i;
+/** ChatGPT への言及（矛盾検出用）。 */
+const CHATGPT_MENTION = /chatgpt/i;
+/**
+ * ChatGPT 方式の成功を示す、既知の出力行（正規化後の行全体と大文字小文字を無視して完全一致）。
+ * 前置・後置の付記（`(revoked)` / `as <メール>` / `.` など）は一致しない。
+ */
+const CODEX_CHATGPT_SUCCESS_LINES: readonly string[] = ['logged in using chatgpt'];
+
+/** 出力を改行コードで分割し、各行を trim して空行を除く。 */
+function normalizeOutputLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+}
 
 /**
  * `codex login status` の出力からログイン方式を判定する（純粋関数。生の出力は保持しない）。
  *
- * 判定は fail-closed: 明示的に知られた肯定形式（行頭が `Logged in using ChatGPT`）だけを `chatgpt` とし、
- * API キー系の表記（`api_key` / `API key` / `apikey` / 環境変数名）は `api-key`（従量課金側）とする。
- * 否定・失敗語を含む、ChatGPT と API キーの両方に触れる（矛盾・複数方式）、ChatGPT に言及しても肯定形式に
- * 一致しない、未知の形式はいずれも `null`（= unknown。自動委譲しない）。
+ * 判定は出力全体に対する fail-closed の許可リスト方式:
+ * - `chatgpt`: stderr が（正規化後に）空で、stdout の空でない行が**ちょうど 1 行**かつ既知の成功行
+ *   （`Logged in using ChatGPT`）と完全一致するときだけ。付記・追加行・stderr の出力・未知の行が 1 つでもあれば `null`。
+ * - `api-key`（従量課金側）: API キー系の表記があり、ChatGPT への言及も否定語も無いとき。
+ * - それ以外（否定・矛盾・複数方式・未知の形式・空出力）はすべて `null`（= unknown。自動委譲しない）。
  *
  * **注意**: ここで許す出力形式は実 CLI に対して未検証（匿名 fixture のみ）。実機での表記は G-OPERATE で確認し、
- * 異なる場合はこの許可リストを更新すること（更新までは `null` に倒れて自動委譲されない）。
+ * 異なる場合は `CODEX_CHATGPT_SUCCESS_LINES` を更新すること（更新までは `null` に倒れて自動委譲されない）。
  */
 export function parseCodexAuthMethod(stdout: string, stderr: string): 'chatgpt' | 'api-key' | null {
-  const lines = `${stdout}\n${stderr}`
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line !== '');
-  if (lines.some((line) => AUTH_NEGATION.test(line))) return null;
-  const apiKey = lines.some((line) => API_KEY_MENTION.test(line));
-  const chatgptMentioned = lines.some((line) => /chatgpt/i.test(line));
-  const chatgptPositive = lines.some((line) => CHATGPT_LOGIN_LINE.test(line));
-  if (apiKey && chatgptMentioned) return null;
-  if (apiKey) return 'api-key';
-  if (chatgptMentioned) {
-    // 肯定形式の行があり、ChatGPT に言及する行がすべて肯定形式のときだけ採用する
-    const allPositive = lines.filter((line) => /chatgpt/i.test(line)).every((line) => CHATGPT_LOGIN_LINE.test(line));
-    return chatgptPositive && allPositive ? 'chatgpt' : null;
+  const out = normalizeOutputLines(stdout);
+  const err = normalizeOutputLines(stderr);
+  const all = [...out, ...err];
+  if (all.length === 0) return null;
+  if (all.some((line) => API_KEY_MENTION.test(line))) {
+    if (all.some((line) => CHATGPT_MENTION.test(line) || AUTH_NEGATION.test(line))) return null;
+    return 'api-key';
   }
-  return null;
+  if (err.length > 0 || out.length !== 1) return null;
+  const line = out[0] ?? '';
+  return CODEX_CHATGPT_SUCCESS_LINES.includes(line.toLowerCase()) ? 'chatgpt' : null;
 }
 
 /** `codex login status`（0 トークン）の結果からログイン方式だけを取り出す。出力の生文字列は保持しない。 */

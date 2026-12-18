@@ -220,7 +220,7 @@ function providerHandler(b: ProviderBehavior = {}): Handler {
       }
     }
     if (command.endsWith('/codex')) {
-      if (args[0] === 'login') return { stdout: b.codexLogin ?? `Logged in using ChatGPT (${EMAIL}) token=${TOKEN}`, stderr: b.codexLoginStderr ?? '' };
+      if (args[0] === 'login') return { stdout: b.codexLogin ?? 'Logged in using ChatGPT', stderr: b.codexLoginStderr ?? '' };
       if (args[0] === 'app-server') return { stdout: codexAppServer(b.codexPlan) };
     }
     return { exitCode: 1, stderr: `unsupported ${EMAIL}` };
@@ -695,12 +695,12 @@ async function launchError(ctx: LiveContext, request: AgentLaunchRequest): Promi
   assert.fail('launch should have been rejected');
 }
 
-describe('R1-3: codex 認証方式の判定は明示的な肯定形式だけを採用する（fail-closed）', () => {
+describe('R1-3 / R2-3: codex 認証方式の判定は出力全体に対する厳格な許可リストだけを採用する（fail-closed）', () => {
   const table: Array<[string, string, string, 'chatgpt' | 'api-key' | null]> = [
     // 既知の肯定形式（実 CLI の表記は未検証。G-OPERATE で確認する）
     ['ChatGPT ログイン', 'Logged in using ChatGPT', '', 'chatgpt'],
-    ['改行・大文字小文字・末尾付記', '  logged in using chatgpt.\n', '', 'chatgpt'],
-    ['付記にメール・トークン様の文字列', `Logged in using ChatGPT (${EMAIL}) token=${TOKEN}`, '', 'chatgpt'],
+    ['改行コード・前後空白・大文字小文字・空行', '\r\n  logged in using CHATGPT  \r\n\r\n', '', 'chatgpt'],
+    ['stderr が空白・改行だけ', 'Logged in using ChatGPT\n', ' \r\n\n', 'chatgpt'],
     // API キー系（従量課金側）
     ['API key', 'Logged in using an API key', '', 'api-key'],
     ['api_key', 'auth_method=api_key', '', 'api-key'],
@@ -721,6 +721,20 @@ describe('R1-3: codex 認証方式の判定は明示的な肯定形式だけを�
     ['未知の形式', 'Authenticated via oauth', '', null],
     ['未知の方式', 'Logged in using Foo', '', null],
     ['別語に埋め込まれた chatgpt', 'Logged in using ChatGPTX', '', null],
+    // R2-3 の再現ケース: 肯定行があっても、出力全体が許可リストに一致しなければ null
+    ['R2-3 再現1: stderr に auth_method=unknown', 'Logged in using ChatGPT', 'auth_method=unknown', null],
+    ['R2-3 再現2: 肯定行に (revoked)', 'Logged in using ChatGPT (revoked)', '', null],
+    ['R2-3 再現3: stderr に別方式（SSO）', 'Logged in using ChatGPT', 'Logged in using SSO', null],
+    ['後置: ピリオド', 'Logged in using ChatGPT.', '', null],
+    ['後置: メール・トークン様', `Logged in using ChatGPT as ${EMAIL} (${TOKEN})`, '', null],
+    ['後置: 別語', 'Logged in using ChatGPT Enterprise', '', null],
+    ['前置: 未知の語', 'OK: Logged in using ChatGPT', '', null],
+    ['前置: 別行の警告', 'warning: token refresh pending\nLogged in using ChatGPT', '', null],
+    ['後置行: 別行の付記', 'Logged in using ChatGPT\nplan: unknown', '', null],
+    ['stderr だけに肯定行', '', 'Logged in using ChatGPT', null],
+    ['stdout と stderr に同じ肯定行（stderr が非空）', 'Logged in using ChatGPT', 'Logged in using ChatGPT', null],
+    ['肯定行の重複（出力が複数行）', 'Logged in using ChatGPT\nLogged in using ChatGPT', '', null],
+    ['stderr に警告だけ', 'Logged in using ChatGPT', 'warning: deprecated', null],
   ];
   for (const [label, stdout, stderr, expected] of table) {
     it(`parseCodexAuthMethod: ${label}`, () => {

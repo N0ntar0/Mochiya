@@ -475,7 +475,7 @@ async function cmdTaskShow(args: ParsedArgs, deps: CliDeps, out: CliWriter): Pro
   emit(out, args.json, { ...generated }, [
     '# task show: タスクファイルから生成した run 入力（`run --input` と同じ形。何も起動していません）',
     '# taskId / idempotencyKey は実行のたびに採番されます。`run --task` は毎回新しい値を使うので、この出力はそのまま渡さず確認用に使ってください',
-    stringifyYaml({ ...generated }).trimEnd(),
+    stringifyYaml({ ...generated }, { aliasDuplicateObjects: false }).trimEnd(),
   ]);
   return EXIT.ok;
 }

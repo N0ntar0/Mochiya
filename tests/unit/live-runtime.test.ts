@@ -1608,7 +1608,8 @@ describe('R2-4: --live ガイドの入力ファイル例（plan.yaml / run.yaml�
     assert.match(commands, /plan --dry-run --live .*--input plan\.yaml/);
     assert.match(commands, /run --live .*--input run\.yaml/);
     assert.ok(!/[<>]/.test(commands), 'bash の例にシェルのリダイレクトと解釈される山括弧がある');
-    assert.ok(!guide.includes('task.yaml'));
+    // 同じ task.yaml を plan / run の両方の --input に渡す古い例を残さない（AO-019 の --task task.yaml は別の正しい使い方）
+    assert.ok(!guide.includes('--input task.yaml') && !guide.includes('<task.yaml>'));
   });
 });
 

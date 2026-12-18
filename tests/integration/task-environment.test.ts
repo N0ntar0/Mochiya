@@ -149,6 +149,33 @@ describe('readGitEnvironment', () => {
     assert.deepEqual(env.dirtyPaths, []);
   });
 
+  it('R1-2: ユーザーの Git 設定で未追跡ファイルを隠していても（status.showUntrackedFiles=no）、未追跡ファイルを dirty として検出する', async () => {
+    const { root } = makeRepo();
+    git(root, 'config', 'status.showUntrackedFiles', 'no');
+    put(root, 'untracked only.txt', 'x');
+    const env = await readGitEnvironment(runner, root);
+    assert.equal(env.dirty, true);
+    assert.deepEqual(env.dirtyPaths, ['untracked only.txt']);
+  });
+
+  it('R1-3: 進行中の操作を判定できない（rev-parse --git-path の失敗・出力不足）ときは、クリーンと表示せず dirty とみなす', async () => {
+    for (const mode of ['fail', 'short'] as const) {
+      const { root } = makeRepo(`op-${mode}`);
+      const broken: ProcessRunner = {
+        async run(command, args, options) {
+          if (args.includes('--git-path')) {
+            return { exitCode: mode === 'fail' ? 128 : 0, signal: null, stdout: mode === 'fail' ? '' : '.git/rebase-merge\n', stderr: '', timedOut: false, truncated: false, durationMs: 0 } satisfies ProcessRunResult;
+          }
+          return runner.run(command, args, options);
+        },
+      };
+      const env = await readGitEnvironment(broken, root);
+      assert.equal(env.dirty, true, mode);
+      assert.deepEqual(env.dirtyPaths, [], mode);
+      assert.equal(env.inProgressOperation, null, mode);
+    }
+  });
+
   it('git status の出力が切り捨てられたときも dirty とみなす', async () => {
     const { root } = makeRepo();
     const truncating: ProcessRunner = {

@@ -69,12 +69,16 @@ export function parsePorcelainPaths(output: string): string[] {
   return paths;
 }
 
-/** merge / rebase / cherry-pick の進行中かを、Git ディレクトリ内の標準の目印から判定する。 */
-async function detectInProgressOperation(runner: ProcessRunner, repoRoot: string): Promise<GitEnvironment['inProgressOperation']> {
+/**
+ * merge / rebase / cherry-pick の進行中かを、Git ディレクトリ内の標準の目印から判定する。判定できなかった場合は `'unknown'`
+ * （「進行中の操作なし」と区別する。呼出し側は汚れているものとして扱う。R1-3）。
+ */
+async function detectInProgressOperation(runner: ProcessRunner, repoRoot: string): Promise<GitEnvironment['inProgressOperation'] | 'unknown'> {
   const names = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD'] as const;
   const result = await git(runner, repoRoot, ['rev-parse', ...names.flatMap((name) => ['--git-path', name])]);
-  if (!result.ok) return null;
+  if (!result.ok) return 'unknown';
   const lines = result.stdout.split('\n').map((line) => line.replace(/\r$/, ''));
+  if (names.some((_, i) => lines[i] === undefined || lines[i] === '')) return 'unknown';
   const present = (name: (typeof names)[number]): boolean => {
     const line = lines[names.indexOf(name)];
     return line !== undefined && line !== '' && existsSync(resolve(repoRoot, line));
@@ -98,12 +102,14 @@ export async function readGitEnvironment(runner: ProcessRunner, repoRoot: string
   const sha = head.stdout.trim();
   const baseCommit = head.ok && COMMIT_ID.test(sha) ? sha : null;
 
-  const status = await git(runner, repoRoot, ['status', '--porcelain=v1', '-z']);
+  // ユーザーの Git 設定（`status.showUntrackedFiles=no`・サブモジュールの無視など）で変更を見落とさないよう明示する（R1-2）
+  const status = await git(runner, repoRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=none']);
   const dirtyPaths = status.ok ? parsePorcelainPaths(status.stdout) : [];
   // 読み取れなかったときは汚れているとみなす（変更パス不明のまま、書込み範囲との重なりを除外できないものとして扱われる）
-  const dirty = status.ok ? dirtyPaths.length > 0 : true;
-
-  const inProgressOperation = await detectInProgressOperation(runner, repoRoot);
+  const detected = await detectInProgressOperation(runner, repoRoot);
+  const inProgressOperation = detected === 'unknown' ? null : detected;
+  // 進行中の操作を判定できなかったときも、汚れているものとして扱う（クリーンと表示しない。R1-3）
+  const dirty = status.ok && detected !== 'unknown' ? dirtyPaths.length > 0 : true;
   const worktrees = baseCommit === null ? null : await git(runner, repoRoot, ['worktree', 'list', '--porcelain']);
 
   return {

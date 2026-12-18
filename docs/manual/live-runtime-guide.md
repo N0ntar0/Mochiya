@@ -28,6 +28,18 @@
    ```
    `doctor` で課金区分・使用量・カタログが想定どおりかを確認し、`plan --dry-run`（エージェントを起動しない）でルート選択を確認してから、`run` で実際に起動します。`doctor` に WARN があるまま `run` へ進まないでください。
 
+### タスクファイルから組み立てる（推奨）
+
+計画とパケットを手で書く代わりに、タスク 1 件分のファイルから両方を矛盾なく生成できます（タスク ID・冪等キーは毎回自動採番、基準コミット・作業ツリーの状態は Git から読み取り）。
+
+```bash
+node src/cli/index.ts task show task.yaml --models .mochiya/models.yaml
+node src/cli/index.ts plan --dry-run --live --catalog caps.json --task task.yaml --models .mochiya/models.yaml
+node src/cli/index.ts run --live --catalog caps.json --task task.yaml --models .mochiya/models.yaml
+```
+
+`task show` は生成される入力を表示するだけで、何も起動しません。書き方は [タスクファイルガイド](task-input-guide.md) を参照してください。曖昧さが大きいタスク（`ambiguity` を `low` 以外にしたい場合）は、下記の手書きの形式を使います。
+
 ### 入力ファイルの形（匿名の最小例）
 
 どちらも YAML（JSON も可）です。値はすべて匿名のプレースホルダー（`example-pool` など）なので、自分のタスクに合わせて書き換えてください。`poolId` は `models.yaml` の `pools[].id` に、時刻は現在時刻（ISO 8601）にします。

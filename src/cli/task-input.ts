@@ -14,7 +14,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { parse as parseYaml } from 'yaml';
+import { parseDocument } from 'yaml';
 import { z } from 'zod';
 import {
   Level5Schema,
@@ -143,9 +143,13 @@ export function loadTaskFile(path: string): TaskFile {
   } catch {
     throw new TaskInputError('task file could not be read');
   }
+  // `parse()` は未知のタグ等の警告を process の警告として入力行ごと stderr に出すため（伏せ字を通らない）、`parseDocument` で
+  // 警告・エラーを自分で検査し、どちらかがあれば固定文言で拒否する（R1-1）
   let raw: unknown;
   try {
-    raw = parseYaml(text);
+    const doc = parseDocument(text);
+    if (doc.errors.length > 0 || doc.warnings.length > 0) throw new Error('yaml issues');
+    raw = doc.toJS();
   } catch {
     throw new TaskInputError('task file is not valid YAML');
   }

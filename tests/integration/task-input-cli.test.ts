@@ -523,3 +523,27 @@ describe('使い方の誤り・不正なタスクファイル（終了コード 
     assert.throws(() => readFileSync(dbPath), /ENOENT/);
   });
 });
+
+describe('AO-019 R1-1: YAML パーサーの警告から入力値を漏らさない（実 CLI を子プロセスで実行）', () => {
+  it('未知のタグを含むタスクファイルは固定文言で拒否し、プロセス終了までの stderr / stdout に入力値（秘密値らしい文字列）を出さない', () => {
+    const marker = 'SYNTHETIC_TEST_VALUE_R11';
+    const file = join(tempDir('yaml warning'), 'task.yaml');
+    writeFileSync(file, `objective: !unknown Bearer ${marker}\nkind: feature\n`);
+    const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'cli', 'index.ts');
+    let stdout = '';
+    let stderr = '';
+    let status: number | null = 0;
+    try {
+      stdout = execFileSync(process.execPath, [cliPath, 'task', 'show', file], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      const e = error as { status: number | null; stdout?: string; stderr?: string };
+      status = e.status;
+      stdout = e.stdout ?? '';
+      stderr = e.stderr ?? '';
+    }
+    assert.equal(status, 2);
+    assert.match(stderr, /task file is not valid YAML/);
+    assert.ok(!stderr.includes(marker) && !stdout.includes(marker), 'input value must not appear');
+    assert.ok(!stderr.includes('YAMLWarning'), 'no raw parser warning on stderr');
+  });
+});

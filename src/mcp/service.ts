@@ -160,8 +160,11 @@ export interface ObservingQuotaSource extends QuotaSource {
    * 起動（`attemptId`）の予約を評価した観測の世代を、このソースに記録する（AO-016 R3-1）。サービスが起動直前の再評価を
    * 終えた直後に同期で呼ぶ。ライブ構成は、起動の最終確認（外部プロセス起動の直前）でこの世代と現在の世代を比べ、
    * 食い違えば（別の呼び出しが新しい観測を得ていれば）事前拒否する。起動ごとの値なので、並行する別の起動の観測で隠されない。
+   *
+   * 第 3 引数の起動許可は**必須**（R5-2）。サービスが起動（attemptId）ごとに発行する**一度きりの起動トークン**の一部で、ソースは
+   * 許可の無い記録を受け付けず（その起動は事前拒否）、外部プロセス起動の直前のガードで原子的に消費する（同じ記録・許可で 2 回起動させない）。
    */
-  bindLaunchObservation?(attemptId: string, generation: number, permission?: LaunchPermission): void;
+  bindLaunchObservation?(attemptId: string, generation: number, permission: LaunchPermission): void;
   /**
    * `bindLaunchObservation` の記録を破棄する（起動が成功・拒否・失敗のいずれで終わっても呼ぶ。記録の途中で例外が出た場合も呼ぶ）。
    * 1 つのソースの破棄が例外を投げても、サービスは残りのソースの破棄を続ける。
@@ -603,8 +606,92 @@ const RUN_FORWARD: readonly RunStatus[] = ['RECEIVED', 'ANALYZED', 'PLANNED', 'R
 const KIND_MARKER = /\bkind=([a-z]+)\b/;
 
 // ---------------------------------------------------------------------------
+// Run 単位の直列化（AO-016 R5）
+// ---------------------------------------------------------------------------
+
+/**
+ * Run ごとの FIFO 排他と、再起動照合のための全体排他をまとめた、プロセス内の非同期ロック。
+ *
+ * 同じ Run に対する状態変更ツール（`dispatch_task` / `cancel_run` / `replan_task` / `report_result` / `plan_task`）は、
+ * `await` をまたいで互いに割り込めないよう、本体の全体をその Run のロックの下で実行する（`runShared`）。
+ * 異なる Run は並行に進む（全体の直列化はしない）。
+ *
+ * **ロックの順序: 全体の再起動照合ロック（`runExclusive`） > Run ごとのロック（`runShared`）。**
+ * - `runExclusive` は、すでに入った（Run ロックの待ちを含む）全操作の完了を待ってから実行し、実行中・待機中は新しい
+ *   `runShared` を入口で止める（再起動照合は書き込み側優先。飢餓しない）。照合は「このプロセスで起動の途中にある意図」を
+ *   観測しない。
+ * - どちらも**再入しない**（ロックを持ったまま同じ API を呼ばない）。Run ロックの保持者が全体ロックを待つことはなく
+ *   （入口を通過した後は待たない）、全体ロックの保持者は Run ロックを取らないので、デッドロックしない。
+ * - ロックは `finally` で必ず解放する（本体が例外を投げても、後続の操作は進む）。
+ * - ロックの待機中は予約・スロットを持たない（呼び出し側は、ロックを取った後で予約・クレームを行う）。
+ */
+class RunOperationGate {
+  /** Run ID → 末尾の（まだ解放されていない）ロックの Promise。FIFO の連鎖。 */
+  readonly #tails = new Map<string, Promise<void>>();
+  /** 入口を通過して実行中（Run ロックの待ちを含む）の操作の数。 */
+  #active = 0;
+  /** 再起動照合（全体排他）の待機中・実行中の数。非ゼロの間は新しい操作を入口で止める。 */
+  #exclusive = 0;
+  #exclusiveTail: Promise<void> = Promise.resolve();
+  #entryWaiters: Array<() => void> = [];
+  #idleWaiters: Array<() => void> = [];
+
+  async runShared<T>(runId: string, fn: () => Promise<T> | T): Promise<T> {
+    // 入口の確認と `#active` の加算の間に await はない（照合が始まる隙間を作らない）
+    while (this.#exclusive > 0) await new Promise<void>((resolve) => this.#entryWaiters.push(resolve));
+    this.#active += 1;
+    try {
+      const previous = this.#tails.get(runId) ?? Promise.resolve();
+      let release!: () => void;
+      const mine = new Promise<void>((resolve) => (release = resolve));
+      const tail = previous.then(() => mine);
+      this.#tails.set(runId, tail);
+      await previous;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (this.#tails.get(runId) === tail) this.#tails.delete(runId);
+      }
+    } finally {
+      this.#active -= 1;
+      if (this.#active === 0) this.#drain(this.#idleWaiters);
+    }
+  }
+
+  async runExclusive<T>(fn: () => Promise<T> | T): Promise<T> {
+    this.#exclusive += 1;
+    const previous = this.#exclusiveTail;
+    let done!: () => void;
+    this.#exclusiveTail = new Promise<void>((resolve) => (done = resolve));
+    try {
+      await previous;
+      while (this.#active > 0) await new Promise<void>((resolve) => this.#idleWaiters.push(resolve));
+      return await fn();
+    } finally {
+      this.#exclusive -= 1;
+      done();
+      if (this.#exclusive === 0) this.#drain(this.#entryWaiters);
+    }
+  }
+
+  #drain(waiters: Array<() => void>): void {
+    for (const wake of waiters.splice(0)) wake();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // MochiyaOrchestratorService
 // ---------------------------------------------------------------------------
+
+/** `recoverOnRestart` の結果。 */
+interface RecoveryResult {
+  inspected: number;
+  relaunched: 0;
+  reconciliations: unknown[];
+  reservations: Array<{ reservationId: string; from: string; to: string }>;
+  haltedRuns: string[];
+}
 
 export class MochiyaOrchestratorService {
   readonly #storage: QuotaStorage;
@@ -627,6 +714,8 @@ export class MochiyaOrchestratorService {
   readonly #inflight = new Set<string>();
   /** 起動中（await 中）の dispatch の起動許可（attemptId → 許可）。取消・不一致停止が同期で撤回する（R4-1）。 */
   readonly #launchPermits = new Map<string, LaunchPermit>();
+  /** Run 単位の直列化と再起動照合の全体排他（`RunOperationGate`。ロック順序はそちらを参照）。 */
+  readonly #gate = new RunOperationGate();
 
   constructor(options: MochiyaOrchestratorServiceOptions) {
     this.#storage = options.storage;
@@ -685,9 +774,9 @@ export class MochiyaOrchestratorService {
         case 'get_run_status':
           return this.getRunStatus(args);
         case 'report_result':
-          return this.reportResult(args);
+          return await this.reportResult(args);
         case 'replan_task':
-          return this.replanTask(args);
+          return await this.replanTask(args);
         case 'cancel_run':
           return await this.cancelRun(args);
         case 'get_model_statistics':
@@ -865,15 +954,25 @@ export class MochiyaOrchestratorService {
   // 3. plan_task
   // -------------------------------------------------------------------------
 
+  /**
+   * 計画を作る。Run / Task を作成・前進させる（dryRun を除く）ので、その Run のロックの下で実行する（R5）。外部の待ち
+   * （カタログ取得・使用量の再取得）はロックの前に済ませ、ロックの下の本体（`#planTaskLocked`）は await を含まない。
+   * dryRun は DB を一切変更しないのでロックしない。`runId` 省略時は新しい Run なので他の操作と競合しない。
+   */
   async planTask(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('plan_task', args);
-    const analysis = input.analysis;
     const catalog = await this.#catalog.getCatalog();
     const refresh = input.refreshQuota === true ? await this.#refreshQuota() : [];
+    const runId = input.runId ?? this.#newId('run');
+    const body = (): MochiyaToolResult => this.#planTaskLocked(input, catalog, refresh, runId);
+    return input.dryRun === true ? body() : this.#gate.runShared(runId, body);
+  }
+
+  #planTaskLocked(input: ToolInput<'plan_task'>, catalog: RouteCatalogSnapshot, refresh: unknown[], runId: string): MochiyaToolResult {
+    const analysis = input.analysis;
     const dryRunRequested = input.dryRun === true;
 
     // Run / Task の用意（停止済み・終端の Run には計画を積まない。dryRun は DB へ一切書き込まない: R1-8）
-    const runId = input.runId ?? this.#newId('run');
     const existingRun = this.#storage.runs.get(runId);
     let modifier: SkillModifier = input.modifier ?? 'default';
     if (existingRun !== null) {
@@ -1153,10 +1252,19 @@ export class MochiyaOrchestratorService {
     return this.#result('dispatch_task', false, { launched: false, reason, ...extra });
   }
 
+  /**
+   * 起動の単一入口。**その Run のロックの下で本体の全体（外部起動の呼出しを含む）を実行する**（R5）。ロックは予約・クレームより
+   * 前に取る（待機中は予約もスロットも持たない）。同じ Run の `cancel_run` / `replan_task` / `report_result` / 別の
+   * `dispatch_task` は、この呼出しが終わるまで待つ。
+   */
   async dispatchTask(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('dispatch_task', args);
     // outbox の意図は外部起動の前にコミットされていなければならない（外側のロールバックで意図が消えない: H3）
     if (this.#storage.isInTransaction()) throw new Error('dispatch_task cannot run inside an outer transaction');
+    return this.#gate.runShared(input.runId, () => this.#dispatchTaskLocked(input));
+  }
+
+  async #dispatchTaskLocked(input: ToolInput<'dispatch_task'>): Promise<MochiyaToolResult> {
     // 生の冪等キーはここで 1 回だけハッシュ化する
     const idempotencyKeyHash = hashIdempotencyKey(input.idempotencyKey);
     const requestFp = computeDispatchFingerprint(input);
@@ -1713,13 +1821,12 @@ export class MochiyaOrchestratorService {
    * 予約・スロット・attempt の予約状態を進める（完了・失敗は精算、起動済みの取消も精算、照合不能は保持）。
    * また、照合で観測した実ルート・権限モードを希望値と照合し、不一致なら Run を停止する（R1-5）。
    */
-  async recoverOnRestart(): Promise<{
-    inspected: number;
-    relaunched: 0;
-    reconciliations: unknown[];
-    reservations: Array<{ reservationId: string; from: string; to: string }>;
-    haltedRuns: string[];
-  }> {
+  async recoverOnRestart(): Promise<RecoveryResult> {
+    // R5: 全体排他。実行中の Run 操作（起動の途中の意図を含む）がすべて終わるまで待ち、照合の間は新しい操作を入口で止める。
+    return this.#gate.runExclusive(() => this.#recoverLocked());
+  }
+
+  async #recoverLocked(): Promise<RecoveryResult> {
     const report = await this.#controller.recoverOnRestart();
     const reservations: Array<{ reservationId: string; from: string; to: string }> = [];
     for (const r of this.#storage.quota.listReservationsByStatus(['claimed', 'active', 'unknown_outcome'])) {
@@ -1857,8 +1964,13 @@ export class MochiyaOrchestratorService {
   // 6. report_result
   // -------------------------------------------------------------------------
 
-  reportResult(args: unknown): MochiyaToolResult {
+  /** 結果の報告。意図・予約・Run を進めるので、その Run のロックの下で実行する（R5）。 */
+  async reportResult(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('report_result', args);
+    return this.#gate.runShared(input.runId, () => this.#reportResultLocked(input));
+  }
+
+  #reportResultLocked(input: ToolInput<'report_result'>): MochiyaToolResult {
     const attempt = this.#storage.attempts.get(input.attemptId);
     if (attempt === null || attempt.runId !== input.runId || attempt.taskId !== input.taskId) {
       return this.#result('report_result', false, { reason: 'ATTEMPT_NOT_FOUND' });
@@ -1950,8 +2062,13 @@ export class MochiyaOrchestratorService {
   // 7. replan_task
   // -------------------------------------------------------------------------
 
-  replanTask(args: unknown): MochiyaToolResult {
+  /** 失敗の分類と再計画。意図・予約・Run・計画を進めるので、その Run のロックの下で実行する（R5）。 */
+  async replanTask(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('replan_task', args);
+    return this.#gate.runShared(input.runId, () => this.#replanTaskLocked(input));
+  }
+
+  #replanTaskLocked(input: ToolInput<'replan_task'>): MochiyaToolResult {
     const attempt = this.#storage.attempts.get(input.attemptId);
     if (attempt === null || attempt.runId !== input.runId || attempt.taskId !== input.taskId) {
       return this.#result('replan_task', false, { reason: 'ATTEMPT_NOT_FOUND' });
@@ -2002,8 +2119,16 @@ export class MochiyaOrchestratorService {
   // 8. cancel_run
   // -------------------------------------------------------------------------
 
+  /**
+   * Run の取消。その Run のロックの下で実行する（R5）ので、同じ Run の起動の途中の `dispatch_task` は取消の前に完了するか、
+   * 取消の後に `RUN_NOT_DISPATCHABLE` で拒否される（取消の途中で新しい起動は始まらない）。
+   */
   async cancelRun(args: unknown): Promise<MochiyaToolResult> {
     const input = parseInput('cancel_run', args);
+    return this.#gate.runShared(input.runId, () => this.#cancelRunLocked(input));
+  }
+
+  async #cancelRunLocked(input: ToolInput<'cancel_run'>): Promise<MochiyaToolResult> {
     const run = this.#storage.runs.get(input.runId);
     if (run === null) return this.#result('cancel_run', false, { reason: 'RUN_NOT_FOUND' });
     if (isTerminalRunStatus(run.status)) return this.#result('cancel_run', false, { reason: 'RUN_TERMINAL', runStatus: run.status });

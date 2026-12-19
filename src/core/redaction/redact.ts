@@ -1692,8 +1692,8 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
   };
 
   if (hasCloser) {
-    // 区間の最大値を引く疎な表。`ends` は範囲の終端（延長前の値）。`reach` は、対になった閉じ引用符を持つ引用値（ヘッダー値を除く）では、その閉じ引用符の位置
-    // （同じ閉じ引用符を共有する引用値 = 同じ引用の組は、その閉じ引用符を消費したとはみなさない。ヘッダー値・開きと閉じの形が違う範囲は、終端まで覆うとみなす）
+    // 区間の最大値を引く疎な表。`ends` は範囲の終端（延長前の値）。`reach` は、対になった閉じ引用符を持つ範囲では、その閉じ引用符の位置
+    // （同じ閉じ引用符を共有する、対になった範囲 = 同じ引用の組は、その閉じ引用符を消費したとはみなさない。開きと閉じの形が違う範囲は、終端まで覆うとみなす）
     const buildTable = (values: Int32Array): ((lo: number, hi: number) => number) => {
       const levels: Int32Array[] = [values];
       for (let width = 1; width * 2 <= n; width *= 2) {
@@ -1713,7 +1713,7 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
     const tablesOf = (): NonNullable<typeof tables> =>
       (tables ??= {
         maxCoreIn: buildTable(Int32Array.from(sorted, (range) => range.core ?? range.end)),
-        maxReachIn: buildTable(Int32Array.from(sorted, (range) => (range.closer?.paired === true && !range.closer.header ? range.closer.start : range.end))),
+        maxReachIn: buildTable(Int32Array.from(sorted, (range) => (range.closer?.paired === true ? range.closer.start : range.end))),
       });
     let budget = CLOSER_SCAN_BUDGET_FACTOR * text.length;
     // 閉じ引用符の後ろの語の読みは、同じ語の途中から読んでも終端が同じとみなして使い回す（長い語で範囲ごとに読み直して 2 乗時間になるのを避ける。引用区画の内側の空白で、終端がより長くなるだけ）

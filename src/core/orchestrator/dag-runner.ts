@@ -5,7 +5,7 @@
  * - 親モデル切替は外部 Controller が行う: 厳格アイドル確認（非アイドルは自己待機せず即拒否）→ 切替前チェックポイント
  *   → `configure`（ルート一致を確認）→ Portable Handoff の再提示 `send`（実行後のルート一致を確認）。
  *   不一致は停止チェックポイントを残して Run を `PAUSED` にする。累積切替回数は永続化済みチェックポイントで数える。
- * - DAG は循環・未知依存・重複 stepId を事前拒否し、並列度は `Math.min(policy.maxChildConcurrency, 3)` を上限とする
+ * - DAG は循環・未知依存・重複 stepId・識別子でない stepId（秘密値らしい形を含む）を事前拒否し、並列度は `Math.min(policy.maxChildConcurrency, 3)` を上限とする
  *   （Mode D 以外は 1）。Mode D は worktree 事前検査が不適格・検査不能なら抑止チェックポイントを残して Mode C（順次）へ降格する。
  * - 承認ゲート（G-PLAN / G-OPERATE / G-RESULT）が未承認なら承認要求を発行して停止する。G-RESULT の承認待ちは
  *   状態機械の契約どおり Run を `VERIFYING` に留める。
@@ -15,9 +15,10 @@
  * - 完遂ポリシー（AO-025）: `run-to-completion`（既定）では「保留可能な停止」（`INPUT_REQUIRED` のみ）を起こしたステップと
  *   その推移的依存先だけを保留し、依存しないステップは最後まで進めて、保留一覧つきで Run を `PAUSED` にする。
  *   保留の前提は (1) 外部実行の終了確認済み（`finalized`。未確認なら `AWAITING_TERMINATION` で全体停止）かつ
- *   (2) 入力待ちが単体のものと確認できること（`isDeferrableInputWait`。使用量・承認・権限・課金の証拠が併存すれば全体停止）。
+ *   (2) 入力待ちが単体のものと確認できること（`isDeferrableInputWait`。許可リスト方式で、定型の入力待ち以外は全体停止）。
  *   安全系の停止は従来どおり即座に全体を止める。`stepwise` は最初の停止で全体停止する従来の挙動。
- *   保留で `PAUSED` にした Run を再開するときは、返された `completedHandoffs` を `priorHandoffs` として渡す。
+ *   再開できる停止（保留・承認待ち・品質ゲート不合格・安全系停止）では完了済みステップの `completedHandoffs` を返す。
+ *   再開時はそれを `priorHandoffs` として渡す（`stepwise` は返却形式を変えず付けない）。
  * - チェックポイント・返却値の自由文はすべて `redactText` を通す。生の stderr・例外本文は保存しない。
  */
 import type { Storage } from '../contracts/ports.ts';
@@ -489,8 +490,36 @@ async function switchParentModelExclusive(input: SwitchParentModelInput): Promis
 
 export type DagValidation = { ok: true; order: string[] } | { ok: false; reason: 'INVALID_DAG'; errors: string[] };
 
-/** 重複 stepId・未知依存・自己依存・循環を検出し、妥当ならトポロジカル順（入力順で安定）を返す。 */
+/** ステップ ID の許可パターン（英数字で始まり、英数字と `. _ : -` のみ・128 文字以内）。 */
+const STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * ステップ ID が識別子として妥当か。パターンに合い、かつ `redactText` で変化しない（秘密値らしい形でない）こと。
+ * ステップ ID は `completedStepIds` / `completedHandoffs` / 保留一覧へ生のまま返すため、返却値の伏せ字化（ID の衝突・照合失敗を起こす）
+ * ではなく、入力の境界で拒否する。
+ */
+export function isValidStepId(id: string): boolean {
+  return typeof id === 'string' && STEP_ID_PATTERN.test(id) && redactText(id) === id;
+}
+
+/**
+ * ステップ ID・依存先 ID を識別子として検証する。不正な値は秘密値の可能性があるため、エラーには値を含めず位置だけを示す。
+ */
+function invalidIdentifierErrors(steps: readonly DagStep[]): string[] {
+  const errors: string[] = [];
+  steps.forEach((step, i) => {
+    if (!isValidStepId(step.stepId)) errors.push(`invalid-step-id:step[${i}]`);
+    step.dependsOn.forEach((dep, j) => {
+      if (!isValidStepId(dep)) errors.push(`invalid-dependency-id:step[${i}].dependsOn[${j}]`);
+    });
+  });
+  return errors;
+}
+
+/** 識別子の不正・重複 stepId・未知依存・自己依存・循環を検出し、妥当ならトポロジカル順（入力順で安定）を返す。 */
 export function validateDag(steps: readonly DagStep[]): DagValidation {
+  const invalidIds = invalidIdentifierErrors(steps);
+  if (invalidIds.length > 0) return { ok: false, reason: 'INVALID_DAG', errors: invalidIds.map((e) => clip(e, 200)) };
   const errors: string[] = [];
   const ids = new Set<string>();
   for (const step of steps) {
@@ -625,8 +654,9 @@ export interface DagRunResult {
   /** 保留されたステップの一覧（`run-to-completion` で保留が生じたときだけ付く。`stepwise` では付かない）。 */
   deferred?: DeferredStep[];
   /**
-   * 完了済みステップの Handoff（伏せ字化済み。保留つきの `PAUSED` で付く）。再開時は `DagRunInput.priorHandoffs` へ渡す。
-   * 完了済みステップの Handoff が無いときは付かない。
+   * 完了済みステップの Handoff（伏せ字化済み）。`run-to-completion` で再開できる停止（保留・承認待ち・品質ゲート不合格・
+   * 安全系停止・結果不明など）の `PAUSED` / `awaiting_termination` で付く。再開時は `DagRunInput.priorHandoffs` へ渡す。
+   * 完了済みステップの Handoff が無いとき、および `stepwise` では付かない（従来の返却形式を保つ）。
    */
   completedHandoffs?: StepHandoff[];
 }
@@ -735,6 +765,10 @@ export class AutonomousDagRunner {
       return { status: 'rejected', reason: 'INVALID_DAG', runStatus: run.status, details: validation.errors, ...base(input.mode, []) };
     }
     const stepIds = new Set(validation.order);
+    const invalidCompleted = (input.completedStepIds ?? []).flatMap((id, i) => (isValidStepId(id) ? [] : [`invalid-completed-step-id:completedStepIds[${i}]`]));
+    if (invalidCompleted.length > 0) {
+      return { status: 'rejected', reason: 'INVALID_DAG', runStatus: run.status, details: invalidCompleted, ...base(input.mode, []) };
+    }
     const unknownCompleted = (input.completedStepIds ?? []).filter((id) => !stepIds.has(id));
     if (unknownCompleted.length > 0) {
       return { status: 'rejected', reason: 'INVALID_DAG', runStatus: run.status, details: unknownCompleted.map((id) => clip(`unknown-completed-step:${id}`, 200)), ...base(input.mode, []) };
@@ -876,7 +910,10 @@ export class AutonomousDagRunner {
     // （安全系の停止が保留より優先。保留が既にあれば一覧は添える）
     if (halt !== null) {
       const deferred = this.#deferredList(state, order, steps);
-      return { ...halt, completedStepIds: [...state.completed], ...(deferred.length === 0 ? {} : { deferred, ...this.#handoffsFor(state) }) };
+      // 停止の後に終わったステップの Handoff も含めるため、停止時点の値ではなく最新の完了済み一覧から作り直す
+      const latest: DagRunResult = { ...halt, completedStepIds: [...state.completed], ...(deferred.length === 0 ? {} : { deferred }) };
+      delete latest.completedHandoffs;
+      return { ...latest, ...this.#handoffsFor(state) };
     }
     if (state.deferred.size > 0) {
       const deferred = this.#deferredList(state, order, steps);
@@ -921,12 +958,15 @@ export class AutonomousDagRunner {
     return {
       ...this.#result(state, 'paused', 'STEPS_DEFERRED', [`deferred=${deferred.length}`, 'quality-gate-skipped:deferred-steps'], undefined, { checkpoint }),
       deferred: [...deferred],
-      ...this.#handoffsFor(state),
     };
   }
 
-  /** 完了済みステップの Handoff を伏せ字化して返す（再開時に `priorHandoffs` へ渡す。ステップ ID は `completedStepIds` と同じ生の値。無ければ空）。 */
+  /**
+   * 完了済みステップの Handoff を伏せ字化して返す（再開時に `priorHandoffs` へ渡す）。ステップ ID は入力の境界で識別子に限っているため生の値。
+   * `stepwise` と、完了済みステップの Handoff が無いときは空（返却値にキーを足さない）。
+   */
   #handoffsFor(state: RunState): { completedHandoffs?: StepHandoff[] } {
+    if (this.#completionPolicy !== 'run-to-completion') return {};
     const completedHandoffs = state.handoffs
       .filter((h) => state.completed.has(h.stepId))
       .map((h): StepHandoff => ({ stepId: h.stepId, handoff: redactHandoff(h.handoff) }));
@@ -1067,7 +1107,7 @@ export class AutonomousDagRunner {
 
   /**
    * 失敗を保留（`INPUT_REQUIRED`）に回してよいか。`run-to-completion` で、外部実行の終了が確認済み（`finalized`）、次の行動が
-   * 入力待ちで、かつ単体の入力待ちと確認できる（`isDeferrableInputWait`。使用量・承認・権限・課金の証拠が併存しない）ときだけ true。
+   * 入力待ちで、かつ定型の単体入力待ちと確認できる（`isDeferrableInputWait`。許可リスト方式）ときだけ true。
    */
   #isDeferrableFailure(failure: FailureRecordResult, signal: FailureSignal): boolean {
     return (
@@ -1237,6 +1277,7 @@ export class AutonomousDagRunner {
       completedStepIds: [...state.completed],
       details: details.map((d) => clip(d, 300)),
       ...(stepId === undefined ? {} : { stepId }),
+      ...this.#handoffsFor(state),
       ...extra,
     };
   }

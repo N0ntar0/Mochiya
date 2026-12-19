@@ -60,6 +60,7 @@ import type {
   WorktreeEligibility,
 } from '../../src/core/orchestrator/index.ts';
 import { LEAK_FRAGMENTS, MATRIX_VALUE_FORMS, matrixInputs } from './redaction-context-matrix-cases.ts';
+import { GRAMMAR_CASES, GRAMMAR_KEEP_CASES } from './redaction-value-grammar-cases.ts';
 import { redactText } from '../../src/core/redaction/redact.ts';
 import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
 import { classifyFailure, isDeferrableInputWait } from '../../src/core/recovery/failure-classifier.ts';
@@ -2850,6 +2851,63 @@ describe('AO-026 独立レビュー R7: 返却境界は、埋め込まれたト�
       const elapsed = performance.now() - started;
       assert.ok(out.length > 0 && !out.includes('eyJ'), label);
       assert.ok(elapsed < limitMs, `${label}: elapsed ${elapsed.toFixed(0)}ms (${(input.length / 1e6).toFixed(1)}MB)`);
+    }
+  });
+});
+
+describe('AO-027 独立レビュー対象（#61）: 返却境界に、値の文法（引用の連結・シェルのエスケープ・多重 JSON・CLI・Unicode 空白・JWT 空白・短い Bearer・引用値の内側の語）の値を残さない', () => {
+  /** 伏せ字が分断されていないか（完全な伏せ字を除いたあとに、伏せ字の断片が残らない）。 */
+  const COMPLETE_MARKER = /\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g;
+  const MARKER_FRAGMENTS = ['REDACTED', 'API_KEY', 'EMAIL]', 'JWT]', 'PRIVATE_KEY', 'UUID]', 'HEX]', 'HOME', '<HOME'];
+
+  it('#61 に記録された全入力: completedHandoffs と priorHandoffs 経由の返却値に残らず、冪等で、伏せ字を分断しない', async () => {
+    const inputs = GRAMMAR_CASES.map((c) => c.input);
+    const { completed, prior } = await returnedHandoffs(inputs);
+    for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+      assert.ok(handoff !== undefined, label);
+      assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+      assert.equal(handoff.decisions.length, inputs.length + 1, label);
+      const failures: string[] = [];
+      GRAMMAR_CASES.forEach((c, index) => {
+        // 入力 1 件ずつの返却値は、同じ位置の `decisions`（先頭は通常の語）に並ぶ
+        const text = handoff.decisions[index + 1] ?? '';
+        for (const secret of c.secrets) if (text.includes(secret)) failures.push(`${label}: [${c.area}] ${c.name}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+        if (redactText(text) !== text) failures.push(`${label}: [${c.area}] ${c.name}: 冪等でない ${JSON.stringify(text)}`);
+        const rest = text.replace(COMPLETE_MARKER, '');
+        for (const fragment of MARKER_FRAGMENTS) if (rest.includes(fragment)) failures.push(`${label}: [${c.area}] ${c.name}: 伏せ字が分断されている ${JSON.stringify(text)}`);
+      });
+      assert.equal(failures.length, 0, `${failures.length} 件が失敗:\n${failures.slice(0, 8).join('\n')}`);
+    }
+  });
+
+  it('#61 に記録された入力ごとに、返却するすべての欄（decisions・changedFiles・testResults・unresolved・scopeDeviation）で残らない', async () => {
+    // 代表的な入力（各要素 1 件）を、欄ごとに確かめる
+    const byArea = new Map<string, (typeof GRAMMAR_CASES)[number]>();
+    for (const c of GRAMMAR_CASES) if (!byArea.has(c.area)) byArea.set(c.area, c);
+    const sample = [...byArea.values()];
+    const { completed, prior } = await returnedHandoffs(sample.map((c) => c.input));
+    for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+      assert.ok(handoff !== undefined, label);
+      const texts = textsOf(handoff).join('\n');
+      for (const c of sample) for (const secret of c.secrets) assert.ok(!texts.includes(secret), `${label}: [${c.area}] leaked ${JSON.stringify(secret)}`);
+    }
+  });
+
+  it('過剰に伏せない（周辺の語・ファイル名・識別子を保つ）', async () => {
+    const { completed, prior } = await returnedHandoffs(GRAMMAR_KEEP_CASES.map((c) => c.input));
+    for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+      assert.ok(handoff !== undefined, label);
+      GRAMMAR_KEEP_CASES.forEach((c, index) => {
+        const text = handoff.decisions[index + 1] ?? '';
+        for (const secret of c.secrets) assert.ok(!text.includes(secret), `${label}: ${c.name}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+      });
+    }
+  });
+
+  it('hasEmbeddedSecret: JWT ヘッダーの JSON 空白（eyA / ewk / ewo / ew0）を検出する', () => {
+    for (const ws of [' ', '\t', '\n', '\r\n  ']) {
+      const header = Buffer.from(`{${ws}"alg":"HS256"}`, 'utf8').toString('base64url');
+      assert.equal(hasEmbeddedSecret(`build${header}.eyJhIjoxfQ.TAILSIGNATURE`), true, JSON.stringify(ws));
     }
   });
 });

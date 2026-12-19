@@ -2048,7 +2048,8 @@ describe('AO-025 独立レビュー Round 2', () => {
       assert.equal(res.reason, 'STEPS_DEFERRED');
       assert.ok(!JSON.stringify(res).includes(SECRET), JSON.stringify(res.completedHandoffs));
       const first = res.completedHandoffs?.[0]?.handoff;
-      assert.deepEqual(first?.report, { status: 'failed', scopeDeviation: [], delegationAttempted: false });
+      // R7-2: 再委譲の申告は false と明示されたときだけ false（契約外の値は申告ありとして安全側に倒す）
+      assert.deepEqual(first?.report, { status: 'failed', scopeDeviation: [], delegationAttempted: true });
       assert.equal(first?.testResults[0]?.result, 'not-run');
       assert.equal('extraTop' in (first ?? {}), false);
       h.storage.close();
@@ -2296,13 +2297,13 @@ describe('AO-025 独立レビュー Round 6', () => {
       const got = res.completedHandoffs?.[0]?.handoff;
       assert.deepEqual(got, {
         decisions: ['[INVALID]', 'ok'],
-        changedFiles: [],
+        changedFiles: ['[INVALID]'],
         testResults: [
           { command: '[INVALID]', result: 'not-run' },
-          { command: '[INVALID]', result: 'pass' },
+          { command: '[INVALID]', result: 'not-run' },
         ],
         unresolved: [],
-        report: { status: 'failed', scopeDeviation: ['[INVALID]'], delegationAttempted: false },
+        report: { status: 'failed', scopeDeviation: ['[INVALID]'], delegationAttempted: true },
       });
       const empty = await resumeWith([{ stepId: 's1', handoff: null }]);
       assert.equal(empty.completedHandoffs?.[0]?.handoff.report?.status, 'failed');
@@ -2319,6 +2320,71 @@ describe('AO-025 独立レビュー Round 6', () => {
       const handoffs = h.gate.lastContext?.handoffs ?? [];
       assert.deepEqual(handoffs.map((x) => x.report?.status ?? null), ['failed', null]);
       assert.deepEqual(handoffs[1]?.testResults, [{ command: '[INVALID]', result: 'not-run' }]);
+      h.storage.close();
+    });
+  });
+
+  describe('R7-1: 長い Handoff でも返却値の伏せ字化が実用的な時間で終わる', () => {
+    it('約 64 KiB の通常語・ファイルパス・255 文字の語を、それぞれ短時間で伏せ字化する（停止結果の再生成でも再検査しない）', async () => {
+      const inputs = {
+        short: Array.from({ length: 13_000 }, () => 'word').join(' '),
+        paths: Array.from({ length: 1_800 }, () => 'src/core/orchestrator/dag-runner.ts').join(' '),
+        long: Array.from({ length: 250 }, () => 'w'.repeat(255)).join(' '),
+      };
+      for (const [name, text] of Object.entries(inputs)) {
+        const h = dagHarness();
+        h.executor.handler = async (step) => ({ status: 'succeeded', handoff: { ...handoff(step.stepId), decisions: [text] } });
+        h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+        const started = performance.now();
+        const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+        const elapsed = performance.now() - started;
+        assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+        assert.equal(res.completedHandoffs?.[0]?.handoff.decisions[0], text, `${name}: 通常の語は変えない`);
+        // CI の低速な実行環境でも余裕を持たせた上限（修正前は 255 文字の語で数秒かかっていた）
+        assert.ok(elapsed < 1_500, `${name}: ${elapsed.toFixed(0)}ms`);
+        h.storage.close();
+      }
+    });
+  });
+
+  describe('R7-2: 契約外の品質証拠を正常な報告に変えない', () => {
+    const bad = {
+      decisions: [],
+      changedFiles: [],
+      unresolved: 'open issue',
+      testResults: [{ command: null, result: 'pass' }],
+      report: { status: 'succeeded', scopeDeviation: 'out of scope', delegationAttempted: 'true' },
+    };
+    const expected = {
+      decisions: [],
+      changedFiles: [],
+      testResults: [{ command: '[INVALID]', result: 'not-run' }],
+      unresolved: ['[INVALID]'],
+      report: { status: 'failed', scopeDeviation: ['[INVALID]'], delegationAttempted: true },
+    };
+
+    it('executor 経路: 品質ゲートに failed / not-run / [INVALID] として渡る', async () => {
+      const h = dagHarness();
+      h.executor.handler = async (step) => ({ status: 'succeeded', handoff: (step.stepId === 's1' ? bad : handoff(step.stepId)) as unknown as Handoff });
+      await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+      assert.deepEqual(h.gate.lastContext?.handoffs[0], expected);
+      h.storage.close();
+    });
+
+    it('priorHandoffs 経路: 再開時の品質ゲートと返却値に同じく安全側の値で渡る', async () => {
+      const h = dagHarness();
+      const [a, b] = independentSteps(h, 2);
+      h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+      const res = await h.dag.run({
+        runId: h.runId,
+        mode: 'C',
+        steps: [a, { ...b, dependsOn: ['s1'] }] as DagStep[],
+        completedStepIds: ['s1'],
+        priorHandoffs: [{ stepId: 's1', handoff: bad as unknown as Handoff }],
+      });
+      assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+      assert.deepEqual(h.gate.lastContext?.handoffs[0], expected);
+      assert.deepEqual(res.completedHandoffs?.find((x) => x.stepId === 's1')?.handoff, expected);
       h.storage.close();
     });
   });

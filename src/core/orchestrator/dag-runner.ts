@@ -185,65 +185,89 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * executor や `priorHandoffs` から受け取った値を Handoff の契約どおりに組み立て直す（伏せ字化はしない。入力は変更しない）。
  * これらは実行時に契約検証されないため、既知のフィールドだけを複製し、未知フィールドは捨てる。
- * 自由文は文字列だけを受理し（任意オブジェクトを `String()` で変換しない）、契約外の要素は `[INVALID]`、
- * 列挙値が契約外なら安全側の `not-run` / `failed` に置き換える。Handoff 自体がオブジェクトでなければ `failed` の報告として扱い、
- * 品質ゲートを安全側に倒す。
+ * 自由文は文字列だけを受理し（任意オブジェクトを `String()` で変換しない）、契約外の要素・配列でない値は `[INVALID]`、
+ * テスト結果はコマンドか列挙値が契約外なら `not-run`、報告は必須フィールドが契約外なら `failed` に置き換える。
+ * Handoff 自体がオブジェクトでなければ `failed` の報告として扱い、品質ゲートを安全側に倒す。
  */
 function normalizeHandoff(value: unknown): Handoff {
-  if (!isRecord(value)) {
-    return { decisions: [], changedFiles: [], testResults: [], unresolved: [], report: { status: 'failed', scopeDeviation: [INVALID_VALUE], delegationAttempted: false } };
-  }
-  const texts = (values: unknown): string[] => (Array.isArray(values) ? values.map((v: unknown) => (typeof v === 'string' ? v : INVALID_VALUE)) : []);
+  const invalidReport: HandoffReport = { status: 'failed', scopeDeviation: [INVALID_VALUE], delegationAttempted: true };
+  if (!isRecord(value)) return { decisions: [], changedFiles: [], testResults: [], unresolved: [], report: invalidReport };
+  // 省略は空、配列でない値は契約外として `[INVALID]` を残す（未解決事項・範囲逸脱を黙って消さない）
+  const texts = (values: unknown): string[] =>
+    values === undefined ? [] : Array.isArray(values) ? values.map((v: unknown) => (typeof v === 'string' ? v : INVALID_VALUE)) : [INVALID_VALUE];
   const report = value.report;
   return {
     decisions: texts(value.decisions),
     changedFiles: texts(value.changedFiles),
-    testResults: (Array.isArray(value.testResults) ? value.testResults : []).map((t: unknown): Handoff['testResults'][number] => {
-      if (!isRecord(t)) return { command: INVALID_VALUE, result: 'not-run' };
-      return {
-        command: typeof t.command === 'string' && t.command !== '' ? t.command : INVALID_VALUE,
-        result: typeof t.result === 'string' && TEST_RESULTS.has(t.result) ? (t.result as Handoff['testResults'][number]['result']) : 'not-run',
-        ...(t.evidence === undefined ? {} : { evidence: typeof t.evidence === 'string' ? t.evidence : INVALID_VALUE }),
-      };
-    }),
+    testResults: (Array.isArray(value.testResults) ? value.testResults : value.testResults === undefined ? [] : [null]).map(
+      (t: unknown): Handoff['testResults'][number] => {
+        // コマンドが契約外なら、何を実行した結果か確かめられないため `not-run` とする
+        if (!isRecord(t) || typeof t.command !== 'string' || t.command === '') return { command: INVALID_VALUE, result: 'not-run' };
+        return {
+          command: t.command,
+          result: typeof t.result === 'string' && TEST_RESULTS.has(t.result) ? (t.result as Handoff['testResults'][number]['result']) : 'not-run',
+          ...(t.evidence === undefined ? {} : { evidence: typeof t.evidence === 'string' ? t.evidence : INVALID_VALUE }),
+        };
+      },
+    ),
     unresolved: texts(value.unresolved),
-    ...(report === undefined
-      ? {}
-      : isRecord(report)
-        ? {
-            report: {
-              status: (typeof report.status === 'string' && REPORT_STATUSES.has(report.status) ? report.status : 'failed') as HandoffReport['status'],
-              scopeDeviation: texts(report.scopeDeviation),
-              delegationAttempted: report.delegationAttempted === true,
-            },
-          }
-        : { report: { status: 'failed', scopeDeviation: [INVALID_VALUE], delegationAttempted: false } }),
+    ...(report === undefined ? {} : { report: normalizeReport(report, invalidReport) }),
   };
 }
 
 /**
- * 末尾側に境界条件を持つ既知形式の長さ（AKIA 20・長い 16 進 32・UUID 36）。後ろに英数字が直接付くと検出を逃すため、
- * この長さの窓でも検査する（他の既知形式は末尾条件を持たず、各位置からの接尾辞の検査で足りる）。
+ * 子の自己申告を契約どおりに組み立て直す。必須フィールドのどれかが契約外なら `failed` とし、
+ * 再委譲の申告は `false` と明示されたときだけ `false`（それ以外は申告ありとして安全側に倒す）。
  */
-const TRAILING_BOUNDED_WINDOWS = [20, 32, 36] as const;
-/** これより長い空白なしの語は検査せず秘密値とみなす（検査量の上限。不透明な長い値は安全側に倒す）。 */
+function normalizeReport(report: unknown, invalidReport: HandoffReport): HandoffReport {
+  if (!isRecord(report)) return invalidReport;
+  const valid =
+    typeof report.status === 'string' &&
+    REPORT_STATUSES.has(report.status) &&
+    Array.isArray(report.scopeDeviation) &&
+    report.scopeDeviation.every((v: unknown) => typeof v === 'string') &&
+    typeof report.delegationAttempted === 'boolean';
+  const scopeDeviation = Array.isArray(report.scopeDeviation)
+    ? report.scopeDeviation.map((v: unknown) => (typeof v === 'string' ? v : INVALID_VALUE))
+    : [INVALID_VALUE];
+  return {
+    status: valid ? (report.status as HandoffReport['status']) : 'failed',
+    scopeDeviation,
+    delegationAttempted: report.delegationAttempted !== false,
+  };
+}
+
+/**
+ * 末尾側に境界条件を持つ既知形式（AKIA 20・UUID・長い 16 進 32）を、前後条件なしで語のどこかに含むか調べる型。
+ * 後ろに英数字が直接付くと `redactText` の検出を逃すため、ここで補う。
+ */
+const TRAILING_BOUNDED_FORMS: readonly RegExp[] = [
+  /AKIA[0-9A-Z]{16}/,
+  /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/,
+  /[0-9a-fA-F]{32}/,
+];
+/**
+ * `redactText` の検出が始まり得る位置の目印（既知トークンの接頭辞・秘密キー名の一部・ホーム配下のパス・認証情報付き URL・メールアドレス）。
+ * 直前の文字で検出から外れる形（`buildghp_…`・`xtoken=…` 等）を拾うため、目印の位置から始まる接尾辞だけを `redactText` で検査する
+ * （すべての位置を検査すると語の長さの 2 乗に比例して遅くなるため）。
+ */
+const EMBEDDED_START =
+  /sk-|gh[pousr]_|github_pat_|xox|aiza|eyj|token|secret|passw|pwd|cookie|authoriz|bearer|basic|api|session|private|credential|\/home\/|\/users\/|\/root|\/mnt\/|[a-z][a-z0-9+.-]*:\/\/|@|\\\\|[a-z]:[\\/]/gi;
+/** これより長い空白なしの語は検査せず秘密値とみなす（1 語あたりの検査量の上限。不透明な長い値は安全側に倒す）。 */
 const MAX_SCANNED_WORD = 256;
 
 /**
  * 空白を含まない語に、既知のトークン形式が埋め込まれているか。`redactText` の既知形式は直前の文字で除外されることがある
- * （`buildghp_…`・`buildAIza…` 等）ため、すべての位置から始まる接尾辞と、末尾条件を持つ形式の長さの窓を検査する。
+ * （`buildghp_…`・`buildAIza…` 等）ため、目印の位置から始まる接尾辞と、末尾条件を持つ形式を前後条件なしで検査する。
  * 過剰な検出（`task-implementation` が `sk-…` に見える等）は許容し、取りこぼしを許容しない。
  */
 export function hasEmbeddedSecret(word: string): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
-  for (let i = 0; i < word.length; i += 1) {
-    const suffix = word.slice(i);
+  if (redactText(word) !== word) return true;
+  if (TRAILING_BOUNDED_FORMS.some((form) => form.test(word))) return true;
+  for (const match of word.matchAll(EMBEDDED_START)) {
+    const suffix = word.slice(match.index);
     if (redactText(suffix) !== suffix) return true;
-    for (const size of TRAILING_BOUNDED_WINDOWS) {
-      if (i + size > word.length) break;
-      const window = word.slice(i, i + size);
-      if (redactText(window) !== window) return true;
-    }
   }
   return false;
 }
@@ -255,9 +279,19 @@ function redactReturnedText(text: string): string {
 
 /**
  * Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。
- * 契約どおりに組み立て直した値（`normalizeHandoff`）を受け取る。
+ * 契約どおりに組み立て直した値（`normalizeHandoff`）を受け取る。停止結果の再生成（並列終了後の集約等）で同じ Handoff を
+ * 何度も検査しないよう、組み立て直した値ごとに結果を覚えておく。
  */
 function redactHandoff(handoff: Handoff): Handoff {
+  const cached = redactedHandoffs.get(handoff);
+  if (cached !== undefined) return cached;
+  const redacted = redactHandoffUncached(handoff);
+  redactedHandoffs.set(handoff, redacted);
+  return redacted;
+}
+const redactedHandoffs = new WeakMap<Handoff, Handoff>();
+
+function redactHandoffUncached(handoff: Handoff): Handoff {
   const texts = (values: readonly string[]): string[] => values.map(redactReturnedText);
   return {
     decisions: texts(handoff.decisions),

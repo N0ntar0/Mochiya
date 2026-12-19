@@ -129,6 +129,7 @@ function decisionA(): Record<string, unknown> {
     concurrency: { maxChildren: 2, plannedPeak: 0, reviewerCounted: true },
     requiredReview: 'none',
     approvalGates: [],
+    completionPolicy: 'run-to-completion',
     environment: environment(),
     enforcement: { level: 'advisory', unenforced: [] },
     transitions: [],
@@ -238,6 +239,27 @@ describe('PolicyConfigSchema の拒否条件', () => {
     rejects((p) => (p.modePolicy.maxDelegationDepth = 2), 'delegation depth > 1');
     rejects((p) => (p.unknownKey = 1), 'unknown key (strict)');
     rejects((p) => delete p.permissions, 'missing permissions');
+  });
+
+  it('AO-025: completionPolicy の既定は run-to-completion で、stepwise を受け入れ、不正値と空値を拒否する', () => {
+    // policies.yaml に明示している値
+    assert.equal(loadPolicyConfig(configPath('policies.yaml')).completionPolicy, 'run-to-completion');
+    // 省略時は既定値（run-to-completion）が入る
+    const omitted = base();
+    delete omitted.completionPolicy;
+    const parsed = PolicyConfigSchema.safeParse(omitted);
+    assert.ok(parsed.success);
+    if (parsed.success) assert.equal(parsed.data.completionPolicy, 'run-to-completion');
+    // stepwise は有効
+    const stepwise = base();
+    stepwise.completionPolicy = 'stepwise';
+    const okStepwise = PolicyConfigSchema.safeParse(stepwise);
+    assert.ok(okStepwise.success);
+    if (okStepwise.success) assert.equal(okStepwise.data.completionPolicy, 'stepwise');
+    // 不正値
+    for (const bad of ['', 'RUN-TO-COMPLETION', 'run_to_completion', 'always', null, true, 1]) {
+      rejects((p) => (p.completionPolicy = bad), `completionPolicy=${String(bad)}`);
+    }
   });
 
   it('AO-022: routing.costMultipliers は正の有限値・既知キー・単調非減少のみ受け入れる', () => {
@@ -542,6 +564,18 @@ describe('ExecutionModeDecisionSchema の不変条件', () => {
     assert.equal(ExecutionModeDecisionSchema.safeParse(decisionD()).success, true);
     assert.equal(ExecutionModeDecisionSchema.safeParse(decisionE('high')).success, true);
     assert.equal(ExecutionModeDecisionSchema.safeParse(decisionE('critical')).success, true);
+  });
+
+  it('AO-025: completionPolicy は必須で、run-to-completion / stepwise 以外を拒否する（Mode E のゲートは別）', () => {
+    for (const completionPolicy of ['run-to-completion', 'stepwise']) {
+      assert.equal(ExecutionModeDecisionSchema.safeParse({ ...decisionA(), completionPolicy }).success, true, completionPolicy);
+      assert.equal(ExecutionModeDecisionSchema.safeParse({ ...decisionE('critical'), completionPolicy }).success, true, `E ${completionPolicy}`);
+    }
+    assert.equal(ExecutionModeDecisionSchema.safeParse({ ...decisionA(), completionPolicy: 'always' }).success, false);
+    const { completionPolicy: _omitted, ...without } = decisionA();
+    assert.equal(ExecutionModeDecisionSchema.safeParse(without).success, false);
+    // stepwise / run-to-completion のどちらでも、Mode E は G-PLAN / G-RESULT を要求する（I9）
+    fails({ ...decisionE('critical'), completionPolicy: 'run-to-completion', approvalGates: ['G-RESULT'] }, 'I9');
   });
 
   it('I1: high/critical は Mode E 以外を拒否する', () => {

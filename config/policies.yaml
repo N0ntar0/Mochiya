@@ -20,6 +20,15 @@ maxModelSwitches: 2
 maxSameFailureRetries: 1
 maxRunMinutes: 60
 
+# 完遂ポリシー（AO-025 / AO-004 §4.7）。run-to-completion（既定）| stepwise。
+#   run-to-completion: 最初の範囲承認 1 回で最後までやり切る。maxRunMinutes 超過・モード遷移のチェックポイントは
+#     状態と理由の保存のみで停止せず、INPUT_REQUIRED を起こしたステップとその依存先だけを保留して独立ステップを進め、
+#     最後に保留一覧つきで PAUSED にする。安全系の停止（使用量・課金不明、承認ゲート、品質ゲート不合格、attempt 上限など）は
+#     即座に全体を止める。Mode A は承認不要、Mode E は G-PLAN / G-OPERATE / G-RESULT を従来どおり維持する。
+#   stepwise: 従来の挙動（最初の停止で全体停止）。
+# どちらでも承認ゲート・課金・品質下限・並列/再委譲/attempt 上限は緩まない。
+completionPolicy: run-to-completion
+
 # 子からの再委譲は禁止（Phase 1 は助言のみ。強制は不可のため事後確認する）。
 allowNestedDelegation: false
 

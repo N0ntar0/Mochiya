@@ -1357,6 +1357,12 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
   /** 引用区画 `[start, end)` の中身（開きと閉じの引用符・バックスラッシュを除く）。 */
   const segmentContent = (start: number, end: number): string => text.slice(start, end).replace(/^\\*["']/, '').replace(/\\*["']$/, '');
 
+  /** 位置 `pos` の直前が、引用符・バックスラッシュではない文字か（引用符の連なり・エスケープの連なりの中ではなく、未引用の語の直後。コマンドライン引数の語で、外側の引用符の閉じを判定する条件）。 */
+  const followsUnquotedChar = (pos: number): boolean => {
+    const before = text.charCodeAt(pos - 1);
+    return pos > 0 && before !== 34 && before !== 39 && before !== 92;
+  };
+
   /** 閉じ引用符の探し方 `tier` で 1 回読む。 */
   const scan = (from: number, mode: WordMode, unclosedLeading: 'end' | 'none', tier: QuoteTier): Scan => {
     // コマンドライン引数の値（`--key value` の `cli`、`--key=value` の `cliEq`）は、空白だけで終わるシェルの語。閉じない先頭の引用符は、`cli` ではただの文字、`cliEq` では入力の終わりまで（キーの値と同じ）
@@ -1418,7 +1424,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       }
       if (quotedEnd !== -1) {
         // 行の中の文字列を閉じる引用符（引数全体を囲む外側の引用符）は、コマンドライン引数の語でも新しい引用区画の開きにしない（`["--password=abc", "--verbose"]`）
-        if (!leading) {
+        if (!leading && (!cliLike || followsUnquotedChar(i))) {
           parity ??= quoteParityOf(text);
           if (parity[quoteAt] === 1 && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) {
             i = quoteAt;
@@ -1442,7 +1448,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       }
       // 値の途中で閉じない引用符。行の中の文字列を閉じる引用符（直後が区切り・空白・行末）なら、キー・スキームの値は引用符の手前（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）で終える。
       // そうでなければ（`abc"def` / `abc\"def`）ただの文字として続ける（コマンドライン引数は、位置を問わずただの文字）
-      if (isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && (!cliLike || (parity ??= quoteParityOf(text))[quoteAt] === 1)) {
+      if (isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && (!cliLike || (followsUnquotedChar(i) && (parity ??= quoteParityOf(text))[quoteAt] === 1))) {
         i = quoteAt;
         break;
       }

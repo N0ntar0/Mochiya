@@ -33,7 +33,7 @@ function rejectOwnProtoKey(value: unknown, ctx: z.RefinementCtx): void {
 }
 
 /** `z.record` に、自身の `__proto__` キーの拒否を加えたもの。`z.record` と同じ型（出力）を返す。 */
-function safeRecord<K extends z.core.$ZodRecordKey, V extends z.core.$ZodType>(keyType: K, valueType: V) {
+export function safeRecord<K extends z.core.$ZodRecordKey, V extends z.core.$ZodType>(keyType: K, valueType: V) {
   return z.unknown().superRefine(rejectOwnProtoKey).pipe(z.record(keyType, valueType));
 }
 

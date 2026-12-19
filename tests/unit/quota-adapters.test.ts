@@ -483,6 +483,18 @@ function codexSource(runner: ProcessRunner, overrides: Partial<ConstructorParame
 }
 
 describe('CodexQuotaSource', () => {
+  it('zod 4 移行 R2-1: rateLimitsByLimitId に自身の __proto__ を持つ応答は invalid で、課金は subscription-verified にならない', async () => {
+    const readResult = codexReadResult();
+    const byLimitId = JSON.parse('{"__proto__":null}') as Record<string, unknown>;
+    byLimitId.main_limit = codexLimit();
+    const { runner } = scriptedRunner({ stdout: codexStdout({ ...readResult, rateLimitsByLimitId: byLimitId }) });
+    const source = codexSource(runner);
+    const snapshot = only(await source.fetchSnapshots());
+    assert.equal(snapshot.schemaStatus, 'invalid');
+    assertInvalid(snapshot);
+    assert.notEqual(source.getBillingEvidence()?.class, 'subscription-verified');
+  });
+
   it('primary / secondary を 100 - usedPercent へ換算し、planType と resetsAt（epoch 秒 → ISO）を記録する', async () => {
     const { runner, calls } = scriptedRunner({ stdout: codexStdout(codexReadResult()) });
     const source = codexSource(runner);

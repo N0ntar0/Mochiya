@@ -466,3 +466,22 @@
 | R3-1 (LOW) | Windows では環境変数名の大小文字が区別されず `T3Code_Home` 等が残り得た | **採用・親が修正**。大文字化して判定、混在ケースのテストと変異確認 |
 | R3-2 (LOW) | SIGINT テストの Windows スキップで全 CLI 呼出しの環境隔離検証も外れた | **許容**（レビュアー裁定）。環境注入の単体テストが Windows でも走る。正常終了シナリオへの分離は後続候補 |
 | 範囲外 | 実モデル `T3.agent` E2E とライブ T3 の Labs 有効化 | **未実施**。割当消費・ライブ設定変更のため利用者承認待ち。Issue #11 は open のまま |
+
+## zod 3 → 4 移行（Dependabot #18 の置換） 委譲・検証・独立レビュー記録（2026-12-19）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（範囲確定・Windows CI 修正・R2 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | Windows の一時ディレクトリ削除 EPERM を再試行で修正。R2-1 / R2-2 を修正し変異確認 | Claude Max | **PASS** |
+| 実装・R1 修正 | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。zod 3.25.76 を別ディレクトリに入れて挙動を比較。各修正に変異確認 | Claude Max | **PASS**（`3b3e967` / `b3f5201`） |
+| 独立レビュー Round 1（`3b3e967`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | Zod 3 / 4 の実挙動を比較（`reviewIndependence: independent`） | ChatGPT Plus | **No-Go**（HIGH 1 / MEDIUM 2） |
+| 独立レビュー Round 2（`238e200`） | 同上 | 独自再現あり・`npm test` 1,835 PASS | ChatGPT Plus | **No-Go**（HIGH 1 / MEDIUM 1 / LOW 1）→ 親が修正 |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (HIGH) | 未対応スキーマ（`z.map`）を含む union で、別候補の固定名により利用者キーが露出した | **採用**。辿れない候補があればその位置以降を `<key>`。数値は全候補が配列・タプル・Set の添字と確認できる場合だけ表示 |
+| R1-2 (MEDIUM) | Zod 4 の `z.record` が自身の `__proto__` を黙って捨て、AO-022 の未知キー拒否が緩んだ | **採用**。`safeRecord` で `__proto__` を拒否（Zod 3 より厳しい） |
+| R1-3 (MEDIUM) | Zod 4 の datetime が `+0900` 等の旧来受理していた形式を拒否した | **採用**。Zod 3.25 と同じ正規表現の `isoDatetimeWithOffset()` で互換を回復（30 形式で一致を確認） |
+| R2-1 (HIGH) | Codex の `rateLimitsByLimitId` が `safeRecord` 未適用で、`__proto__` を含む不正応答を full / subscription-verified と判定した | **採用・親が修正**。`safeRecord` を適用し、invalid・非 verified の回帰テスト。変異確認済み |
+| R2-2 (MEDIUM) | T3 の `providerOptions` が `__proto__` を黙って捨てた | **採用・親が修正**。`safeRecord` を適用し、拒否の回帰テスト。変異確認済み |
+| R2-3 (LOW) | スキーマなしの要約で数値の Map キーが表示される | **許容**。移行前からの挙動で、スキーマなしの経路では配列の添字との区別ができず、診断の手掛かりを失うため。`src/` に `z.map` の利用はない |
+| 互換性変更 | `.int()` が安全な整数範囲（±(2^53−1)）だけを受理する。エラーコード名が Zod 4 のもの（`invalid_value` / `invalid_format` 等）になる | **許容**。2^53 を超え得る整数項目はない |

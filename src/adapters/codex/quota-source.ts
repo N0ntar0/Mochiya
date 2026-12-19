@@ -23,7 +23,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { safeIssuePath } from '../../core/config/issue-path.ts';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
-import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
+import { PoolSnapshotSchema, safeRecord } from '../../core/contracts/schemas.ts';
 import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
 import { redactText } from '../../core/redaction/redact.ts';
 
@@ -183,7 +183,7 @@ const RateLimitsResultSchema = z
   .object({
     ordinaryUsageAllowed: z.boolean().nullable().optional(),
     rateLimits: RateLimitSnapshotSchema,
-    rateLimitsByLimitId: z.record(z.string(), RateLimitSnapshotSchema).nullable().optional(),
+    rateLimitsByLimitId: safeRecord(z.string(), RateLimitSnapshotSchema).nullable().optional(),
   })
   .passthrough();
 

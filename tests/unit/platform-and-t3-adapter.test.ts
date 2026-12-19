@@ -916,6 +916,8 @@ describe('RG-HIGH-5: ルート必須・課金証拠・ライブカタログ（t3
         ['option-value-unsupported', { providerOptions: { effort: 'turbo' } }],
         ['option-value-unsupported', { providerOptions: { effort: 'low', fastMode: 'yes' } }],
         ['route-option-inconsistent', { route: route('claude-sonnet-5-5', 'high'), providerOptions: { effort: 'low' } }],
+        // Zod 4 の z.record は自身の __proto__ を黙って落とすため、safeRecord で拒否する（zod 4 移行 R2-2）
+        ['option-value-unsupported', { providerOptions: JSON.parse('{"effort":"low","__proto__":123}') as Record<string, unknown> }],
       ];
       for (const [reason, override] of cases) {
         const ctx = build();

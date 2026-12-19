@@ -1289,9 +1289,12 @@ function isAfterClosingQuoteCode(code: number): boolean {
   return Number.isNaN(code) || !isWordChar(code);
 }
 
-/** コマンドライン引数の語で、外側の引用符の閉じの直後に来る文字（行末・空白・`,` `;` `)` `]` `}` `:`。引用符・バックスラッシュ・英数字は含めない）。 */
+/**
+ * コマンドライン引数の語で、外側の引用符の閉じの直後に来る文字（入力の終わり・`,` `;` `)` `]` `}`。引用符・バックスラッシュ・英数字・空白・`:` は含めない）。
+ * 空白・改行・`:` が続く形（`" -token Q":x` / `"-Password d"` + 改行）は、シェルの語としての連結と区別できないので、連結として読む（取りこぼさない）。
+ */
 function isCliAfterClosingQuoteCode(code: number): boolean {
-  return Number.isNaN(code) || isIfsCode(code) || code === 44 || code === 59 || code === 41 || code === 93 || code === 125 || code === 58;
+  return Number.isNaN(code) || code === 44 || code === 59 || code === 41 || code === 93 || code === 125;
 }
 
 /**

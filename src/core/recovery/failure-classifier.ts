@@ -203,6 +203,12 @@ const PURE_INPUT_CODES: ReadonlySet<string> = new Set(['needsinput', 'inputrequi
 const PURE_INPUT_PHRASE =
   /^(?:needs (?:user )?input|(?:user )?input required|waiting for (?:user )?input|awaiting (?:user )?input)$/;
 
+/**
+ * 保留判定に使う構造化シグナル（状態・`errorCode`）の生の形。ASCII 英字の語を `_` / `-` / 空白 1 つで区切ったものだけを許す。
+ * `normalizeToken` は ASCII 英数字以外を捨てるため、日本語・全角・改行を含む値が「未指定」に化けて許可リストを通るのを防ぐ。
+ */
+const STRUCTURED_TOKEN = /^[A-Za-z]+(?:[ _-][A-Za-z]+)*$/;
+
 /** 小文字化し、`_` / `-` を空白にして空白を圧縮し、末尾の句読点を除く（`Needs_Input.` → `needs input`）。 */
 function normalizePhrase(value: string): string {
   return value
@@ -224,6 +230,7 @@ function normalizePhrase(value: string): string {
  * - 入力待ちの積極的な証拠がある: 状態が `needs-input` / `waiting-for-input` / `awaiting-input`、または
  *   `errorCode` が `needs_input` / `input_required`。単なる `waiting` や `exitCode: 2` だけでは足りない。
  *   状態・`errorCode` のどちらかが指定されているなら、指定された側がこの許可リストに含まれること。
+ *   指定された値は正規化前に ASCII 英字の語と `_` / `-` / 空白の区切りだけでできていること（日本語・全角・改行・空文字は false）。
  * - メッセージが空、または正規化後（小文字化・`_` / `-` の空白化・空白の圧縮・末尾の句読点除去）の全体が
  *   `needs input` / `input required` / `waiting for input` / `awaiting input`（`user` 入りを含む）の定型句と一致する。
  *   文中に定型句を含むだけの混在メッセージ・日本語・不明な自由文は false。
@@ -231,6 +238,10 @@ function normalizePhrase(value: string): string {
  */
 export function isDeferrableInputWait(signal: FailureSignal): boolean {
   if (classifyFailure(signal).kind !== 'permission_or_input_required') return false;
+  // 指定された状態・errorCode は、正規化の前に生の形を検証する（正規化で空・別値になる値は安全側で拒否）
+  for (const raw of [signal.status, signal.errorCode]) {
+    if (raw !== undefined && raw !== null && (typeof raw !== 'string' || !STRUCTURED_TOKEN.test(raw))) return false;
+  }
   const status = typeof signal.status === 'string' ? normalizeToken(signal.status) : '';
   const code = typeof signal.errorCode === 'string' ? normalizeToken(signal.errorCode) : '';
   const message = typeof signal.message === 'string' ? normalizePhrase(signal.message) : '';

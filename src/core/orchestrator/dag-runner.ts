@@ -490,16 +490,28 @@ async function switchParentModelExclusive(input: SwitchParentModelInput): Promis
 
 export type DagValidation = { ok: true; order: string[] } | { ok: false; reason: 'INVALID_DAG'; errors: string[] };
 
-/** ステップ ID の許可パターン（英数字で始まり、英数字と `. _ : -` のみ・128 文字以内）。 */
-const STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+/** ステップ ID の許可パターン（英数字で始まり、英数字と `. _ : -` のみ・200 文字以内。MCP 入力の上限に揃える）。 */
+const STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+/** 区切り（`. _ : -`）で分けた 1 区画の上限。長い不透明な区画（未知形式のトークン等）を識別子として受け付けない。 */
+const STEP_ID_MAX_SEGMENT = 40;
 
 /**
- * ステップ ID が識別子として妥当か。パターンに合い、かつ `redactText` で変化しない（秘密値らしい形でない）こと。
+ * ステップ ID が識別子として妥当か。パターンに合い、区画が長すぎず、全体と区切り直後からの各接尾辞が `redactText` で変化しない
+ * （秘密値らしい形でない）こと。秘密値の残留防止のため `completionPolicy` によらず適用する（`stepwise` でも同じ）。
  * ステップ ID は `completedStepIds` / `completedHandoffs` / 保留一覧へ生のまま返すため、返却値の伏せ字化（ID の衝突・照合失敗を起こす）
  * ではなく、入力の境界で拒否する。
  */
 export function isValidStepId(id: string): boolean {
-  return typeof id === 'string' && STEP_ID_PATTERN.test(id) && redactText(id) === id;
+  if (typeof id !== 'string' || !STEP_ID_PATTERN.test(id) || redactText(id) !== id) return false;
+  if (id.split(/[._:-]/).some((segment) => segment.length > STEP_ID_MAX_SEGMENT)) return false;
+  // 既知のトークン検出は直前の文字で除外されることがある（`build_ghp_…` 等）。区切りの直後から始まる各接尾辞も検査する
+  for (let i = 0; i < id.length; i += 1) {
+    if (/[._:-]/.test(id[i] ?? '')) {
+      const suffix = id.slice(i + 1);
+      if (suffix !== '' && redactText(suffix) !== suffix) return false;
+    }
+  }
+  return true;
 }
 
 /**

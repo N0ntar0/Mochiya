@@ -1827,6 +1827,11 @@ describe('AO-025 独立レビュー Round 2', () => {
       { name: '不明な自由文', signal: { status: 'needs-input', message: 'something happened' } },
       { name: 'メッセージだけ（状態・errorCode なし）', signal: { message: 'needs input' } },
       { name: 'exitCode 2 だけ', signal: { exitCode: 2 } },
+      // R3-1: 正規化で消える日本語・全角・改行の構造化シグナルは「未指定」扱いにせず拒否する
+      { name: '日本語の status（承認待ち）+ errorCode input_required', signal: { status: '承認待ち', errorCode: 'input_required' } },
+      { name: '全角の errorCode（ＡＰＰＲＯＶＡＬ＿ＲＥＱＵＩＲＥＤ）', signal: { status: 'needs-input', errorCode: 'ＡＰＰＲＯＶＡＬ＿ＲＥＱＵＩＲＥＤ' } },
+      { name: 'status に改行と日本語（needs-input\\n承認が必要です）', signal: { status: 'needs-input\n承認が必要です' } },
+      { name: 'status に日本語接尾辞（needs-input承認）', signal: { status: 'needs-input承認', errorCode: 'needs_input' } },
     ];
     const DEFERRABLE: Array<{ name: string; signal: FailureSignal }> = [
       { name: 'status needs-input（メッセージなし）', signal: { status: 'needs-input' } },
@@ -1840,6 +1845,11 @@ describe('AO-025 独立レビュー Round 2', () => {
 
     it('isDeferrableInputWait: 許可リスト外はすべて false', () => {
       for (const c of NOT_DEFERRABLE) assert.equal(isDeferrableInputWait(c.signal), false, c.name);
+    });
+
+    it('isDeferrableInputWait: 全角の status は保留しない（分類も unknown になり DAG は FAILURE_INSPECT で全体停止する）', () => {
+      assert.equal(isDeferrableInputWait({ status: 'ｎｅｅｄｓ－ｉｎｐｕｔ' }), false);
+      assert.equal(isDeferrableInputWait({ status: 'needs-input', errorCode: '' }), false, '空文字の errorCode も拒否');
     });
 
     it('isDeferrableInputWait: 明確な単体の入力待ちだけ true', () => {
@@ -1892,7 +1902,20 @@ describe('AO-025 独立レビュー Round 2', () => {
 
     it('validateDag: 識別子でない・秘密値らしい ID を拒否し、エラーに値を含めない', () => {
       const t = 'task-x';
-      const bad = [secretId, '', 'has space', '-leading', 'a'.repeat(129), 'a/b', `token=${SECRET}`, `sk-${'A'.repeat(40)}`];
+      const bad = [
+        secretId,
+        '',
+        'has space',
+        '-leading',
+        'a'.repeat(201),
+        'a/b',
+        `token=${SECRET}`,
+        `sk-${'A'.repeat(40)}`,
+        // R3-2: 接頭辞付きの既知トークン（直前の文字で既存の検出から外れる形）と、長い不透明な区画
+        `build_ghp_${'A'.repeat(36)}`,
+        `x.github_pat_${'B'.repeat(30)}`,
+        `step-${'x'.repeat(41)}`,
+      ];
       for (const id of bad) {
         const v = validateDag([{ stepId: id, taskId: t, dependsOn: [] }]);
         assert.equal(v.ok, false, JSON.stringify(id));
@@ -1902,6 +1925,11 @@ describe('AO-025 独立レビュー Round 2', () => {
       assert.equal(dep.ok, false, 'dependsOn も同じ検証を通す');
       if (!dep.ok) assert.ok(!dep.errors.join('\n').includes(SECRET));
       assert.equal(validateDag([{ stepId: 'step-1.a:b_c', taskId: t, dependsOn: [] }]).ok, true);
+      // MCP 入力の上限（200 文字）までの非機密な識別子は受け付ける（区画は 40 文字以内）
+      const long200 = Array.from({ length: 10 }, () => 'x'.repeat(19)).join('-').padEnd(200, 'y').slice(0, 200);
+      assert.equal(long200.length, 200);
+      assert.equal(validateDag([{ stepId: long200, taskId: t, dependsOn: [] }]).ok, true, '200 文字の識別子は受理');
+      assert.equal(validateDag([{ stepId: `step-${'x'.repeat(40)}`, taskId: t, dependsOn: [] }]).ok, true, '40 文字の区画は受理');
     });
 
     it('正常完了するステップの ID に秘密値があっても、実行せず INVALID_DAG で拒否する', async () => {
@@ -1915,6 +1943,19 @@ describe('AO-025 独立レビュー Round 2', () => {
       assert.equal(h.executor.calls.length, 0);
       assert.ok(!JSON.stringify(res).includes(SECRET), JSON.stringify(res));
       h.storage.close();
+    });
+
+    it('接頭辞付きの合成トークンを ID に持つ正常完了ステップも INVALID_DAG で拒否し、返却値に残さない（R3-2）', async () => {
+      const prefixed = `build_ghp_${'A'.repeat(36)}`;
+      for (const completionPolicy of ['run-to-completion', 'stepwise'] as const) {
+        const h = dagHarness({ policy: { ...policy, completionPolicy } });
+        const [a, b] = independentSteps(h, 2);
+        const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: [a, { ...b, stepId: prefixed }] as DagStep[] });
+        assert.equal(res.reason, 'INVALID_DAG', completionPolicy);
+        assert.equal(h.executor.calls.length, 0, completionPolicy);
+        assert.ok(!JSON.stringify(res).includes(prefixed), JSON.stringify(res));
+        h.storage.close();
+      }
     });
 
     it('再開時の completedStepIds に秘密値入りの ID があっても INVALID_DAG で拒否し、値を返さない', async () => {

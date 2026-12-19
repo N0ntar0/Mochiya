@@ -10,6 +10,7 @@
  * - 伏せ字化は冪等（二重に適用しても結果が変わらない）。過剰な伏せ字化は許容し、取りこぼしを許容しない。
  */
 import { createHash } from 'node:crypto';
+import { formatSafeConfigIssues, safeConfigIssuesOf } from '../config/config-error.ts';
 import { safeIssuePath } from '../config/issue-path.ts';
 import type { core } from 'zod';
 
@@ -594,8 +595,12 @@ function zodIssuesOf(error: unknown): ReadonlyArray<ZodIssueLike> | null | undef
 /**
  * エラーを永続化・表示してよい最小の形（名前と伏せ字化済みメッセージ）にする。
  * `ZodError` は `message` を使わず、利用者のキーを含まない `パス:コード` の一覧にする（`safeIssuePath`）。
+ * ルートスキーマを知らない一般の `ZodError` は数値の添字以外を全て `<key>` にし、`ConfigValidationError` は安全化済みのパスをそのまま使う。
  */
 export function summarizeError(error: unknown): { name: string; message: string } {
+  // 設定ローダーが投げる `ConfigValidationError` は、検証に使ったルートスキーマで安全化済みの `パス:コード` を持つ（固定のフィールド名は残る）
+  const safeIssues = safeConfigIssuesOf(error);
+  if (safeIssues !== undefined) return { name: 'ConfigValidationError', message: `schema validation failed (${formatSafeConfigIssues(safeIssues)})` };
   const zodIssues = zodIssuesOf(error);
   if (zodIssues === null) return { name: 'ZodError', message: 'schema validation failed' };
   if (zodIssues !== undefined) {

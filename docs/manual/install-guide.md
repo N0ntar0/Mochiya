@@ -92,7 +92,7 @@ node <mochiya>\src\cli\index.ts doctor --repo . --models .mochiya\models.yaml
 | `system` | OS・アーキテクチャ・Node 版と `engines`（`>=24.0.0 <25.0.0`）の照合 | 範囲外は `WARN`。Node 24 LTS へ切り替えてください |
 | `binary` | T3 CLI（`t3`）の解決 | 見つからないと `WARN`（T3 経由の管理実行にだけ必要） |
 | `binaries` | `t3` / `claude` / `codex` / `agy` の解決（見つかったファイル名だけ） | `t3` かエージェント CLI が 1 つも無いと `WARN`。契約していない CLI が無いのは問題ではありません |
-| `config` | `policies.yaml` / `models.yaml` / タスクパケットテンプレートのスキーマ検証 | `FAIL`。詳細の `path:code` を見て直すか、§5 の移行を使います |
+| `config` | `policies.yaml` / `models.yaml` / タスクパケットテンプレートのスキーマ検証 | `FAIL`。詳細の `path:code`（例: `policies: invalid (config/policies.yaml) schema: routing.weightPresets.<key>.suitability:too_small`）を見て直すか、§5 の移行を使います。項目名（`routing.weightPresets` など設定の固定フィールド）と配列の添字は表示し、利用者が決めるキー名（`weightPresets` のプリセット名など）は `<key>`、設定値とエラー文言は表示しません。`npm run check:config` と `plan` / `run` / `mcp` の起動時の設定エラーも同じ形式です |
 | `configVersion` | `schemaVersion` / `policyVersion` の検出と移行の要否 | 移行が必要・未知のキーは `WARN`（キー名は出さず規則名と件数だけ。キーの特定は `config migrate` の dry-run で）、未対応の新しい版は `FAIL` |
 | `skills` | Skill 配置が正本とバイト一致か | `FAIL`。再導入（`install`）で直ります |
 | `install` | インストール台帳の記録と実ファイルの一致 | 変更・欠落は `WARN`、台帳の破損は `FAIL`。台帳が無ければ `SKIP` |

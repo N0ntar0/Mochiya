@@ -154,13 +154,22 @@ describe('summarizeError は ZodError の message（issue 一覧の JSON）を�
       thrown = error;
     }
     assert.ok(thrown instanceof z.ZodError, 'fixture must fail schema validation');
-    assert.ok(thrown.message.includes(SENTINEL), 'ZodError.message 自体にはキーが含まれる（これが素通りしないことを確認する）');
+    assert.ok(thrown.issues.some((i) => i.path.includes(SENTINEL)), '生の issues（ZodError 互換）にはキーが残る。出力境界でだけ伏せる');
+    assert.ok(!thrown.message.includes(SENTINEL), 'ConfigValidationError.message は安全な要約に差し替わっている');
     const summary = summarizeError(thrown);
-    assert.equal(summary.name, 'ZodError');
+    assert.equal(summary.name, 'ConfigValidationError');
     assert.ok(!summary.message.includes(SENTINEL), summary.message);
     assert.ok(!summary.message.includes(`suitabilityPriors.${COLLIDING}`), summary.message);
-    // ルートスキーマが無いので、数値の添字以外は固定フィールド名（profiles / suitabilityPriors）も含めて <key>
-    assert.match(summary.message, /^schema validation failed \(<key>\.0\.<key>\.<key>:custom, <key>\.0\.<key>\.<key>:custom\)$/);
+    // ローダーがルートスキーマで安全化している。固定フィールド名（profiles / suitabilityPriors）と添字は残り、record のキーだけ <key>
+    assert.match(summary.message, /^schema validation failed \(profiles\.0\.suitabilityPriors\.<key>:custom, profiles\.0\.suitabilityPriors\.<key>:custom\)$/);
+  });
+
+  it('ルートスキーマの無い一般の ZodError は、従来どおり数値の添字以外を全て <key> にする', () => {
+    const parsed = SuitabilityPriorsSchema.safeParse({ [SENTINEL]: 1 });
+    assert.ok(!parsed.success);
+    const summary = summarizeError(Object.assign(new Error('x'), { name: 'ZodError', issues: parsed.error.issues }));
+    assert.ok(!summary.message.includes(SENTINEL), summary.message);
+    assert.match(summary.message, /^schema validation failed \(<key>:custom\)$/);
   });
 
   it('ZodError 以外のエラーは従来どおり（name と伏せ字化した message）', () => {

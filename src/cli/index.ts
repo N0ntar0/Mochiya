@@ -44,6 +44,7 @@ import { SafeProcessRunner } from '../adapters/platform/process-runner.ts';
 import type { BinaryResolver, ProcessRunner } from '../core/contracts/ports.ts';
 import { TaskKindSchema } from '../core/contracts/schemas.ts';
 import type { AttemptRecord, DispatchIntentRecord, ModelsConfig, PolicyConfig, RunRecord, TaskRecord } from '../core/contracts/schemas.ts';
+import { formatSafeConfigIssues, safeConfigIssuesOf } from '../core/config/config-error.ts';
 import { loadModelsConfig, loadPolicyConfig } from '../core/config/loader.ts';
 import { NotRegularFileError, migrateConfigFile, summarizeMigration } from '../core/config/migrate.ts';
 import type { MigratableConfigKind, MigrateFileResult } from '../core/config/migrate.ts';
@@ -474,14 +475,18 @@ async function cmdDoctor(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promi
 async function buildTaskRunInput(args: ParsedArgs, deps: CliDeps): Promise<GeneratedRunInput> {
   const { cwd, repoRoot, policyPath, modelsPath } = resolveConfigPaths(args, deps);
   const task = loadTaskFile(resolve(cwd, args.task as string));
-  let policy: PolicyConfig;
-  let models: ModelsConfig;
-  try {
-    policy = loadPolicyConfig(policyPath);
-    models = loadModelsConfig(modelsPath);
-  } catch {
-    throw new TaskInputError('the policy or models config could not be loaded (check --policy / --models)');
-  }
+  // 検証エラー（`ConfigValidationError`）なら、直す項目が分かるよう安全化済みの `パス:コード` だけを添える。読めない・構文エラーは固定文言のまま
+  const loadConfig = <T>(label: string, load: () => T): T => {
+    try {
+      return load();
+    } catch (error) {
+      const issues = safeConfigIssuesOf(error);
+      const where = issues === undefined ? '' : `: ${label}: ${formatSafeConfigIssues(issues)}`;
+      throw new TaskInputError(`the policy or models config could not be loaded (check --policy / --models)${where}`);
+    }
+  };
+  const policy: PolicyConfig = loadConfig('policies', () => loadPolicyConfig(policyPath));
+  const models: ModelsConfig = loadConfig('models', () => loadModelsConfig(modelsPath));
   const now = (deps.now ?? (() => new Date()))();
   const git = await readGitEnvironment(deps.gitRunner ?? new SafeProcessRunner(), repoRoot);
   // 並行数は設定の上限（モード判定側の上限との小さい方）。実際の空きスロットはサービスが管理する

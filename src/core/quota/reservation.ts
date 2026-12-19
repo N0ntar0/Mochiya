@@ -15,7 +15,7 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import type { QuotaStorage, QuotaWindowKey, ReservationWindowView } from '../contracts/ports.ts';
-import { BillingEvidenceSchema, PoolSnapshotSchema, QuotaWindowSchema } from '../contracts/schemas.ts';
+import { BillingEvidenceSchema, PoolSnapshotBaseSchema, QuotaWindowSchema } from '../contracts/schemas.ts';
 import type {
   BillingEvidence,
   ExecutionSlotRecord,
@@ -337,7 +337,7 @@ export class QuotaReservationManager {
       errors: [reason],
     });
     // 見出し（窓以外）は厳格に検証し、窓は 1 件ずつ検証する
-    const header = PoolSnapshotSchema.innerType().extend({ windows: z.array(z.unknown()) }).safeParse(raw);
+    const header = PoolSnapshotBaseSchema.extend({ windows: z.array(z.unknown()) }).safeParse(raw);
     const rawPoolId = (raw as { poolId?: unknown }).poolId;
     const poolId = header.success ? header.data.poolId : typeof rawPoolId === 'string' ? rawPoolId : null;
     let pool = poolId === null ? null : this.#repo.getPool(poolId);

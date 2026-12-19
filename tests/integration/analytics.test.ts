@@ -37,7 +37,12 @@ const policyPath = join(repoRoot, 'config', 'policies.yaml');
 const policy: PolicyConfig = loadPolicyConfig(policyPath);
 const round3 = (v: number): number => Math.round(v * 1000) / 1000;
 const tempRoot = mkdtempSync(join(tmpdir(), 'mochiya ao012 analytics '));
-after(() => rmSync(tempRoot, { recursive: true, force: true }));
+/** harness() が開いたストレージ。テストが閉じ忘れても、一時ディレクトリを消す前に必ず閉じる（Windows は開いたファイルを消せず EPERM になる）。 */
+const openedStorages: SqliteStorage[] = [];
+after(() => {
+  for (const storage of openedStorages) storage.close();
+  rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+});
 
 let dirSeq = 0;
 function tempDir(label: string): string {
@@ -166,6 +171,7 @@ interface Harness {
 function harness(options: { dbPath?: string; policy?: PolicyConfig; models?: ModelsConfig; clock?: { t: Date }; route?: RouteKey } = {}): Harness {
   const dbPath = options.dbPath ?? join(tempDir('db'), 'state db.sqlite');
   const storage = new SqliteStorage({ dbPath });
+  openedStorages.push(storage);
   const runner = new MockRunner();
   const clock = options.clock ?? { t: new Date(T0) };
   const catalog: RouteCatalogSnapshot = { catalogVersion: 'cat-1', routes: [routerRoute(options.route ?? ROUTE_A)], runtimeModes: ['full-access'] };

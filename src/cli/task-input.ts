@@ -109,15 +109,15 @@ export const TaskFileSchema = z
     const excluded = task.excludedPaths ?? [];
     task.allowedPaths.forEach((allowed, i) => {
       if (readOnly.some((p) => isPathWithinInsensitive(allowed, p))) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['allowedPaths', i], message: 'allowedPaths overlaps readOnlyPaths' });
+        ctx.addIssue({ code: 'custom', path: ['allowedPaths', i], message: 'allowedPaths overlaps readOnlyPaths' });
       }
       if (excluded.some((p) => isPathWithinInsensitive(allowed, p))) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['allowedPaths', i], message: 'allowedPaths overlaps excludedPaths' });
+        ctx.addIssue({ code: 'custom', path: ['allowedPaths', i], message: 'allowedPaths overlaps excludedPaths' });
       }
     });
     readOnly.forEach((ro, i) => {
       if (excluded.some((p) => isPathWithinInsensitive(ro, p))) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['readOnlyPaths', i], message: 'readOnlyPaths overlaps excludedPaths' });
+        ctx.addIssue({ code: 'custom', path: ['readOnlyPaths', i], message: 'readOnlyPaths overlaps excludedPaths' });
       }
     });
   });

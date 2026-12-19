@@ -16,6 +16,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { RUNTIME_MODES, isPreLaunchRejection, runtimeModeViolation } from '../core/contracts/ports.ts';
+import { isoDatetimeWithOffset } from '../core/contracts/iso-datetime.ts';
 import type { AgentLaunchResult, AgentRunner, AnalyticsRepository, ObservedModelRef, QuotaSource, QuotaStorage, RouteCheckOutcome } from '../core/contracts/ports.ts';
 import {
   DecisionRecordSchema,
@@ -381,7 +382,7 @@ const FailureSignalSchema = z
     errorCode: z.string().max(200).optional(),
     /** 分類にのみ使う。永続化・返却しない。 */
     message: z.string().max(8192).optional(),
-    rateLimitResetAt: z.string().datetime({ offset: true }).nullable().optional(),
+    rateLimitResetAt: isoDatetimeWithOffset().nullable().optional(),
   })
   .strict();
 

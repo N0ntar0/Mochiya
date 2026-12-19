@@ -35,7 +35,7 @@ import type {
   RouteCheckOutcome,
   RuntimeMode,
 } from '../../core/contracts/ports.ts';
-import { ReasoningEffortSchema, RouteKeySchema } from '../../core/contracts/schemas.ts';
+import { ReasoningEffortSchema, RouteKeySchema, safeRecord } from '../../core/contracts/schemas.ts';
 import type { BillingEvidence, PolicyConfig, ReasoningEffort, RouteKey, TaskPacket } from '../../core/contracts/schemas.ts';
 import { billingRejectReason } from '../../core/quota/reservation.ts';
 import { isIdempotencyKeyHash, redactText } from '../../core/redaction/redact.ts';
@@ -150,7 +150,7 @@ const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
  * 他の値（実 provider / model / 権限モード等）は保持せず、サービス境界で許可リスト・不可逆ハッシュに置き換わる。
  */
 const SAFE_THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const ProviderOptionsSchema = z.record(z.string(), z.union([z.string(), z.boolean()]));
+const ProviderOptionsSchema = safeRecord(z.string(), z.union([z.string(), z.boolean()]));
 
 /**
  * ルート許可ゲート。`t3` を起動する前に必ず通す（`ExternalT3McpAdapter` も共用する）。

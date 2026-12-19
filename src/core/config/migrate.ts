@@ -79,7 +79,7 @@ const VERSION_KEY: Record<MigratableConfigKind, 'schemaVersion' | 'policyVersion
 };
 
 function knownTopLevelKeys(kind: MigratableConfigKind): ReadonlySet<string> {
-  return new Set(Object.keys(kind === 'models' ? ModelsConfigSchema.innerType().shape : PolicyConfigBaseSchema.shape));
+  return new Set(Object.keys(kind === 'models' ? ModelsConfigSchema.shape : PolicyConfigBaseSchema.shape));
 }
 
 /** YAML のマッピングから、文字列キーのペアを返す（キーがスカラーでないものは対象外）。 */
@@ -188,7 +188,7 @@ function collectModelsRenames(text: string, root: YAMLMap, changes: MigrationCha
   });
 }
 
-function issuesOf(error: { issues: ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }> }, schema: object): string[] {
+function issuesOf(error: { issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; code: string }> }, schema: object): string[] {
   return error.issues.map((i) => `${safeIssuePath(i.path, schema)}:${i.code}`);
 }
 

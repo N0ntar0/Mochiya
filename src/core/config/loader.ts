@@ -7,6 +7,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { parse as parseYaml } from 'yaml';
+import { z } from 'zod';
 import {
   MIN_EFFORT_COMPLEXITY_KEYS,
   ModelsConfigSchema,
@@ -68,7 +69,34 @@ export function loadTaskPacketTemplate(filePath: string): TaskPacketTemplate {
 // 階層マージ
 // ---------------------------------------------------------------------------
 
-const PolicyOverrideSchema = PolicyConfigBaseSchema.deepPartial();
+/**
+ * Zod 3 の `deepPartial()` 相当（Zod 4 で削除）。object のフィールドを再帰的に任意項目にする。
+ * 厳格さ（`strict` / `catchall`）は保つ。配列の要素は object なら任意項目化する。
+ * record・union などそれ以外の形はそのまま使う（Zod 3 の `deepPartial` と同じ）。
+ */
+function deepPartial(schema: z.ZodType): z.ZodType {
+  if (schema instanceof z.ZodObject) {
+    const shape: Record<string, z.ZodType> = {};
+    for (const [key, field] of Object.entries(schema.shape as Record<string, z.ZodType>)) {
+      shape[key] = deepPartial(field).optional();
+    }
+    const object = z.object(shape);
+    const catchall = schema.def.catchall;
+    return catchall === undefined ? object : object.catchall(catchall);
+  }
+  if (schema instanceof z.ZodArray) {
+    const original = schema.element as z.ZodType;
+    const element = deepPartial(original);
+    if (element === original) return schema;
+    const checks = (schema.def.checks ?? []) as unknown as Array<z.core.$ZodCheck<unknown[]>>;
+    return z.array(element).check(...checks);
+  }
+  if (schema instanceof z.ZodOptional) return deepPartial(schema.unwrap() as z.ZodType).optional();
+  if (schema instanceof z.ZodNullable) return deepPartial(schema.unwrap() as z.ZodType).nullable();
+  return schema;
+}
+
+const PolicyOverrideSchema = deepPartial(PolicyConfigBaseSchema);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

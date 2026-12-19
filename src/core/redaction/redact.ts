@@ -11,7 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import { safeIssuePath } from '../config/issue-path.ts';
-import { ZodIssueCode } from 'zod';
+import type { core } from 'zod';
 
 const REDACTED = '[REDACTED]';
 
@@ -552,8 +552,26 @@ export function redactValue(value: unknown): unknown {
 
 type ZodIssueLike = { path: ReadonlyArray<string | number>; code: string };
 
-/** Zod が定義する issue コード。これ以外の `code` を名乗る issue は偽の ZodError として固定文言に倒す。 */
-const KNOWN_ZOD_ISSUE_CODES: ReadonlySet<string> = new Set(Object.values(ZodIssueCode));
+/**
+ * Zod 4 が定義する issue コード（`z.core.$ZodIssue['code']`）。`Record` にして型で過不足を検査するため、
+ * Zod の更新でコードが増減するとここで型エラーになる。
+ */
+const ZOD_ISSUE_CODES: Record<core.$ZodIssue['code'], true> = {
+  invalid_type: true,
+  too_big: true,
+  too_small: true,
+  invalid_format: true,
+  not_multiple_of: true,
+  unrecognized_keys: true,
+  invalid_union: true,
+  invalid_key: true,
+  invalid_element: true,
+  invalid_value: true,
+  custom: true,
+};
+
+/** これ以外の `code` を名乗る issue は偽の ZodError として固定文言に倒す。 */
+const KNOWN_ZOD_ISSUE_CODES: ReadonlySet<string> = new Set(Object.keys(ZOD_ISSUE_CODES));
 
 /** issue が `path`（文字列 / 数値の配列）と `code`（文字列）を持つ形か。 */
 function isZodIssueLike(issue: unknown): issue is ZodIssueLike {

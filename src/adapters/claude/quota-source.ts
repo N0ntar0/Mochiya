@@ -16,6 +16,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
+import { isoDatetimeWithOffset } from '../../core/contracts/iso-datetime.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
 import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
 import { safeIssuePath } from '../../core/config/issue-path.ts';
@@ -190,7 +191,7 @@ interface ExtractedUsage {
 type ExtractResult = ({ ok: true } & ExtractedUsage) | { ok: false; error: string };
 
 const UsedPercent = z.number().finite().min(0).max(100);
-const IsoWithOffset = z.string().datetime({ offset: true });
+const IsoWithOffset = isoDatetimeWithOffset();
 
 const LimitEntrySchema = z
   .object({

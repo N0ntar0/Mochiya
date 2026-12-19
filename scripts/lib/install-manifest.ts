@@ -72,13 +72,13 @@ export const InstallManifestSchema = z
     const seen = new Set<string>();
     m.entries.forEach((e, i) => {
       if (!isOwnedFilePath(m.scope, e.path)) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['entries', i, 'path'], message: 'path is outside the installer-owned allow-list' });
+        ctx.addIssue({ code: 'custom', path: ['entries', i, 'path'], message: 'path is outside the installer-owned allow-list' });
       }
-      if (seen.has(e.path)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['entries', i, 'path'], message: 'duplicate path' });
+      if (seen.has(e.path)) ctx.addIssue({ code: 'custom', path: ['entries', i, 'path'], message: 'duplicate path' });
       seen.add(e.path);
     });
     m.directories.forEach((d, i) => {
-      if (!isOwnedDirPath(d)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['directories', i], message: 'directory is outside the installer-owned allow-list' });
+      if (!isOwnedDirPath(d)) ctx.addIssue({ code: 'custom', path: ['directories', i], message: 'directory is outside the installer-owned allow-list' });
     });
   });
 export type InstallManifest = z.infer<typeof InstallManifestSchema>;

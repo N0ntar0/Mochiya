@@ -97,8 +97,8 @@ describe('タスクファイルの検証', () => {
     ['絶対パス', { allowedPaths: ['/etc'] }, /allowedPaths\.0:must be a repo-relative path/],
     ['allowedPaths と readOnlyPaths の重なり', { readOnlyPaths: ['src'] }, /allowedPaths\.0:allowedPaths overlaps readOnlyPaths/],
     ['allowedPaths と excludedPaths の重なり', { excludedPaths: ['src/example/private'], allowedPaths: ['src/example/private/a'] }, /overlaps excludedPaths/],
-    ['modifier plan は書込みタスクでは使えない', { modifier: 'plan' }, /modifier:invalid_enum_value/],
-    ['modifier review は書込みタスクでは使えない', { modifier: 'review' }, /modifier:invalid_enum_value/],
+    ['modifier plan は書込みタスクでは使えない', { modifier: 'plan' }, /modifier:invalid_value/],
+    ['modifier review は書込みタスクでは使えない', { modifier: 'review' }, /modifier:invalid_value/],
     ['スコアの範囲外', { complexity: 9 }, /complexity:invalid_union/],
     ['見積りの low > high', { estimatedDemand: [{ poolId: 'pool-a', low: 5, high: 1 }] }, /require low <= high/],
   ];

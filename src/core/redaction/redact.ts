@@ -113,9 +113,9 @@ const VALUE_CONTINUATION = /(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$
 
 /**
  * `--password abc` / `-token abc` / `--api_key abc` 形式のコマンドライン引数の、名前と直後の空白（値は単語リーダーが読む。値が `-` で始まるものも値）。
- * 直前は、英数字・`_`・`-` 以外（行頭・空白・引用符・括弧・区切り記号。`"--password CANARY` も拾う）、または JSON エスケープ空白（`\n` `\r` `\t`）の直後。
+ * 直前は、英数字・`_`・`-` 以外（行頭・空白・引用符・括弧・区切り記号。`"--password CANARY` も拾う）、または JSON エスケープ空白（`\n` `\r` `\t` `\u0020` `\u0009` `\u000a` `\u000d`。`matchEscapedSpace` と同じ集合）の直後。
  */
-const CLI_FLAG_HEAD = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=\\\\[nrt]))(--?[A-Za-z][A-Za-z0-9_.-]*)(${GAP_CLASS}+)`, 'g');
+const CLI_FLAG_HEAD = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=\\\\[nrt])|(?<=\\\\u(?:0020|0009|000[aAdD])))(--?[A-Za-z][A-Za-z0-9_.-]*)(${GAP_CLASS}+)`, 'g');
 
 /**
  * 既知のトークン形式。接頭辞が固有のものは直前の文字を条件にしない（`build_ghp_…` のように英数字が直接付いた形も伏せる）。
@@ -906,6 +906,16 @@ function createValueExtender(text: string): ValueExtender {
   };
 }
 
+/**
+ * 識別子 `[i, keyEnd)` の途中に、語の文字でない文字（`.` `-` 等）に続く `--` があるか（`run.--password=abc` はキー走査では 1 つの識別子になるが、後半はコマンドライン引数の名前）。
+ */
+function identEmbedsFlag(text: string, i: number, keyEnd: number): boolean {
+  for (let k = i + 1; k + 2 < keyEnd; k += 1) {
+    if (text.charCodeAt(k) === 45 && text.charCodeAt(k + 1) === 45 && !isWordChar(text.charCodeAt(k - 1))) return true;
+  }
+  return false;
+}
+
 /** 位置 `i` から始まるキーが、`-` / `--` の直後のコマンドライン引数の名前（`--password=abc`）か。直前の `-` の列は 1〜2 個で、その前が語の文字でない。 */
 function isCliFlagName(text: string, i: number): boolean {
   let j = i;
@@ -913,9 +923,10 @@ function isCliFlagName(text: string, i: number): boolean {
   const dashes = i - j;
   if (dashes !== 1 && dashes !== 2) return false;
   if (j === 0 || !isWordChar(text.charCodeAt(j - 1))) return true;
-  // JSON エスケープ空白（`\n` `\r` `\t`）の直後
+  // JSON エスケープ空白（`\n` `\r` `\t` `\u0020` `\u0009` `\u000a` `\u000d`。`matchEscapedSpace` と同じ集合）の直後
   const last = text.charCodeAt(j - 1);
-  return (last === 110 || last === 114 || last === 116) && j >= 2 && text.charCodeAt(j - 2) === 92;
+  if ((last === 110 || last === 114 || last === 116) && j >= 2 && text.charCodeAt(j - 2) === 92) return true;
+  return j >= 6 && text.charCodeAt(j - 6) === 92 && /^[uU](?:0020|0009|000[aAdD])$/.test(text.slice(j - 5, j));
 }
 
 /**
@@ -983,9 +994,9 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
       while (bs < n && text.charCodeAt(bs) === 92) bs += 1;
       const escSpaceEnd = matchEscapedSpace(text, i);
       if (escSpaceEnd !== -1) {
-        // `\n--api_key=x` の `n` は、キーの先頭ではなくエスケープ空白の一部（直後が `-` で、`n` `r` `t` のとき）
+        // `\n--api_key=x` の `n` は、キーの先頭ではなくエスケープ空白の一部（直後が `-` で、`n` `r` `t` のとき）。`\u0020` の形（`u` + 16 進 4 桁）は、常にエスケープ空白だけ
         const escapeLetter = text.charCodeAt(bs);
-        const isEscapeOnly = (escapeLetter === 110 || escapeLetter === 114 || escapeLetter === 116) && text.charCodeAt(bs + 1) === 45 && escSpaceEnd === bs + 1;
+        const isEscapeOnly = escSpaceEnd > bs + 1 || ((escapeLetter === 110 || escapeLetter === 114 || escapeLetter === 116) && text.charCodeAt(bs + 1) === 45 && escSpaceEnd === bs + 1);
         if (bs < n && isIdentStart(escapeLetter) && !isEscapeOnly) {
           let keyEnd = bs + 1;
           while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
@@ -1110,7 +1121,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
         continue;
       }
       const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
-      const valueEnd = readValue(valueStart, text.charCodeAt(sepPos) === 61 && isCliFlagName(text, i));
+      const valueEnd = readValue(valueStart, text.charCodeAt(sepPos) === 61 && (isCliFlagName(text, i) || identEmbedsFlag(text, i, keyEnd)));
       i = valueEnd <= valueStart ? valueStart : take(valueStart, valueEnd);
       continue;
     }

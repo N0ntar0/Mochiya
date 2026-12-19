@@ -138,6 +138,21 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R2', name: 'H2: `--key=` の引用の値 + `:` + 引用（連結）', input: '--password="a":"two CANARYZQ"', secrets: ['CANARYZQ', 'two'] },
   { area: '独立レビュー R2', name: 'H2: `:` のあとに空白が続く連結', input: 'token: "a":"two CANARYZQ" tail', secrets: ['CANARYZQ', 'two'] },
   { area: '独立レビュー R2', name: 'M1: 引数全体を囲む外側の引用符の中の --key=value のあとに、CLI の引用連結（H4 の維持）', input: 'run "--password=abc,\\"one CANARYZQ\\""', secrets: ['CANARYZQ', 'one'] },
+  // --- 独立レビュー R3（PR #63）: 引用区画の字句解析・キー走査と同じ文法のキー判定・CLI の開始位置 ---
+  { area: '独立レビュー R3', name: 'H1: 別の引数の `\'"\'` が引用符の個数を狂わせても、CLI の引用連結を伏せる', input: `cmd --quote '"' --password abc", CANARYZQ" --quote '"'`, secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R3', name: 'H1: 同上（`";` で続く形）', input: `cmd --quote '"' --password abc"; CANARYZQ" --quote '"'`, secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R3', name: 'H1: 同上（キー = 値）', input: `cmd --quote '"' password=abc", CANARYZQ" --quote '"'`, secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R3', name: 'H1: 同上（スキームの値）', input: `cmd --quote '"' Bearer abc", CANARYZQ" --quote '"'`, secrets: ['CANARYZQ'] },
+  ...['password!', 'password foo', 'p a s s w o r d', 'secret#', '[REDACTED]', 'pass.word'].flatMap((name): GrammarCase[] => [
+    { area: '独立レビュー R3', name: `H2: key=${JSON.stringify(name)} の引用 + \`:\` + 引用（キーとして読めない名前は連結）`, input: `password="${name}":"two CANARYZQ"`, secrets: ['CANARYZQ', 'two'] },
+    { area: '独立レビュー R3', name: `H2: Bearer + ${JSON.stringify(name)} の引用 + \`:\` + 引用`, input: `Bearer "${name}":"two CANARYZQ"`, secrets: ['CANARYZQ', 'two'] },
+  ]),
+  { area: '独立レビュー R3', name: 'M2: JSON エスケープ空白 `\\u0020` の直後の CLI', input: '"run\\u0020--password CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R3', name: 'M2: `\\u0009` の直後の CLI', input: '"run\\u0009--password CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R3', name: 'M2: `\\u000a` の直後の CLI', input: '"run\\u000a--password CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R3', name: 'M2: `\\u000D`（大文字）の直後の CLI', input: '"run\\u000D--password CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R3', name: 'M2: `\\u0020` の直後の `--key=value`', input: '"run\\u0020--password=abc,\\"one CANARYZQ\\""', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R3', name: 'M2: `.` の直後の `--key=value`（識別子の途中の `--`）', input: 'run.--password=abc,"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
@@ -205,6 +220,10 @@ export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; ke
   { name: '関数呼び出しの引数の文字列: 次の引数を伏せない', input: "foo('--secret=abc', 'KEEP')", keeps: ["'KEEP')"], secrets: ['abc'], boundaryKeeps: ["'KEEP')"] },
   { name: 'ログ呼び出しの引数の文字列: 次の引数を伏せない', input: 'log("password=abc", "KEEP")', keeps: ['"KEEP")'], secrets: ['abc'], boundaryKeeps: ['"KEEP")'] },
   { name: '連結した値の `:` の後ろは伏せない（キー名でない引用区画の直後は連結）', input: 'password="one":"two" tail', keeps: [' tail'], secrets: ['one', 'two'], boundaryKeeps: [' tail'] },
+  // 外側の引用符の閉じは、字句解析で決める（独立レビュー R3 の M1）。区画の閉じ引用符のあとは、値ではない
+  { name: '`args="--password=abc"` の次の行を伏せない（外側の区画の閉じで値が終わる）', input: 'args="--password=abc"\nname="KEEP"', keeps: ['name="KEEP"'], secrets: ['abc'], boundaryKeeps: ['name="KEEP"'] },
+  { name: '外側の引用符の閉じと兄弟のキーの間に空白があっても伏せない', input: '{"msg":"x --password=abc" , "user":"KEEP"}', keeps: ['"user":"KEEP"}'], secrets: ['abc'], boundaryKeeps: ['"user":"KEEP"}'] },
+  { name: '別の種類の引用符の中の引用符は、区画を開かない（`--quote \'"\'`）', input: `cmd --quote '"' --password abc --verbose`, keeps: ['--verbose', `--quote '"'`], secrets: ['abc'], boundaryKeeps: ['--verbose'] },
   { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
 ];
 

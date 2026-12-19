@@ -43,6 +43,28 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     }
   });
 
+  it('R3-H3 / H4: 長い単一の区画（バックスラッシュ列・引用区画・空白列）+ 終端記号、空の区画の反復が、32 → 64 → 128 KiB で 2 乗傾向にならない', () => {
+    const shapes: ReadonlyArray<[string, (size: number) => string]> = [
+      ['password=" + バックスラッシュ列 + x":"abc"', (size) => `password="${'\\'.repeat(size - 14)}x":"abc"`],
+      ['長い引用区画 + `:` + 引用', (size) => `password="${'a'.repeat(size - 12)}":"abc"`],
+      ['長い空白列の引用区画', (size) => `password="${' '.repeat(size - 12)}":"abc"`],
+      ['空の区画の反復 pwd=""', (size) => repeatTo('pwd=""', size)],
+      ['空の区画の反復 password="":', (size) => repeatTo('password="":', size)],
+      ['空の区画の反復 Bearer "" ', (size) => repeatTo('Bearer "" ', size)],
+      ['長いバックスラッシュ列 + 引用符 + 終端 `,`', (size) => `--password=${'\\'.repeat(size - 16)}",x`],
+    ];
+    for (const [label, fn] of targets) {
+      const failures: string[] = [];
+      for (const [name, build] of shapes) {
+        const [t32, t64, t128] = [32, 64, 128].map((kib) => timeOf(() => fn(build(kib * 1024)))) as [number, number, number];
+        if (t128 >= 4 * LIMIT_MS) failures.push(`${name}: 128 KiB が ${t128.toFixed(0)} ms`);
+        else if (t64 >= LIMIT_MS) failures.push(`${name}: 64 KiB が ${t64.toFixed(0)} ms`);
+        else if (t128 > NOISE_MS && t128 / Math.max(t64, 1) > GROWTH_LIMIT && t64 / Math.max(t32, 1) > GROWTH_LIMIT) failures.push(`${name}: ${t32.toFixed(0)} → ${t64.toFixed(0)} → ${t128.toFixed(0)} ms（2 乗傾向）`);
+      }
+      assert.equal(failures.length, 0, `${label}: ${failures.slice(0, 8).join('\n')}`);
+    }
+  });
+
   it('H3: 値が `:` や `\\` で始まるスキームの連続（64 KiB）が、両方で 1000 ms 未満', () => {
     for (const unit of ['Basic\u000b:', 'Bearer　:', 'Token　\\a', 'Bearer \\\\a']) {
       const text = repeatTo(unit, 65_534);

@@ -42,7 +42,7 @@ import { pathToFileURL } from 'node:url';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakMainLaterPass' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact';
+type FailureKind = 'leak' | 'leakMainLaterPass' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -323,7 +323,8 @@ const jwtPemPart: PartFactory = (rng, bank) => {
 // ---------------------------------------------------------------------------
 
 /** 文法の部品。`abs` は、この部品が単独で現れたとき、出力に残ってはならない断片。`wrapSafe` は、JSON 文字列化（0〜2 段）で包んでも `abs` が成り立つか。 */
-type GrammarPiece = { text: string; abs: string[]; wrapSafe: boolean; keeps?: string[] };
+/** `shell` は、AO-029（#64）へ移した、コマンドライン引数のシェル文法の部品（絶対判定の対象から外す。`--key=value` の `=` 代入や、`x-token=` のような名前は対象のまま）。 */
+type GrammarPiece = { text: string; abs: string[]; wrapSafe: boolean; keeps?: string[]; shell?: boolean };
 type GrammarFactory = (rng: Rng, bank: CanaryBank) => GrammarPiece;
 
 const ESC_SPACES: readonly string[] = [' ', '\t', '\u00a0', '\u2003', '\u202f', '\u3000', '\u000b', '\f', '\n', '\r\n'];
@@ -386,11 +387,11 @@ function grammarHead(rng: Rng): { head: string; flag: boolean } {
 const grammarValuePart: GrammarFactory = (rng, bank) => {
   const tag = bank.next();
   const v = canaryOf(tag);
-  const { head } = grammarHead(rng);
+  const { head, flag } = grammarHead(rng);
   // 引用符で始まる語（`"--password …`）は、引用区画が先に閉じる値（`abc"one V"`）と組み合わせない（区画の閉じ引用符で値が終わる。独立レビュー R3 の方針）
   const value = head.startsWith('"') ? pick(rng, [v, `-${v}`, `abc\\ ${v}`, `--${v}`]) : grammarValue(rng, v);
   const text = `${head}${value}`;
-  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: !needsEscapeInJson(text) };
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: !needsEscapeInJson(text), shell: flag };
 };
 
 /** `JSON.stringify(JSON.stringify({ password: 'one" two V' }))` のような、多重 JSON 文字列化（深さ 1〜3）。 */
@@ -463,7 +464,7 @@ const budgetPrefixPart: GrammarFactory = (rng, bank) => {
   const tail = pick(rng, [`--password abc"one ${v}"`, `Bearer abc"one ${v}"`, `--token=abc,one\\ ${v}`, `password="a"b" ${v}"`, `--api_key abc\\ ${v}`]);
   // 前置きと値の間には、空白か改行を置く（前置きの語と値の名前がつながると、値ではなくなる）
   const text = `${unit.repeat(count)}${pick(rng, [' ', '"a" ', '\n'])}${tail}`;
-  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false };
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, shell: tail.startsWith('--') };
 };
 
 /** 内容がバックスラッシュで終わる多重 JSON 文字列（段数 1〜9 × 末尾のバックスラッシュ 0〜5 個。独立レビュー R1 の H3・R2 の H1）。 */
@@ -484,7 +485,7 @@ const cliEqualsPart: GrammarFactory = (rng, bank) => {
   const sep = pick(rng, [',', ';', '&', '}', ',,', '&&']);
   const tail = pick(rng, [`"one ${v}"`, `one\\ ${v}`, `'a b ${v}'`, `x"y ${v}"z`, `one\\\n${v}`, `${v}`, `\\"q ${v}\\"`]);
   const text = `${pick(rng, ['', 'run ', 'sudo '])}${pick(rng, ['--', '-', '--'])}${pick(rng, ['password', 'api_key', 'token', 'client-secret', 'secret'])}=${pick(rng, ['abc', 'a', 'ab'])}${sep}${tail}`;
-  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: !needsEscapeInJson(text) };
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: !needsEscapeInJson(text), shell: true };
 };
 
 /**
@@ -529,7 +530,8 @@ const embeddedPart: GrammarFactory = (rng, bank) => {
     // 語の直後・`:` の直前の引用符（秘密キーでない）が区画を開く形のあとの行（R4 の H1）
     () => `cmd a":b" ${cred} --foo d":d"\n${mark()} next`,
   ])();
-  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, keeps };
+  // 空白形のコマンドライン引数（`--api_key V`）は、外側の引用符の中でも #64 のシェル文法（区画の閉じとシェルの引用の曖昧さ）。`--key=value` は `=` 代入として読むので、絶対判定の対象のまま
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, keeps, shell: cred.startsWith('--api_key') };
 };
 
 /** 別の引数の異種の引用符（`--quote '"'`）の後ろの、コマンドライン引数・キー・スキームの引用連結の値（独立レビュー R3 の H1）。値の位置のカナリアを絶対判定する。 */
@@ -553,7 +555,7 @@ const heteroQuotePart: GrammarFactory = (rng, bank) => {
     () => `run${pick(rng, ['.', '.', ':'])}-password=abc,"one ${v}"`,
     () => `"run\\${pick(rng, ['u', 'U'])}${pick(rng, ['0020', '0009', '000a', '000d'])}--password ${v}"`,
   ])();
-  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false };
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, shell: /--?(?:password|token)/.test(text) };
 };
 
 const GRAMMAR_FACTORIES: ReadonlyArray<{ name: string; make: GrammarFactory }> = [
@@ -609,7 +611,7 @@ function generate(rng: Rng): Sample {
     const prefix = pick(rng, ['', '', 'cmd ', '\n', '  ']);
     const suffix = pick(rng, ['', '', ' tail', '\nnext line']);
     const parts = [`${prefix}${piece.text}${suffix}`];
-    return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: CLI_FORM_IN_PIECE.test(piece.text) ? [] : piece.abs, keeps: piece.keeps ?? [] };
+    return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: piece.shell === true ? [] : piece.abs, keeps: piece.keeps ?? [] };
   }
   // 5 件に 1 件は、文法の部品を 2〜4 個、行（改行）で区切って並べる。行をまたぐ引用符の対応づけは、同じ行の引用符の偶奇には影響しないので、各部品の `abs` は並べても成り立つ
   // （複合入力でも、秘密値と確定できる断片を絶対判定する。比較元と同じ漏れを、差分判定が見逃さない。独立レビュー R1 の M1）
@@ -624,7 +626,7 @@ function generate(rng: Rng): Sample {
       tags: bank.tags,
       extraFragments: bank.extraFragments,
       names: pieces.map((f) => f.name),
-      abs: made.flatMap((m) => (CLI_FORM_IN_PIECE.test(m.text) ? [] : m.abs)),
+      abs: made.flatMap((m) => (m.shell === true ? [] : m.abs)),
       // 伏せすぎの判定は、部品を 1 つだけ置く入力に限る（複合入力では、ほかの部品の引用符が奇数個になる形が、あとの目印を伏せるのは比較元との差の対象ではない）
       keeps: [],
     };
@@ -686,19 +688,22 @@ function neutralizeHomeWords(input: string): string {
  * 返す `leakFragments` は、比較元では消えるのに作業ツリーの実装で残った断片の数。
  */
 /** 秘密キーの名前のコマンドライン引数の空白形（`--key value`。base main が読む形）を含む入力か。 */
-const CLI_SPACE_FLAG = /(?<=^|\s)--?[A-Za-z][A-Za-z0-9-]*(?:password|passwd|token|secret|api[_-]?key|credential|authorization|cookie|pwd)[ \t]+(?!-)/i;
+const LEGACY_CLI_HEAD = /(?<=^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)/gm;
+const SENSITIVE_FLAG_NAME = /password|passwd|token|secret|api[_-]?key|credential|authorization|cookie|pwd/i;
+/** 本体のフラグ認識（`legacy-ranges.ts` の `CLI_FLAG_HEAD`）と同じ条件で、秘密キーの名前のフラグを含むか。 */
+function hasCliSpaceFlag(input: string): boolean {
+  for (const m of input.matchAll(LEGACY_CLI_HEAD)) if (SENSITIVE_FLAG_NAME.test(m[1] ?? '')) return true;
+  return false;
+}
 /** `=` 形（`--key=value`。この実装では秘密キーの `=` 代入として読む）を含む入力か。 */
 const CLI_EQUALS_FLAG = /--?[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_-]?key|credential|authorization|cookie|pwd)=/i;
 /** 秘密キーの名前のコマンドライン引数（空白形・`=` 形）を含む入力か。 */
 const CLI_FLAG_IN_INPUT = /(?:^|[^A-Za-z0-9_-])--?[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_-]?key|credential|authorization|cookie|pwd)[=\s\u0085\u00a0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]/i;
-/**
- * 絶対判定（`absLeak`）の対象から外すコマンドライン引数の形。AO-029（#64）まで、コマンドライン引数の読みは比較元と同じなので、`-` / `--` に続く秘密キーの名前の語（エスケープの `\\n` の直後・名前の途中を含む緩い判定）を含む部品の値は、
- * 漏れとして数えない（比較元と同じ取りこぼしを、絶対判定が失敗にしない）。差分の `leak` は、比較元で消える断片が残ったときだけ数えるので、この除外は退行の検出を弱めない。
- */
-const CLI_FORM_IN_PIECE = /-{1,2}[A-Za-z0-9_.]*(?:password|passwd|token|secret|api[_-]?key|credential|authorization|cookie|pwd)/i;
 
 /** 比較元の 1 回分の適用（`leakMainLaterPass` の判定に使う。旧 main など、`redactTextPass` を公開しない比較元では未定義で、その分類は使わない）。 */
 let referencePass: RedactFn | undefined;
+/** この実装の 1 回分の適用（`overRedactConflict` の判定に使う）。 */
+let subjectPass: RedactFn | undefined;
 
 function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' | 'abs' | 'keeps'>, reference: RedactFn, subject: RedactFn): { kinds: FailureKind[]; leakFragments: number; improvedFragments: number } {
   const refOut = reference(input);
@@ -736,7 +741,14 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   if (hasBrokenMarker(subOut)) kinds.push('marker');
   if (sample.abs.some((fragment) => subOut.includes(fragment))) kinds.push('absLeak');
   // 伏せすぎ: 秘密値ではない目印（コード・JSON の文字列のあとの次の引数・兄弟のキー・次の行）が、比較元では残るのに、この実装で消えた入力
-  if (sample.keeps.some((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, sample.abs))) kinds.push('overRedact');
+  const lostKeeps = sample.keeps.filter((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, sample.abs));
+  if (lostKeeps.length > 0) {
+    // 両立しない 1 系統（dispatch.md の R6 節）: この実装が base より長く伏せた値の跡 `[REDACTED]` + 改行 + 語だけの継続行は、2 回目の適用が（base の範囲として）伏せる。
+    // 1 回目の出力がこの形のものだけを `overRedactConflict` として別に数える（失敗にしない）。それ以外は `overRedact`（失敗）
+    const firstPass = subjectPass?.(input) ?? '';
+    const conflict = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}`).test(firstPass));
+    kinds.push(conflict ? 'overRedactConflict' : 'overRedact');
+  }
   return { kinds, leakFragments, improvedFragments };
 }
 
@@ -826,10 +838,12 @@ async function loadReferenceBoundary(ref: string, repoRoot: string): Promise<{ r
   if (!slice.includes('export function redactReturnedText(')) throw new Error('redactReturnedText が見つからない');
   writeFileSync(join(dir, 'returned.ts'), `import { isSensitiveKey, redactText, redactTextWithExtraRanges } from './redact.ts';\n${slice}`);
   const mod = (await import(pathToFileURL(join(dir, 'returned.ts')).href)) as { redactReturnedText: RedactFn };
-  const redactMod = (await import(pathToFileURL(join(dir, 'redact.ts')).href)) as { redactTextPass?: RedactFn };
+  // 返却境界の 1 回目の処理（`leakMainLaterPass` の判定）: 追加の範囲の関数を、固定点を繰り返さない 1 回分の `redactTextPass` に差し替えた複製
+  writeFileSync(join(dir, 'returned-pass.ts'), `import { isSensitiveKey, redactText, redactTextPass as redactTextWithExtraRanges } from './redact.ts';\n${slice}`);
+  const passMod = (await import(pathToFileURL(join(dir, 'returned-pass.ts')).href)) as { redactReturnedText: RedactFn };
   return {
     redactText: mod.redactReturnedText,
-    redactTextPass: redactMod.redactTextPass,
+    redactTextPass: passMod.redactReturnedText,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -847,11 +861,12 @@ async function main(): Promise<void> {
   const { redactText: reference, cleanup } = loaded;
   referencePass = loaded.redactTextPass;
   const { redactTextPass } = (await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactTextPass: RedactFn };
+  subjectPass = redactTextPass;
   const subject: RedactFn = boundary
     ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakMainLaterPass: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0 };
+  const counts: Record<FailureKind, number> = { leak: 0, leakMainLaterPass: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0 };
   let improved = 0;
   // コマンドライン引数（秘密キーの名前のフラグ）を含む入力のうち、この実装と比較元の出力が異なる件数（改善でも退行でもなく「差」。AO-029 まで、コマンドライン引数の読みは比較元と同じ）
   let cliDiff = 0;
@@ -874,7 +889,7 @@ async function main(): Promise<void> {
       leakFragments += leaked;
       // 部品を 1 つだけ置いた入力（複合入力では、ほかの部品の改良で出力が変わる）のうち、コマンドライン引数を含むもの
       if (sample.names.length === 1 && sample.parts.length === 1 && reference(input) !== subject(input)) {
-        if (CLI_SPACE_FLAG.test(input)) {
+        if (hasCliSpaceFlag(input)) {
           cliDiff += 1;
           if (cliDiffExamples.length < 5) cliDiffExamples.push(input);
         } else if (CLI_EQUALS_FLAG.test(input)) {
@@ -909,7 +924,7 @@ async function main(): Promise<void> {
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainLaterPass: counts.leakMainLaterPass, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainLaterPass: counts.leakMainLaterPass, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
   for (const input of cliEqExamples) console.log(`cliEqDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
   for (const input of cliDiffExamples) console.log(`cliDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);

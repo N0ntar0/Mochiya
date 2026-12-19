@@ -2,7 +2,7 @@
  * AO-027（Issue #61）: コマンドライン引数の値の文法は AO-029（Issue #64）で扱う。この PR では、コマンドライン引数の読みは base main（`0478823`）と同じ。
  * 次の表は、#64 で扱う入力（独立レビュー R1-H4・R2-M1・R3・R4・R5 の指摘と、AO-027 の初期の CLI の入力）に対する、base main の出力（`redactText` と返却境界）。
  * **これらは漏れを「正しい」とするものではなく、既知の取りこぼしを現状（base main と同じ）に固定する。** #64 で読みを直すときは、この表を正しい期待値に置き換える。
- * 入力はすべて匿名の合成値。出力は base main の出力を一度だけ生成して貼り付けたもの。**例外が 1 件**: `--password=abc\\"def"one CANARYZQ"` は、`--key=value` を秘密キーの値の文法（この PR で改良）で読むため、base main と出力が異なる。その入力だけは、この PR の出力を固定している。
+ * 入力はすべて匿名の合成値。出力は base main の出力を一度だけ生成して貼り付けたもの。
  */
 export const CLI_DEFERRED_MAIN_OUTPUTS: Readonly<Record<string, { unit: string; boundary: string }>> = {
   "--password abc\\ CANARYZQ": {
@@ -96,6 +96,10 @@ export const CLI_DEFERRED_MAIN_OUTPUTS: Readonly<Record<string, { unit: string; 
   "--secret=a}b\\ CANARYZQ": {
     "unit": "--secret=[REDACTED]}b\\ CANARYZQ",
     "boundary": "[REDACTED] CANARYZQ"
+  },
+  "-Password\t'Bearer \"'\n\"\"'\ndZQ\"": {
+    "unit": "-Password\t[REDACTED]",
+    "boundary": "-Password\t'[REDACTED]'\ndZQ\""
   },
   "run \"--password=abc,\\\"one CANARYZQ\\\"\"": {
     "unit": "run \"--password=[REDACTED],\\\"one CANARYZQ\\\"\"",
@@ -211,6 +215,7 @@ export const CLI_DEFERRED_INPUTS: readonly string[] = [
   "--api_key=a;b\\ CANARYZQ",
   "-token=a&b\"c CANARYZQ\"",
   "--secret=a}b\\ CANARYZQ",
+  "-Password\t'Bearer \"'\n\"\"'\ndZQ\"",
   "run \"--password=abc,\\\"one CANARYZQ\\\"\"",
   "\"run\\u0020--password CANARYZQ\"",
   "\"run\\u0009--password CANARYZQ\"",

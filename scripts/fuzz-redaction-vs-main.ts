@@ -750,6 +750,8 @@ function afterEnclosingClose(input: string, fragment: string): boolean {
 function shrink(sample: Sample, kind: FailureKind, reference: RedactFn, subject: RedactFn): string {
   // 絶対判定・伏せすぎの判定は、部品を削ると目印の断片だけが残る自明な入力へ縮むため、縮めずに元の入力を示す
   if (kind === 'absLeak' || kind === 'overRedact') return render(sample.parts, sample.joiners, sample.wrap);
+  // 長い入力は、文字ごとの縮小が 2 乗時間になるので、部品の削除だけにとどめる
+  const charShrink = render(sample.parts, sample.joiners, sample.wrap).length <= 600;
   let parts = [...sample.parts];
   let joiners = [...sample.joiners];
   const fails = (text: string): boolean => classify(text, sample, reference, subject).kinds.includes(kind);
@@ -768,7 +770,7 @@ function shrink(sample: Sample, kind: FailureKind, reference: RedactFn, subject:
     }
   }
   let text = render(parts, joiners, wrap);
-  for (let changed = true; changed; ) {
+  for (let changed = charShrink; changed; ) {
     changed = false;
     for (let k = 0; k < text.length; k += 1) {
       const next = text.slice(0, k) + text.slice(k + 1);
@@ -834,6 +836,8 @@ async function main(): Promise<void> {
   const seed = Number(argValue('--seed', '1'));
   const ref = argValue('--ref', '0478823');
   const maxShown = Number(argValue('--show', '40'));
+  // 指定した種類の失敗だけを最小化して示す（`--kind leak`。件数は全種類を数える）
+  const onlyKind = process.argv.includes('--kind') ? (argValue('--kind', '') as FailureKind) : undefined;
   const repoRoot = resolve(import.meta.dirname, '..');
   const { redactText: reference, cleanup } = boundary ? await loadReferenceBoundary(ref, repoRoot) : await loadReference(ref, repoRoot);
   const { redactTextPass } = (await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactTextPass: RedactFn };
@@ -874,7 +878,7 @@ async function main(): Promise<void> {
       for (const kind of kinds) {
         counts[kind] += 1;
         if (process.argv.includes('--raw')) console.log(`raw\t${kind}\t${JSON.stringify(input)}`);
-        if (shown.size < maxShown) {
+        if (shown.size < maxShown && (onlyKind === undefined || kind === onlyKind)) {
           const minimized = shrink(sample, kind, reference, subject);
           shown.set(minimized, kind);
           if (kind === 'absLeak') leakedAbs.set(minimized, sample.abs.filter((fragment) => subject(minimized).includes(fragment)));

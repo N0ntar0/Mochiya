@@ -364,6 +364,18 @@ export function pathsOverlap(a: string, b: string): boolean {
   return na === nb || na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
 }
 
+/**
+ * 完遂ポリシー（AO-025 / AO-004 §4.7）。
+ * - `run-to-completion`（既定）: 最初の範囲承認 1 回で最後までやり切る。チェックポイントは保存のみで停止せず、
+ *   保留可能な停止（INPUT_REQUIRED）はそのステップと依存先だけを保留して独立ステップを進める。
+ * - `stepwise`: 従来の挙動（最初の停止で全体停止）。
+ * 安全制約・承認ゲート・課金・品質下限はどちらでも緩めない。
+ */
+export const CompletionPolicySchema = z.enum(['run-to-completion', 'stepwise']);
+export type CompletionPolicy = z.infer<typeof CompletionPolicySchema>;
+/** `completionPolicy` を省略したときの既定値。 */
+export const DEFAULT_COMPLETION_POLICY: CompletionPolicy = 'run-to-completion';
+
 export const ExecutionModeDecisionSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -389,6 +401,8 @@ export const ExecutionModeDecisionSchema = z
       .strict(),
     requiredReview: ReviewRequirementSchema,
     approvalGates: z.array(ApprovalGateIdSchema),
+    /** 完遂ポリシー。承認ゲート（`approvalGates`）は変えない（Mode A は承認不要・Mode E は従来ゲートを維持）。 */
+    completionPolicy: CompletionPolicySchema,
     environment: ExecutionEnvironmentSchema,
     enforcement: z
       .object({ level: z.enum(['advisory', 'enforced']), unenforced: z.array(z.string()) })
@@ -935,6 +949,8 @@ export const PolicyConfigBaseSchema = z
     maxModelSwitches: z.number().int().min(0),
     maxSameFailureRetries: z.number().int().min(0),
     maxRunMinutes: z.number().int().min(1),
+    /** 完遂ポリシー（AO-025）。省略時は `run-to-completion`（階層上書きでは下位層の値を保つため、ここでは任意項目）。 */
+    completionPolicy: CompletionPolicySchema.optional(),
     allowNestedDelegation: z.literal(false),
     quota: z
       .object({
@@ -1042,7 +1058,7 @@ export const PolicyConfigSchema = PolicyConfigBaseSchema.superRefine((p, ctx) =>
   if (p.modePolicy.quality.specialistMinComplexity > p.modePolicy.specialistMinComplexity) {
     issue('quality.specialistMinComplexity must be <= specialistMinComplexity', ['modePolicy', 'quality', 'specialistMinComplexity']);
   }
-});
+}).transform((p) => ({ ...p, completionPolicy: p.completionPolicy ?? DEFAULT_COMPLETION_POLICY }));
 export type PolicyConfig = z.infer<typeof PolicyConfigSchema>;
 
 // ---------------------------------------------------------------------------

@@ -5,13 +5,20 @@
  * - 親モデル切替は外部 Controller が行う: 厳格アイドル確認（非アイドルは自己待機せず即拒否）→ 切替前チェックポイント
  *   → `configure`（ルート一致を確認）→ Portable Handoff の再提示 `send`（実行後のルート一致を確認）。
  *   不一致は停止チェックポイントを残して Run を `PAUSED` にする。累積切替回数は永続化済みチェックポイントで数える。
- * - DAG は循環・未知依存・重複 stepId を事前拒否し、並列度は `Math.min(policy.maxChildConcurrency, 3)` を上限とする
+ * - DAG は循環・未知依存・重複 stepId・識別子でない stepId（秘密値らしい形を含む）を事前拒否し、並列度は `Math.min(policy.maxChildConcurrency, 3)` を上限とする
  *   （Mode D 以外は 1）。Mode D は worktree 事前検査が不適格・検査不能なら抑止チェックポイントを残して Mode C（順次）へ降格する。
  * - 承認ゲート（G-PLAN / G-OPERATE / G-RESULT）が未承認なら承認要求を発行して停止する。G-RESULT の承認待ちは
  *   状態機械の契約どおり Run を `VERIFYING` に留める。
  * - 子ステップの終了ごとに再委譲の事後監査を行い、違反があれば後続の起動を止めて承認要求付きで `PAUSED` にする。
  * - ステップ失敗は使用制限フェイルオーバー（`handleQuotaFailover`）・同一ルート再試行・難易度昇格（A/C/D → B）で扱い、
  *   すべて永続化された合算リトライ予算に服する。品質ゲート不合格は `SUCCEEDED` へ進めない。
+ * - 完遂ポリシー（AO-025）: `run-to-completion`（既定）では「保留可能な停止」（`INPUT_REQUIRED` のみ）を起こしたステップと
+ *   その推移的依存先だけを保留し、依存しないステップは最後まで進めて、保留一覧つきで Run を `PAUSED` にする。
+ *   保留の前提は (1) 外部実行の終了確認済み（`finalized`。未確認なら `AWAITING_TERMINATION` で全体停止）かつ
+ *   (2) 入力待ちが単体のものと確認できること（`isDeferrableInputWait`。許可リスト方式で、定型の入力待ち以外は全体停止）。
+ *   安全系の停止は従来どおり即座に全体を止める。`stepwise` は最初の停止で全体停止する従来の挙動。
+ *   再開できる停止（保留・承認待ち・品質ゲート不合格・安全系停止）では完了済みステップの `completedHandoffs` を返す。
+ *   再開時はそれを `priorHandoffs` として渡す（`stepwise` は返却形式を変えず付けない）。
  * - チェックポイント・返却値の自由文はすべて `redactText` を通す。生の stderr・例外本文は保存しない。
  */
 import type { Storage } from '../contracts/ports.ts';
@@ -19,6 +26,7 @@ import type {
   ApprovalGateId,
   ApprovalRecord,
   CheckpointRecord,
+  CompletionPolicy,
   ExecutionMode,
   Handoff,
   PolicyConfig,
@@ -31,9 +39,9 @@ import { handleQuotaFailover } from '../failover/failover.ts';
 import type { QuotaFailoverDependencies, QuotaFailoverResult, QuotaFailoverRouting } from '../failover/failover.ts';
 import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
-import { canonicalRouteId, evaluateRetryBudget } from '../recovery/failure-classifier.ts';
+import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
-import { redactText, summarizeError } from '../redaction/redact.ts';
+import { isSensitiveKey, redactText, summarizeError } from '../redaction/redact.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -112,6 +120,12 @@ export interface StepExecutorPort {
   execute(step: DagStep, context: StepExecutionContext): Promise<StepExecutionOutcome>;
 }
 
+/** 完了済みステップに紐づく Handoff（再開時に品質ゲートへ引き継ぐため、ステップ ID と対にして持つ）。 */
+export interface StepHandoff {
+  stepId: string;
+  handoff: Handoff;
+}
+
 export interface QualityGateContext {
   runId: string;
   mode: ExecutionMode;
@@ -156,6 +170,180 @@ export const MAX_CHILD_CONCURRENCY = 3;
 function clip(text: string, max: number): string {
   const line = redactText(text).replace(/\s+/g, ' ').trim();
   return line.length <= max ? line : `${line.slice(0, Math.max(0, max - 1))}…`;
+}
+
+const TEST_RESULTS: ReadonlySet<string> = new Set(['pass', 'fail', 'not-run']);
+const REPORT_STATUSES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'blocked', 'needs-input']);
+type HandoffReport = NonNullable<Handoff['report']>;
+/** 契約外の値（文字列でない自由文・オブジェクトでない要素）の置換値。値そのものは複製しない。 */
+const INVALID_VALUE = '[INVALID]';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * executor や `priorHandoffs` から受け取った値を Handoff の契約どおりに組み立て直す（伏せ字化はしない。入力は変更しない）。
+ * これらは実行時に契約検証されないため、既知のフィールドだけを複製し、未知フィールドは捨てる。
+ * 自由文は文字列だけを受理し（任意オブジェクトを `String()` で変換しない）、契約外の要素・配列でない値は `[INVALID]`、
+ * テスト結果はコマンドか列挙値が契約外なら `not-run`、報告は必須フィールドが契約外なら `failed` に置き換える。
+ * Handoff 自体がオブジェクトでなければ `failed` の報告として扱い、品質ゲートを安全側に倒す。
+ */
+function normalizeHandoff(value: unknown): Handoff {
+  const invalidReport: HandoffReport = { status: 'failed', scopeDeviation: [INVALID_VALUE], delegationAttempted: true };
+  if (!isRecord(value)) return { decisions: [], changedFiles: [], testResults: [], unresolved: [], report: invalidReport };
+  // 省略は空、配列でない値は契約外として `[INVALID]` を残す（未解決事項・範囲逸脱を黙って消さない）
+  const texts = (values: unknown): string[] =>
+    values === undefined ? [] : Array.isArray(values) ? values.map((v: unknown) => (typeof v === 'string' ? v : INVALID_VALUE)) : [INVALID_VALUE];
+  const report = value.report;
+  return {
+    decisions: texts(value.decisions),
+    changedFiles: texts(value.changedFiles),
+    testResults: (Array.isArray(value.testResults) ? value.testResults : value.testResults === undefined ? [] : [null]).map(
+      (t: unknown): Handoff['testResults'][number] => {
+        // コマンドが契約外なら、何を実行した結果か確かめられないため `not-run` とする
+        if (!isRecord(t) || typeof t.command !== 'string' || t.command === '') return { command: INVALID_VALUE, result: 'not-run' };
+        return {
+          command: t.command,
+          result: typeof t.result === 'string' && TEST_RESULTS.has(t.result) ? (t.result as Handoff['testResults'][number]['result']) : 'not-run',
+          ...(t.evidence === undefined ? {} : { evidence: typeof t.evidence === 'string' ? t.evidence : INVALID_VALUE }),
+        };
+      },
+    ),
+    unresolved: texts(value.unresolved),
+    ...(report === undefined ? {} : { report: normalizeReport(report, invalidReport) }),
+  };
+}
+
+/**
+ * 子の自己申告を契約どおりに組み立て直す。必須フィールドのどれかが契約外なら `failed` とし、
+ * 再委譲の申告は `false` と明示されたときだけ `false`（それ以外は申告ありとして安全側に倒す）。
+ */
+function normalizeReport(report: unknown, invalidReport: HandoffReport): HandoffReport {
+  if (!isRecord(report)) return invalidReport;
+  const valid =
+    typeof report.status === 'string' &&
+    REPORT_STATUSES.has(report.status) &&
+    Array.isArray(report.scopeDeviation) &&
+    report.scopeDeviation.every((v: unknown) => typeof v === 'string') &&
+    typeof report.delegationAttempted === 'boolean';
+  const scopeDeviation = Array.isArray(report.scopeDeviation)
+    ? report.scopeDeviation.map((v: unknown) => (typeof v === 'string' ? v : INVALID_VALUE))
+    : [INVALID_VALUE];
+  return {
+    status: valid ? (report.status as HandoffReport['status']) : 'failed',
+    scopeDeviation,
+    delegationAttempted: report.delegationAttempted !== false,
+  };
+}
+
+/**
+ * `redactText` の既知形式を、前後条件（直前の文字による除外・語境界）を外して並べたもの。
+ * 前後に英数字・区切りが直接付くと共通の検出から外れる形（`buildghp_…`・`buildAIza…`・`AKIA…V2` 等）を、語のどこにあっても検出する。
+ * 正規表現は開始位置の重なりも含めて試すため、目印の重なりによる取りこぼしが起きず、検査量は語の長さにほぼ比例する。
+ * 共通の `redactText` の改修（Issue #59）までの返却境界用で、形式を足すときは redact.ts と揃える。
+ */
+const UNBOUNDED_FORMS: readonly RegExp[] = [
+  /sk-[A-Za-z0-9_-]{10,}/,
+  /gh[pousr]_[A-Za-z0-9]{16,}/,
+  /github_pat_[A-Za-z0-9_]{16,}/,
+  /xox[abprsoe]?-[A-Za-z0-9-]{8,}/,
+  /AIza[0-9A-Za-z_-]{20,}/,
+  /AKIA[0-9A-Z]{16}/,
+  /eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\./,
+  /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/,
+  /[0-9a-fA-F]{32}/,
+  /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,
+  /(?:authorization|cookie)[ \t]*:/i,
+  /\/home\/[^/\s"'`]+/,
+  /\/Users\/[^/\s"'`]+/,
+  /\/mnt\/[A-Za-z]\/Users\/[^/\s"'`]+/i,
+  /\/root(?=\/|$|["'`])/,
+];
+/**
+ * `redactText` の `key=value` / `key: value` 検出と同じく、キー名に使える文字の並び（区切り `:` `=` の直前）。
+ * 共通処理と同じく、キーと区切りの間の JSON エスケープ空白（`\n` `\r` `\t` `\u0009` `\u000a` `\u000d` `\u0020`、多重 `\` 含む）は
+ * 長さによらず読み飛ばす（窓の長さに依存しない）。
+ */
+const KEY_BEFORE_SEPARATOR = /[A-Za-z0-9_.-]+(?=(?:\\+(?:[nrt]|[uU](?:0009|000[aAdD]|0020)))*[:=])/g;
+/** `redactText` の規則のうち、AKIA・AIza・16 進以外が検出に必要とする記号（区切り・キーと値の区切り・パス・メール・引用符）。 */
+const SCAN_RELEVANT_CHAR = /[-_.:=@/\\"'`]/;
+/** これより長い空白なしの語は検査せず秘密値とみなす（不透明な長い値は安全側に倒す）。 */
+const MAX_SCANNED_WORD = 256;
+/**
+ * 記号を含む語で、各位置からの接尾辞をすべて `redactText` で検査する長さの既定上限。検査量は長さの 2 乗に比例するため、
+ * 返却する自由文ではこれを超える記号入りの語を検査せず語ごと伏せる（過剰な伏せ字化は許容する）。ステップ ID は数が少ないため 200 文字まで検査する。
+ */
+const DEFAULT_MAX_SUFFIX_SCAN = 128;
+
+/**
+ * 区切りの直前のキー名が、前に文字が付いた形も含めて秘密キーか。`redactText` はキー名を正規化（小文字化・記号除去）して判定するため
+ * （`T_O_K_E_N=…` → `token`）、正規化後の各接尾辞を `isSensitiveKey` で検査する（`buildp-w-d:…` → `pwd`）。
+ */
+function hasSensitiveKeyBeforeSeparator(word: string): boolean {
+  for (const match of word.matchAll(KEY_BEFORE_SEPARATOR)) {
+    const normalized = match[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+    for (let i = 0; i < normalized.length; i += 1) {
+      if (isSensitiveKey(normalized.slice(i))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 空白を含まない語に、既知のトークン形式・秘密キーの値が埋め込まれているか。`redactText` の既知形式は直前の文字で除外されることがある
+ * （`buildghp_…`・`"build"token"…` 等）ため、記号を含む語ではすべての位置から始まる接尾辞を `redactText` で検査する
+ * （規則の列挙や窓の長さに頼らない）。末尾条件を持つ形式（AKIA・UUID・16 進）は前後条件を外した形式で検査し、
+ * 前後条件を外した既知形式・正規化したキー名の検査は、全体の検査より先に安く判定するために行う。
+ * `maxSuffixScan` を超える記号入りの語は秘密値とみなす。過剰な検出（`task-implementation` が `sk-…` に見える等）は許容し、取りこぼしを許容しない。
+ */
+export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
+  if (word.length > MAX_SCANNED_WORD) return true;
+  if (redactText(word) !== word) return true;
+  if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
+  if (hasSensitiveKeyBeforeSeparator(word)) return true;
+  // 記号を含まない英数字だけの語で `redactText` が変える形式（AKIA・AIza・16 進）は前後条件を外した形式で検査済み
+  if (!SCAN_RELEVANT_CHAR.test(word)) return false;
+  if (word.length > maxSuffixScan) return true;
+  for (let i = 1; i < word.length; i += 1) {
+    const suffix = word.slice(i);
+    if (redactText(suffix) !== suffix) return true;
+  }
+  return false;
+}
+
+/** 自由文の伏せ字化。`redactText` の後、既知形式が埋め込まれた語を語ごと伏せる（返却境界用。共通の `redactText` は変えない）。 */
+function redactReturnedText(text: string): string {
+  return redactText(text).replace(/\S+/g, (word) => (hasEmbeddedSecret(word) ? '[REDACTED]' : word));
+}
+
+/**
+ * Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。
+ * 契約どおりに組み立て直した値（`normalizeHandoff`）を受け取る。停止結果の再生成（並列終了後の集約等）で同じ Handoff を
+ * 何度も検査しないよう、組み立て直した値ごとに結果を覚えておく。
+ */
+function redactHandoff(handoff: Handoff): Handoff {
+  const cached = redactedHandoffs.get(handoff);
+  if (cached !== undefined) return cached;
+  const redacted = redactHandoffUncached(handoff);
+  redactedHandoffs.set(handoff, redacted);
+  return redacted;
+}
+const redactedHandoffs = new WeakMap<Handoff, Handoff>();
+
+function redactHandoffUncached(handoff: Handoff): Handoff {
+  const texts = (values: readonly string[]): string[] => values.map(redactReturnedText);
+  return {
+    decisions: texts(handoff.decisions),
+    changedFiles: texts(handoff.changedFiles),
+    testResults: handoff.testResults.map((t) => ({
+      command: redactReturnedText(t.command),
+      result: t.result,
+      ...(t.evidence === undefined ? {} : { evidence: redactReturnedText(t.evidence) }),
+    })),
+    unresolved: texts(handoff.unresolved),
+    ...(handoff.report === undefined ? {} : { report: { ...handoff.report, scopeDeviation: texts(handoff.report.scopeDeviation) } }),
+  };
 }
 
 function sameRoute(a: RouteKey, b: RouteKey): boolean {
@@ -461,8 +649,42 @@ async function switchParentModelExclusive(input: SwitchParentModelInput): Promis
 
 export type DagValidation = { ok: true; order: string[] } | { ok: false; reason: 'INVALID_DAG'; errors: string[] };
 
-/** 重複 stepId・未知依存・自己依存・循環を検出し、妥当ならトポロジカル順（入力順で安定）を返す。 */
+/** ステップ ID の許可パターン（英数字で始まり、英数字と `. _ : -` のみ・200 文字以内。MCP 入力の上限に揃える）。 */
+const STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const STEP_ID_MAX_LENGTH = 200;
+/** 区切り（`. _ : -`）で分けた 1 区画の上限（識別子らしさの目安。秘密値の検出は `hasEmbeddedSecret` が担う）。 */
+const STEP_ID_MAX_SEGMENT = 20;
+
+/**
+ * ステップ ID が識別子として妥当か。パターンに合い、区画が 20 文字以内で、既知のトークン形式を含まない
+ * （前後に英数字や区切りが直接付いた形も含め `hasEmbeddedSecret` で検査する）こと。秘密値の残留防止のため
+ * `completionPolicy` によらず適用する（`stepwise` でも同じ）。ステップ ID は `completedStepIds` / `completedHandoffs` / 保留一覧へ
+ * 生のまま返すため、返却値の伏せ字化（ID の衝突・照合失敗を起こす）ではなく、入力の境界で拒否する。
+ */
+export function isValidStepId(id: string): boolean {
+  if (typeof id !== 'string' || !STEP_ID_PATTERN.test(id)) return false;
+  if (id.split(/[._:-]/).some((segment) => segment.length > STEP_ID_MAX_SEGMENT)) return false;
+  return !hasEmbeddedSecret(id, STEP_ID_MAX_LENGTH);
+}
+
+/**
+ * ステップ ID・依存先 ID を識別子として検証する。不正な値は秘密値の可能性があるため、エラーには値を含めず位置だけを示す。
+ */
+function invalidIdentifierErrors(steps: readonly DagStep[]): string[] {
+  const errors: string[] = [];
+  steps.forEach((step, i) => {
+    if (!isValidStepId(step.stepId)) errors.push(`invalid-step-id:step[${i}]`);
+    step.dependsOn.forEach((dep, j) => {
+      if (!isValidStepId(dep)) errors.push(`invalid-dependency-id:step[${i}].dependsOn[${j}]`);
+    });
+  });
+  return errors;
+}
+
+/** 識別子の不正・重複 stepId・未知依存・自己依存・循環を検出し、妥当ならトポロジカル順（入力順で安定）を返す。 */
 export function validateDag(steps: readonly DagStep[]): DagValidation {
+  const invalidIds = invalidIdentifierErrors(steps);
+  if (invalidIds.length > 0) return { ok: false, reason: 'INVALID_DAG', errors: invalidIds.map((e) => clip(e, 200)) };
   const errors: string[] = [];
   const ids = new Set<string>();
   for (const step of steps) {
@@ -528,6 +750,13 @@ export interface DagRunInput {
   approvalGates?: readonly ApprovalGateId[];
   /** 再開時に完了済みとして扱うステップ。 */
   completedStepIds?: readonly string[];
+  /**
+   * 再開時に引き継ぐ、完了済みステップの Handoff。保留（`STEPS_DEFERRED`）などで `PAUSED` になった Run を再開するときは、
+   * 直前の結果の `completedHandoffs` をそのまま渡す（渡さないと初回に完了したステップの検証結果・未解決事項が
+   * 最終品質ゲートへ届かない）。`completedStepIds` に含まれないステップの Handoff は無視する。
+   * 省略時は従来どおり空から始める（互換）。
+   */
+  priorHandoffs?: readonly StepHandoff[];
 }
 
 export type DagHaltReason =
@@ -540,6 +769,7 @@ export type DagHaltReason =
   | 'STEP_FAILED'
   | 'STEP_CANCELLED'
   | 'INPUT_REQUIRED'
+  | 'STEPS_DEFERRED'
   | 'FAILURE_INSPECT'
   | 'STEP_OUTCOME_UNKNOWN'
   | 'AWAITING_TERMINATION'
@@ -547,6 +777,30 @@ export type DagHaltReason =
   | 'FAILOVER_UNAVAILABLE'
   | 'RETRY_LIMIT_EXCEEDED'
   | 'MODE_TRANSITION_REJECTED';
+
+/**
+ * 保留可能な停止の理由コード（`run-to-completion` でのみ保留に回す）。
+ *
+ * `INPUT_REQUIRED`（`permission_or_input_required` の失敗）だけを対象にする。理由: 停止の原因がそのステップ単体の
+ * 入力・権限待ちで、使用量・課金・承認ゲート・品質・結果不明といった「全体の安全」に関わる状態を変えないため。
+ * 独立ステップは各自の権限と承認範囲の内側で動き続けるので、継続しても安全制約は緩まない。
+ * 保留するのは、外部実行の終了が確認済み（`finalized`）で、使用量・承認・権限・課金の証拠が併存しない単体の入力待ち
+ * （`isDeferrableInputWait`）に限る。終了未確認は `AWAITING_TERMINATION`、証拠が併存するものは `INPUT_REQUIRED` で全体停止する。
+ * それ以外（NO_SAFE_SUBSCRIPTION_POOL / FAILOVER_UNAVAILABLE / DELEGATION_AUDIT_VIOLATION / QUALITY_GATE_FAILED /
+ * APPROVAL_* / RETRY_LIMIT_EXCEEDED / STEP_OUTCOME_UNKNOWN / AWAITING_TERMINATION / MODE_TRANSITION_REJECTED /
+ * STEP_CANCELLED / FAILURE_INSPECT / STEP_FAILED）は保留せず従来どおり全体停止する。
+ */
+export const DEFERRABLE_HALT_REASONS = ['INPUT_REQUIRED'] as const;
+export type DeferrableHaltReason = (typeof DEFERRABLE_HALT_REASONS)[number];
+
+/** 保留の理由コード（固定ラベル）。`BLOCKED_BY_DEFERRED` は保留ステップの推移的な依存先。 */
+export type DeferredReason = DeferrableHaltReason | 'BLOCKED_BY_DEFERRED';
+
+/** 保留一覧の 1 件（ステップ ID は伏せ字化済み。自由文は持たない）。 */
+export interface DeferredStep {
+  stepId: string;
+  reason: DeferredReason;
+}
 
 export interface DagRunResult {
   status: 'succeeded' | 'paused' | 'awaiting_termination' | 'rejected';
@@ -562,6 +816,14 @@ export interface DagRunResult {
   approval?: ApprovalRecord;
   checkpoint?: CheckpointRecord;
   failover?: QuotaFailoverResult;
+  /** 保留されたステップの一覧（`run-to-completion` で保留が生じたときだけ付く。`stepwise` では付かない）。 */
+  deferred?: DeferredStep[];
+  /**
+   * 完了済みステップの Handoff（伏せ字化済み）。`run-to-completion` で再開できる停止（保留・承認待ち・品質ゲート不合格・
+   * 安全系停止・結果不明など）の `PAUSED` / `awaiting_termination` で付く。再開時は `DagRunInput.priorHandoffs` へ渡す。
+   * 完了済みステップの Handoff が無いとき、および `stepwise` では付かない（従来の返却形式を保つ）。
+   */
+  completedHandoffs?: StepHandoff[];
 }
 
 export interface ModeTransitionInput {
@@ -598,15 +860,21 @@ const RUN_FORWARD: Partial<Record<RunStatus, RunStatus>> = {
 
 type Settled = { stepId: string; ok: true; outcome: StepExecutionOutcome } | { stepId: string; ok: false; error: { name: string; message: string } };
 
-type StepDisposition = { kind: 'completed' } | { kind: 'retry' } | { kind: 'halt'; result: DagRunResult };
+type StepDisposition =
+  | { kind: 'completed' }
+  | { kind: 'retry' }
+  | { kind: 'defer'; reason: DeferrableHaltReason }
+  | { kind: 'halt'; result: DagRunResult };
 
 interface RunState {
   runId: string;
   mode: ExecutionMode;
   completed: Set<string>;
-  handoffs: Handoff[];
+  handoffs: StepHandoff[];
   routeOverride: Map<string, RouteKey>;
   executions: Map<string, number>;
+  /** 保留可能な停止を起こしたステップ（依存先は含まない。完了時に `#deferredList` で展開する）。 */
+  deferred: Map<string, DeferrableHaltReason>;
 }
 
 export class AutonomousDagRunner {
@@ -620,6 +888,7 @@ export class AutonomousDagRunner {
   readonly #threadControl: ParentThreadControlPort | null;
   readonly #failover: NonNullable<AutonomousDagRunnerOptions['failover']> | null;
   readonly #now: () => Date;
+  readonly #completionPolicy: CompletionPolicy;
 
   constructor(options: AutonomousDagRunnerOptions) {
     this.#controller = options.controller;
@@ -632,6 +901,7 @@ export class AutonomousDagRunner {
     this.#threadControl = options.threadControl ?? null;
     this.#failover = options.failover ?? null;
     this.#now = options.now ?? (() => new Date());
+    this.#completionPolicy = options.policy.completionPolicy;
   }
 
   /** モード別の並列上限。Mode D のみ並列（`min(policy, 3)`）、それ以外は 1。 */
@@ -660,6 +930,10 @@ export class AutonomousDagRunner {
       return { status: 'rejected', reason: 'INVALID_DAG', runStatus: run.status, details: validation.errors, ...base(input.mode, []) };
     }
     const stepIds = new Set(validation.order);
+    const invalidCompleted = (input.completedStepIds ?? []).flatMap((id, i) => (isValidStepId(id) ? [] : [`invalid-completed-step-id:completedStepIds[${i}]`]));
+    if (invalidCompleted.length > 0) {
+      return { status: 'rejected', reason: 'INVALID_DAG', runStatus: run.status, details: invalidCompleted, ...base(input.mode, []) };
+    }
     const unknownCompleted = (input.completedStepIds ?? []).filter((id) => !stepIds.has(id));
     if (unknownCompleted.length > 0) {
       return { status: 'rejected', reason: 'INVALID_DAG', runStatus: run.status, details: unknownCompleted.map((id) => clip(`unknown-completed-step:${id}`, 200)), ...base(input.mode, []) };
@@ -668,13 +942,18 @@ export class AutonomousDagRunner {
       return { status: 'rejected', reason: 'RUN_NOT_RUNNABLE', runStatus: run.status, details: [`run-status:${run.status}`], ...base(input.mode, []) };
     }
 
+    const completed = new Set(input.completedStepIds ?? []);
     const state: RunState = {
       runId,
       mode: input.mode,
-      completed: new Set(input.completedStepIds ?? []),
-      handoffs: [],
+      completed,
+      // 再開時の引き継ぎ。完了済みでないステップの Handoff は取り込まず、呼出元の値は契約検証されないため要素の形を確かめて組み立て直す
+      handoffs: (Array.isArray(input.priorHandoffs) ? (input.priorHandoffs as readonly unknown[]) : [])
+        .filter((h): h is StepHandoff => isRecord(h) && typeof h.stepId === 'string' && completed.has(h.stepId))
+        .map((h) => ({ stepId: h.stepId, handoff: normalizeHandoff(h.handoff) })),
       routeOverride: new Map(),
       executions: new Map(),
+      deferred: new Map(),
     };
 
     // 2. 実行前の承認ゲート
@@ -723,7 +1002,7 @@ export class AutonomousDagRunner {
     }
     let verdict: QualityGateVerdict;
     try {
-      verdict = await this.#qualityGate.evaluate({ runId, mode: state.mode, completedStepIds: [...state.completed], handoffs: state.handoffs });
+      verdict = await this.#qualityGate.evaluate({ runId, mode: state.mode, completedStepIds: [...state.completed], handoffs: state.handoffs.map((h) => h.handoff) });
     } catch {
       verdict = { passed: false, reasons: ['quality-gate-unavailable'] };
     }
@@ -748,7 +1027,7 @@ export class AutonomousDagRunner {
 
     const ready = (): DagStep[] =>
       order
-        .filter((id) => !state.completed.has(id) && !running.has(id))
+        .filter((id) => !state.completed.has(id) && !running.has(id) && !state.deferred.has(id))
         .map((id) => byId.get(id))
         .filter((s): s is DagStep => s !== undefined && s.dependsOn.every((d) => state.completed.has(d)));
 
@@ -790,13 +1069,75 @@ export class AutonomousDagRunner {
       if (step === undefined) continue;
       const disposition = await this.#settle(state, step, settled, halt !== null);
       if (disposition.kind === 'completed') state.completed.add(step.stepId);
+      else if (disposition.kind === 'defer') state.deferred.set(step.stepId, disposition.reason);
       else if (disposition.kind === 'halt' && halt === null) halt = disposition.result;
     }
 
     // 停止後も実行中だったステップの終了・監査を待ってから、完了済み一覧を最新値で確定する
-    if (halt !== null) return { ...halt, completedStepIds: [...state.completed] };
+    // （安全系の停止が保留より優先。保留が既にあれば一覧は添える）
+    if (halt !== null) {
+      const deferred = this.#deferredList(state, order, steps);
+      // 停止の後に終わったステップの Handoff も含めるため、停止時点の値ではなく最新の完了済み一覧から作り直す
+      const latest: DagRunResult = { ...halt, completedStepIds: [...state.completed], ...(deferred.length === 0 ? {} : { deferred }) };
+      delete latest.completedHandoffs;
+      return { ...latest, ...this.#handoffsFor(state) };
+    }
+    if (state.deferred.size > 0) {
+      const deferred = this.#deferredList(state, order, steps);
+      // 保留ステップとその推移的依存先以外が残っているなら DAG が進めなくなった異常（保留では説明できない）
+      if (state.completed.size + deferred.length < order.length) return this.#halt(state, 'STEP_FAILED', ['dag-stalled']);
+      return this.#pauseDeferred(state, deferred);
+    }
     if (state.completed.size < order.length) return this.#halt(state, 'STEP_FAILED', ['dag-stalled']);
     return null;
+  }
+
+  /** 保留一覧: 保留可能な停止を起こしたステップ + 未完了のままその推移的依存先になったステップ（入力順で安定）。 */
+  #deferredList(state: RunState, order: readonly string[], steps: readonly DagStep[]): DeferredStep[] {
+    if (state.deferred.size === 0) return [];
+    const byId = new Map(steps.map((s) => [s.stepId, s]));
+    const blocked = new Set<string>(state.deferred.keys());
+    // `order` はトポロジカル順なので 1 回の走査で推移閉包が求まる
+    for (const id of order) {
+      if (state.completed.has(id) || blocked.has(id)) continue;
+      if ((byId.get(id)?.dependsOn ?? []).some((dep) => blocked.has(dep))) blocked.add(id);
+    }
+    return order
+      .filter((id) => blocked.has(id))
+      .map((id): DeferredStep => ({ stepId: clip(id, 200), reason: state.deferred.get(id) ?? 'BLOCKED_BY_DEFERRED' }));
+  }
+
+  /**
+   * 保留つきで終えるときの停止。全ステップを評価できないため G-RESULT・品質ゲートへは進まず、Run を `PAUSED` にする。
+   * チェックポイントには固定ラベルと件数だけを残す（ステップ ID・自由文は入れない）。
+   */
+  #pauseDeferred(state: RunState, deferred: readonly DeferredStep[]): DagRunResult {
+    const roots = deferred.filter((d) => d.reason !== 'BLOCKED_BY_DEFERRED').length;
+    const checkpoint = this.#controller.recordCheckpoint({
+      runId: state.runId,
+      reason: 'dag-paused:STEPS_DEFERRED',
+      summary: clip(
+        `STEPS_DEFERRED: deferred=${deferred.length} (INPUT_REQUIRED=${roots}, BLOCKED_BY_DEFERRED=${deferred.length - roots}); completed=${state.completed.size}; work preserved`,
+        500,
+      ),
+    });
+    pauseRunIfPossible(this.#controller, this.#storage, state.runId);
+    return {
+      ...this.#result(state, 'paused', 'STEPS_DEFERRED', [`deferred=${deferred.length}`, 'quality-gate-skipped:deferred-steps'], undefined, { checkpoint }),
+      deferred: [...deferred],
+    };
+  }
+
+  /**
+   * 完了済みステップの Handoff を伏せ字化して返す（再開時に `priorHandoffs` へ渡す）。ステップ ID は入力の境界で識別子に限っているため生の値。
+   * `stepwise` と、完了済みステップの Handoff が無いときは空（返却値にキーを足さない）。
+   */
+  #handoffsFor(state: RunState): { completedHandoffs?: StepHandoff[] } {
+    if (this.#completionPolicy !== 'run-to-completion') return {};
+    const completedHandoffs = state.handoffs
+      .filter((h) => state.completed.has(h.stepId))
+      .map((h): StepHandoff => ({ stepId: h.stepId, handoff: redactHandoff(h.handoff) }));
+    return completedHandoffs.length === 0 ? {} : { completedHandoffs };
   }
 
   /**
@@ -819,7 +1160,8 @@ export class AutonomousDagRunner {
       return { kind: 'halt', result: this.#halt(state, 'STEP_OUTCOME_UNKNOWN', [`step=${step.stepId}`, `error=${settled.error.name}`], { stepId: step.stepId }) };
     }
     const outcome = settled.outcome;
-    if (outcome.handoff !== undefined) state.handoffs.push(outcome.handoff);
+    // executor の値も契約外になり得るため、品質ゲートへ渡す前に組み立て直す
+    if (outcome.handoff !== undefined) state.handoffs.push({ stepId: step.stepId, handoff: normalizeHandoff(outcome.handoff) });
 
     // 子の終了ごとの再委譲事後監査（検査不能は違反扱い）
     let audit: { violated: boolean; violations: string[] };
@@ -839,7 +1181,9 @@ export class AutonomousDagRunner {
 
     if (outcome.status === 'succeeded') return { kind: 'completed' };
     if (alreadyHalted) {
-      this.#recordFailureOnly(step, outcome);
+      // 停止後に終わった子でも、終了確認済みの単体入力待ちだけは保留一覧へ載せる（最初の停止理由は維持し、再試行・新規起動はしない）
+      const failure = this.#recordFailureOnly(step, outcome);
+      if (failure !== null && this.#isDeferrableFailure(failure, outcome.signal)) return { kind: 'defer', reason: 'INPUT_REQUIRED' };
       return { kind: 'halt', result: this.#result(state, 'paused', 'STEP_FAILED', [], step.stepId) };
     }
     return this.#handleFailure(state, step, outcome);
@@ -893,10 +1237,18 @@ export class AutonomousDagRunner {
     const kind = failure.classification.kind;
     switch (failure.nextAction) {
       case 'await_termination':
-        return { kind: 'halt', result: this.#result(state, 'awaiting_termination', 'AWAITING_TERMINATION', [`step=${step.stepId}`], step.stepId) };
+        return this.#awaitTermination(state, step);
       case 'retry_same_route':
         return failure.retryAllowed ? { kind: 'retry' } : halt('RETRY_LIMIT_EXCEEDED', [failure.budget.reason]);
       case 'pause_for_user':
+        if (this.#completionPolicy === 'run-to-completion') {
+          // 外部実行の終了が未確認なら保留せず全体停止する（実行が生きたまま独立ステップを起動しない・予約を強制解放しない）
+          if (!failure.finalized) return this.#awaitTermination(state, step);
+          // 累積 attempt 上限を超えていれば保留せず全体停止する（固定停止条件。保留しても再開で次の attempt を起こせない）
+          if (!failure.budget.allowed) return halt('RETRY_LIMIT_EXCEEDED', [failure.budget.reason]);
+          // 保留可能な停止: このステップと依存先だけ止め、独立ステップは進める
+          if (this.#isDeferrableFailure(failure, outcome.signal)) return { kind: 'defer', reason: 'INPUT_REQUIRED' };
+        }
         return halt('INPUT_REQUIRED', [`failure=${kind}`]);
       case 'stop':
         return halt('STEP_CANCELLED', [`failure=${kind}`]);
@@ -918,15 +1270,35 @@ export class AutonomousDagRunner {
     }
   }
 
-  /** 停止済みの DAG で後から終了したステップの失敗を記録だけする（フェイルオーバー・状態遷移はしない）。 */
-  #recordFailureOnly(step: DagStep, outcome: Extract<StepExecutionOutcome, { status: 'failed' }>): void {
+  /** 終了未確認の失敗による全体停止（フェイルオーバー経路の `await_termination` と同じ結果。予約・スロットは照合まで保持する）。 */
+  #awaitTermination(state: RunState, step: DagStep): StepDisposition {
+    return { kind: 'halt', result: this.#result(state, 'awaiting_termination', 'AWAITING_TERMINATION', [`step=${step.stepId}`], step.stepId) };
+  }
+
+  /**
+   * 失敗を保留（`INPUT_REQUIRED`）に回してよいか。`run-to-completion` で、外部実行の終了が確認済み（`finalized`）、次の行動が
+   * 入力待ちで、かつ定型の単体入力待ちと確認できる（`isDeferrableInputWait`。許可リスト方式）ときだけ true。
+   */
+  #isDeferrableFailure(failure: FailureRecordResult, signal: FailureSignal): boolean {
+    return (
+      this.#completionPolicy === 'run-to-completion' &&
+      failure.finalized &&
+      failure.nextAction === 'pause_for_user' &&
+      failure.budget.allowed &&
+      isDeferrableInputWait(signal)
+    );
+  }
+
+  /** 停止済みの DAG で後から終了したステップの失敗を記録だけする（フェイルオーバー・状態遷移はしない）。記録できなければ null。 */
+  #recordFailureOnly(step: DagStep, outcome: Extract<StepExecutionOutcome, { status: 'failed' }>): FailureRecordResult | null {
     try {
-      this.#controller.classifyAndRecordFailure(step.taskId, outcome.attemptId, outcome.signal, {
+      return this.#controller.classifyAndRecordFailure(step.taskId, outcome.attemptId, outcome.signal, {
         externalTerminationConfirmed: outcome.externalTerminationConfirmed,
         ...(outcome.internalRetryCount === undefined ? {} : { internalRetryCount: outcome.internalRetryCount }),
       });
     } catch {
       // 既に終端の attempt など。記録できなくても停止状態は維持する
+      return null;
     }
   }
 
@@ -1076,6 +1448,7 @@ export class AutonomousDagRunner {
       completedStepIds: [...state.completed],
       details: details.map((d) => clip(d, 300)),
       ...(stepId === undefined ? {} : { stepId }),
+      ...this.#handoffsFor(state),
       ...extra,
     };
   }

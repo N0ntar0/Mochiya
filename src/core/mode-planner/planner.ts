@@ -750,6 +750,10 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
   const requirePlanGate = mode === 'E' && checkpointStrategy === 'approved-phases';
   const approvalGates = mode === 'E' ? approvalGatesFor(risk.level, requirePlanGate) : [];
   if (requirePlanGate) reasons.push('checkpointed phases require G-PLAN approval before implementation');
+  // 完遂ポリシーは承認ゲートを増減しない（Mode A は承認なし・Mode E は従来ゲートを維持。AO-025）
+  if (policy.completionPolicy === 'run-to-completion' && mode !== 'A' && mode !== 'E' && needsCheckpoint) {
+    reasons.push('completionPolicy run-to-completion: checkpoints only save state and the reason (no stop for user confirmation)');
+  }
 
   // --- Git 状態に応じた保護 ---
   const gitMissing = !environment.isGitRepo || !environment.hasInitialCommit;
@@ -820,6 +824,7 @@ export function planExecutionMode(input: ModePlannerInput): ModePlanResult {
     concurrency: { maxChildren, plannedPeak, reviewerCounted: true },
     requiredReview,
     approvalGates,
+    completionPolicy: policy.completionPolicy,
     environment,
     enforcement:
       enforcementLevel === 'enforced'

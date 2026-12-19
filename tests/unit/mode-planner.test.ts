@@ -1378,3 +1378,38 @@ describe('AO-022: complexity 由来の最低推論強度（AO-004 §3 / minEffor
     assert.ok(d.units.every((u) => u.executor.minEffort === 'high'), JSON.stringify(d.units.map((u) => u.executor)));
   });
 });
+
+describe('AO-025: 完遂ポリシー（completionPolicy）', () => {
+  const stepwise = (): PolicyConfig => mergePolicies(policy, { completionPolicy: 'stepwise' });
+
+  it('既定は run-to-completion で、判定結果にも出る', () => {
+    assert.equal(policy.completionPolicy, 'run-to-completion');
+    assert.equal(plan({ analysis: analysis() }).decision.completionPolicy, 'run-to-completion');
+    assert.equal(plan({ analysis: analysis(), policy: stepwise() }).decision.completionPolicy, 'stepwise');
+  });
+
+  it('階層上書きで stepwise に変えられ、ほかの層で省略しても下位層の値を保つ', () => {
+    assert.equal(mergePolicies(stepwise(), { maxChildConcurrency: 1 }).completionPolicy, 'stepwise');
+    assert.equal(mergePolicies(policy, { maxChildConcurrency: 1 }).completionPolicy, 'run-to-completion');
+  });
+
+  it('Mode A は承認ゲートなし、Mode E は従来の承認ゲートを完遂ポリシーにかかわらず維持する', () => {
+    for (const p of [policy, stepwise()]) {
+      assert.deepEqual(plan({ analysis: analysis({ complexity: 1, load: 1 }), policy: p }).decision.approvalGates, []);
+      const e = plan({ analysis: analysis({ risk: 'critical' }), policy: p }).decision;
+      assert.equal(e.mode, 'E');
+      assert.deepEqual(e.approvalGates, ['G-PLAN', 'G-OPERATE', 'G-RESULT']);
+      assert.equal(e.requiredReview, 'independent');
+    }
+  });
+
+  it('チェックポイント分割はどちらのポリシーでも同じ計画（保存のみで、承認ゲートを増やさない）', () => {
+    const long = analysis({ complexity: 2, load: 2, minutes: 150 });
+    const a = plan({ analysis: long });
+    const b = plan({ analysis: long, policy: stepwise() });
+    assert.deepEqual(a.checkpoint, b.checkpoint);
+    assert.deepEqual(a.decision.approvalGates, b.decision.approvalGates);
+    assert.ok(a.decision.reasons.some((r) => r.includes('run-to-completion') && r.includes('no stop for user confirmation')));
+    assert.ok(!b.decision.reasons.some((r) => r.includes('run-to-completion')));
+  });
+});

@@ -266,15 +266,15 @@ const UNBOUNDED_FORMS: readonly RegExp[] = [
  * 長さによらず読み飛ばす（窓の長さに依存しない）。
  */
 const KEY_BEFORE_SEPARATOR = /[A-Za-z0-9_.-]+(?=(?:\\+(?:[nrt]|[uU](?:0009|000[aAdD]|0020)))*[:=])/g;
-/**
- * 各位置から始まる部分を `redactText` で検査するときの長さ。既知形式の検出に必要な先頭部分（最長でも `github_pat_` + 16 文字・
- * 認証情報付き URL の短い値など）より十分長く、1 語あたりの検査量を語の長さ × 64 に抑える。窓の末尾で切れることによる過剰な検出は許容する。
- */
-const SCAN_WINDOW = 64;
 /** `redactText` の規則のうち、AKIA・AIza・16 進以外が検出に必要とする記号（区切り・キーと値の区切り・パス・メール・引用符）。 */
 const SCAN_RELEVANT_CHAR = /[-_.:=@/\\"'`]/;
-/** これより長い空白なしの語は検査せず秘密値とみなす（1 語あたりの検査量の上限。不透明な長い値は安全側に倒す）。 */
+/** これより長い空白なしの語は検査せず秘密値とみなす（不透明な長い値は安全側に倒す）。 */
 const MAX_SCANNED_WORD = 256;
+/**
+ * 記号を含む語で、各位置からの接尾辞をすべて `redactText` で検査する長さの既定上限。検査量は長さの 2 乗に比例するため、
+ * 返却する自由文ではこれを超える記号入りの語を検査せず語ごと伏せる（過剰な伏せ字化は許容する）。ステップ ID は数が少ないため 200 文字まで検査する。
+ */
+const DEFAULT_MAX_SUFFIX_SCAN = 128;
 
 /**
  * 区切りの直前のキー名が、前に文字が付いた形も含めて秘密キーか。`redactText` はキー名を正規化（小文字化・記号除去）して判定するため
@@ -292,21 +292,22 @@ function hasSensitiveKeyBeforeSeparator(word: string): boolean {
 
 /**
  * 空白を含まない語に、既知のトークン形式・秘密キーの値が埋め込まれているか。`redactText` の既知形式は直前の文字で除外されることがある
- * （`buildghp_…`・`buildAIza…` 等）ため、語全体の `redactText` に加えて、前後条件を外した形式・正規化したキー名・
- * 各位置から始まる長さ 64 の部分を検査する（`redactText` の規則を列挙だけに頼らない）。
- * 過剰な検出（`task-implementation` が `sk-…` に見える等）は許容し、取りこぼしを許容しない。
+ * （`buildghp_…`・`"build"token"…` 等）ため、記号を含む語ではすべての位置から始まる接尾辞を `redactText` で検査する
+ * （規則の列挙や窓の長さに頼らない）。末尾条件を持つ形式（AKIA・UUID・16 進）は前後条件を外した形式で検査し、
+ * 前後条件を外した既知形式・正規化したキー名の検査は、全体の検査より先に安く判定するために行う。
+ * `maxSuffixScan` を超える記号入りの語は秘密値とみなす。過剰な検出（`task-implementation` が `sk-…` に見える等）は許容し、取りこぼしを許容しない。
  */
-export function hasEmbeddedSecret(word: string): boolean {
+export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
   if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
   if (hasSensitiveKeyBeforeSeparator(word)) return true;
-  // 上の形式の列挙で拾えない規則（エスケープ空白を挟むキー名など）も、各位置から始まる部分を `redactText` で直接検査して拾う。
-  // 記号を含まない英数字だけの語で `redactText` が変える形式（AKIA・AIza・16 進）は前後条件を外した形式で検査済みのため省く
+  // 記号を含まない英数字だけの語で `redactText` が変える形式（AKIA・AIza・16 進）は前後条件を外した形式で検査済み
   if (!SCAN_RELEVANT_CHAR.test(word)) return false;
+  if (word.length > maxSuffixScan) return true;
   for (let i = 1; i < word.length; i += 1) {
-    const part = word.slice(i, i + SCAN_WINDOW);
-    if (redactText(part) !== part) return true;
+    const suffix = word.slice(i);
+    if (redactText(suffix) !== suffix) return true;
   }
   return false;
 }
@@ -650,6 +651,7 @@ export type DagValidation = { ok: true; order: string[] } | { ok: false; reason:
 
 /** ステップ ID の許可パターン（英数字で始まり、英数字と `. _ : -` のみ・200 文字以内。MCP 入力の上限に揃える）。 */
 const STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const STEP_ID_MAX_LENGTH = 200;
 /** 区切り（`. _ : -`）で分けた 1 区画の上限（識別子らしさの目安。秘密値の検出は `hasEmbeddedSecret` が担う）。 */
 const STEP_ID_MAX_SEGMENT = 20;
 
@@ -662,7 +664,7 @@ const STEP_ID_MAX_SEGMENT = 20;
 export function isValidStepId(id: string): boolean {
   if (typeof id !== 'string' || !STEP_ID_PATTERN.test(id)) return false;
   if (id.split(/[._:-]/).some((segment) => segment.length > STEP_ID_MAX_SEGMENT)) return false;
-  return !hasEmbeddedSecret(id);
+  return !hasEmbeddedSecret(id, STEP_ID_MAX_LENGTH);
 }
 
 /**

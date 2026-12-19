@@ -2180,6 +2180,9 @@ describe('AO-025 独立レビュー Round 6', () => {
     ...[28, 29, 30, 120].map((n) => 'buildtoken' + '\\t'.repeat(n) + '=demo'),
     'buildtoken' + '\\u0020'.repeat(10) + '=demo',
     'buildpwd' + '\\\\\\U000A'.repeat(12) + ':demo',
+    // R11: 先行する引用符付きキーの閉じ引用符から始まる引用符付きキー（窓の境界の前後・エスケープ引用符）
+    ...[27, 28, 29, 30].map((n) => '"build"token"' + '\\t'.repeat(n) + '=demo'),
+    ...[27, 28, 29, 30].map((n) => '\\"build\\"token\\"' + '\\t'.repeat(n) + '=demo'),
   ];
   const leaked = (text: string): string[] => [...BODIES.filter((t) => text.includes(t) || text.includes(t.slice(4, 24))), ...overlapping.filter((t) => text.includes(t))];
 
@@ -2202,6 +2205,9 @@ describe('AO-025 独立レビュー Round 6', () => {
       for (const word of [...glued, ...overlapping]) assert.equal(hasEmbeddedSecret(word), true, word);
       assert.equal(hasEmbeddedSecret(`build${'0123456789abcdef'.repeat(2)}x`), true, '英数字が後ろに付いた 32 桁の 16 進');
       assert.equal(hasEmbeddedSecret('x'.repeat(257)), true, '検査上限を超える語は安全側に倒す');
+      assert.equal(hasEmbeddedSecret(`a-${'x'.repeat(127)}`), true, '接尾辞をすべて検査する上限（128 文字）を超える記号入りの語は安全側に倒す');
+      assert.equal(hasEmbeddedSecret(`a-${'x'.repeat(126)}`), false, '128 文字までの記号入りの通常語は残す');
+      assert.equal(hasEmbeddedSecret('w'.repeat(255)), false, '記号のない 256 文字までの語は残す');
       for (const word of ['decision-s1', 'src/core/orchestrator/dag-runner.ts', 'npm', 'test:unit', '[REDACTED]', 'step-1.a:b_c']) {
         assert.equal(hasEmbeddedSecret(word), false, word);
       }
@@ -2361,6 +2367,16 @@ describe('AO-025 独立レビュー Round 6', () => {
         assert.ok(elapsed < 1_500, `${name}: ${elapsed.toFixed(0)}ms`);
         h.storage.close();
       }
+    });
+  });
+
+  describe('R11: 記号入りの語は全位置の接尾辞を検査しても実用的な時間で終わる', () => {
+    it('接尾辞をすべて検査する上限ちょうど（128 文字）の記号入りの語 250 個（約 32 KiB）を短時間で判定する', () => {
+      const word = 'abcd-'.repeat(26).slice(0, 128);
+      const started = performance.now();
+      for (let i = 0; i < 250; i += 1) assert.equal(hasEmbeddedSecret(word), false);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 2_000, `${elapsed.toFixed(0)}ms`);
     });
   });
 

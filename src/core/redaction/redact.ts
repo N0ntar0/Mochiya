@@ -1216,9 +1216,12 @@ function isSchemeStopCode(code: number): boolean {
   return code === 44 || code === 59 || code === 40 || code === 41 || code === 60 || code === 62 || code === 96;
 }
 
-/** 引用符の直後の文字が、行の中の文字列の閉じ引用符の直後に来る文字（区切り・空白・行末）か。 */
+/**
+ * 引用符の直後の文字が、行の中の文字列の閉じ引用符の直後に来る文字（行末・ASCII の英数字と `_` 以外。区切り・空白・記号・全角の句読点・日本語）か。
+ * 英数字が続く形（`abc"def"`）は、引用符を値の途中として連結する（シェルの語）。
+ */
 function isAfterClosingQuoteCode(code: number): boolean {
-  return Number.isNaN(code) || isIfsCode(code) || code === 44 || code === 125 || code === 93 || code === 58 || code === 41 || code === 59;
+  return Number.isNaN(code) || !isWordChar(code);
 }
 
 /**
@@ -1493,6 +1496,22 @@ function isKeySeparator(code: number): boolean {
   return code === 58 || code === 61;
 }
 
+/** ヘッダー値の内側に現れる、別のヘッダー名（`Authorization:` / `Proxy-Authorization:` / `Cookie:` / `Set-Cookie:`）と、その直後の空白。 */
+const NESTED_HEADER_PREFIX = /(?:(?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:[ \t]*/gi;
+
+/**
+ * ヘッダー値 `[valueStart, valueEnd)` の内側に別のヘッダー名が現れるとき、その内側のヘッダーの値の範囲（語の後ろから、外側の値の終端まで）を 1 つだけ加える（AO-027）。
+ * 外側の値を読み飛ばして次を探すため、内側のヘッダーは別の範囲として集まらない。伏せる範囲そのものは外側と同じ（統合で消える）。
+ * 引用値の内側に入ったヘッダー名の範囲が外側の閉じ引用符を覆う形を、`settleRanges` が判定するために使う。外側の閉じ引用符より後ろの語は対象にしない。
+ */
+function pushNestedHeaderRange(text: string, ranges: SecretRange[], valueStart: number, valueEnd: number, closer: QuoteCloser | undefined): void {
+  const limit = closer === undefined ? valueEnd : closer.start + closer.delim.length;
+  NESTED_HEADER_PREFIX.lastIndex = valueStart;
+  const m = NESTED_HEADER_PREFIX.exec(text);
+  if (m === null || m.index >= limit || m.index + m[0].length >= valueEnd) return;
+  ranges.push({ start: m.index + m[0].length, end: valueEnd, kind: 'plain' });
+}
+
 /** `Authorization:` / `Proxy-Authorization:` ヘッダーの値の範囲を集める（部分的に伏せ済みの値は再度伏せる。全体が伏せ済みなら対象外）。 */
 function collectAuthHeaderRanges(text: string, facts: QuoteFacts, ranges: SecretRange[]): void {
   AUTH_HEADER_PREFIX.lastIndex = 0;
@@ -1504,7 +1523,9 @@ function collectAuthHeaderRanges(text: string, facts: QuoteFacts, ranges: Secret
       continue;
     }
     AUTH_HEADER_PREFIX.lastIndex = range.valueEnd;
-    pushRange(ranges, text, range.valueStart, range.valueEnd, true, { closer: trailingQuoteCloser(text, range.valueStart, range.valueEnd) });
+    const closer = trailingQuoteCloser(text, range.valueStart, range.valueEnd);
+    pushRange(ranges, text, range.valueStart, range.valueEnd, true, { closer });
+    pushNestedHeaderRange(text, ranges, range.valueStart, range.valueEnd, closer);
   }
 }
 
@@ -1605,7 +1626,9 @@ function collectCookieRanges(text: string, facts: QuoteFacts, ranges: SecretRang
       continue;
     }
     INLINE_COOKIE_PREFIX.lastIndex = range.valueEnd;
-    pushRange(ranges, text, range.valueStart, range.valueEnd, true, { closer: trailingQuoteCloser(text, range.valueStart, range.valueEnd) });
+    const closer = trailingQuoteCloser(text, range.valueStart, range.valueEnd);
+    pushRange(ranges, text, range.valueStart, range.valueEnd, true, { closer });
+    pushNestedHeaderRange(text, ranges, range.valueStart, range.valueEnd, closer);
   }
 }
 

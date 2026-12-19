@@ -704,7 +704,9 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
  * かつ、その区画の中に秘密の語（パスワード・トークン・秘密・API キー・認証）があるか。値は区画の閉じ引用符で終わる（独立レビュー R3 の方針。直後が何であっても）ので、
  * このときの断片は、引数・値ではない（比較元が連結として伏せていた形）。
  */
-function afterEnclosingClose(input: string, fragment: string): boolean {
+function afterEnclosingClose(rawInput: string, fragment: string): boolean {
+  // 秘密鍵のブロックは、範囲を集める前に置換される（本体の引用符は区画に数えない）
+  const input = rawInput.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g, '[REDACTED:PRIVATE_KEY]');
   const at = input.indexOf(fragment);
   if (at === -1) return false;
   const lineStart = input.lastIndexOf('\n', at) + 1;

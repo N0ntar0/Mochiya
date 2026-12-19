@@ -933,7 +933,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
     coreEndOfRead = -1;
     if (cliValue) {
       // `--key=value` のコマンドライン引数の値は、空白だけで終わるシェルの語（`,` `;` `&` `}` で終わらない。AO-027）
-      const end = reader.read(valueStart, 'cli', 'end');
+      const end = reader.read(valueStart, 'cliEq', 'end');
       leadingEndOfRead = reader.leadingEnd;
       coreEndOfRead = reader.coreEnd;
       return end;
@@ -1240,8 +1240,8 @@ function isGapCode(code: number): boolean {
   );
 }
 
-/** 値を読む文脈。`key` は秘密キーの値、`scheme` は認証スキームの値、`cli` はコマンドライン引数の値（シェルの語）。 */
-type WordMode = 'key' | 'scheme' | 'cli';
+/** 値を読む文脈。`key` は秘密キーの値、`scheme` は認証スキームの値、`cli` はコマンドライン引数の値（シェルの語）、`cliEq` は `--key=value` 形式のコマンドライン引数の値（`cli` と同じ語で、閉じない先頭の引用符は入力の終わりまで）。 */
+type WordMode = 'key' | 'scheme' | 'cli' | 'cliEq';
 
 /** 秘密キーの未引用の値を終える構造の記号（`,` `;` `&` `}` とバッククォート）。 */
 function isKeyStopCode(code: number): boolean {
@@ -1323,6 +1323,8 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
 
   /** 閉じ引用符の探し方 `tier` で 1 回読む。 */
   const scan = (from: number, mode: WordMode, unclosedLeading: 'end' | 'none', tier: QuoteTier): Scan => {
+    // コマンドライン引数の値（`--key value` の `cli`、`--key=value` の `cliEq`）は、空白だけで終わるシェルの語。閉じない先頭の引用符は、`cli` ではただの文字、`cliEq` では入力の終わりまで（キーの値と同じ）
+    const cliLike = mode === 'cli' || mode === 'cliEq';
     const result: Scan = { end: from, segments: false, leadingEnd: -1, coreEnd: -1, sawEscaped: false, special: false, spans: [] };
     let i = from;
     let segmentEnd = -1;
@@ -1330,7 +1332,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       const code = text.charCodeAt(i);
       if (isIfsCode(code) || (mode === 'key' && isKeyStopCode(code)) || (mode === 'scheme' && isSchemeStopCode(code))) break;
       // 引用区画の直後の `:` が空白・引用符・行末の前にあるときは、JSON のキーと値の区切り（`"password": "x"` のキーの引用符の直後）として終える
-      if (code === 58 && i === segmentEnd && mode !== 'cli') {
+      if (code === 58 && i === segmentEnd && !cliLike) {
         const after = text.charCodeAt(i + 1);
         if (Number.isNaN(after) || isIfsCode(after) || after === 34 || after === 39 || after === 92) break;
       }
@@ -1377,7 +1379,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         spanStart = quoteAt;
       }
       if (quotedEnd !== -1) {
-        if (!leading && mode !== 'cli') {
+        if (!leading && !cliLike) {
           parity ??= quoteParityOf(text);
           if (parity[quoteAt] === 1 && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) {
             i = quoteAt;
@@ -1400,7 +1402,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       }
       // 値の途中で閉じない引用符。行の中の文字列を閉じる引用符（直後が区切り・空白・行末）なら、キー・スキームの値は引用符の手前（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）で終える。
       // そうでなければ（`abc"def` / `abc\"def`）ただの文字として続ける（コマンドライン引数は、位置を問わずただの文字）
-      if (mode !== 'cli' && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) {
+      if (!cliLike && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) {
         i = quoteAt;
         break;
       }
@@ -1430,7 +1432,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
   // 語の途中から読んでも、引用区画の外から始めれば終端が同じ（`Bearer　a` + `Bearer　a` + … の空白なしの連続で、スキームごとに末尾まで読んで 2 乗時間になるのを避ける）。
   // 直前の読みの語（終端と、読み方ごとの引用区画の一覧）を覚えて、その語の引用区画の外から始まる読みに使う。語の先頭が引用符・バックスラッシュ・`:` のときは使わない
   type Run = { from: number; to: number; firstSegment: number; spanLists: number[][] };
-  const runs: Record<WordMode, Run | undefined> = { key: undefined, scheme: undefined, cli: undefined };
+  const runs: Record<WordMode, Run | undefined> = { key: undefined, scheme: undefined, cli: undefined, cliEq: undefined };
   const reader: WordReader = {
     segments: false,
     leadingEnd: -1,

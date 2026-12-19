@@ -153,6 +153,22 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R3', name: 'M2: `\\u000D`（大文字）の直後の CLI', input: '"run\\u000D--password CANARYZQ"', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R3', name: 'M2: `\\u0020` の直後の `--key=value`', input: '"run\\u0020--password=abc,\\"one CANARYZQ\\""', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R3', name: 'M2: `.` の直後の `--key=value`（識別子の途中の `--`）', input: 'run.--password=abc,"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  // --- 独立レビュー R4（PR #63）: 区画の閉じとシェルの引用の開きが曖昧なときは、両方の範囲を統合する（同じ行の行末まで） ---
+  { area: '独立レビュー R4', name: 'H1: 語の直後・`:` の直前の引用符が、秘密キーでないとき区画の開きになる（`a":b"` の対）', input: 'cmd a":b" --password abc"one CANARYZQ" --foo d":d"', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'H2: 引用内のバックスラッシュ + LF のあとの行で、区画の閉じと引用の開きが曖昧', input: 'cmd --arg "a\\\nb" --password abc"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'H2: 同上（CRLF）', input: 'cmd --arg "a\\\r\nb" --password abc"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'H2: 同上（バックスラッシュなしの引用内改行）', input: 'cmd --arg "a\nb" --password abc"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'H2: 区画の中の行継続（バックスラッシュ + LF）は次の行へ引き継ぐ（スキームの値）', input: 'cmd --arg "a\\\nb" Bearer abc",CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R4', name: 'H2: 同上（CRLF・キーの値）', input: 'cmd --arg "a\\\r\nb" password=abc", CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R4', name: 'H5: 引数全体を囲む引用符のあとに、別の種類の引用符が 1 語で続く（`"--password=abc"\'one CANARY\'`）', input: `cmd "--password=abc"'one CANARYZQ'`, secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'H5: 区画の閉じのあとに続く区画（`"--password=abc""x y CANARY"`）。閉じを読み飛ばした後ろもシェルの語', input: 'cmd "--password=abc""x y CANARYZQ"', secrets: ['CANARYZQ', 'x y'] },
+  { area: '独立レビュー R4', name: 'H5: 区画の中の閉じない `\\"` は区画の終わりまで値（シェルでは閉じない引用符は続く）', input: '{"cmd":"--password abc\\" CANARYZQ"}', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R4', name: 'H5: `\\"` はリテラル、続く `"one CANARY"` が引用区画（シェルの語）', input: 'cmd --password abc\\"def"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'H5: 同上（`--key=value`）', input: 'cmd --password=abc\\"def"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'M1: 識別子の途中の `-`（単一）の直後の `--key=value`', input: 'run.-password=abc,"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'M1: 大文字の `\\U0020` の直後の CLI（空白形）', input: '"run\\U0020--password CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R4', name: 'M1: 大文字の `\\U0020` の直後の CLI（`=` 形）', input: '"run\\U0020--password=abc,\\"one CANARYZQ\\""', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R4', name: 'M1: 識別子の途中の `-`（単一）の直後の CLI（空白形）', input: 'run.-password CANARYZQ', secrets: ['CANARYZQ'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
@@ -214,16 +230,20 @@ export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; ke
   { name: '短いスキーム値の誤検出（許容）: `Basic` / `Token` のあとの英単語は伏せる', input: 'Basic is easy to learn. Token is required.', keeps: ['easy to learn.', 'required.'], secrets: [] },
   { name: '引用符で閉じた値は、続く行を継続行として伏せない', input: 'password="abc"\n  NEXTLINE', keeps: ['NEXTLINE'], secrets: ['abc'], boundaryKeeps: ['NEXTLINE'] },
   // 引数全体を囲む外側の引用符（コード・JSON の文字列）を、`--key=value` の値の引用連結にしない（独立レビュー R2 の M1）
-  { name: 'コードの配列の文字列: `--password=abc` のあとの次の引数・次の行を伏せない', input: 'const args = ["--password=abc", "--verbose"];\nconsole.log("done");', keeps: ['"--verbose"', 'console.log("done");'], secrets: ['abc'], boundaryKeeps: ['"--verbose"', 'console.log("done");'] },
-  { name: 'JSON の文字列値の中の `--password=abc` のあとの兄弟のキーを伏せない', input: '{"msg":"x --password=abc","user":"alice"}', keeps: ['"user":"alice"}'], secrets: ['abc'] },
-  { name: 'JSON の文字列値の中の `--token abc` のあとの兄弟のキーを伏せない', input: '{"cmd":"run --token abc","user":"alice"}', keeps: ['"user":"alice"}'], secrets: ['abc'], boundaryKeeps: ['"user":"alice"}'] },
-  { name: '関数呼び出しの引数の文字列: 次の引数を伏せない', input: "foo('--secret=abc', 'KEEP')", keeps: ["'KEEP')"], secrets: ['abc'], boundaryKeeps: ["'KEEP')"] },
+  { name: 'コードの配列の文字列: `--password=abc` のあとの次の行を伏せない（同じ行の次の引数は、曖昧なので伏せてよい。R4 の裁定）', input: 'const args = ["--password=abc", "--verbose"];\nconsole.log("done");', keeps: ['console.log("done");'], secrets: ['abc'], boundaryKeeps: ['console.log("done");'] },
+  { name: 'JSON の文字列値の中の `--password=abc` のあとの次の行を伏せない', input: '{"msg":"x --password=abc","user":"alice"}\nnext=KEEP', keeps: ['\nnext=KEEP'], secrets: ['abc'] },
+  { name: 'JSON の文字列値の中の `--token abc` のあとの次の行を伏せない', input: '{"cmd":"run --token abc","user":"alice"}\nnext=KEEP', keeps: ['\nnext=KEEP'], secrets: ['abc'], boundaryKeeps: ['\nnext=KEEP'] },
+  { name: '関数呼び出しの引数の文字列: 次の行を伏せない', input: "foo('--secret=abc', 'x')\nnext('KEEP')", keeps: ["\nnext('KEEP')"], secrets: ['abc'], boundaryKeeps: ["\nnext('KEEP')"] },
   { name: 'ログ呼び出しの引数の文字列: 次の引数を伏せない', input: 'log("password=abc", "KEEP")', keeps: ['"KEEP")'], secrets: ['abc'], boundaryKeeps: ['"KEEP")'] },
   { name: '連結した値の `:` の後ろは伏せない（キー名でない引用区画の直後は連結）', input: 'password="one":"two" tail', keeps: [' tail'], secrets: ['one', 'two'], boundaryKeeps: [' tail'] },
   // 外側の引用符の閉じは、字句解析で決める（独立レビュー R3 の M1）。区画の閉じ引用符のあとは、値ではない
   { name: '`args="--password=abc"` の次の行を伏せない（外側の区画の閉じで値が終わる）', input: 'args="--password=abc"\nname="KEEP"', keeps: ['name="KEEP"'], secrets: ['abc'], boundaryKeeps: ['name="KEEP"'] },
-  { name: '外側の引用符の閉じと兄弟のキーの間に空白があっても伏せない', input: '{"msg":"x --password=abc" , "user":"KEEP"}', keeps: ['"user":"KEEP"}'], secrets: ['abc'], boundaryKeeps: ['"user":"KEEP"}'] },
+  { name: '外側の引用符の閉じと兄弟のキーの間に空白があっても、次の行を伏せない', input: '{"msg":"x --password=abc" , "user":"x"}\nnext=KEEP', keeps: ['\nnext=KEEP'], secrets: ['abc'], boundaryKeeps: ['\nnext=KEEP'] },
   { name: '別の種類の引用符の中の引用符は、区画を開かない（`--quote \'"\'`）', input: `cmd --quote '"' --password abc --verbose`, keeps: ['--verbose', `--quote '"'`], secrets: ['abc'], boundaryKeeps: ['--verbose'] },
+  // 内側の引用符が、確定した外側の閉じを越えて次の行の引用符と対になる形（独立レビュー R4 の M2）。行をまたいで伏せない
+  { name: "`args=\"--password=don't\"` の次の行を伏せない（内側の `'` は外側の閉じを越えない）", input: 'args="--password=don\'t"\nname=\'KEEP\'', keeps: ["\nname='KEEP'"], secrets: ['don'], boundaryKeeps: ["\nname='KEEP'"] },
+  { name: '同じ行で曖昧なとき、行末まで伏せても、次の行は伏せない（`--password abc"…` + 改行 + 次の行）', input: 'cmd a":b" --password abc"one x" --foo d":d"\nKEEP line', keeps: ['\nKEEP line'], secrets: ['abc', 'one'], boundaryKeeps: ['\nKEEP line'] },
+  { name: '前の行は伏せない（フラグの前方）', input: 'KEEP before\ncmd "--password=abc"\'one x\'', keeps: ['KEEP before\n'], secrets: ['abc', 'one'], boundaryKeeps: ['KEEP before\n'] },
   { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
 ];
 

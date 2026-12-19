@@ -68,6 +68,37 @@ export const SWEEP_EMPTY_SEGMENTS: readonly SweepShape[] = EMPTY_SEGMENTS.flatMa
   EMPTY_JOINERS.map((joiner) => ({ name: JSON.stringify(`${segment}${joiner}…`), build: (size: number) => repeatTo(`${segment}${joiner}`, size) })),
 );
 
+/**
+ * 反復する前半（ヘッダー・キー・空の区画・スキーム）+ 長い末尾（バックスラッシュ + 改行、空白・制御文字、引用符なしの長い語）の組み合わせ（独立レビュー R4）。
+ * 前半が多数の範囲を作り、末尾が同じ位置まで読まれる（各範囲が同じ末尾を読み直す・切り出す）ときの 2 乗時間を見る。
+ */
+export const FRONT_UNITS: readonly string[] = ['Cookie:"pwd="\n', 'Cookie: "x"\n', 'Authorization:"a"\n', 'pwd=""', "password=''", '--password ""', '--password=""', 'Bearer ""', 'Basic ""', '"secret":""', 'token:"" ', 'Set-Cookie: "a=1"\n'];
+/** 長い末尾: `[先頭の 1 文字列, 反復する単位]`。 */
+export const TAIL_UNITS: ReadonlyArray<readonly [string, string]> = [
+  ['', '\\\n '],
+  ['"', '\\\n '],
+  ['a', '\v'],
+  ['a', '\f'],
+  ['a', ' '],
+  ['a', '\t'],
+  ['a', '　'],
+  ['a', '\u200b'],
+  ['', 'a'],
+  ['"', 'a'],
+  ["'", 'a\\'],
+  ['', '\\'],
+  ['"', '\\"'],
+  ['', '\\\\\n'],
+  ['"\n', '  '],
+];
+
+export const SWEEP_FRONT_TAIL: readonly SweepShape[] = FRONT_UNITS.flatMap((front) =>
+  TAIL_UNITS.map(([head, unit]) => ({
+    name: JSON.stringify(`${front}…${head}${unit}…`),
+    build: (size: number) => (repeatTo(front, Math.floor(size / 2)) + head + unit.repeat(Math.ceil(size / unit.length))).slice(0, size),
+  })),
+);
+
 /** CI の性能回帰テストに使う代表: 前 6 × 本体 4（バックスラッシュ列・文字・ASCII 空白・全角空白）× 終端すべて（240 形）+ 空の区画の反復すべて（48 形）。 */
 const REPRESENTATIVE_PREFIXES = new Set(['password="', '--password ', '--password=', 'Bearer ', '"secret": "', 'Cookie: "']);
 const REPRESENTATIVE_BODIES = new Set(['\\', 'a', ' ', '　']);
@@ -81,6 +112,10 @@ export const SWEEP_SHAPES_REPRESENTATIVE: readonly SweepShape[] = [
     ),
   ),
   ...SWEEP_EMPTY_SEGMENTS,
+  ...SWEEP_FRONT_TAIL.filter((shape, index) => index % 2 === 0),
+  // 独立レビュー R4 の再現式そのもの
+  { name: 'R4-H3', build: (size) => ('Cookie:"pwd="\n'.repeat(Math.floor(size / 28)) + '"' + '\\\n '.repeat(size)).slice(0, size) },
+  { name: 'R4-H4', build: (size) => 'pwd=""'.repeat(Math.floor(size / 12)) + 'a' + '\v'.repeat(size / 2 - 1) },
 ];
 
 /** 3 回計測した最小の時間（ミリ秒）。CI の実行環境の揺れ（GC・他のジョブ）で 1 回だけ遅い計測を、2 乗傾向の誤検出にしない。 */

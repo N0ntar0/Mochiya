@@ -15,6 +15,8 @@ const LIMIT_MS = 1_000;
 /** 32 → 64 KiB の伸びの上限（線形なら 2 倍。2 乗なら 4 倍）。小さい時間は揺れが大きいので、64 KiB が `NOISE_MS` を超えるときだけ見る。 */
 const GROWTH_LIMIT = 3;
 const NOISE_MS = 100;
+/** 128 KiB の形の伸びを見る下限（小さい時間は揺れが大きいので、3 回の最小で測り直したうえで判定する）。 */
+const SHAPE_NOISE_MS = 25;
 
 /**
  * 1 つの形を 32 → 64 → 128 KiB で測り、基準を超えたら 3 回の最小で測り直して判定する（CI の揺れで 1 回だけ遅い計測を、2 乗傾向としない）。
@@ -25,7 +27,7 @@ function shapeFailure(name: string, fn: (text: string) => unknown, build: (size:
     const [t32, t64, t128] = [32, 64, 128].map((kib) => measure(() => fn(build(kib * 1024)))) as [number, number, number];
     if (strict && t128 >= 4 * LIMIT_MS) return `${name}: 128 KiB が ${t128.toFixed(0)} ms`;
     if (t64 >= LIMIT_MS) return `${name}: 64 KiB が ${t64.toFixed(0)} ms`;
-    if (t128 > NOISE_MS && t128 / Math.max(t64, 1) > GROWTH_LIMIT && t64 / Math.max(t32, 1) > GROWTH_LIMIT) return `${name}: ${t32.toFixed(0)} → ${t64.toFixed(0)} → ${t128.toFixed(0)} ms（2 乗傾向）`;
+    if (t128 > SHAPE_NOISE_MS && t128 / Math.max(t64, 1) > GROWTH_LIMIT && t64 / Math.max(t32, 1) > GROWTH_LIMIT) return `${name}: ${t32.toFixed(0)} → ${t64.toFixed(0)} → ${t128.toFixed(0)} ms（2 乗傾向）`;
     return undefined;
   };
   return judge(timeOf) !== undefined ? judge(bestOf) : undefined;
@@ -84,7 +86,7 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     }
   });
 
-  it('R3: 長い単一の区画（前 × 本体 × 終端）と空の区画の反復の代表（288 形）が、32 → 64 → 128 KiB で 2 乗傾向にならない', () => {
+  it('R3: 長い単一の区画（前 × 本体 × 終端）と空の区画の反復の代表が、32 → 64 → 128 KiB で 2 乗傾向にならない', () => {
     for (const [label, fn] of targets) {
       const failures: string[] = [];
       for (const { name, build } of SWEEP_SHAPES_REPRESENTATIVE) {

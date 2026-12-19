@@ -38,7 +38,7 @@ import { pathToFileURL } from 'node:url';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakEnclosed' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact';
+type FailureKind = 'leak' | 'leakUnbalanced' | 'leakClipped' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -517,6 +517,11 @@ const embeddedPart: GrammarFactory = (rng, bank) => {
     () => `cmd ${other} ${cred} ${other} ${mark()}`,
     () => `cmd ${other} ${q}${cred}${q} ${q}${mark()}${q}`,
     () => `{"a":"${esc(other)} ${esc(cred)}","b":"${mark()}"}\n{"c":"${mark()}"}`,
+    // 内側の引用符（アポストロフィ）が、外側の閉じを越えて次の行の引用符と対になる形（独立レビュー R4 の M2）
+    () => `args=${q}--password=don't${q}\nname='${mark()}'`,
+    () => `${mark()} before\ncmd ${q}${cred}${q}\n${mark()} after`,
+    // 語の直後・`:` の直前の引用符（秘密キーでない）が区画を開く形のあとの行（R4 の H1）
+    () => `cmd a":b" ${cred} --foo d":d"\n${mark()} next`,
   ])();
   return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, keeps };
 };
@@ -526,8 +531,22 @@ const heteroQuotePart: GrammarFactory = (rng, bank) => {
   const tag = bank.next();
   const v = canaryOf(tag);
   const other = pick(rng, [`--quote '"'`, `--quote "'"`, `-q '"'`, `--q="'"`]);
-  const cred = pick(rng, [`--password abc"${pick(rng, [',', ';', ' ', ' x '])}${v}"`, `password=abc"${pick(rng, [',', ';'])} ${v}"`, `Bearer abc"${pick(rng, [',', ' '])}${v}"`, `--token=abc,"one ${v}"`]);
-  const text = `cmd ${other} ${cred} ${other}`;
+  const cliCred = pick(rng, [`--password abc"${pick(rng, [',', ';', ' ', ' x '])}${v}"`, `--token=abc,"one ${v}"`]);
+  const cred = pick(rng, [cliCred, `password=abc"${pick(rng, [',', ';'])} ${v}"`, `Bearer abc"${pick(rng, [',', ' '])}${v}"`]);
+  // 区画の閉じと引用の開きが曖昧な形（独立レビュー R4）: 語の直後・`:` の直前の引用符、引用内の改行・行継続、引数全体を囲む引用符 + 別の種類の引用連結、`\\"` のリテラル
+  const text = pick(rng, [
+    () => `cmd ${other} ${cred} ${other}`,
+    () => `cmd a":b" ${cred} --foo d":d"`,
+    () => `cmd --arg "a${pick(rng, ['\\\n', '\\\r\n'])}b" ${cred}`,
+    // 引用内の素の改行は、シェルでは引用が続くが、JSON では区画が閉じない（曖昧）。値が引用符を含むコマンドライン引数だけが対象（親の裁定。同じ行の行末まで統合する）
+    () => `cmd --arg "a\nb" ${cliCred}`,
+    () => `cmd "--password=abc"'one ${v}'`,
+    () => `cmd "--password=abc""x y ${v}"`,
+    () => `{"cmd":"--password abc\\" ${v}"}`,
+    () => `cmd --password abc\\"def"one ${v}"`,
+    () => `run${pick(rng, ['.', '.', ':'])}-password=abc,"one ${v}"`,
+    () => `"run\\${pick(rng, ['u', 'U'])}${pick(rng, ['0020', '0009', '000a', '000d'])}--password ${v}"`,
+  ])();
   return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false };
 };
 
@@ -668,7 +687,8 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   let improvedFragments = 0;
   let leak = false;
   let leakMainMarker = false;
-  let leakEnclosed = false;
+  let leakUnbalanced = false;
+  let leakClipped = false;
   let leakMainHome = false;
   const mainBroken = hasBrokenMarker(refOut);
   let homeNeutral: string | undefined;
@@ -682,11 +702,13 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
     }
     homeNeutral ??= reference(neutralizeHomeWords(input));
     if (homeNeutral.includes(fragment)) leakMainHome = true;
-    else if (afterEnclosingClose(input, fragment)) leakEnclosed = true;
+    else if (hasUnclosedLine(input)) leakUnbalanced = true;
+    else if (clippedAtLineEnd(input, fragment)) leakClipped = true;
     else leak = true;
   }
   if (leak) kinds.push('leak');
-  if (leakEnclosed) kinds.push('leakEnclosed');
+  if (leakUnbalanced) kinds.push('leakUnbalanced');
+  if (leakClipped) kinds.push('leakClipped');
   if (leakMainMarker) kinds.push('leakMainMarker');
   if (leakMainHome) kinds.push('leakMainHome');
   if (reference(refOut) === refOut && subject(subOut) !== subOut) kinds.push('idem');
@@ -695,62 +717,87 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   if (hasBrokenMarker(subOut)) kinds.push('marker');
   if (sample.abs.some((fragment) => subOut.includes(fragment))) kinds.push('absLeak');
   // 伏せすぎ: 秘密値ではない目印（コード・JSON の文字列のあとの次の引数・兄弟のキー・次の行）が、比較元では残るのに、この実装で消えた入力
-  if (sample.keeps.some((fragment) => refOut.includes(fragment) && !subOut.includes(fragment))) kinds.push('overRedact');
+  if (sample.keeps.some((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, sample.abs))) kinds.push('overRedact');
   return { kinds, leakFragments, improvedFragments };
 }
 
 /**
- * 残った断片が、値を囲む引用区画（同じ行で閉じる区画。行の先頭から、開いている区画の種類と開きのバックスラッシュの個数を追う）の閉じ引用符より**後ろ**にあり、
- * かつ、その区画の中に秘密の語（パスワード・トークン・秘密・API キー・認証）があるか。値は区画の閉じ引用符で終わる（独立レビュー R3 の方針。直後が何であっても）ので、
- * このときの断片は、引数・値ではない（比較元が連結として伏せていた形）。
+ * 入力のどれかの行が、行の終わりで引用区画が開いたままか（独立レビュー R1 の許容系統: シェル・JSON の意味でも対になっていない引用符があり、その後ろの値を決められない）。
+ * 行ごとに左から読み、区画の外で開く引用符を開き、同じ種類で直前のバックスラッシュの個数が閉じの条件を満たす最初の引用符を閉じとする（区画の中の別の種類の引用符は数えない）。
+ * 秘密鍵のブロックは、範囲を集める前に置換される（本体の引用符は数えない）。実装（`quoteEnclosures`）とは独立に書く。
  */
-function afterEnclosingClose(rawInput: string, fragment: string): boolean {
-  // 秘密鍵のブロックは、範囲を集める前に置換される（本体の引用符は区画に数えない）
+function hasUnclosedLine(rawInput: string): boolean {
   const input = rawInput.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g, '[REDACTED:PRIVATE_KEY]');
-  const at = input.indexOf(fragment);
-  if (at === -1) return false;
-  const lineStart = input.lastIndexOf('\n', at) + 1;
-  let open = -1;
-  let kind = 0;
-  let openRun = 0;
-  let i = lineStart;
-  while (i < at) {
-    const code = input.charCodeAt(i);
-    let quoteAt = -1;
-    let run = 0;
-    if (code === 92) {
-      let bs = i;
-      while (input.charCodeAt(bs) === 92) bs += 1;
-      if (input.charCodeAt(bs) === 34 || input.charCodeAt(bs) === 39) {
-        quoteAt = bs;
-        run = bs - i;
+  for (const line of input.split('\n')) {
+    let open = -1;
+    let kind = '';
+    let openRun = 0;
+    for (let i = 0; i < line.length; i += 1) {
+      let quoteAt = -1;
+      let run = 0;
+      if (line[i] === '\\') {
+        let bs = i;
+        while (line[bs] === '\\') bs += 1;
+        if (line[bs] === '"' || line[bs] === "'") {
+          quoteAt = bs;
+          run = bs - i;
+        } else {
+          i = bs - 1;
+          continue;
+        }
+      } else if (line[i] === '"' || line[i] === "'") {
+        quoteAt = i;
       } else {
-        i = bs;
         continue;
       }
-    } else if (code === 34 || code === 39) {
-      quoteAt = i;
-    } else {
-      i += 1;
-      continue;
+      const quote = line[quoteAt]!;
+      if (open === -1) {
+        // 秘密キーの名前の直後・`:` の直前の引用符（`secret": x` のキーの閉じ引用符）は、区画を開かない
+        if (run === 0 && quoteAt > 0 && line[quoteAt + 1] === ':' && /(?:password|passwd|token|secret|api[_-]?key|authorization|cookie|credential|bearer)$/i.test(/[A-Za-z0-9_.-]*$/.exec(line.slice(0, quoteAt))?.[0] ?? '')) {
+          i = quoteAt;
+          continue;
+        }
+        open = quoteAt;
+        kind = quote;
+        openRun = run;
+      } else if (quote === kind && run >= openRun && (run - openRun) % (2 * openRun + 2) === 0) {
+        open = -1;
+      }
+      i = quoteAt;
     }
-    const quote = input.charCodeAt(quoteAt);
-    // 区画の字句解析と同じ規則: 区画の外で、単語の文字の直後・`:` の直前の引用符（`secret": x` のキーの閉じ引用符）は区画を開かない
-    if (open === -1 && run === 0 && quoteAt > lineStart && /[A-Za-z0-9_]/.test(input[quoteAt - 1] ?? '') && input[quoteAt + 1] === ':') {
-      i = quoteAt + 1;
-      continue;
-    }
-    if (open === -1) {
-      open = quoteAt;
-      kind = quote;
-      openRun = run;
-    } else if (quote === kind && run >= openRun && (run - openRun) % (2 * openRun + 2) === 0) {
-      if (/password|passwd|token|secret|api[_-]?key|bearer|authorization|cookie/i.test(input.slice(open, quoteAt))) return true;
-      open = -1;
-    }
-    i = quoteAt + 1;
+    if (open !== -1) return true;
   }
   return false;
+}
+
+/**
+ * 残った断片が、コマンドライン引数の行の**次の行以降**にあり、その引数の行の引数以降（シェルの語として読む）で同じ種類の引用符が奇数個ある（シェルの引用が行をまたぐ）か。
+ * 区画の閉じとシェルの引用の開きが曖昧なとき、曖昧な読みは**行末で打ち切る**（独立レビュー R4 の親の裁定。次の行を伏せすぎない）ので、行をまたぐ引用の中の断片は残りうる。
+ * 実装とは独立に、行ごとの数え上げで判定する（実装の打ち切りの有無を使わない）。
+ */
+function clippedAtLineEnd(input: string, fragment: string): boolean {
+  const at = input.indexOf(fragment);
+  if (at === -1) return false;
+  const lines = input.slice(0, at).split('\n');
+  const flag = /(?:^|[^A-Za-z0-9_-])--?[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_-]?key|credential|authorization|cookie)[ \t=]/i;
+  for (let k = lines.length - 2; k >= 0; k -= 1) {
+    const line = lines[k]!;
+    const m = flag.exec(line);
+    if (m === null) continue;
+    const rest = line.slice(m.index + m[0].length);
+    // シェルの引用符: 奇数個のバックスラッシュが直前にある引用符はリテラル
+    const unescaped = (quote: string): number => [...rest.matchAll(new RegExp(`(\\\\*)${quote}`, 'g'))].filter((hit) => (hit[1]?.length ?? 0) % 2 === 0).length;
+    if (unescaped('"') % 2 === 1 || unescaped("'") % 2 === 1) return true;
+  }
+  return false;
+}
+
+/** 目印が、同じ行の前に、その入力の秘密値（カナリア）がある位置にあるか。区画の閉じと引用の開きが曖昧なとき、同じ行の続きを伏せすぎてよい（親の裁定。行をまたぐ・前方の目印は対象）。 */
+function followsSecretOnSameLine(input: string, keep: string, abs: readonly string[]): boolean {
+  const at = input.indexOf(keep);
+  if (at === -1) return false;
+  const prefix = input.slice(input.lastIndexOf('\n', at) + 1, at);
+  return abs.some((fragment) => prefix.includes(fragment));
 }
 
 /** 失敗を保つ範囲で入力を縮める（部品の削除 → 文字の削除）。 */
@@ -852,7 +899,7 @@ async function main(): Promise<void> {
     ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakEnclosed: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0 };
+  const counts: Record<FailureKind, number> = { leak: 0, leakUnbalanced: 0, leakClipped: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0 };
   let improved = 0;
   const improvedByPart = new Map<string, number>();
   let absChecked = 0;
@@ -895,7 +942,7 @@ async function main(): Promise<void> {
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakEnclosed: counts.leakEnclosed, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakUnbalanced: counts.leakUnbalanced, leakClipped: counts.leakClipped, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
   process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact === 0 ? 0 : 1;
 }

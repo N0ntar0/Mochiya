@@ -17,6 +17,7 @@ import {
   TaskPacketTemplateSchema,
 } from '../contracts/schemas.ts';
 import type { ModelsConfig, PolicyConfig, ReasoningEffort, TaskPacketTemplate } from '../contracts/schemas.ts';
+import { parseConfig } from './config-error.ts';
 
 /** 型を再帰的に任意項目にする（配列は丸ごと置換するため再帰しない）。 */
 type DeepPartial<T> = T extends readonly unknown[]
@@ -54,15 +55,15 @@ export function loadYamlFile(filePath: string): unknown {
 }
 
 export function loadPolicyConfig(filePath: string): PolicyConfig {
-  return PolicyConfigSchema.parse(loadYamlFile(filePath));
+  return parseConfig(PolicyConfigSchema, loadYamlFile(filePath));
 }
 
 export function loadModelsConfig(filePath: string): ModelsConfig {
-  return ModelsConfigSchema.parse(loadYamlFile(filePath));
+  return parseConfig(ModelsConfigSchema, loadYamlFile(filePath));
 }
 
 export function loadTaskPacketTemplate(filePath: string): TaskPacketTemplate {
-  return TaskPacketTemplateSchema.parse(loadYamlFile(filePath));
+  return parseConfig(TaskPacketTemplateSchema, loadYamlFile(filePath));
 }
 
 // ---------------------------------------------------------------------------
@@ -210,15 +211,15 @@ function findRelaxations(current: PolicyConfig, override: unknown): string[] {
 /**
  * 方針を `base → overrides[0] → overrides[1] …` の順に合成する。
  * 各層は、その時点までの合成結果より厳しい方向にしか変えられない。緩和は `PolicyViolationError`、
- * 形式の不正・未知キーは `ZodError` になる。結果は必ず `PolicyConfigSchema` で再検証する。
+ * 形式の不正・未知キーは `ConfigValidationError`（`ZodError` のサブクラス。パスは安全化済み）になる。結果は必ず `PolicyConfigSchema` で再検証する。
  */
 export function mergePolicies(base: PolicyConfig, ...overrides: PartialPolicyOverride[]): PolicyConfig {
-  let current = PolicyConfigSchema.parse(base);
+  let current = parseConfig(PolicyConfigSchema, base);
   for (const override of overrides) {
     const violations = findRelaxations(current, override);
     if (violations.length > 0) throw new PolicyViolationError(violations);
-    const checked = PolicyOverrideSchema.parse(override);
-    current = PolicyConfigSchema.parse(deepMerge(current, checked));
+    const checked = parseConfig(PolicyOverrideSchema, override);
+    current = parseConfig(PolicyConfigSchema, deepMerge(current, checked));
   }
   return current;
 }

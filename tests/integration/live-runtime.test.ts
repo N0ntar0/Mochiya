@@ -1777,10 +1777,11 @@ describe('AO-024: Antigravity は agy login --status で課金が確認でき、
     const doctor = await cli(['doctor', '--live', '--json', ...common], world);
     assert.equal(doctor.code, 1);
     assert.equal(doctor.out, '');
-    // Issue #47: ZodError は message（設定値を含みうる）を出さない。ルートスキーマの無い `summarizeError` 経由なので、パスの文字列要素は全て <key>
-    assert.match(doctor.err, /schema validation failed \(<key>\.1\.<key>:custom\)/);
-    assert.ok(!doctor.err.includes('accountPoolId'), doctor.err);
+    // Issue #47: ZodError は message（設定値を含みうる）を出さない。ローダーがルートスキーマで安全化した `パス:コード` だけを出す
+    // （固定のフィールド名 `bindings` / `accountPoolId` は残り、プール ID の値や custom の message は出ない）
+    assert.match(doctor.err, /schema validation failed \(bindings\.1\.accountPoolId:custom\)/);
     assert.ok(!doctor.err.includes('pool-gem'), doctor.err);
+    assert.ok(!doctor.err.includes('unknown accountPoolId'), doctor.err);
     const mcp = await cli(['mcp', '--live', '--db', ':memory:', ...common], world);
     assert.notEqual(mcp.code, 0);
     assert.equal(world.t3Calls('start').length, 0);

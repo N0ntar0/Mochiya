@@ -308,9 +308,20 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
   return false;
 }
 
-/** 自由文の伏せ字化。`redactText` の後、既知形式が埋め込まれた語を語ごと伏せる（返却境界用。共通の `redactText` は変えない）。 */
+/**
+ * 自由文の伏せ字化。`redactText` の後、既知形式が埋め込まれた語を語ごと伏せる（返却境界用。共通の `redactText` は変えない）。
+ * 同じ語の判定は 1 回の呼出しの中で使い回す（同一パスの繰返し等で接尾辞の全検査を重ねない。判定結果は呼出しの外に残さない）。
+ */
 function redactReturnedText(text: string): string {
-  return redactText(text).replace(/\S+/g, (word) => (hasEmbeddedSecret(word) ? '[REDACTED]' : word));
+  const verdicts = new Map<string, boolean>();
+  return redactText(text).replace(/\S+/g, (word) => {
+    let secret = verdicts.get(word);
+    if (secret === undefined) {
+      secret = hasEmbeddedSecret(word);
+      verdicts.set(word, secret);
+    }
+    return secret ? '[REDACTED]' : word;
+  });
 }
 
 /**

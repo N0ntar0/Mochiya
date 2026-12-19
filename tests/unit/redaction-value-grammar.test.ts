@@ -76,6 +76,9 @@ describe('AO-027: 値の範囲が文法どおりに決まる（出力そのも�
     ['キーの直後の `:` は値に含めない', 'Bearer "password": "x"', 'Bearer "[REDACTED]": "[REDACTED]"'],
     ['Windows の空白入りユーザー名（名・姓）のあとの文章は残す', `C:\\${U}\\Jane Doe completed tests successfully`, '<HOME> completed tests successfully'],
     ['Windows の空白入りユーザー名 + 区切り', `C:\\${U}\\Jane Mary Doe\\Documents ok`, '<HOME>\\Documents ok'],
+    ['L1: 短いスキーム値の誤検出は仕様どおり（`Basic` / `Token` のあとの英単語）', 'Basic is easy to learn. Token is required.', 'Basic [REDACTED] easy to learn. Token [REDACTED] required.'],
+    ['H4: --key=value はコンマのあとも値', '--password=abc,"one CANARYZQ" next', '--password=[REDACTED] next'],
+    ['H3: 値がバックスラッシュで終わる多重 JSON', JSON.stringify(JSON.stringify({ password: 'one" two CANARYZQ\\' })), '"{\\"password\\":[REDACTED]}"'],
     ['不完全な UNC', `/${H}/\\\\wsl$\\u\\${H}\\/\\fZQ tail`, '<HOME> tail'],
   ];
   for (const [name, input, expected] of cases) {
@@ -110,6 +113,12 @@ describe('AO-027: 性能（64 KiB の敵対的入力が 1000ms 未満で終わ�
     'Windows ユーザー名: 空白の連続': `C:\\${'Us' + 'ers'}\\${repeat('a ')}`,
     'Windows ユーザー名: ドライブの連続': repeat(`C:\\${'Us' + 'ers'}\\a b `),
     '不完全な UNC の連続': repeat(`\\\\wsl$\\u\\${'ho' + 'me'}\\/`),
+    'H2: Bearer + U+3000 の連続のあとにエスケープ引用': 'Bearer\u3000'.repeat(Math.floor(SIZE / 8)) + '\\"a\\"',
+    'H2: 同上（途中にもエスケープ引用が並ぶ）': 'Bearer\u3000\\"a\\"'.repeat(Math.floor(SIZE / 14)),
+    'H2: password:　+ エスケープ引用の連続（空白なし）': 'password:\u3000a\\"'.repeat(Math.floor(SIZE / 12)),
+    'H1: 引用区画を消費する語の連続のあとの CLI': repeat('Bearer\u3000"a"x') + ' --password abc"one CANARYZQ"',
+    'H4: --password=a,b の連続': repeat('--password=a,"b" '),
+    'H3: 末尾のバックスラッシュを持つ多重 JSON の連続': repeat('{\\"password\\":\\"a\\\\\\\\\\"}'),
     '引用値の内側の語: Cookie:"Authorization:" の連続': repeat('Cookie:"Authorization:"\n"\n'),
     '引用値の内側の語: password="token \\"" の連続': repeat('password="token \\""\n'),
   };

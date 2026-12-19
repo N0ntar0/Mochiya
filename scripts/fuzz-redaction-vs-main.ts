@@ -38,7 +38,7 @@ import { pathToFileURL } from 'node:url';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'marker' | 'absLeak';
+type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -442,7 +442,49 @@ const winHomeNameWordsPart: GrammarFactory = (rng, bank) => {
   return { text: `${drive}${USERS_DIR}\\${name}${tail}`, abs: [], wrapSafe: false };
 };
 
+/**
+ * 引用区画の読みを大量に消費する前置き（`Bearer　` の連続）のあとに、引用連結のコマンドライン引数・スキームの値が続く形（独立レビュー R1 の H1・H2）。
+ * 前置きが読みの費用の上限を使い切っても、後ろの値の範囲を短くしない。前置きの長さは、上限を超える長さ（数百〜数千個）も含む。
+ */
+const budgetPrefixPart: GrammarFactory = (rng, bank) => {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const unit = pick(rng, ['Bearer\u3000', 'Bearer\u3000"a"x', 'password:\u3000a"', 'Token\u3000\\"a\\"', 'Bearer\u3000a']);
+  // 前置きの引用符は対になること（行をまたいで対になるため、奇数個だと、あとの値が引用の中に入って値でなくなる）
+  const odd = (unit.match(/["']/g)?.length ?? 0) % 2 === 1;
+  const base = pick(rng, [3, 14, 40, 200, 2000]);
+  const count = odd && base % 2 === 1 ? base + 1 : base;
+  const tail = pick(rng, [`--password abc"one ${v}"`, `Bearer abc"one ${v}"`, `--token=abc,one\\ ${v}`, `password="a"b" ${v}"`, `--api_key abc\\ ${v}`]);
+  // 前置きと値の間には、空白か改行を置く（前置きの語と値の名前がつながると、値ではなくなる）
+  const text = `${unit.repeat(count)}${pick(rng, [' ', '"a" ', '\n'])}${tail}`;
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false };
+};
+
+/** 内容がバックスラッシュで終わる多重 JSON 文字列（段数 1〜4 × 末尾のバックスラッシュ 0〜5 個。独立レビュー R1 の H3）。 */
+const nestedTrailingPart: GrammarFactory = (rng, bank) => {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const content = `${pick(rng, ['one" two ', 'a\\ b ', 'x"y"', ''])}${v}${'\\'.repeat(Math.floor(rng() * 6))}`;
+  let text: string = JSON.stringify({ [pick(rng, ['password', 'token', 'secret'])]: content, user: 'alice' });
+  const depth = 1 + Math.floor(rng() * 4);
+  for (let k = 1; k < depth; k += 1) text = JSON.stringify(text);
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false };
+};
+
+/** `--key=value` 形式のコマンドライン引数（コンマ・セミコロン・アンパサンド・閉じ括弧のあとに、引用連結・エスケープ空白・行継続が続く形。独立レビュー R1 の H4）。 */
+const cliEqualsPart: GrammarFactory = (rng, bank) => {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const sep = pick(rng, [',', ';', '&', '}', ',,', '&&']);
+  const tail = pick(rng, [`"one ${v}"`, `one\\ ${v}`, `'a b ${v}'`, `x"y ${v}"z`, `one\\\n${v}`, `${v}`, `\\"q ${v}\\"`]);
+  const text = `${pick(rng, ['', 'run ', 'sudo '])}${pick(rng, ['--', '-', '--'])}${pick(rng, ['password', 'api_key', 'token', 'client-secret', 'secret'])}=${pick(rng, ['abc', 'a', 'ab'])}${sep}${tail}`;
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: !needsEscapeInJson(text) };
+};
+
 const GRAMMAR_FACTORIES: ReadonlyArray<{ name: string; make: GrammarFactory }> = [
+  { name: 'budgetPrefix', make: budgetPrefixPart },
+  { name: 'nestedTrailing', make: nestedTrailingPart },
+  { name: 'cliEquals', make: cliEqualsPart },
   { name: 'grammarValue', make: grammarValuePart },
   { name: 'nestedJson', make: nestedJsonPart },
   { name: 'jwtWhitespace', make: jwtWhitespacePart },
@@ -491,6 +533,22 @@ function generate(rng: Rng): Sample {
     const suffix = pick(rng, ['', '', ' tail', '\nnext line']);
     const parts = [`${prefix}${piece.text}${suffix}`];
     return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: piece.abs };
+  }
+  // 5 件に 1 件は、文法の部品を 2〜4 個、行（改行）で区切って並べる。行をまたぐ引用符の対応づけは、同じ行の引用符の偶奇には影響しないので、各部品の `abs` は並べても成り立つ
+  // （複合入力でも、秘密値と確定できる断片を絶対判定する。比較元と同じ漏れを、差分判定が見逃さない。独立レビュー R1 の M1）
+  if (rng() < 0.2) {
+    const pieces = Array.from({ length: 2 + Math.floor(rng() * 3) }, () => GRAMMAR_FACTORIES[Math.floor(rng() * GRAMMAR_FACTORIES.length)]!);
+    const made = pieces.map((f) => f.make(rng, bank));
+    const joiner = pick(rng, ['\n', '\n\n', ' \n']);
+    return {
+      parts: made.map((m) => m.text),
+      joiners: made.map(() => joiner),
+      wrap: 0,
+      tags: bank.tags,
+      extraFragments: bank.extraFragments,
+      names: pieces.map((f) => f.name),
+      abs: made.flatMap((m) => m.abs),
+    };
   }
   const count = 1 + Math.floor(rng() * 5);
   const parts: string[] = [];
@@ -575,6 +633,8 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   if (leakMainMarker) kinds.push('leakMainMarker');
   if (leakMainHome) kinds.push('leakMainHome');
   if (reference(refOut) === refOut && subject(subOut) !== subOut) kinds.push('idem');
+  // 比較元の冪等性に依存せず、この実装の出力が固定点であること（独立レビュー R1 の M1）
+  else if (subject(subOut) !== subOut) kinds.push('idemSub');
   if (hasBrokenMarker(subOut)) kinds.push('marker');
   if (sample.abs.some((fragment) => subOut.includes(fragment))) kinds.push('absLeak');
   return { kinds, leakFragments, improvedFragments };
@@ -614,6 +674,12 @@ function shrink(sample: Sample, kind: FailureKind, reference: RedactFn, subject:
     }
   }
   return text;
+}
+
+/** 絶対判定で残った断片のまわり（入力側）。長い入力で、どの値が残ったかを示す。 */
+function contextOf(input: string, fragment: string | undefined): string {
+  const at = fragment === undefined ? -1 : input.indexOf(fragment);
+  return at === -1 ? input.slice(0, 160) : input.slice(Math.max(0, at - 90), at + 40);
 }
 
 function argValue(name: string, fallback: string): string {
@@ -669,7 +735,7 @@ async function main(): Promise<void> {
     ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, marker: 0, absLeak: 0 };
+  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0 };
   let improved = 0;
   const improvedByPart = new Map<string, number>();
   let absChecked = 0;
@@ -677,6 +743,7 @@ async function main(): Promise<void> {
   let leakFragments = 0;
   let maxPasses = 0;
   const shown = new Map<string, FailureKind>();
+  const leakedAbs = new Map<string, string[]>();
   const started = Date.now();
   try {
     for (let n = 0; n < count; n += 1) {
@@ -701,15 +768,19 @@ async function main(): Promise<void> {
       for (const kind of kinds) {
         counts[kind] += 1;
         if (process.argv.includes('--raw')) console.log(`raw\t${kind}\t${JSON.stringify(input)}`);
-        if (shown.size < maxShown) shown.set(shrink(sample, kind, reference, subject), kind);
+        if (shown.size < maxShown) {
+          const minimized = shrink(sample, kind, reference, subject);
+          shown.set(minimized, kind);
+          if (kind === 'absLeak') leakedAbs.set(minimized, sample.abs.filter((fragment) => subject(minimized).includes(fragment)));
+        }
       }
     }
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, marker: counts.marker, absLeak: counts.absLeak, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
-  for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
-  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.marker + counts.absLeak === 0 ? 0 : 1;
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
+  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak === 0 ? 0 : 1;
 }
 
 await main();

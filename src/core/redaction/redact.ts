@@ -882,6 +882,18 @@ function createValueExtender(text: string): ValueExtender {
   };
 }
 
+/** 位置 `i` から始まるキーが、`-` / `--` の直後のコマンドライン引数の名前（`--password=abc`）か。直前の `-` の列は 1〜2 個で、その前が語の文字でない。 */
+function isCliFlagName(text: string, i: number): boolean {
+  let j = i;
+  while (j > 0 && text.charCodeAt(j - 1) === 45) j -= 1;
+  const dashes = i - j;
+  if (dashes !== 1 && dashes !== 2) return false;
+  if (j === 0 || !isWordChar(text.charCodeAt(j - 1))) return true;
+  // JSON エスケープ空白（`\n` `\r` `\t`）の直後
+  const last = text.charCodeAt(j - 1);
+  return (last === 110 || last === 114 || last === 116) && j >= 2 && text.charCodeAt(j - 2) === 92;
+}
+
 /**
  * 線形時間 O(N) のキー・値スキャナ（R5-HIGH-1 / R5-LOW-1 / R5-LOW-2）。伏せる値の範囲を原文から集める。
  * - `key=value` / `key: value` / `"key"\n:\n"value"` / 多重 JSON 文字列化（`\"` / `\\\"` / `\n` / `\t` / `\u000a`）をすべて検出し、
@@ -915,10 +927,17 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
   /** 直前の `readValue` で読んだ値の、先頭の引用区画の終端（`take` が閉じ引用符を決める）。 */
   let leadingEndOfRead = -1;
   let coreEndOfRead = -1;
-  const readValue = (valueStart: number): number => {
+  const readValue = (valueStart: number, cliValue = false): number => {
     const quoted = startsQuotedValue(text, valueStart);
     leadingEndOfRead = -1;
     coreEndOfRead = -1;
+    if (cliValue) {
+      // `--key=value` のコマンドライン引数の値は、空白だけで終わるシェルの語（`,` `;` `&` `}` で終わらない。AO-027）
+      const end = reader.read(valueStart, 'cli', 'end');
+      leadingEndOfRead = reader.leadingEnd;
+      coreEndOfRead = reader.coreEnd;
+      return end;
+    }
     if (!quoted && valueStart >= runStart && valueStart < runEnd) return runEnd;
     const end = reader.read(valueStart, 'key', 'end');
     leadingEndOfRead = reader.leadingEnd;
@@ -940,7 +959,10 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
       while (bs < n && text.charCodeAt(bs) === 92) bs += 1;
       const escSpaceEnd = matchEscapedSpace(text, i);
       if (escSpaceEnd !== -1) {
-        if (bs < n && isIdentStart(text.charCodeAt(bs))) {
+        // `\n--api_key=x` の `n` は、キーの先頭ではなくエスケープ空白の一部（直後が `-` で、`n` `r` `t` のとき）
+        const escapeLetter = text.charCodeAt(bs);
+        const isEscapeOnly = (escapeLetter === 110 || escapeLetter === 114 || escapeLetter === 116) && text.charCodeAt(bs + 1) === 45 && escSpaceEnd === bs + 1;
+        if (bs < n && isIdentStart(escapeLetter) && !isEscapeOnly) {
           let keyEnd = bs + 1;
           while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
           if (isSensitive(text.slice(bs, keyEnd))) {
@@ -1064,7 +1086,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
         continue;
       }
       const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
-      const valueEnd = readValue(valueStart);
+      const valueEnd = readValue(valueStart, text.charCodeAt(sepPos) === 61 && isCliFlagName(text, i));
       i = valueEnd <= valueStart ? valueStart : take(valueStart, valueEnd);
       continue;
     }
@@ -1082,7 +1104,10 @@ type QuoteFacts = {
   lastUnescapedSingle: number;
   /** 直前がバックスラッシュである `"` / `'` の最後の位置（なければ -1）。 */
   lastBackslashedQuote: number;
-  /** 直前のバックスラッシュがちょうど r 個（r ≥ 1）の引用符の最後の位置。キーは `r * 2 + (引用符が ' なら 1、" なら 0)`（AO-027。多重 JSON の閉じ引用符を、開きの深さと対応させる）。 */
+  /**
+   * 開きのバックスラッシュが r 個（r ≥ 1）のエスケープ引用の閉じ引用符になりうる引用符（直前のバックスラッシュの個数が `r + k * (2r + 2)`。`k` は閉じの直前にある内容のバックスラッシュの個数）の最後の位置。
+   * キーは `r * 2 + (引用符が ' なら 1、" なら 0)`。`r` が 16 を超えるものは、ちょうど r 個の引用符だけを数える（AO-027。多重 JSON の閉じ引用符を、開きの深さと対応させる）。
+   */
   lastQuoteByRun: Map<number, number>;
 };
 
@@ -1102,7 +1127,9 @@ function quoteFactsOf(text: string): QuoteFacts {
       }
       if (run > 0) {
         facts.lastBackslashedQuote = i;
-        facts.lastQuoteByRun.set(run * 2 + (code === 39 ? 1 : 0), i);
+        const kind = code === 39 ? 1 : 0;
+        for (let r = 1; r <= Math.min(run, 16); r += 1) if ((run - r) % (2 * r + 2) === 0) facts.lastQuoteByRun.set(r * 2 + kind, i);
+        if (run > 16) facts.lastQuoteByRun.set(run * 2 + kind, i);
       }
     }
     run = 0;
@@ -1117,8 +1144,18 @@ function backslashRunEnd(text: string, from: number): number {
 }
 
 /**
+ * 開きのバックスラッシュが `open` 個のエスケープ引用の閉じ引用符の直前に付くバックスラッシュの個数 `run` か。
+ * 開きが 1 段（`\"`）のとき、内容の引用符は 3 個（`\\\"`）、内容のバックスラッシュは 4 個で、閉じ引用符は 1 個。内容のバックスラッシュ k 個の直後の閉じ引用符は `1 + 4k` 個。
+ * 一般に、内容のバックスラッシュは `2 * (open + 1)` 個で書かれるので、閉じは `open + k * (2 * open + 2)` 個、内容の引用符は `2 * open + 1 + k * (2 * open + 2)` 個で、両者は重ならない
+ * （値がバックスラッシュで終わる多重 JSON 文字列の閉じ引用符を、内容の引用符と区別する）。
+ */
+function isMatchingCloserRun(run: number, open: number): boolean {
+  return run >= open && (run - open) % (2 * open + 2) === 0;
+}
+
+/**
  * 閉じ引用符の探し方（エスケープ引用符 `\+["']` の開きに対して）。
- * - `exact`: 直前のバックスラッシュがちょうど r 個の同じ引用符 → なければ `suffix` → なければ `first`
+ * - `exact`: 直前のバックスラッシュが `isMatchingCloserRun` の個数の同じ引用符 → なければ `suffix` → なければ `first`
  * - `suffix`: 直前のバックスラッシュが r 個以上の同じ引用符（旧実装の秘密キーの値の探し方。`\\\"` の末尾の `\"` も閉じとする）
  * - `first`: 直前がバックスラッシュである最初の引用符（種類を問わない。旧実装のスキーム・コマンドライン引数・ヘッダーの探し方）
  */
@@ -1126,7 +1163,7 @@ type QuoteTier = 'exact' | 'suffix' | 'first';
 
 /**
  * `i` から始まる引用符付きの値の終端（排他的）を返す。引用符付きでなければ -1。次の形式を線形時間で読む。
- * - エスケープ引用符 `\+["']`（バックスラッシュ r 個 + 引用符）から、**同じ引用符で直前のバックスラッシュがちょうど r 個**の最初の引用符まで（改行を含む。AO-027。
+ * - エスケープ引用符 `\+["']`（バックスラッシュ r 個 + 引用符）から、**同じ引用符で直前のバックスラッシュが `isMatchingCloserRun` の個数**の最初の引用符まで（改行を含む。AO-027。
  *   多重 JSON 文字列化では内容の引用符のエスケープが段ごとに倍になる（`\"` の中の `"` は `\\\"`）ため、開きの深さと対応させる）。
  *   ちょうど r 個の閉じが見つからないときだけ、`QuoteTier` の順に探す
  * - `"…"` / `'…'`（`\` は次の 1 文字を飲み込む。改行を含む）
@@ -1146,7 +1183,7 @@ function matchQuotedAt(text: string, i: number, facts: QuoteFacts, tier: QuoteTi
         const c = text.charCodeAt(k);
         if (c === 92) current += 1;
         else {
-          if (c === quote && current === run) return k + 1;
+          if (c === quote && isMatchingCloserRun(current, run)) return k + 1;
           current = 0;
         }
       }
@@ -1271,18 +1308,22 @@ type WordReader = {
  *   キー・スキームの値ではそこ（直前のバックスラッシュは含める）で終える。コマンドライン引数の閉じない引用符は、位置を問わずただの文字（空白で終わる語）。
  * - バックスラッシュの連なりに続く空白（空白・タブ・LF・CR・Unicode 空白等）は、個数にかかわらずエスケープされた空白として値に含める。LF・CR は行継続で、続く空白・タブも読み飛ばす。
  *   `\n` `\t` ` ` 等の JSON エスケープ空白は終端。
- * 引用区画を読む費用は入力長の定数倍までに抑える（超えたら、値の途中の引用符は連結せずに終える。2 乗時間を避ける）。
+ * 引用区画を読む費用は入力長の定数倍までに抑える（超えたら、値の途中の引用符から入力の終わりまでを値とする。2 乗時間を避ける）。同じ語の中の読みは、引用区画の外から始まるものに限り使い回す。
  */
+/** 値の読み（引用区画を含む語）に許す走査量の、入力長に対する倍率と下限。使い切ったら、値の途中の引用符から入力の終わりまでを値とする（短く切って秘密値を残さない）。 */
+const WORD_SCAN_BUDGET_FACTOR = 8;
+const WORD_SCAN_BUDGET_FLOOR = 4096;
+
 function createWordReader(text: string, facts: QuoteFacts): WordReader {
   const n = text.length;
-  let budget = CLOSER_SCAN_BUDGET_FACTOR * n;
+  let budget = WORD_SCAN_BUDGET_FACTOR * n + WORD_SCAN_BUDGET_FLOOR;
   let parity: Uint8Array | undefined;
 
-  type Scan = { end: number; segments: boolean; leadingEnd: number; coreEnd: number; sawEscaped: boolean };
+  type Scan = { end: number; segments: boolean; leadingEnd: number; coreEnd: number; sawEscaped: boolean; special: boolean; spans: number[] };
 
   /** 閉じ引用符の探し方 `tier` で 1 回読む。 */
   const scan = (from: number, mode: WordMode, unclosedLeading: 'end' | 'none', tier: QuoteTier): Scan => {
-    const result: Scan = { end: from, segments: false, leadingEnd: -1, coreEnd: -1, sawEscaped: false };
+    const result: Scan = { end: from, segments: false, leadingEnd: -1, coreEnd: -1, sawEscaped: false, special: false, spans: [] };
     let i = from;
     let segmentEnd = -1;
     while (i < n) {
@@ -1323,17 +1364,18 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       // 引用符（`i` から `quoteAt` までがバックスラッシュ）
       const leading = i === from;
       if (!leading && budget <= 0) {
-        // 引用区画を読む費用の上限を超えた: 値の途中の引用符は連結せずに終える（コマンドライン引数は、ただの文字として続ける）
-        if (mode !== 'cli') {
-          i = quoteAt;
-          break;
-        }
-        i = quoteAt + 1;
-        continue;
+        // 引用区画を読む費用の上限を超えた: 値を短く切らず、安全側で入力の終わりまでを値とする（秘密値の範囲を短縮しない。引用符は行をまたいで対になるため、行末では切らない）
+        i = n;
+        result.special = true;
+        break;
       }
       let quotedEnd = matchQuotedAt(text, i, facts, tier);
       // エスケープした引用符として閉じないときは、バックスラッシュをただの文字として、引用符を通常の引用符として読む（どちらの読み方でも値に含める）
-      if (quotedEnd === -1 && quoteAt !== i) quotedEnd = matchQuotedAt(text, quoteAt, facts);
+      let spanStart = i;
+      if (quotedEnd === -1 && quoteAt !== i) {
+        quotedEnd = matchQuotedAt(text, quoteAt, facts);
+        spanStart = quoteAt;
+      }
       if (quotedEnd !== -1) {
         if (!leading && mode !== 'cli') {
           parity ??= quoteParityOf(text);
@@ -1343,6 +1385,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
           }
         }
         result.segments = true;
+        result.spans.push(spanStart, quotedEnd);
         if (leading) result.leadingEnd = quotedEnd;
         if (result.coreEnd === -1) result.coreEnd = leading ? quotedEnd : i;
         i = quotedEnd;
@@ -1352,6 +1395,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       if (leading && mode !== 'cli') {
         result.end = unclosedLeading === 'end' ? n : from;
         result.coreEnd = result.end;
+        result.special = true;
         return result;
       }
       // 値の途中で閉じない引用符。行の中の文字列を閉じる引用符（直後が区切り・空白・行末）なら、キー・スキームの値は引用符の手前（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）で終える。
@@ -1368,37 +1412,64 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
     return result;
   };
 
-  // 引用区画もエスケープ引用符も含まない未引用の語は、語の途中から読んでも終端が同じ（`Bearer　a` + `Bearer　a` + … の空白なしの連続で、スキームごとに末尾まで読んで 2 乗時間になるのを避ける）。
-  // 語の先頭が引用符・バックスラッシュのときは使わない
-  const plainRuns: Record<WordMode, { from: number; to: number }> = { key: { from: -1, to: -1 }, scheme: { from: -1, to: -1 }, cli: { from: -1, to: -1 } };
+  /** 昇順の区画 `[開始, 終了, …]`（平らな配列）のどれかに、位置 `pos` が含まれるか。 */
+  const insideSpans = (spans: readonly number[], pos: number): boolean => {
+    let lo = 0;
+    let hi = spans.length / 2 - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid * 2]! <= pos) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found !== -1 && pos < spans[found * 2 + 1]!;
+  };
+
+  // 語の途中から読んでも、引用区画の外から始めれば終端が同じ（`Bearer　a` + `Bearer　a` + … の空白なしの連続で、スキームごとに末尾まで読んで 2 乗時間になるのを避ける）。
+  // 直前の読みの語（終端と、読み方ごとの引用区画の一覧）を覚えて、その語の引用区画の外から始まる読みに使う。語の先頭が引用符・バックスラッシュ・`:` のときは使わない
+  type Run = { from: number; to: number; firstSegment: number; spanLists: number[][] };
+  const runs: Record<WordMode, Run | undefined> = { key: undefined, scheme: undefined, cli: undefined };
   const reader: WordReader = {
     segments: false,
     leadingEnd: -1,
     coreEnd: -1,
     read(from, mode, unclosedLeading) {
       const first = text.charCodeAt(from);
-      const run = plainRuns[mode];
-      if (from >= run.from && from < run.to && first !== 34 && first !== 39 && first !== 92) {
-        reader.segments = false;
+      const reusable = first !== 34 && first !== 39 && first !== 92 && first !== 58;
+      const run = runs[mode];
+      if (reusable && run !== undefined && from >= run.from && from < run.to && !run.spanLists.some((spans) => insideSpans(spans, from))) {
+        let firstAfter = -1;
+        for (const spans of run.spanLists) {
+          for (let k = 0; k < spans.length; k += 2) {
+            if (spans[k]! >= from) {
+              firstAfter = firstAfter === -1 ? spans[k]! : Math.min(firstAfter, spans[k]!);
+              break;
+            }
+          }
+        }
+        reader.segments = firstAfter !== -1;
         reader.leadingEnd = -1;
-        reader.coreEnd = run.to;
+        reader.coreEnd = firstAfter === -1 ? run.to : firstAfter;
         return run.to;
       }
       let best = scan(from, mode, unclosedLeading, 'exact');
+      const spanLists = [best.spans];
+      let special = best.special;
       // エスケープ引用符があるときは、旧実装の閉じ引用符の探し方（秘密キーの値は `suffix`、そのほかは `first`）でも読み、長いほうを値とする
       // （引用符のエスケープの深さが混在する入力で、どちらの区画の切り方でも値を残さない。AO-027）
       if (best.sawEscaped) {
         const legacy = scan(from, mode, unclosedLeading, mode === 'key' ? 'suffix' : 'first');
+        spanLists.push(legacy.spans);
+        special ||= legacy.special;
         if (legacy.end > best.end) best = legacy;
       }
       reader.segments = best.segments;
       reader.leadingEnd = best.leadingEnd;
       reader.coreEnd = best.coreEnd;
       if (best.segments) budget -= best.end - from;
-      else if (!best.sawEscaped && best.end > from && first !== 34 && first !== 39 && first !== 92) {
-        run.from = from;
-        run.to = best.end;
-      }
+      if (!special && best.end > from) runs[mode] = { from, to: best.end, firstSegment: -1, spanLists };
       return best.end;
     },
   };

@@ -115,6 +115,20 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '引用値の内側の語', name: '同じ系統: 閉じ引用符の直前のバックスラッシュだけを覆う', input: 'Cookie:\\"Authorization:d\\"\naZQ', secrets: ['aZQ'] },
   { area: '引用値の内側の語', name: '同じ系統: 引用値の内側のスキームが次の行の引用符まで', input: 'password="Bearer x\ndeepZQ" tail\nlastZQ', secrets: ['deepZQ'] },
 
+  // --- 独立レビュー R1（PR #63）: 予算の消費・多重 JSON の末尾のバックスラッシュ・`--key=value` のコンマ ---
+  { area: '独立レビュー R1', name: 'H1: 引用区画の読みを大量に消費したあとの、コマンドライン引数の引用連結', input: 'Bearer\u3000'.repeat(14) + '"a" --password abc"one CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R1', name: 'H1: 同上（エスケープ引用の連結）', input: 'Bearer\u3000'.repeat(14) + '"a" --password abc\\"one CANARYZQ\\"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R1', name: 'H1: 同上（スキームの引用連結）', input: 'Bearer\u3000'.repeat(14) + '"a" Bearer abc"one CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R1', name: 'H4: --key=value のコンマのあとの引用連結', input: '--password=abc,"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R1', name: 'H4: --key=value のコンマのあとのエスケープ空白', input: '--password=abc,one\\ CANARYZQ', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R1', name: 'H4: --key=value のセミコロン・アンパサンド・閉じ括弧のあと', input: '--api_key=a;b\\ CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R1', name: 'H4: -key=value（短い形式）', input: '-token=a&b"c CANARYZQ"', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R1', name: 'H4: --key=value の波括弧のあと', input: '--secret=a}b\\ CANARYZQ', secrets: ['CANARYZQ'] },
+  // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
+  ...[1, 2, 3, 4].flatMap((depth) =>
+    [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
+  ),
+
   // --- 差分ファジング（比較元 0478823）で見つかった入力（最小化したもの） ---
   { area: '引用値の内側の語', name: 'ファジング: 内側の Authorization が引用符 3 個を含む', input: 'password="Authorization:"""\naZQ', secrets: ['aZQ'] },
   { area: '引用値の内側の語', name: 'ファジング: 同じ形の閉じ引用符（`\\"`）を、次の行の先まで探す', input: 'password=\\"password=d\\"\n" eZQ\\"', secrets: ['eZQ'] },
@@ -147,6 +161,7 @@ export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; ke
   { name: 'キーの引用符の直後の `:` は値に含めない', input: 'Bearer "password": "x y"', keeps: ['": '], secrets: ['x y'] },
   { name: '記号だけの短い値は伏せない（const maxToken = 123;）', input: 'const maxToken = 123;', keeps: ['maxToken = '], secrets: ['123'] },
   { name: 'ファイル名・識別子は伏せない', input: 'see keyJsonParser.test.ts and task-ant-analysis.ts and renewkeyring.config.json', keeps: ['keyJsonParser.test.ts', 'task-ant-analysis.ts', 'renewkeyring.config.json'], secrets: [] },
+  { name: '短いスキーム値の誤検出（許容）: `Basic` / `Token` のあとの英単語は伏せる', input: 'Basic is easy to learn. Token is required.', keeps: ['easy to learn.', 'required.'], secrets: [] },
   { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
 ];
 

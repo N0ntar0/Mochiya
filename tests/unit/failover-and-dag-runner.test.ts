@@ -2916,6 +2916,16 @@ describe('AO-027 独立レビュー対象（#61）: 返却境界に、値の文�
     for (const input of inputs) assert.equal(hasEmbeddedSecret(input), true, input);
   });
 
+  it('H2: 引用区画を伴うスキームの連続（64 KiB）が、返却境界でも 1000ms 未満で終わる', () => {
+    for (const input of ['Bearer\u3000'.repeat(7200) + '\\"a\\"', 'Bearer\u3000\\"a\\"'.repeat(4600), 'Bearer\u3000"a"x'.repeat(5000) + ' --password abc"one CANARYZQ"']) {
+      const started = performance.now();
+      const out = redactReturnedText(input);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 1_000, `elapsed ${elapsed.toFixed(0)}ms (${input.length} 文字)`);
+      assert.ok(!out.includes('CANARYZQ'));
+    }
+  });
+
   it('hasEmbeddedSecret: JWT ヘッダーの JSON 空白（eyA / ewk / ewo / ew0）を検出する', () => {
     for (const ws of [' ', '\t', '\n', '\r\n  ']) {
       const header = Buffer.from(`{${ws}"alg":"HS256"}`, 'utf8').toString('base64url');

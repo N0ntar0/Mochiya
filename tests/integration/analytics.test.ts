@@ -37,7 +37,8 @@ const policyPath = join(repoRoot, 'config', 'policies.yaml');
 const policy: PolicyConfig = loadPolicyConfig(policyPath);
 const round3 = (v: number): number => Math.round(v * 1000) / 1000;
 const tempRoot = mkdtempSync(join(tmpdir(), 'mochiya ao012 analytics '));
-after(() => rmSync(tempRoot, { recursive: true, force: true }));
+// Windows では SQLite のファイルハンドルが閉じきる前に削除すると EPERM になるため、再試行する
+after(() => rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 
 let dirSeq = 0;
 function tempDir(label: string): string {

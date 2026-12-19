@@ -1798,6 +1798,24 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
       wordTo = reader.read(pos, 'cli', 'none');
       return wordTo;
     };
+    // 位置 `pos` 以降の、同じ種類の引用符（バックスラッシュの個数を問わない）の個数と、最後の位置。範囲を伸ばすときだけ作る接尾辞の和（入力長に比例し、種類ごとに 1 回だけ作る）
+    const suffixQuotes = new Map<number, { counts: Int32Array; last: number }>();
+    const quoteTable = (quote: number): { counts: Int32Array; last: number } => {
+      let table = suffixQuotes.get(quote);
+      if (table === undefined) {
+        const counts = new Int32Array(text.length + 1);
+        let last = -1;
+        for (let k = text.length - 1; k >= 0; k -= 1) {
+          const hit = text.charCodeAt(k) === quote;
+          counts[k] = counts[k + 1]! + (hit ? 1 : 0);
+          if (hit && last === -1) last = k;
+        }
+        table = { counts, last };
+        suffixQuotes.set(quote, table);
+      }
+      return table;
+    };
+    const remainingQuoteCount = (pos: number, quote: number): number => quoteTable(quote).counts[Math.min(pos, text.length)]!;
     for (const range of sorted) {
       for (let step = 0; step < CLOSER_STEPS_PER_RANGE && range.closer !== undefined && budget > 0; step += 1) {
         const closer = range.closer;
@@ -1839,6 +1857,17 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
           range.end = Math.max(range.end, wordEndFrom(closed));
           range.closer = { start: runStart, delim: text.slice(runStart, closed), header: false, paired: true };
         }
+        // 伸ばしたあとに、引用符（`"` / `'`。バックスラッシュの個数を問わない）が奇数個残るとき（対のない引用符が、閉じるはずだった引用符）は、その種類の最後の引用符まで
+        // （ヘッダー値はその行末まで）を値に含める。内側の語が引用符を消費する形は、引用符の個数が合わなくなり、対のない引用符のあとに残る値を、次の適用で拾えない
+        let unpaired = false;
+        for (const kind of [34, 39]) {
+          const lastQuote = quoteTable(kind).last;
+          if (lastQuote >= range.end && remainingQuoteCount(range.end, kind) % 2 === 1) {
+            range.end = closer.header ? Math.max(range.end, readHeaderValueEnd(text, lastQuote + 1, facts, true)) : Math.max(range.end, wordEndFrom(lastQuote + 1));
+            unpaired = true;
+          }
+        }
+        if (unpaired) break;
       }
     }
   }

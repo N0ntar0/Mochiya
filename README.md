@@ -22,7 +22,8 @@
 | **Phase 3（実接続）** | 実行時構成の実接続・明示 opt-in（AO-016） | **実装・3-OS CI 検証済み** | 明示的な `--live` フラグによるライブカタログ・AgentRunner・QuotaSource の接続。詳細は **[実行時接続（`--live`）ガイド](docs/manual/live-runtime-guide.md)** を参照 |
 | **Phase 5（一部）** | インストール・汎用化（AO-014） | **一部実装（3 OS 実機の手動検証・公開前の判断事項は未完了）** | プロジェクト内インストーラー／アンインストーラー（台帳・退避・`--dry-run`）、明示同意のグローバル導入、設定の版移行（`config migrate`）、`doctor` 拡張、他基盤アダプターガイド。詳細は **[インストールガイド](docs/manual/install-guide.md)** / **[アダプターガイド](docs/manual/adapter-guide.md)** |
 | **Phase 3（任意）** | T3 Workflows 連携（AO-011） | **承認不要範囲を実装（隔離 E2E 済み・`T3.agent` 実モデル検証と Issue クローズは承認待ち）** | Labs Workflows（`workflowsEnabled: true`）を自分で有効にした環境向けの薄い耐久アダプター（`workflows/`）。既定（Labs OFF）では使わず、AO-010 までで完結。詳細は **[T3 Workflows 連携ガイド](docs/manual/workflows-guide.md)** |
-| **Phase 3〜4** | 統計・自動最適化（AO-012〜013） | **未実装** | 実績統計・自動最適化 |
+| **Phase 4** | 実績統計（AO-012） | **実装・3-OS CI 検証済み** | 実行実績の記録、層別統計（母数・Wilson 区間・フラグ）、ポリシー調整履歴、`mochiya stats` / MCP `get_model_statistics`。詳細は **[統計ガイド](docs/manual/statistics-guide.md)** |
+| **Phase 4（任意）** | 自動最適化（AO-013） | **仕様のみ（実装は実績データが揃うまで保留）** | 自動調整の条件・ロールバック規則・必要サンプル数を [AO-013 仕様](docs/specs/AO-013-auto-optimization.md) で定義 |
 | **非対応** | 通常チャット送信前の自動モデル切替 | **`unsupported`** | T3 Code 公開 API 非対応のため対象外（明示起動・外部オーケストレーションで対応） |
 
 > **現在の利用上の注意**: Controller（Phase 2〜3）のコードはマージ済みですが、既定の実行構成にはライブモデルカタログ・エージェント起動（AgentRunner）・実使用枠取得がまだ接続されていません。そのため `mochiya run` や MCP の `dispatch_task` は全経路を `catalog-missing` として安全側に停止し、何も起動しません。日常の開発で実用できるのは、`$mochiya` Skill（Phase 1・**明示起動・助言モード**）と、CLI の `doctor` / `plan --dry-run`（判断の記録のみ・外部起動なし）です。予算予約・並列上限・書込みスコープ・再委譲禁止のプログラム強制は、実行時の接続が入るまで実運用では有効になりません。明示 opt-in の `--live`（[クイックスタート 4](#4-実行時の接続live明示-opt-in)）でライブカタログ・課金/使用量確認・T3 起動を接続できます（既定は変わりません）。

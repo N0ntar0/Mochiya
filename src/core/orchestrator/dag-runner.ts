@@ -12,6 +12,9 @@
  * - 子ステップの終了ごとに再委譲の事後監査を行い、違反があれば後続の起動を止めて承認要求付きで `PAUSED` にする。
  * - ステップ失敗は使用制限フェイルオーバー（`handleQuotaFailover`）・同一ルート再試行・難易度昇格（A/C/D → B）で扱い、
  *   すべて永続化された合算リトライ予算に服する。品質ゲート不合格は `SUCCEEDED` へ進めない。
+ * - 完遂ポリシー（AO-025）: `run-to-completion`（既定）では「保留可能な停止」（`INPUT_REQUIRED` のみ）を起こしたステップと
+ *   その推移的依存先だけを保留し、依存しないステップは最後まで進めて、保留一覧つきで Run を `PAUSED` にする。
+ *   安全系の停止は従来どおり即座に全体を止める。`stepwise` は最初の停止で全体停止する従来の挙動。
  * - チェックポイント・返却値の自由文はすべて `redactText` を通す。生の stderr・例外本文は保存しない。
  */
 import type { Storage } from '../contracts/ports.ts';
@@ -19,6 +22,7 @@ import type {
   ApprovalGateId,
   ApprovalRecord,
   CheckpointRecord,
+  CompletionPolicy,
   ExecutionMode,
   Handoff,
   PolicyConfig,
@@ -540,6 +544,7 @@ export type DagHaltReason =
   | 'STEP_FAILED'
   | 'STEP_CANCELLED'
   | 'INPUT_REQUIRED'
+  | 'STEPS_DEFERRED'
   | 'FAILURE_INSPECT'
   | 'STEP_OUTCOME_UNKNOWN'
   | 'AWAITING_TERMINATION'
@@ -547,6 +552,28 @@ export type DagHaltReason =
   | 'FAILOVER_UNAVAILABLE'
   | 'RETRY_LIMIT_EXCEEDED'
   | 'MODE_TRANSITION_REJECTED';
+
+/**
+ * 保留可能な停止の理由コード（`run-to-completion` でのみ保留に回す）。
+ *
+ * `INPUT_REQUIRED`（`permission_or_input_required` の失敗）だけを対象にする。理由: 停止の原因がそのステップ単体の
+ * 入力・権限待ちで、使用量・課金・承認ゲート・品質・結果不明といった「全体の安全」に関わる状態を変えないため。
+ * 独立ステップは各自の権限と承認範囲の内側で動き続けるので、継続しても安全制約は緩まない。
+ * それ以外（NO_SAFE_SUBSCRIPTION_POOL / FAILOVER_UNAVAILABLE / DELEGATION_AUDIT_VIOLATION / QUALITY_GATE_FAILED /
+ * APPROVAL_* / RETRY_LIMIT_EXCEEDED / STEP_OUTCOME_UNKNOWN / AWAITING_TERMINATION / MODE_TRANSITION_REJECTED /
+ * STEP_CANCELLED / FAILURE_INSPECT / STEP_FAILED）は保留せず従来どおり全体停止する。
+ */
+export const DEFERRABLE_HALT_REASONS = ['INPUT_REQUIRED'] as const;
+export type DeferrableHaltReason = (typeof DEFERRABLE_HALT_REASONS)[number];
+
+/** 保留の理由コード（固定ラベル）。`BLOCKED_BY_DEFERRED` は保留ステップの推移的な依存先。 */
+export type DeferredReason = DeferrableHaltReason | 'BLOCKED_BY_DEFERRED';
+
+/** 保留一覧の 1 件（ステップ ID は伏せ字化済み。自由文は持たない）。 */
+export interface DeferredStep {
+  stepId: string;
+  reason: DeferredReason;
+}
 
 export interface DagRunResult {
   status: 'succeeded' | 'paused' | 'awaiting_termination' | 'rejected';
@@ -562,6 +589,8 @@ export interface DagRunResult {
   approval?: ApprovalRecord;
   checkpoint?: CheckpointRecord;
   failover?: QuotaFailoverResult;
+  /** 保留されたステップの一覧（`run-to-completion` で保留が生じたときだけ付く。`stepwise` では付かない）。 */
+  deferred?: DeferredStep[];
 }
 
 export interface ModeTransitionInput {
@@ -598,7 +627,11 @@ const RUN_FORWARD: Partial<Record<RunStatus, RunStatus>> = {
 
 type Settled = { stepId: string; ok: true; outcome: StepExecutionOutcome } | { stepId: string; ok: false; error: { name: string; message: string } };
 
-type StepDisposition = { kind: 'completed' } | { kind: 'retry' } | { kind: 'halt'; result: DagRunResult };
+type StepDisposition =
+  | { kind: 'completed' }
+  | { kind: 'retry' }
+  | { kind: 'defer'; reason: DeferrableHaltReason }
+  | { kind: 'halt'; result: DagRunResult };
 
 interface RunState {
   runId: string;
@@ -607,6 +640,8 @@ interface RunState {
   handoffs: Handoff[];
   routeOverride: Map<string, RouteKey>;
   executions: Map<string, number>;
+  /** 保留可能な停止を起こしたステップ（依存先は含まない。完了時に `#deferredList` で展開する）。 */
+  deferred: Map<string, DeferrableHaltReason>;
 }
 
 export class AutonomousDagRunner {
@@ -620,6 +655,7 @@ export class AutonomousDagRunner {
   readonly #threadControl: ParentThreadControlPort | null;
   readonly #failover: NonNullable<AutonomousDagRunnerOptions['failover']> | null;
   readonly #now: () => Date;
+  readonly #completionPolicy: CompletionPolicy;
 
   constructor(options: AutonomousDagRunnerOptions) {
     this.#controller = options.controller;
@@ -632,6 +668,7 @@ export class AutonomousDagRunner {
     this.#threadControl = options.threadControl ?? null;
     this.#failover = options.failover ?? null;
     this.#now = options.now ?? (() => new Date());
+    this.#completionPolicy = options.policy.completionPolicy;
   }
 
   /** モード別の並列上限。Mode D のみ並列（`min(policy, 3)`）、それ以外は 1。 */
@@ -675,6 +712,7 @@ export class AutonomousDagRunner {
       handoffs: [],
       routeOverride: new Map(),
       executions: new Map(),
+      deferred: new Map(),
     };
 
     // 2. 実行前の承認ゲート
@@ -748,7 +786,7 @@ export class AutonomousDagRunner {
 
     const ready = (): DagStep[] =>
       order
-        .filter((id) => !state.completed.has(id) && !running.has(id))
+        .filter((id) => !state.completed.has(id) && !running.has(id) && !state.deferred.has(id))
         .map((id) => byId.get(id))
         .filter((s): s is DagStep => s !== undefined && s.dependsOn.every((d) => state.completed.has(d)));
 
@@ -790,13 +828,60 @@ export class AutonomousDagRunner {
       if (step === undefined) continue;
       const disposition = await this.#settle(state, step, settled, halt !== null);
       if (disposition.kind === 'completed') state.completed.add(step.stepId);
+      else if (disposition.kind === 'defer') state.deferred.set(step.stepId, disposition.reason);
       else if (disposition.kind === 'halt' && halt === null) halt = disposition.result;
     }
 
     // 停止後も実行中だったステップの終了・監査を待ってから、完了済み一覧を最新値で確定する
-    if (halt !== null) return { ...halt, completedStepIds: [...state.completed] };
+    // （安全系の停止が保留より優先。保留が既にあれば一覧は添える）
+    if (halt !== null) {
+      const deferred = this.#deferredList(state, order, steps);
+      return { ...halt, completedStepIds: [...state.completed], ...(deferred.length === 0 ? {} : { deferred }) };
+    }
+    if (state.deferred.size > 0) {
+      const deferred = this.#deferredList(state, order, steps);
+      // 保留ステップとその推移的依存先以外が残っているなら DAG が進めなくなった異常（保留では説明できない）
+      if (state.completed.size + deferred.length < order.length) return this.#halt(state, 'STEP_FAILED', ['dag-stalled']);
+      return this.#pauseDeferred(state, deferred);
+    }
     if (state.completed.size < order.length) return this.#halt(state, 'STEP_FAILED', ['dag-stalled']);
     return null;
+  }
+
+  /** 保留一覧: 保留可能な停止を起こしたステップ + 未完了のままその推移的依存先になったステップ（入力順で安定）。 */
+  #deferredList(state: RunState, order: readonly string[], steps: readonly DagStep[]): DeferredStep[] {
+    if (state.deferred.size === 0) return [];
+    const byId = new Map(steps.map((s) => [s.stepId, s]));
+    const blocked = new Set<string>(state.deferred.keys());
+    // `order` はトポロジカル順なので 1 回の走査で推移閉包が求まる
+    for (const id of order) {
+      if (state.completed.has(id) || blocked.has(id)) continue;
+      if ((byId.get(id)?.dependsOn ?? []).some((dep) => blocked.has(dep))) blocked.add(id);
+    }
+    return order
+      .filter((id) => blocked.has(id))
+      .map((id): DeferredStep => ({ stepId: clip(id, 200), reason: state.deferred.get(id) ?? 'BLOCKED_BY_DEFERRED' }));
+  }
+
+  /**
+   * 保留つきで終えるときの停止。全ステップを評価できないため G-RESULT・品質ゲートへは進まず、Run を `PAUSED` にする。
+   * チェックポイントには固定ラベルと件数だけを残す（ステップ ID・自由文は入れない）。
+   */
+  #pauseDeferred(state: RunState, deferred: readonly DeferredStep[]): DagRunResult {
+    const roots = deferred.filter((d) => d.reason !== 'BLOCKED_BY_DEFERRED').length;
+    const checkpoint = this.#controller.recordCheckpoint({
+      runId: state.runId,
+      reason: 'dag-paused:STEPS_DEFERRED',
+      summary: clip(
+        `STEPS_DEFERRED: deferred=${deferred.length} (INPUT_REQUIRED=${roots}, BLOCKED_BY_DEFERRED=${deferred.length - roots}); completed=${state.completed.size}; work preserved`,
+        500,
+      ),
+    });
+    pauseRunIfPossible(this.#controller, this.#storage, state.runId);
+    return {
+      ...this.#result(state, 'paused', 'STEPS_DEFERRED', [`deferred=${deferred.length}`, 'quality-gate-skipped:deferred-steps'], undefined, { checkpoint }),
+      deferred: [...deferred],
+    };
   }
 
   /**
@@ -897,6 +982,8 @@ export class AutonomousDagRunner {
       case 'retry_same_route':
         return failure.retryAllowed ? { kind: 'retry' } : halt('RETRY_LIMIT_EXCEEDED', [failure.budget.reason]);
       case 'pause_for_user':
+        // 保留可能な停止（run-to-completion）: このステップと依存先だけ止め、独立ステップは進める
+        if (this.#completionPolicy === 'run-to-completion') return { kind: 'defer', reason: 'INPUT_REQUIRED' };
         return halt('INPUT_REQUIRED', [`failure=${kind}`]);
       case 'stop':
         return halt('STEP_CANCELLED', [`failure=${kind}`]);

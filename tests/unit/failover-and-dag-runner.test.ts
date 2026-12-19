@@ -1212,3 +1212,234 @@ describe('AO-010 独立レビュー Round 1 回帰', () => {
     assert.throws(() => buildPortableHandoffPrompt(big, { maxItemChars: Number.NaN }), RangeError);
   });
 });
+
+// ---------------------------------------------------------------------------
+// AO-025 完遂ポリシー
+// ---------------------------------------------------------------------------
+
+describe('AutonomousDagRunner: 完遂ポリシー（AO-025）', () => {
+  const INPUT_SIGNAL = { status: 'needs-input', message: `permission needed Authorization: Bearer ${SECRET}` };
+  const stepwisePolicy: PolicyConfig = { ...policy, completionPolicy: 'stepwise' };
+
+  /** 実際に attempt を起動し、`failing` に含まれるステップを（回数制限つきで）失敗させるエグゼキューター。 */
+  function failingHandler(h: DagHarness, failing: (stepId: string, attempt: number) => StepExecutionOutcome | null) {
+    return async (step: DagStep, context: StepExecutionContext): Promise<StepExecutionOutcome> => {
+      const failure = failing(step.stepId, context.attempt);
+      if (failure === null || failure.status !== 'failed') return { status: 'succeeded' };
+      const attemptId = await dispatch(h, step.taskId, context.route ?? keyOf(R_A));
+      return { ...failure, attemptId };
+    };
+  }
+
+  const inputRequired = (): StepExecutionOutcome => ({ status: 'failed', attemptId: '', signal: INPUT_SIGNAL, externalTerminationConfirmed: true });
+
+  /** s1 → s2(入力待ち) → s3 → s4、s1 → s5（独立）、s6（完全に独立）。 */
+  function diamond(h: Harness): DagStep[] {
+    const [s1, s2, s3, s4, s5, s6] = independentSteps(h, 6);
+    return [
+      s1,
+      { ...s2, dependsOn: ['s1'] },
+      { ...s3, dependsOn: ['s2'] },
+      { ...s4, dependsOn: ['s3'] },
+      { ...s5, dependsOn: ['s1'] },
+      s6,
+    ] as DagStep[];
+  }
+
+  it('既定（run-to-completion）: INPUT_REQUIRED のステップと推移的依存先だけ保留し、独立ステップは最後まで進めて PAUSED（保留一覧つき）', async () => {
+    const h = dagHarness();
+    assert.equal(h.policy.completionPolicy, 'run-to-completion');
+    h.executor.handler = failingHandler(h, (id) => (id === 's2' ? inputRequired() : null));
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: diamond(h) });
+
+    assert.equal(res.status, 'paused');
+    assert.equal(res.reason, 'STEPS_DEFERRED', JSON.stringify(res));
+    assert.equal(res.runStatus, 'PAUSED');
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+    assert.deepEqual(h.executor.calls.map((c) => c.stepId), ['s1', 's2', 's5', 's6'], '依存先 s3 / s4 は起動せず、独立の s5 / s6 は完了させる');
+    assert.deepEqual([...res.completedStepIds].sort(), ['s1', 's5', 's6']);
+    assert.deepEqual(res.deferred, [
+      { stepId: 's2', reason: 'INPUT_REQUIRED' },
+      { stepId: 's3', reason: 'BLOCKED_BY_DEFERRED' },
+      { stepId: 's4', reason: 'BLOCKED_BY_DEFERRED' },
+    ]);
+    assert.equal(h.gate.calls, 0, '保留ステップがある間は品質ゲートへ進まない');
+    assert.notEqual(h.storage.runs.get(h.runId)?.status, 'VERIFYING');
+    assert.equal(res.checkpoint?.reason, 'dag-paused:STEPS_DEFERRED');
+    assert.match(res.checkpoint?.summary ?? '', /deferred=3 \(INPUT_REQUIRED=1, BLOCKED_BY_DEFERRED=2\)/);
+    h.storage.close();
+  });
+
+  it('保留中は G-RESULT 承認も要求しない（全ステップ完了時だけ従来どおり評価）', async () => {
+    const h = dagHarness();
+    h.executor.handler = failingHandler(h, (id) => (id === 's2' ? inputRequired() : null));
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: diamond(h), approvalGates: ['G-RESULT'] });
+    assert.equal(res.reason, 'STEPS_DEFERRED');
+    assert.equal(h.storage.approvals.listByRun(h.runId).length, 0, 'G-RESULT の承認要求を出さない');
+    h.storage.close();
+  });
+
+  it('Mode D の並列実行中でも、保留は該当ステップと依存先だけで、並列の独立ステップは完了する', async () => {
+    const h = dagHarness();
+    const [a, b, c, d] = independentSteps(h, 4);
+    const steps: DagStep[] = [a, b, { ...c, dependsOn: ['s1'] }, { ...d, dependsOn: ['s2'] }] as DagStep[];
+    h.executor.handler = failingHandler(h, (id) => (id === 's1' ? inputRequired() : null));
+    const res = await h.dag.run({ runId: h.runId, mode: 'D', steps });
+    assert.equal(res.reason, 'STEPS_DEFERRED');
+    assert.equal(res.effectiveMode, 'D');
+    assert.deepEqual([...res.completedStepIds].sort(), ['s2', 's4']);
+    assert.deepEqual(res.deferred, [
+      { stepId: 's1', reason: 'INPUT_REQUIRED' },
+      { stepId: 's3', reason: 'BLOCKED_BY_DEFERRED' },
+    ]);
+    h.storage.close();
+  });
+
+  it('再開: REPLAN 後に completedStepIds を渡すと保留ステップだけを再実行し、全完了で品質ゲートを通って SUCCEEDED', async () => {
+    const h = dagHarness();
+    const steps = diamond(h);
+    // `context.attempt` は run() ごとに 1 から数え直すため、再開をまたぐ呼出し回数はテスト側で数える
+    let s2Calls = 0;
+    h.executor.handler = failingHandler(h, (id) => (id === 's2' && (s2Calls += 1) === 1 ? inputRequired() : null));
+    const first = await h.dag.run({ runId: h.runId, mode: 'C', steps });
+    assert.equal(first.reason, 'STEPS_DEFERRED');
+    const firstCalls = h.executor.calls.length;
+
+    h.controller.transitionRun(h.runId, 'REPLAN');
+    const resumed = await h.dag.run({ runId: h.runId, mode: 'C', steps, completedStepIds: first.completedStepIds });
+    assert.equal(resumed.status, 'succeeded', JSON.stringify(resumed));
+    assert.equal(resumed.deferred, undefined);
+    assert.deepEqual(h.executor.calls.slice(firstCalls).map((c) => c.stepId), ['s2', 's3', 's4'], '完了済みは再実行せず、保留だった s2 と依存先だけ実行する');
+    assert.equal(h.gate.calls, 1);
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'SUCCEEDED');
+    h.storage.close();
+  });
+
+  it('再開しても入力待ちが続くなら、再び保留つきで PAUSED（無限ループせず、attempt 上限も緩めない）', async () => {
+    const h = dagHarness();
+    const steps = diamond(h);
+    h.executor.handler = failingHandler(h, (id) => (id === 's2' ? inputRequired() : null));
+    const first = await h.dag.run({ runId: h.runId, mode: 'C', steps });
+    h.controller.transitionRun(h.runId, 'REPLAN');
+    const second = await h.dag.run({ runId: h.runId, mode: 'C', steps, completedStepIds: first.completedStepIds });
+    assert.equal(second.reason, 'STEPS_DEFERRED');
+    assert.deepEqual(second.deferred?.map((d) => d.stepId), ['s2', 's3', 's4']);
+    h.storage.close();
+  });
+
+  it('保留可能な停止は INPUT_REQUIRED だけ（コードで固定）', async () => {
+    const { DEFERRABLE_HALT_REASONS } = await import('../../src/core/orchestrator/index.ts');
+    assert.deepEqual([...DEFERRABLE_HALT_REASONS], ['INPUT_REQUIRED']);
+  });
+
+  describe('安全系の停止は run-to-completion でも即座に全体停止（独立ステップを進めない）', () => {
+    const cases: { name: string; reason: string; handler: (h: DagHarness) => DagHarness['executor']['handler']; setup?: (h: DagHarness) => void; failover?: boolean }[] = [
+      { name: '使用制限で再ルーティング候補なし', reason: 'FAILOVER_UNAVAILABLE', handler: (h) => failingHandler(h, (id) => (id === 's1' ? { status: 'failed', attemptId: '', signal: QUOTA_SIGNAL, externalTerminationConfirmed: true } : null)) },
+      { name: '原因不明の失敗', reason: 'FAILURE_INSPECT', handler: (h) => failingHandler(h, (id) => (id === 's1' ? { status: 'failed', attemptId: '', signal: { message: 'segfault' }, externalTerminationConfirmed: true } : null)) },
+      { name: 'キャンセル', reason: 'STEP_CANCELLED', handler: (h) => failingHandler(h, (id) => (id === 's1' ? { status: 'failed', attemptId: '', signal: { status: 'cancelled' }, externalTerminationConfirmed: true } : null)) },
+      { name: '結果不明（例外）', reason: 'STEP_OUTCOME_UNKNOWN', handler: () => (step) => (step.stepId === 's1' ? Promise.reject(new Error('lost')) : Promise.resolve({ status: 'succeeded' })) },
+      { name: '終了未確認', reason: 'AWAITING_TERMINATION', handler: (h) => failingHandler(h, (id) => (id === 's1' ? { status: 'failed', attemptId: '', signal: { errorCode: 'test_failure' }, externalTerminationConfirmed: false } : null)) },
+      { name: '再委譲監査違反', reason: 'DELEGATION_AUDIT_VIOLATION', handler: () => () => ({ status: 'succeeded' }), setup: (h) => h.audit.violateOn.add('s1') },
+    ];
+    for (const c of cases) {
+      it(`${c.name} → ${c.reason}`, async () => {
+        const h = dagHarness();
+        c.setup?.(h);
+        h.executor.handler = c.handler(h);
+        const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 3) });
+        assert.equal(res.status === 'paused' || res.status === 'awaiting_termination', true, JSON.stringify(res));
+        assert.equal(res.reason, c.reason);
+        assert.equal(res.stepId, 's1');
+        assert.equal(res.deferred, undefined);
+        assert.deepEqual(h.executor.calls.map((x) => x.stepId), ['s1'], '独立ステップを起動しない');
+        assert.equal(h.gate.calls, 0);
+        h.storage.close();
+      });
+    }
+
+    it('保留が既にあっても、後続の安全系停止が優先され（reason は安全系）、保留一覧は添えるが品質ゲートへ進まない', async () => {
+      const h = dagHarness();
+      const steps = independentSteps(h, 4).map((s, i) => (i === 3 ? { ...s, dependsOn: ['s1'] } : s)) as DagStep[];
+      h.executor.handler = failingHandler(h, (id) =>
+        id === 's1' ? inputRequired() : id === 's2' ? { status: 'failed', attemptId: '', signal: QUOTA_SIGNAL, externalTerminationConfirmed: true } : null,
+      );
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps });
+      assert.equal(res.reason, 'FAILOVER_UNAVAILABLE');
+      assert.equal(res.stepId, 's2');
+      assert.deepEqual(res.deferred, [
+        { stepId: 's1', reason: 'INPUT_REQUIRED' },
+        { stepId: 's4', reason: 'BLOCKED_BY_DEFERRED' },
+      ]);
+      assert.deepEqual(h.executor.calls.map((x) => x.stepId), ['s1', 's2'], 's3 は起動しない');
+      assert.equal(h.gate.calls, 0);
+      h.storage.close();
+    });
+
+    it('品質ゲート不合格・承認ゲート未承認は従来どおり（保留が無いときの評価は変わらない）', async () => {
+      const h = dagHarness();
+      h.gate.verdict = { passed: false, reasons: ['not-run'] };
+      assert.equal((await h.dag.run({ runId: h.runId, mode: 'C', steps: chain(h, 2) })).reason, 'QUALITY_GATE_FAILED');
+      h.storage.close();
+      const g = dagHarness();
+      const blocked = await g.dag.run({ runId: g.runId, mode: 'E', steps: chain(g, 1) });
+      assert.equal(blocked.reason, 'APPROVAL_REQUIRED');
+      assert.equal(g.executor.calls.length, 0);
+      g.storage.close();
+    });
+
+    it('再試行予算を使い切った失敗（STEP_FAILED）も保留せず全体停止', async () => {
+      const h = dagHarness({ policy: { ...policy, maxAttemptsPerTask: 1 } });
+      h.executor.handler = failingHandler(h, (id) => (id === 's1' ? { status: 'failed', attemptId: '', signal: { errorCode: 'test_failure' }, externalTerminationConfirmed: true } : null));
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+      assert.equal(res.reason, 'STEP_FAILED', JSON.stringify(res));
+      assert.equal(res.deferred, undefined);
+      assert.equal(h.executor.calls.some((x) => x.stepId === 's2'), false);
+      h.storage.close();
+    });
+  });
+
+  describe('stepwise は従来の挙動（最初の停止で全体停止）', () => {
+    it('INPUT_REQUIRED で即停止し、独立ステップも依存先も起動せず、deferred を返さない', async () => {
+      const h = dagHarness({ policy: stepwisePolicy });
+      assert.equal(h.policy.completionPolicy, 'stepwise');
+      h.executor.handler = failingHandler(h, (id) => (id === 's2' ? inputRequired() : null));
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: diamond(h) });
+      assert.equal(res.status, 'paused');
+      assert.equal(res.reason, 'INPUT_REQUIRED');
+      assert.equal(res.stepId, 's2');
+      assert.equal(res.runStatus, 'PAUSED');
+      assert.deepEqual(res.details, ['failure=permission_or_input_required']);
+      assert.equal('deferred' in res, false, '従来の返却値に deferred キーを足さない');
+      assert.deepEqual(h.executor.calls.map((c) => c.stepId), ['s1', 's2']);
+      assert.deepEqual(res.completedStepIds, ['s1']);
+      assert.equal(res.checkpoint?.reason, 'dag-paused:INPUT_REQUIRED');
+      assert.equal(h.gate.calls, 0);
+      h.storage.close();
+    });
+
+    it('並列（Mode D）でも新規起動を止め、実行中の子の終了を待って従来どおり返す', async () => {
+      const h = dagHarness({ policy: stepwisePolicy });
+      const steps = independentSteps(h, 3);
+      h.executor.handler = failingHandler(h, (id) => (id === 's1' ? inputRequired() : null));
+      const res = await h.dag.run({ runId: h.runId, mode: 'D', steps });
+      assert.equal(res.reason, 'INPUT_REQUIRED');
+      assert.equal('deferred' in res, false);
+      assert.equal(h.executor.calls.some((c) => c.stepId === 's3'), false, '停止後は新規起動しない');
+      h.storage.close();
+    });
+  });
+
+  it('保留一覧・結果・永続化したチェックポイントに秘密値が残らない（ステップ ID に混ざった値も伏せ字化）', async () => {
+    const h = dagHarness();
+    const [a, b, c] = independentSteps(h, 3);
+    const secretId = `s-Authorization: Bearer ${SECRET}`;
+    const steps: DagStep[] = [a, { ...b, stepId: secretId }, { ...c, stepId: 's3-dep', dependsOn: [secretId] }] as DagStep[];
+    h.executor.handler = failingHandler(h, (id) => (id === secretId ? inputRequired() : null));
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps });
+    assert.equal(res.reason, 'STEPS_DEFERRED');
+    assert.equal(res.deferred?.length, 2);
+    assert.ok(!JSON.stringify(res).includes(SECRET), JSON.stringify(res));
+    assert.ok(!allPersistedText(h).includes(SECRET));
+    h.storage.close();
+  });
+});

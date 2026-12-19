@@ -2824,6 +2824,18 @@ describe('AO-026 独立レビュー R7: 返却境界は、埋め込まれたト�
     }
   });
 
+  it('R8-3 範囲の内側の空白で語をつなぐ: 引用値の空白の後ろの断片を、両返却経路で残さない', async () => {
+    for (const input of ["token=' 'tail", "password=' 'tail"]) {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        const out = handoff.decisions[1] ?? '';
+        assert.match(out, /^\[REDACTED(?::[A-Z_]+)?\]$/, `${label}: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+        assert.equal(redactReturnedText(out), out, `${label}: 冪等 ${JSON.stringify(out)}`);
+      }
+    }
+  });
+
   it('redactReturnedText: 通常の語・ファイル名・識別子は残す', () => {
     const plain = 'Add redactReturnedText to src/core/orchestrator/dag-runner.ts and run npm test';
     assert.equal(redactReturnedText(plain), plain);

@@ -2170,6 +2170,12 @@ describe('AO-025 独立レビュー Round 6', () => {
     'buildprivat' + 'eyJ' + 'AAAA.BBBB.CCCC',
     'buildT_O_K_E_N=demo',
     'buildp-w-d:demo',
+    // R9: JSON エスケープ空白を挟むキー名（文字としてのバックスラッシュ）・小文字の WSL ホームパス
+    'buildtoken\\t=demo',
+    'buildpwd\\u0020:demo',
+    'buildsecret\\n\\r=demo',
+    'build/mnt/c/users/demo/file',
+    'build/MNT/C/USERS/demo/file',
   ];
   const leaked = (text: string): string[] => [...BODIES.filter((t) => text.includes(t) || text.includes(t.slice(4, 24))), ...overlapping.filter((t) => text.includes(t))];
 

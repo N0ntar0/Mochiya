@@ -257,10 +257,18 @@ const UNBOUNDED_FORMS: readonly RegExp[] = [
   /(?:authorization|cookie)[ \t]*:/i,
   /\/home\/[^/\s"'`]+/,
   /\/Users\/[^/\s"'`]+/,
+  /\/mnt\/[A-Za-z]\/Users\/[^/\s"'`]+/i,
   /\/root(?=\/|$|["'`])/,
 ];
 /** `redactText` の `key=value` / `key: value` 検出と同じく、キー名に使える文字の並び（区切り `:` `=` の直前）。 */
 const KEY_BEFORE_SEPARATOR = /[A-Za-z0-9_.-]+(?=[:=])/g;
+/**
+ * 各位置から始まる部分を `redactText` で検査するときの長さ。既知形式の検出に必要な先頭部分（最長でも `github_pat_` + 16 文字・
+ * 認証情報付き URL の短い値など）より十分長く、1 語あたりの検査量を語の長さ × 64 に抑える。窓の末尾で切れることによる過剰な検出は許容する。
+ */
+const SCAN_WINDOW = 64;
+/** `redactText` の規則のうち、AKIA・AIza・16 進以外が検出に必要とする記号（区切り・キーと値の区切り・パス・メール・引用符）。 */
+const SCAN_RELEVANT_CHAR = /[-_.:=@/\\"'`]/;
 /** これより長い空白なしの語は検査せず秘密値とみなす（1 語あたりの検査量の上限。不透明な長い値は安全側に倒す）。 */
 const MAX_SCANNED_WORD = 256;
 
@@ -280,14 +288,23 @@ function hasSensitiveKeyBeforeSeparator(word: string): boolean {
 
 /**
  * 空白を含まない語に、既知のトークン形式・秘密キーの値が埋め込まれているか。`redactText` の既知形式は直前の文字で除外されることがある
- * （`buildghp_…`・`buildAIza…` 等）ため、語全体の `redactText` に加えて、前後条件を外した形式と、正規化したキー名を検査する。
+ * （`buildghp_…`・`buildAIza…` 等）ため、語全体の `redactText` に加えて、前後条件を外した形式・正規化したキー名・
+ * 各位置から始まる長さ 64 の部分を検査する（`redactText` の規則を列挙だけに頼らない）。
  * 過剰な検出（`task-implementation` が `sk-…` に見える等）は許容し、取りこぼしを許容しない。
  */
 export function hasEmbeddedSecret(word: string): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
   if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
-  return hasSensitiveKeyBeforeSeparator(word);
+  if (hasSensitiveKeyBeforeSeparator(word)) return true;
+  // 上の形式の列挙で拾えない規則（エスケープ空白を挟むキー名など）も、各位置から始まる部分を `redactText` で直接検査して拾う。
+  // 記号を含まない英数字だけの語で `redactText` が変える形式（AKIA・AIza・16 進）は前後条件を外した形式で検査済みのため省く
+  if (!SCAN_RELEVANT_CHAR.test(word)) return false;
+  for (let i = 1; i < word.length; i += 1) {
+    const part = word.slice(i, i + SCAN_WINDOW);
+    if (redactText(part) !== part) return true;
+  }
+  return false;
 }
 
 /** 自由文の伏せ字化。`redactText` の後、既知形式が埋め込まれた語を語ごと伏せる（返却境界用。共通の `redactText` は変えない）。 */

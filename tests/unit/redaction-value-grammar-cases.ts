@@ -138,6 +138,8 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R2', name: 'H2: `--key=` の引用の値 + `:` + 引用（連結）', input: '--password="a":"two CANARYZQ"', secrets: ['CANARYZQ', 'two'] },
   { area: '独立レビュー R2', name: 'H2: `:` のあとに空白が続く連結', input: 'token: "a":"two CANARYZQ" tail', secrets: ['CANARYZQ', 'two'] },
   { area: '独立レビュー R2', name: 'M1: 引数全体を囲む外側の引用符の中の --key=value のあとに、CLI の引用連結（H4 の維持）', input: 'run "--password=abc,\\"one CANARYZQ\\""', secrets: ['CANARYZQ', 'one'] },
+  { area: '独立レビュー R2', name: 'M1 の限界: 外側の引用符の閉じの直後が `:` でも、連結として読む（シェルの語と区別できない）', input: '" -token\tQ":dZQ', secrets: ['dZQ'] },
+  { area: '独立レビュー R2', name: 'M1 の限界: 外側の引用符の閉じの直後が改行でも、連結として読む', input: '"\t-Password\td"\ndZQ"', secrets: ['dZQ'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),

@@ -1290,43 +1290,73 @@ function isAfterClosingQuoteCode(code: number): boolean {
 }
 
 /**
- * コマンドライン引数の語で、外側の引用符の閉じの直後に来る文字（入力の終わり・`,` `;` `)` `]` `}`。引用符・バックスラッシュ・英数字・空白・`:` は含めない）。
- * 空白・改行・`:` が続く形（`" -token Q":x` / `"-Password d"` + 改行）は、シェルの語としての連結と区別できないので、連結として読む（取りこぼさない）。
+ * 各位置を**囲む**引用区画（開きの引用符がその位置より前にあり、同じ行の中で閉じるもの）の、閉じ引用符の位置（なければ -1）。行の先頭から 1 回だけ左から右へ読み、
+ * 開いている区画の種類（`"` / `'`）と開きのバックスラッシュの個数（深さ）を追う。開いている区画の中の別の種類の引用符・深さの違う引用符は、内容として読む
+ * （`cmd --quote '"' --password abc` の `'"'` の `"` は区画を開かない）。閉じは、同じ種類で、直前のバックスラッシュの個数が `isMatchingCloserRun` を満たす引用符。
+ * 改行で区画を捨てる（行をまたいで閉じる区画は、囲むものとして扱わない）。区画ごとに中の位置を 1 回だけ埋めるので、線形時間（AO-027 独立レビュー R3）。
+ * 値の読み（`createWordReader`）は、囲まれた位置から始まるとき、その閉じ引用符で終える（直後が何であっても。`["--password=abc", "--verbose"]` の `abc` の直後）。
  */
-function isCliAfterClosingQuoteCode(code: number): boolean {
-  return Number.isNaN(code) || code === 44 || code === 59 || code === 41 || code === 93 || code === 125;
+function quoteEnclosures(text: string): Int32Array {
+  const n = text.length;
+  const closers = new Int32Array(n).fill(-1);
+  let openKind = 0;
+  let openRun = 0;
+  let openAt = -1;
+  let i = 0;
+  while (i < n) {
+    const code = text.charCodeAt(i);
+    if (code === 10) {
+      openAt = -1;
+      i += 1;
+      continue;
+    }
+    let quoteAt = -1;
+    let run = 0;
+    if (code === 92) {
+      const bs = backslashRunEnd(text, i);
+      const next = text.charCodeAt(bs);
+      if (next === 34 || next === 39) {
+        quoteAt = bs;
+        run = bs - i;
+      } else {
+        i = bs;
+        continue;
+      }
+    } else if (code === 34 || code === 39) {
+      quoteAt = i;
+    } else {
+      i += 1;
+      continue;
+    }
+    const quote = text.charCodeAt(quoteAt);
+    if (openAt === -1) {
+      // 語の文字の直後で、`:` の直前の引用符（`secret": x` のキーの閉じ引用符。開きが行の途中で切れている）は、区画を開かない
+      if (run === 0 && i > 0 && isWordChar(text.charCodeAt(i - 1)) && text.charCodeAt(quoteAt + 1) === 58) {
+        i = quoteAt + 1;
+        continue;
+      }
+      openKind = quote;
+      openRun = run;
+      openAt = quoteAt;
+    } else if (quote === openKind && isMatchingCloserRun(run, openRun)) {
+      for (let k = openAt + 1; k < quoteAt; k += 1) closers[k] = quoteAt;
+      openAt = -1;
+    }
+    i = quoteAt + 1;
+  }
+  return closers;
 }
 
 /**
- * 引用符ごとの「同じ行の、その位置より前にある同じ種類・同じ深さ（直前のバックスラッシュの個数。31 まで）の引用符の個数の偶奇」。
- * 奇数なら、その引用符は行の中の文字列を閉じる引用符である可能性が高い（`{"msg":"x password=abc","user":"y"}` の `abc` の直後の `"`）。
+ * 引用区画の中身（引用符を除く）が、キー走査（`scanKeyValueRanges`）が引用付きのキーとして読める名前（先頭が英字・`_`、続きが英数字・`_`・`.`・`-`。バックスラッシュ 1 個を先頭に許す）で、
+ * かつ秘密キーか。値の読みが、引用区画の直後の `:` をキーと値の区切りとして値を終えてよいかの判定で、キー走査と同じ文法・同じ関数を使う
+ * （記号・空白を含む名前や、伏せ済みの `[REDACTED]` は、キー走査が回収しないので、区切りとしない。AO-027 独立レビュー R3-H2）。
  */
-function quoteParityOf(text: string): Uint8Array {
-  const n = text.length;
-  const parity = new Uint8Array(n);
-  const counts = new Uint8Array(64);
-  let run = 0;
-  for (let i = 0; i < n; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 92) {
-      run += 1;
-      continue;
-    }
-    if (code === 34 || code === 39) {
-      const cls = Math.min(run, 31) * 2 + (code === 39 ? 1 : 0);
-      parity[i] = counts[cls]!;
-      counts[cls] = counts[cls]! ^ 1;
-    } else if (code === 10) {
-      counts.fill(0);
-    }
-    run = 0;
-  }
-  return parity;
-}
-
-/** 引用区画の中身が、秘密キーの名前（またはすでに伏せたキーの名前 `[REDACTED]`。再適用で結果を変えない）か。 */
-function isKeyLikeSegment(content: string): boolean {
-  return content === REDACTED || isSensitiveTextKey(content);
+function isScannerKeyContent(content: string): boolean {
+  let k = content.charCodeAt(0) === 92 ? 1 : 0;
+  if (k >= content.length || !isIdentStart(content.charCodeAt(k))) return false;
+  for (k += 1; k < content.length; k += 1) if (!isIdentChar(content.charCodeAt(k))) return false;
+  return isSensitiveTextKey(content);
 }
 
 /** 値の読み方。`read` が値の終端（排他的）を返し、`segments` は引用符の区画を 1 つ以上読んだか。 */
@@ -1358,50 +1388,33 @@ const WORD_SCAN_BUDGET_FLOOR = 4096;
 function createWordReader(text: string, facts: QuoteFacts): WordReader {
   const n = text.length;
   let budget = WORD_SCAN_BUDGET_FACTOR * n + WORD_SCAN_BUDGET_FLOOR;
-  let parity: Uint8Array | undefined;
+  let enclosures: Int32Array | undefined;
+  /** 位置 `pos` を囲む引用区画の閉じ引用符の位置（なければ -1）。 */
+  const enclosureOf = (pos: number): number => (enclosures ??= quoteEnclosures(text))[pos] ?? -1;
 
   type Scan = { end: number; segments: boolean; leadingEnd: number; coreEnd: number; sawEscaped: boolean; special: boolean; spans: number[] };
 
-  /** 引用区画 `[start, end)` の中身（開きと閉じの引用符・バックスラッシュを除く）。 */
-  const segmentContent = (start: number, end: number): string => text.slice(start, end).replace(/^\\*["']/, '').replace(/\\*["']$/, '');
-
-  /** 位置 `pos` の直前が、引用符・バックスラッシュではない文字か（引用符の連なり・エスケープの連なりの中ではなく、未引用の語の直後。コマンドライン引数の語で、外側の引用符の閉じを判定する条件）。 */
-  const followsUnquotedChar = (pos: number): boolean => {
-    const before = text.charCodeAt(pos - 1);
-    return pos > 0 && before !== 34 && before !== 39 && before !== 92;
+  /** 引用区画 `[start, end)` の中身（開きと閉じの引用符を除く）。バックスラッシュの列は、先頭から 1 回・閉じ引用符から逆向きに 1 回だけ数える（正規表現の後戻りで 2 乗時間にならない）。 */
+  const segmentContent = (start: number, end: number): string => {
+    let a = start;
+    while (a < end && text.charCodeAt(a) === 92) a += 1;
+    a += 1;
+    let b = end - 1;
+    if (b <= a) return '';
+    while (b > a && text.charCodeAt(b - 1) === 92) b -= 1;
+    return text.slice(a, b);
   };
 
   /** 閉じ引用符の探し方 `tier` で 1 回読む。 */
   const scan = (from: number, mode: WordMode, unclosedLeading: 'end' | 'none', tier: QuoteTier): Scan => {
-    // 語の先頭より前に、同じ種類・同じ深さの引用符の開きが奇数個あるか（語が、行の中の文字列に囲まれているか）。語の中で最初に現れる同じ種類の引用符の、直前までの個数の偶奇。クラスごとに 1 回だけ求める
-    const startOdd = new Map<number, boolean>();
-    const enclosedAtStart = (quoteAt: number): boolean => {
-      let run = 0;
-      while (quoteAt - 1 - run >= 0 && text.charCodeAt(quoteAt - 1 - run) === 92) run += 1;
-      const cls = Math.min(run, 31) * 2 + (text.charCodeAt(quoteAt) === 39 ? 1 : 0);
-      let known = startOdd.get(cls);
-      if (known === undefined) {
-        known = false;
-        for (let k = from; k <= quoteAt; k += 1) {
-          const c = text.charCodeAt(k);
-          if (c !== 34 && c !== 39) continue;
-          let r = 0;
-          while (k - 1 - r >= 0 && text.charCodeAt(k - 1 - r) === 92) r += 1;
-          if (Math.min(r, 31) * 2 + (c === 39 ? 1 : 0) === cls) {
-            known = parity![k] === 1;
-            break;
-          }
-        }
-        startOdd.set(cls, known);
-      }
-      return known;
-    };
     // コマンドライン引数の値（`--key value` の `cli`、`--key=value` の `cliEq`）は、空白だけで終わるシェルの語。閉じない先頭の引用符は、`cli` ではただの文字、`cliEq` では入力の終わりまで（キーの値と同じ）
     const cliLike = mode === 'cli' || mode === 'cliEq';
     const result: Scan = { end: from, segments: false, leadingEnd: -1, coreEnd: -1, sawEscaped: false, special: false, spans: [] };
     let i = from;
     let segmentEnd = -1;
     let segmentStart = -1;
+    // 値の先頭が、同じ行で閉じる引用区画の中にあるとき（`["--password=abc", "--verbose"]` の `abc`）、値はその区画の閉じ引用符で終わる（直後が何であっても）
+    const limit = enclosureOf(from);
     while (i < n) {
       const code = text.charCodeAt(i);
       if (isIfsCode(code) || (mode === 'key' && isKeyStopCode(code)) || (mode === 'scheme' && isSchemeStopCode(code))) break;
@@ -1409,7 +1422,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       // 引用区画の中身が秘密キーの名前のときに限る（そのキーの値は、キーの規則が別に集める）。そうでなければ、`password="one":"two"` のように連結した値の続き
       if (code === 58 && i === segmentEnd && !cliLike) {
         const after = text.charCodeAt(i + 1);
-        if ((Number.isNaN(after) || isIfsCode(after) || after === 34 || after === 39 || after === 92) && isKeyLikeSegment(segmentContent(segmentStart, segmentEnd))) break;
+        if ((Number.isNaN(after) || isIfsCode(after) || after === 34 || after === 39 || after === 92) && isScannerKeyContent(segmentContent(segmentStart, segmentEnd))) break;
       }
       let quoteAt = -1;
       if (code === 92) {
@@ -1439,6 +1452,11 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         continue;
       }
       // 引用符（`i` から `quoteAt` までがバックスラッシュ）
+      if (quoteAt === limit) {
+        // 値を囲む引用区画の閉じ引用符（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）
+        i = quoteAt;
+        break;
+      }
       const leading = i === from;
       if (!leading && budget <= 0) {
         // 引用区画を読む費用の上限を超えた: 値を短く切らず、安全側で入力の終わりまでを値とする（秘密値の範囲を短縮しない。引用符は行をまたいで対になるため、行末では切らない）
@@ -1454,14 +1472,6 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         spanStart = quoteAt;
       }
       if (quotedEnd !== -1) {
-        // 行の中の文字列を閉じる引用符（引数全体を囲む外側の引用符）は、コマンドライン引数の語でも新しい引用区画の開きにしない（`["--password=abc", "--verbose"]`）
-        if (!leading) {
-          parity ??= quoteParityOf(text);
-          if (parity[quoteAt] === 1 && (cliLike ? isCliAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && followsUnquotedChar(i) && enclosedAtStart(quoteAt) : isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)))) {
-            i = quoteAt;
-            break;
-          }
-        }
         result.segments = true;
         result.spans.push(spanStart, quotedEnd);
         if (leading) result.leadingEnd = quotedEnd;
@@ -1477,13 +1487,9 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         result.special = true;
         return result;
       }
-      // 値の途中で閉じない引用符。行の中の文字列を閉じる引用符（直後が区切り・空白・行末）なら、キー・スキームの値は引用符の手前（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）で終える。
+      // 値の途中で閉じない引用符。直後が英数字・`_` 以外なら、キー・スキームの値は引用符の手前（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）で終える。
       // そうでなければ（`abc"def` / `abc\"def`）ただの文字として続ける（コマンドライン引数は、位置を問わずただの文字）
-      if (
-        cliLike
-          ? isCliAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && followsUnquotedChar(i) && (parity ??= quoteParityOf(text))[quoteAt] === 1 && enclosedAtStart(quoteAt)
-          : isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))
-      ) {
+      if (!cliLike && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) {
         i = quoteAt;
         break;
       }
@@ -1508,6 +1514,18 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       } else hi = mid - 1;
     }
     return found !== -1 && pos < spans[found * 2 + 1]!;
+  };
+
+  /** 昇順の区画のうち、開始が `pos` 以上の最初のものの添字（なければ区画の数）。 */
+  const spanLowerBound = (spans: readonly number[], pos: number): number => {
+    let lo = 0;
+    let hi = spans.length / 2;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (spans[mid * 2]! >= pos) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo;
   };
 
   /** 昇順の区画のうち、位置 `pos` で始まるものの添字（なければ -1）。 */
@@ -1540,7 +1558,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
 
   // 語の途中から読んでも、引用区画の外から始めれば終端が同じ（`Bearer　a` + `Bearer　a` + … の空白なしの連続で、スキームごとに末尾まで読んで 2 乗時間になるのを避ける）。
   // 直前の読みの語（終端と、読み方ごとの引用区画の一覧）を覚えて、その語の引用区画の外から始まる読みに使う。語の先頭が引用符・バックスラッシュ・`:` のときは使わない
-  type Run = { from: number; to: number; firstSegment: number; spanLists: number[][] };
+  type Run = { from: number; to: number; firstSegment: number; limit: number; spanLists: number[][] };
   const runs: Record<WordMode, Run | undefined> = { key: undefined, scheme: undefined, cli: undefined, cliEq: undefined };
   const reader: WordReader = {
     segments: false,
@@ -1570,18 +1588,17 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         run !== undefined &&
         from >= run.from &&
         from < run.to &&
+        // 値を囲む引用区画が同じ（閉じ引用符で終わる読みを、別の区画の中の読みに使い回さない）
+        run.limit === enclosureOf(from) &&
         (quoteStart ? leadingSpanEnd !== -1 : !run.spanLists.some((spans) => insideSpans(spans, from))) &&
         // 引用区画の直後の `:` から始まる読みは、元の読みの `:` の規則（引用区画の直後）と違う
         !(first === 58 && run.spanLists.some((spans) => spanEndsAt(spans, from)))
       ) {
+        // 位置 `from` 以降で最初に始まる引用区画（昇順の区画の下限を二分探索で求める。区画が多い語で、読みごとに先頭から探して 2 乗時間にならない）
         let firstAfter = -1;
         for (const spans of run.spanLists) {
-          for (let k = 0; k < spans.length; k += 2) {
-            if (spans[k]! >= from) {
-              firstAfter = firstAfter === -1 ? spans[k]! : Math.min(firstAfter, spans[k]!);
-              break;
-            }
-          }
+          const at = spanLowerBound(spans, from);
+          if (at * 2 < spans.length) firstAfter = firstAfter === -1 ? spans[at * 2]! : Math.min(firstAfter, spans[at * 2]!);
         }
         reader.segments = firstAfter !== -1;
         reader.leadingEnd = leadingSpanEnd;
@@ -1610,7 +1627,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       reader.leadingEnd = best.leadingEnd;
       reader.coreEnd = best.coreEnd;
       budget -= best.end - from + 1;
-      if (!special && best.end > from) runs[mode] = { from, to: best.end, firstSegment: -1, spanLists };
+      if (!special && best.end > from) runs[mode] = { from, to: best.end, firstSegment: -1, limit: enclosureOf(from), spanLists };
       return best.end;
     },
   };

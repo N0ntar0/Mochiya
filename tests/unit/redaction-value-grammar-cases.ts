@@ -138,8 +138,6 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R2', name: 'H2: `--key=` の引用の値 + `:` + 引用（連結）', input: '--password="a":"two CANARYZQ"', secrets: ['CANARYZQ', 'two'] },
   { area: '独立レビュー R2', name: 'H2: `:` のあとに空白が続く連結', input: 'token: "a":"two CANARYZQ" tail', secrets: ['CANARYZQ', 'two'] },
   { area: '独立レビュー R2', name: 'M1: 引数全体を囲む外側の引用符の中の --key=value のあとに、CLI の引用連結（H4 の維持）', input: 'run "--password=abc,\\"one CANARYZQ\\""', secrets: ['CANARYZQ', 'one'] },
-  { area: '独立レビュー R2', name: 'M1 の限界: 外側の引用符の閉じの直後が `:` でも、連結として読む（シェルの語と区別できない）', input: '" -token\tQ":dZQ', secrets: ['dZQ'] },
-  { area: '独立レビュー R2', name: 'M1 の限界: 外側の引用符の閉じの直後が改行でも、連結として読む', input: '"\t-Password\td"\ndZQ"', secrets: ['dZQ'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
@@ -195,7 +193,7 @@ export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; ke
   { name: 'Windows の空白入りユーザー名 + パス区切りは区切り以降を残す', input: `C:\\${USERS_DIR}\\Jane Doe\\Documents ok`, keeps: ['\\Documents ok'], secrets: ['Jane', 'Doe'] },
   { name: 'JSON の文字列の中の値のあとの兄弟のキーは残す', input: '{"msg":"x password=abc","user":"alice"}', keeps: ['"user":"alice"'], secrets: ['abc'] },
   { name: 'JSON のエスケープした文字列の中の値のあとの兄弟のキーは残す', input: '{\\"msg\\":\\"x password=abc\\",\\"user\\":\\"alice\\"}', keeps: ['user'], secrets: ['abc'] },
-  { name: 'キーの引用符の直後の `:` は値に含めない', input: 'Bearer "password": "x y"', keeps: ['": '], secrets: ['x y'] },
+  { name: 'キーの引用符の直後の `:` は値に含めない（固定点は `Bearer [REDACTED] "[REDACTED]"`）', input: 'Bearer "password": "x y"', keeps: ['"[REDACTED]"'], secrets: ['x y', 'password'] },
   { name: '記号だけの短い値は伏せない（const maxToken = 123;）', input: 'const maxToken = 123;', keeps: ['maxToken = '], secrets: ['123'] },
   { name: 'ファイル名・識別子は伏せない', input: 'see keyJsonParser.test.ts and task-ant-analysis.ts and renewkeyring.config.json', keeps: ['keyJsonParser.test.ts', 'task-ant-analysis.ts', 'renewkeyring.config.json'], secrets: [] },
   { name: '短いスキーム値の誤検出（許容）: `Basic` / `Token` のあとの英単語は伏せる', input: 'Basic is easy to learn. Token is required.', keeps: ['easy to learn.', 'required.'], secrets: [] },

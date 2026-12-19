@@ -368,7 +368,8 @@ describe('AO-026 R1 HIGH-2: 埋め込まれたスキームが後続の認証ス�
   it('直後が秘密キー（key: value / key=value / "key": "value"）でも、キーと値を 1 つの値として伏せる', () => {
     assertRedacted('buildToken password: DEMOVALUE', 'buildToken [REDACTED] [REDACTED]', ['DEMOVALUE']);
     assertRedacted('buildToken token=DEMOVALUE end', 'buildToken [REDACTED] end', ['DEMOVALUE']);
-    assertRedacted('buildBearer "password": "oneUniqueX twoUniqueY"', 'buildBearer "[REDACTED]": "[REDACTED]"', ['oneUniqueX', 'twoUniqueY']);
+    // 引用区画直後の `:` で値を終えるのは、キー走査と同じ文法でキーとして読める区画だけ（AO-027 R3-H2）。1 回目は `"[REDACTED]": "[REDACTED]"` で、伏せ済みの `[REDACTED]` はキーとして読まないので、固定点は次の形
+    assertRedacted('buildBearer "password": "oneUniqueX twoUniqueY"', 'buildBearer [REDACTED] "[REDACTED]"', ['oneUniqueX', 'twoUniqueY']);
     assertRedacted('Basic client_secret="oneUniqueX twoUniqueY" end', 'Basic [REDACTED] end', ['oneUniqueX', 'twoUniqueY']);
   });
 

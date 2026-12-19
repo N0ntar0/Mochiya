@@ -85,7 +85,7 @@ describe('AO-027: 値の範囲が文法どおりに決まる（出力そのも�
     ['短い Bearer 値', 'buildBearer ab', 'buildBearer [REDACTED]'],
     ['記号だけの短い値は伏せない', 'Token = 1', 'Token = [REDACTED]'],
     ['行の中の文字列を閉じる引用符で終える', '{"msg":"x password=abc","user":"alice"}', '{"msg":"x password=[REDACTED]","user":"alice"}'],
-    ['キーの直後の `:` は値に含めない', 'Bearer "password": "x"', 'Bearer "[REDACTED]": "[REDACTED]"'],
+    ['キーの直後の `:` は値に含めない（固定点）', 'Bearer "password": "x"', 'Bearer [REDACTED] "[REDACTED]"'],
     ['Windows の空白入りユーザー名（名・姓）のあとの文章は残す', `C:\\${U}\\Jane Doe completed tests successfully`, '<HOME> completed tests successfully'],
     ['Windows の空白入りユーザー名 + 区切り', `C:\\${U}\\Jane Mary Doe\\Documents ok`, '<HOME>\\Documents ok'],
     ['L1: 短いスキーム値の誤検出は仕様どおり（`Basic` / `Token` のあとの英単語）', 'Basic is easy to learn. Token is required.', 'Basic [REDACTED] easy to learn. Token [REDACTED] required.'],

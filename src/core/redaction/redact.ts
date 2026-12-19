@@ -75,63 +75,82 @@ const URL_USERINFO_AT = /[^\s/:@]+:[^\s/@]+@/y;
 
 /** 行頭のヘッダー風 `Name:` 接頭辞。名前が秘密キーのときだけ値を読む（非秘密行の未閉引用符で後続行を飛ばさない）。 */
 const HEADER_PREFIX = /^([ \t]*)([A-Za-z][A-Za-z0-9_-]*)([ \t]*:[ \t]*)/gm;
-/**
- * ヘッダー値本体: 引用符付き複数行（行中埋め込み含む）・多重エスケープ引用符・折り返し継続行（RFC 7230 obs-fold）を一括で消費する。
- * 引用符が閉じていない場合は `[^\r\n]` へフォールバックして行末まで安全に消費する（HIGH-1）。
- */
-const HEADER_VALUE_AT =
-  /(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])+(?:\r?\n[ \t]+(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])*)*/y;
 
-/** 行頭・行中を問わない `Authorization:` / `Proxy-Authorization:` ヘッダー（大文字小文字不問・複数行引用値・折り返し継続行含む）。 */
-const AUTH_HEADER =
-  /(?<![A-Za-z0-9_-])((?:proxy-)?authorization)([ \t]*:[ \t]*(?:\r?\n[ \t]+)?)((?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])+(?:\r?\n[ \t]+(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])*)*)/gi;
+/**
+ * 行頭・行中を問わない `Authorization:` / `Proxy-Authorization:` ヘッダーの接頭辞（大文字小文字不問）。
+ * 値（複数行引用値・折り返し継続行を含む）は `readHeaderValueEnd` が線形時間で読む。グループは、名前・コロンと直後の空白・折り返しの先頭。
+ */
+const AUTH_HEADER_PREFIX = /(?<![A-Za-z0-9_-])((?:proxy-)?authorization)([ \t]*:[ \t]*)((?:\r?\n[ \t]+)?)/gi;
 
 /** 引用符で囲まれた Cookie / Set-Cookie ヘッダー（大文字小文字不問）。閉じ引用符までを伏せて後続の URL 等を保つ。 */
 const QUOTED_INLINE_COOKIE = /(["'`])((?:set-)?cookie)([ \t]*:[ \t]*)([^\r\n]*?)\1/gi;
 
-/** 行頭以外（`log COOKIE: sid=first;\n pref=FoldedProbe` 等）の未引用 Cookie ヘッダー。引用内改行および折り返し継続行を含む。 */
-const INLINE_COOKIE =
-  /(?<![A-Za-z0-9_-])((?:set-)?cookie)([ \t]*:[ \t]*)((?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])+(?:\r?\n[ \t]+(?:\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\r\n])*)*)/gi;
+/** 行頭以外（`log COOKIE: sid=first;\n pref=FoldedProbe` 等）の未引用 Cookie ヘッダーの接頭辞。値は `readHeaderValueEnd` が読む（引用内改行および折り返し継続行を含む）。 */
+const INLINE_COOKIE_PREFIX = /(?<![A-Za-z0-9_-])((?:set-)?cookie)([ \t]*:[ \t]*)()/gi;
 
 /**
- * `Bearer` / `Basic` / `Token` スキーム。引用符付き（複数行・多重エスケープ・小文字スキーム含む）・単独の値・
- * 改行で折り返された継続トークンを伏せる。未引用の `basic` / `token` 小文字は英文との衝突を避け、ヘッダー規則が担う。
+ * `Bearer` / `Basic` / `Token` スキームの語（大文字小文字不問）と直後の空白。値は `redactAuthSchemes` が読む。
  * 直前に英数字が付いた形（`buildBearer demo`）も対象にするため語境界は要求しない（過剰な伏せ字化は許容する）。
  */
-const AUTH_SCHEME =
-  /(?:([Bb][Ee][Aa][Rr][Ee][Rr]|Basic|BASIC|Token|TOKEN)([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;()<>]{3,}(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*)|([Bb][Aa][Ss][Ii][Cc]|[Tt][Oo][Kk][Ee][Nn])([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))/g;
+const AUTH_SCHEME_WORD = /(bearer|basic|token)([ \t]+)/gi;
+/** スキームの直後の未引用の値（空白・引用符・区切りを含まない 3 文字以上）。 */
+const AUTH_UNQUOTED_VALUE = /[^\s"'`,;()<>]{3,}/y;
+/** 未引用の値が、改行で折り返された継続トークン（行末まで）を伴う場合の続き。 */
+const AUTH_VALUE_CONTINUATION = /(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*/y;
+/** 値の位置に別の認証スキーム（語 + 空白 + 何らかの値）が続く形。 */
+const AUTH_SCHEME_NEXT = /(bearer|basic|token)[ \t]+(?=\S)/iy;
+/**
+ * 値の位置に、値を伴うコマンドライン引数（`--password abc`）が続く形。オプション名は小文字のケバブ形式に限る
+ * （`-` で始まる大文字混じりの語は、実際のトークンであって秘密語を含むだけの可能性があるため、スキームの値として消費する）。
+ */
+const CLI_OPTION_NEXT = /(--?[a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?=[ \t]+[^\s-])/y;
+/** 値の位置に、`key:` / `key=` 形式の秘密キーが続く形（キーは引用符なし）。 */
+const KEY_NEXT = /[A-Za-z_][A-Za-z0-9_.-]*(?=[:=])/y;
+/** 引用符付きの値が識別子だけのキー（`"password"` / `\"password\"`）である形。 */
+const QUOTED_KEY = /^\\*["']([A-Za-z_][A-Za-z0-9_.-]*)\\*["']$/;
 
 /** `--password abc` / `-token abc` 形式のコマンドライン引数。 */
 const CLI_FLAG = /(^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']+)/gm;
 
 /**
- * 既知のトークン形式。いずれも直前の文字を条件にしない（`build_ghp_…` のように英数字が直接付いた形も伏せる）。
+ * 既知のトークン形式。接頭辞が固有のものは直前の文字を条件にしない（`build_ghp_…` のように英数字が直接付いた形も伏せる）。
  * 一致範囲は未置換の原文に対してすべて集め、重なる範囲を統合してから一括で置換する（`redactKnownTokens`）。
  * 形式を足すときは、実在する形式の接頭辞と長さに基づき、通常の識別子・ファイル名と衝突しない範囲に絞る。
+ *
+ * ここに並べるのは、接頭辞の文字がすべて本体の文字種に含まれる形式だけである。そうでない形式は、前の一致の本体の途中から
+ * 次の開始位置が現れる（`ghp_AAAA…ghp_BBBB…`）ため、一致が重なる範囲を飛ばさないよう下の専用の列挙で扱う。
+ * 接頭辞が本体の文字種に含まれる形式では、本体の途中から始まる一致の終端は先頭の一致と同じになるので、順に探すだけで漏れない。
  */
 const TOKEN_PATTERNS: readonly RegExp[] = [
-  // Anthropic: `sk-ant-api03-…`。接頭辞が固有なので前後を問わない
-  /sk-ant-[A-Za-z0-9_-]{8,}/g,
-  // OpenAI のプロジェクト・サービスアカウント・管理キー。`risk-admin-panel` 等との衝突を避け、先頭 60 文字以内に数字を含み 20 文字以上のものに限る
-  /sk-(?:proj|svcacct|admin)-(?=[A-Za-z0-9_-]{0,60}[0-9])[A-Za-z0-9_-]{20,}/g,
+  // Anthropic: 単独の語として現れるときは `sk-ant-` + 8 文字以上（従来どおり）
+  /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{8,}/g,
+  // Anthropic: 英数字・`_`・`-` が直接付いた形は、実在する構造（`sk-ant-api03-` / `sk-ant-admin01-` / `sk-ant-sid01-` 等、小文字 2〜10 字 + 数字 2 桁 + `-`）
+  // を要求する。`task-ant-analysis.ts` のような通常のファイル名を壊さず、`build` + 実在形式は伏せる
+  /sk-ant-[a-z]{2,10}[0-9]{2}-[A-Za-z0-9_-]{8,}/g,
   // 汎用 `sk-`: 単独の語として現れるときは 10 文字以上（従来どおり）。
   /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{10,}/g,
-  // 英数字が直接付いた旧形式（`sk-` + 48 文字程度のランダムな英数字）。`task-implementation-plan` や `task-<16 進の ID>` 等を壊さないよう、
-  // 区切りを含まず、先頭 60 文字以内に数字・大文字・小文字をすべて含む 32 文字以上に限る
-  /sk-(?=[A-Za-z0-9]{0,60}[0-9])(?=[A-Za-z0-9]{0,60}[A-Z])(?=[A-Za-z0-9]{0,60}[a-z])[A-Za-z0-9]{32,}/g,
-  /gh[pousr]_[A-Za-z0-9]{16,}/g,
   /github_pat_[A-Za-z0-9_]{16,}/g,
   /xox[abprsoe]?-[A-Za-z0-9-]{8,}/g,
   /AIza[0-9A-Za-z_-]{20,}/g,
 ];
 
-/** AKIA は固定長のため、先頭が重なる形（`AKIAAKIA…`）の取りこぼしを避けるよう先読みで全開始位置を列挙する。 */
-const AKIA_AT = /(?=(AKIA[0-9A-Z]{16}))/g;
+/**
+ * 先頭が重なる形（`ghp_AAAA…ghp_BBBB…`）の取りこぼしを避けるよう、先読みで全開始位置を列挙する形式。
+ * 本体は `_` で終わるため、開始位置ごとの本体は重ならず、全体の走査量は入力長に比例する。
+ * AKIA は固定長で、本体が接頭辞の文字種に含まれるため、`AKIAAKIA…` の途中から始まる形も別の開始位置として拾う。
+ */
+const ENUMERATED_TOKEN_PATTERNS: readonly RegExp[] = [/(?=(gh[pousr]_[A-Za-z0-9]{16,}))/g, /(?=(AKIA[0-9A-Z]{16}))/g];
 
-/** デコードした JWT ヘッダーの先頭（`{"alg":` / `{"typ":` / `{"kid":` 等。最初のキーまでを見る）。 */
-const JWT_HEADER_DECODED = /^\{"[A-Za-z0-9_$.-]{1,24}"\s*:/;
-/** ヘッダーの判定に使う先頭の文字数（デコードして最初のキーまで読めれば足りる。長いヘッダーでも検査量を一定にする）。 */
-const JWT_HEADER_PROBE = 48;
+/** OpenAI のプロジェクト・サービスアカウント・管理キーの接頭辞。本体は `scanKeyBodies` が区画全体を線形に走査して判定する。 */
+const OPENAI_SCOPED_PREFIX = /sk-(?:proj|svcacct|admin)-/g;
+/**
+ * 英数字が直接付いた旧形式（`sk-` + 48 文字程度のランダムな英数字）の開始位置。`task-implementation-plan` や `task-<16 進の ID>` 等を壊さないよう、
+ * 区切りを含まず、数字・大文字・小文字をすべて含む 32 文字以上に限る。先読みで全開始位置を列挙する（本体は `-` で終わるため区画は重ならない）。
+ */
+const OPENAI_LEGACY_AT = /(?=(sk-[A-Za-z0-9]{32,}))/g;
+
+/** デコードした先頭の JSON キーを判定するために読む base64url の文字数（これを超える長さのキーは、判定できないものとして保守的に JWT とみなす）。 */
+const JWT_HEADER_PROBE = 64;
 
 type TokenRange = { start: number; end: number; jwt: boolean };
 
@@ -139,17 +158,54 @@ function isBase64UrlCode(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 45;
 }
 
-/** `text[start..end)` が JWT ヘッダー（`eyJ` + base64url で、デコードすると `{"<キー>":` で始まる）か。 */
+function isDigitCode(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+/**
+ * デコードした JWT ヘッダーの先頭が、JSON オブジェクトの最初の文字列キー（`{"<キー>"` + 空白 + `:`）か。
+ * キーは印字可能な ASCII（`"` と `\` を除く）とエスケープ列で、長さは問わない（`{"https://example.org/key":1,…}` も JWT）。
+ * 読んだ範囲でキーも `:` も確定しないとき、`truncated`（検査の上限で打ち切った）なら判定できないものとして JWT とみなし、
+ * ヘッダー全体を読み切っていたなら不完全な JSON として JWT とみなさない。
+ */
+function isJwtHeaderPrefix(decoded: string, truncated: boolean): boolean {
+  const n = decoded.length;
+  if (n < 2 || decoded.charCodeAt(0) !== 123 /* { */ || decoded.charCodeAt(1) !== 34 /* " */) return false;
+  let i = 2;
+  for (;;) {
+    if (i >= n) return truncated;
+    const code = decoded.charCodeAt(i);
+    if (code === 34) break;
+    if (code === 92 /* \ */) {
+      if (i + 1 >= n) return truncated;
+      const next = decoded[i + 1] ?? '';
+      if (!'"\\/bfnrtu'.includes(next)) return false;
+      i += 2;
+      continue;
+    }
+    if (code < 0x20 || code > 0x7e) return false;
+    i += 1;
+  }
+  i += 1;
+  while (i < n && ' \t\r\n'.includes(decoded[i] ?? '')) i += 1;
+  if (i >= n) return truncated;
+  return decoded.charCodeAt(i) === 58 /* : */;
+}
+
+/** `text[start..end)` が JWT ヘッダー（`eyJ` + base64url で、デコードすると JSON オブジェクトの最初の文字列キーで始まる）か。 */
 function isJwtHeader(text: string, start: number, end: number): boolean {
   if (end - start < 3 + 4) return false;
-  const probe = text.slice(start, Math.min(end, start + JWT_HEADER_PROBE));
-  return JWT_HEADER_DECODED.test(Buffer.from(probe, 'base64url').toString('latin1'));
+  const truncated = end - start > JWT_HEADER_PROBE;
+  const probe = text.slice(start, truncated ? start + JWT_HEADER_PROBE : end);
+  return isJwtHeaderPrefix(Buffer.from(probe, 'base64url').toString('latin1'), truncated);
 }
 
 /**
  * JWT（`ヘッダー.ペイロード.署名`）の範囲を線形時間で列挙する。ヘッダーは base64url の区画（直前に英数字が付いていてもよい）の
  * 末尾側にある `eyJ` から始まる部分で、`isJwtHeader` を満たすものに限る（`keyJsonParser.test.ts` のような名前を JWT とみなさない）。
- * 区画は高々 3 回しか読まず、1 区画内の `eyJ` ごとの判定は先頭の一定長だけを見る。
+ * 区画は、先頭として・ペイロードとして・署名として高々 3 回しか読まず、1 区画内の `eyJ` ごとの判定は先頭の一定長だけを見る。
+ * 一致したあとも次の区画から検査を続ける（署名の区画が次の JWT のヘッダーを兼ねる `JWT1.JWT2…` の連なりの断片を残さない）。
+ * 重なる候補は、呼び出し側が範囲統合で 1 つにまとめる。
  */
 function findJwtRanges(text: string): TokenRange[] {
   const n = text.length;
@@ -166,23 +222,60 @@ function findJwtRanges(text: string): TokenRange[] {
       continue;
     }
     const headEnd = segmentEnd(i);
-    const payloadStart = headEnd + 1;
-    const payloadEnd = text.charCodeAt(headEnd) === 46 ? segmentEnd(payloadStart) : -1;
-    if (payloadEnd - payloadStart >= 4 && text.charCodeAt(payloadEnd) === 46) {
-      const signatureEnd = segmentEnd(payloadEnd + 1);
-      let found = -1;
-      for (let p = i; p + 2 < headEnd && found === -1; p += 1) {
-        if (text.charCodeAt(p) === 101 /* e */ && text.charCodeAt(p + 1) === 121 /* y */ && text.charCodeAt(p + 2) === 74 /* J */ && isJwtHeader(text, p, headEnd)) found = p;
-      }
-      if (found !== -1) {
-        ranges.push({ start: found, end: signatureEnd, jwt: true });
-        i = signatureEnd;
-        continue;
+    if (text.charCodeAt(headEnd) === 46) {
+      const payloadStart = headEnd + 1;
+      const payloadEnd = segmentEnd(payloadStart);
+      if (payloadEnd - payloadStart >= 4 && text.charCodeAt(payloadEnd) === 46) {
+        let found = -1;
+        for (let p = i; p + 2 < headEnd && found === -1; p += 1) {
+          if (text.charCodeAt(p) === 101 /* e */ && text.charCodeAt(p + 1) === 121 /* y */ && text.charCodeAt(p + 2) === 74 /* J */ && isJwtHeader(text, p, headEnd)) found = p;
+        }
+        if (found !== -1) ranges.push({ start: found, end: segmentEnd(payloadEnd + 1), jwt: true });
       }
     }
     i = headEnd;
   }
   return ranges;
+}
+
+/**
+ * OpenAI の `sk-proj-` / `sk-svcacct-` / `sk-admin-` の範囲を列挙する。本体（英数字・`_`・`-` の区画）の全体を線形に走査し、
+ * 20 文字以上で数字を 1 文字以上含むものに限る（`risk-admin-panel` 等との衝突を避ける。数字の位置は問わない）。
+ * 本体の途中から始まる一致は本体が部分列になり終端も同じなので、区画の終端まで飛ばして 2 乗時間を避ける。
+ */
+function findOpenAiScopedKeyRanges(text: string, ranges: TokenRange[]): void {
+  const n = text.length;
+  OPENAI_SCOPED_PREFIX.lastIndex = 0;
+  for (let m = OPENAI_SCOPED_PREFIX.exec(text); m !== null; m = OPENAI_SCOPED_PREFIX.exec(text)) {
+    const bodyStart = m.index + m[0].length;
+    let end = bodyStart;
+    let hasDigit = false;
+    while (end < n) {
+      const code = text.charCodeAt(end);
+      if (!isBase64UrlCode(code)) break;
+      if (isDigitCode(code)) hasDigit = true;
+      end += 1;
+    }
+    if (hasDigit && end - bodyStart >= 20) ranges.push({ start: m.index, end, jwt: false });
+    OPENAI_SCOPED_PREFIX.lastIndex = Math.max(end, m.index + 1);
+  }
+}
+
+/** 旧形式 `sk-` + 英数字の本体（32 文字以上）のうち、数字・大文字・小文字をすべて含むものの範囲を列挙する。本体の全体を線形に走査する。 */
+function findOpenAiLegacyKeyRanges(text: string, ranges: TokenRange[]): void {
+  for (const match of text.matchAll(OPENAI_LEGACY_AT)) {
+    const token = match[1] ?? '';
+    let digit = false;
+    let upper = false;
+    let lower = false;
+    for (let i = 3; i < token.length && !(digit && upper && lower); i += 1) {
+      const code = token.charCodeAt(i);
+      if (isDigitCode(code)) digit = true;
+      else if (code >= 65 && code <= 90) upper = true;
+      else lower = true;
+    }
+    if (digit && upper && lower) ranges.push({ start: match.index, end: match.index + token.length, jwt: false });
+  }
 }
 
 /**
@@ -194,7 +287,11 @@ function redactKnownTokens(text: string): string {
   for (const pattern of TOKEN_PATTERNS) {
     for (const match of text.matchAll(pattern)) ranges.push({ start: match.index, end: match.index + match[0].length, jwt: false });
   }
-  for (const match of text.matchAll(AKIA_AT)) ranges.push({ start: match.index, end: match.index + (match[1] ?? '').length, jwt: false });
+  for (const pattern of ENUMERATED_TOKEN_PATTERNS) {
+    for (const match of text.matchAll(pattern)) ranges.push({ start: match.index, end: match.index + (match[1] ?? '').length, jwt: false });
+  }
+  findOpenAiScopedKeyRanges(text, ranges);
+  findOpenAiLegacyKeyRanges(text, ranges);
   if (ranges.length === 0) return text;
 
   ranges.sort((a, b) => a.start - b.start || b.end - a.end);
@@ -603,19 +700,293 @@ function redactKeyValues(text: string): string {
   return out + text.slice(cursor);
 }
 
+/** 引用符の位置に関する事実。引用符付きの値の探索を、閉じる引用符がないときに 1 回も走査せず失敗させるために使う。 */
+type QuoteFacts = {
+  /** エスケープされていない `"` の最後の位置（なければ -1）。奇数個のバックスラッシュの直後の引用符はエスケープ済みとみなす。 */
+  lastUnescapedDouble: number;
+  /** エスケープされていない `'` の最後の位置（なければ -1）。 */
+  lastUnescapedSingle: number;
+  /** 直前がバックスラッシュである `"` / `'` の最後の位置（なければ -1）。 */
+  lastBackslashedQuote: number;
+};
+
+function quoteFactsOf(text: string): QuoteFacts {
+  const facts: QuoteFacts = { lastUnescapedDouble: -1, lastUnescapedSingle: -1, lastBackslashedQuote: -1 };
+  let run = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 92) {
+      run += 1;
+      continue;
+    }
+    if (code === 34 || code === 39) {
+      if (run % 2 === 0) {
+        if (code === 34) facts.lastUnescapedDouble = i;
+        else facts.lastUnescapedSingle = i;
+      }
+      if (run > 0) facts.lastBackslashedQuote = i;
+    }
+    run = 0;
+  }
+  return facts;
+}
+
+function backslashRunEnd(text: string, from: number): number {
+  let i = from;
+  while (i < text.length && text.charCodeAt(i) === 92) i += 1;
+  return i;
+}
+
+/**
+ * `i` から始まる引用符付きの値の終端（排他的）を返す。引用符付きでなければ -1。次の 3 形式（優先順）を線形時間で読む。
+ * - 多重エスケープ引用符 `\\+["']` から、直前がバックスラッシュの次の引用符まで（改行を含む）
+ * - `"…"` / `'…'`（`\` は次の 1 文字を飲み込む。改行を含む）
+ * 閉じる引用符がないときは、位置ごとの走査を繰り返さず `QuoteFacts` で即座に -1 にする。
+ */
+function matchQuotedAt(text: string, i: number, facts: QuoteFacts): number {
+  const n = text.length;
+  const code = text.charCodeAt(i);
+  if (code === 92) {
+    const bs = backslashRunEnd(text, i);
+    const quote = bs < n ? text.charCodeAt(bs) : -1;
+    if ((quote !== 34 && quote !== 39) || facts.lastBackslashedQuote < bs + 2) return -1;
+    for (let k = bs + 2; k < n; k += 1) {
+      const c = text.charCodeAt(k);
+      if ((c === 34 || c === 39) && text.charCodeAt(k - 1) === 92) return k + 1;
+    }
+    return -1;
+  }
+  if ((code === 34 && facts.lastUnescapedDouble > i) || (code === 39 && facts.lastUnescapedSingle > i)) {
+    for (let k = i + 1; k < n; k += 1) {
+      const c = text.charCodeAt(k);
+      if (c === 92) k += 1;
+      else if (c === code) return k + 1;
+    }
+  }
+  return -1;
+}
+
+/** `\r?\n[ \t]+`（折り返し継続行の先頭）が `i` から始まるなら、その直後の位置を返す。なければ -1。 */
+function foldEndAt(text: string, i: number): number {
+  let k = i;
+  if (text.charCodeAt(k) === 13) k += 1;
+  if (text.charCodeAt(k) !== 10) return -1;
+  k += 1;
+  const blank = k;
+  while (k < text.length && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k += 1;
+  return k > blank ? k : -1;
+}
+
+/** 行末（CR / LF）または入力の終わりまで、引用符付きの値（改行を含みうる）を 1 つのまとまりとして読み進める。 */
+function skipHeaderItems(text: string, from: number, facts: QuoteFacts): number {
+  const n = text.length;
+  let i = from;
+  while (i < n) {
+    const code = text.charCodeAt(i);
+    if (code === 13 || code === 10) break;
+    if (code === 92 || code === 34 || code === 39) {
+      const quotedEnd = matchQuotedAt(text, i, facts);
+      if (quotedEnd !== -1) {
+        i = quotedEnd;
+        continue;
+      }
+      // 閉じない引用符の列は、連続するバックスラッシュを 1 つずつ試さず、まとめて読み飛ばす（どの位置から試しても結果は同じ）
+      i = code === 92 ? backslashRunEnd(text, i) : i + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * ヘッダー値の終端（排他的）。引用符付き複数行（行中埋め込み含む）・多重エスケープ引用符・折り返し継続行（RFC 7230 obs-fold）を一括で消費する。
+ * 引用符が閉じていない場合は行末まで安全に消費する（HIGH-1）。値が空なら `from` を返す。入力長に対して線形時間で終わる（MEDIUM-1）。
+ */
+function readHeaderValueEnd(text: string, from: number, facts: QuoteFacts): number {
+  let i = skipHeaderItems(text, from, facts);
+  if (i === from) return from;
+  for (let fold = foldEndAt(text, i); fold !== -1; fold = foldEndAt(text, i)) i = skipHeaderItems(text, fold, facts);
+  return i;
+}
+
+/**
+ * ヘッダーの接頭辞（名前・コロンと空白・折り返し）に一致した位置から値を探す。値が空のときは、正規表現の後戻りと同じ順で
+ * 空白・タブ 1 文字を値の先頭として読み直す（折り返しの空白が 2 文字以上ならその最後の 1 文字、なければコロンの後の空白の最後の 1 文字）。
+ * 値がなければ null。`valueStart` は伏せ字化する範囲の始まり。
+ */
+function headerValueRange(text: string, nameStart: number, name: string, colonPart: string, foldPart: string, facts: QuoteFacts): { valueStart: number; valueEnd: number } | null {
+  const afterPrefix = nameStart + name.length + colonPart.length + foldPart.length;
+  const end = readHeaderValueEnd(text, afterPrefix, facts);
+  if (end > afterPrefix) return { valueStart: afterPrefix, valueEnd: end };
+  const isBlank = (code: number): boolean => code === 32 || code === 9;
+  const retry =
+    foldPart.length >= 2 && isBlank(foldPart.charCodeAt(foldPart.length - 2))
+      ? afterPrefix - 1
+      : isBlank(colonPart.charCodeAt(colonPart.length - 1))
+        ? nameStart + name.length + colonPart.length - 1
+        : -1;
+  return retry === -1 ? null : { valueStart: retry, valueEnd: readHeaderValueEnd(text, retry, facts) };
+}
+
+/** `Authorization:` / `Proxy-Authorization:` ヘッダーの値を伏せる（部分的に伏せ済みの値は再度伏せる。全体が伏せ済みなら変えない）。 */
+function redactAuthHeaders(text: string): string {
+  const facts = quoteFactsOf(text);
+  let out = '';
+  let cursor = 0;
+  AUTH_HEADER_PREFIX.lastIndex = 0;
+  for (let m = AUTH_HEADER_PREFIX.exec(text); m !== null; m = AUTH_HEADER_PREFIX.exec(text)) {
+    const [, name = '', colonPart = '', foldPart = ''] = m;
+    const range = headerValueRange(text, m.index, name, colonPart, foldPart, facts);
+    if (range === null) {
+      AUTH_HEADER_PREFIX.lastIndex = m.index + 1;
+      continue;
+    }
+    AUTH_HEADER_PREFIX.lastIndex = range.valueEnd;
+    if (isFullyRedactedValue(text.slice(range.valueStart, range.valueEnd))) continue;
+    out += text.slice(cursor, range.valueStart) + REDACTED;
+    cursor = range.valueEnd;
+  }
+  return out + text.slice(cursor);
+}
+
+/** 行頭以外の未引用 `Cookie:` / `Set-Cookie:` ヘッダーの値を伏せる。引用符で囲まれた Cookie（`"Cookie: …"`）の伏せ字化済みの値は変えない。 */
+function redactInlineCookies(text: string): string {
+  const facts = quoteFactsOf(text);
+  let out = '';
+  let cursor = 0;
+  INLINE_COOKIE_PREFIX.lastIndex = 0;
+  for (let m = INLINE_COOKIE_PREFIX.exec(text); m !== null; m = INLINE_COOKIE_PREFIX.exec(text)) {
+    const [, name = '', colonPart = ''] = m;
+    const range = headerValueRange(text, m.index, name, colonPart, '', facts);
+    if (range === null) {
+      INLINE_COOKIE_PREFIX.lastIndex = m.index + 1;
+      continue;
+    }
+    INLINE_COOKIE_PREFIX.lastIndex = range.valueEnd;
+    const value = text.slice(range.valueStart, range.valueEnd);
+    if (isFullyRedactedValue(value)) continue;
+    const prev = m.index > 0 ? text[m.index - 1] : '';
+    if ((prev === "'" || prev === '"' || prev === '`') && value.startsWith(`${REDACTED}${prev}`)) continue;
+    out += text.slice(cursor, range.valueStart) + REDACTED;
+    cursor = range.valueEnd;
+  }
+  return out + text.slice(cursor);
+}
+
+/** 認証スキームの語のうち、小文字・混在（`basic` / `token` 等）は引用符付きの値だけを対象にする（英文との衝突を避ける）。 */
+function isUnquotedAuthScheme(word: string): boolean {
+  return /^bearer$/i.test(word) || word === 'Basic' || word === 'BASIC' || word === 'Token' || word === 'TOKEN';
+}
+
+/**
+ * 認証スキームの直後の値が、別の規則が値まで扱う形か。
+ * - 別の認証スキーム・値を伴う秘密のコマンドライン引数: `'defer'`（スキームはこの値を消費せず、後続の規則（次のスキーム・`CLI_FLAG`）が値の終端まで伏せる）。
+ * - 秘密キー（`password: abc` / `"token": "abc"`）: `end`（キーと値の終端まで 1 つの値として消費する）。
+ * そのまま消費すると、`buildToken` の直後の語（別のスキーム・オプション名・キー名）だけが伏せられ、その後ろの本来の値が残る。
+ * 該当しなければ null。
+ */
+function otherRuleHandling(text: string, valueStart: number, valueEnd: number, quoted: boolean): 'defer' | { end: number } | null {
+  /**
+   * `sep`（`:` / `=`）の後ろの値の終端。値がなければ null。値は同じ行にあるものに限る（次の行の値は行頭のヘッダー規則が
+   * 行末まで伏せるため、ここで消費して取りこぼしを作らない）。
+   */
+  const keyValueEnd = (sep: number): number | null => {
+    let start = sep + 1;
+    for (;;) {
+      const code = text.charCodeAt(start);
+      if (code === 32 || code === 9) start += 1;
+      else if (code === 92 && matchEscapedSpace(text, start) !== -1) start = matchEscapedSpace(text, start);
+      else break;
+    }
+    // 値の位置に別のスキームが続くときは、そのスキームの規則（継続行を含む）に任せる
+    AUTH_SCHEME_NEXT.lastIndex = start;
+    if (AUTH_SCHEME_NEXT.test(text)) return null;
+    const end = readValueEnd(text, start);
+    return end > start ? end : null;
+  };
+  if (quoted) {
+    const key = QUOTED_KEY.exec(text.slice(valueStart, valueEnd))?.[1];
+    if (key === undefined || !isSensitiveTextKey(key)) return null;
+    const sep = skipSpaceOrEscapedSpace(text, valueEnd);
+    const end = text[sep] === ':' || text[sep] === '=' ? keyValueEnd(sep) : null;
+    return end === null ? null : { end };
+  }
+  AUTH_SCHEME_NEXT.lastIndex = valueStart;
+  const next = AUTH_SCHEME_NEXT.exec(text);
+  if (next !== null) {
+    const after = text.charCodeAt(valueStart + next[0].length);
+    return isUnquotedAuthScheme(next[1] ?? '') || after === 34 || after === 39 || after === 92 ? 'defer' : null;
+  }
+  CLI_OPTION_NEXT.lastIndex = valueStart;
+  const flag = CLI_OPTION_NEXT.exec(text)?.[1];
+  if (flag !== undefined && isSensitiveTextKey(flag)) return 'defer';
+  KEY_NEXT.lastIndex = valueStart;
+  const key = KEY_NEXT.exec(text)?.[0];
+  if (key === undefined || !isSensitiveTextKey(key)) return null;
+  const end = keyValueEnd(valueStart + key.length);
+  return end === null ? null : { end };
+}
+
+/**
+ * `Bearer` / `Basic` / `Token` スキームの値を伏せる。引用符付き（複数行・多重エスケープ・小文字スキーム含む）・単独の値・
+ * 改行で折り返された継続トークンを伏せる。未引用の `basic` / `token` 小文字は英文との衝突を避け、ヘッダー規則が担う。
+ * 値の位置に別の認証スキーム・秘密のコマンドライン引数・秘密キーが続くときは、その規則に任せる（`deferredToOtherRule`）。
+ */
+function redactAuthSchemes(text: string): string {
+  const facts = quoteFactsOf(text);
+  let out = '';
+  let cursor = 0;
+  AUTH_SCHEME_WORD.lastIndex = 0;
+  for (let m = AUTH_SCHEME_WORD.exec(text); m !== null; m = AUTH_SCHEME_WORD.exec(text)) {
+    const valueStart = m.index + m[0].length;
+    let valueEnd = matchQuotedAt(text, valueStart, facts);
+    const quoted = valueEnd !== -1;
+    let handling: ReturnType<typeof otherRuleHandling> = null;
+    if (quoted) {
+      handling = otherRuleHandling(text, valueStart, valueEnd, true);
+    } else if (isUnquotedAuthScheme(m[1] ?? '')) {
+      AUTH_UNQUOTED_VALUE.lastIndex = valueStart;
+      const word = AUTH_UNQUOTED_VALUE.exec(text)?.[0];
+      if (word !== undefined) {
+        valueEnd = valueStart + word.length;
+        AUTH_VALUE_CONTINUATION.lastIndex = valueEnd;
+        const continuation = AUTH_VALUE_CONTINUATION.exec(text)?.[0] ?? '';
+        // 折り返された継続行を伴う値は、全体を 1 つの値として伏せる（後続の規則は継続行を扱わない）
+        if (continuation === '') handling = otherRuleHandling(text, valueStart, valueEnd, false);
+        valueEnd += continuation.length;
+      }
+    }
+    if (handling === 'defer') {
+      AUTH_SCHEME_WORD.lastIndex = valueStart;
+      continue;
+    }
+    if (handling !== null) valueEnd = Math.max(valueEnd, handling.end);
+    if (valueEnd === -1) {
+      AUTH_SCHEME_WORD.lastIndex = m.index + 1;
+      continue;
+    }
+    out += text.slice(cursor, valueStart) + maskValue(text.slice(valueStart, valueEnd));
+    cursor = valueEnd;
+    AUTH_SCHEME_WORD.lastIndex = valueEnd;
+  }
+  return out + text.slice(cursor);
+}
+
 /** `HEADER_PREFIX` に一致した秘密ヘッダーの値を伏せる（複数行引用値・折り返し継続行・部分伏せ字の再検査を含む）。 */
 function redactHeaderLines(text: string): string {
+  const facts = quoteFactsOf(text);
   let out = '';
   let cursor = 0;
   for (const match of text.matchAll(HEADER_PREFIX)) {
     const [whole, , name = ''] = match;
     const valueStart = match.index + whole.length;
     if (match.index < cursor || !isSensitiveTextKey(name)) continue;
-    HEADER_VALUE_AT.lastIndex = valueStart;
-    const value = HEADER_VALUE_AT.exec(text)?.[0];
-    if (value === undefined || value.trim() === '' || isFullyRedactedValue(value)) continue;
+    const valueEnd = readHeaderValueEnd(text, valueStart, facts);
+    const value = text.slice(valueStart, valueEnd);
+    if (value === '' || value.trim() === '' || isFullyRedactedValue(value)) continue;
     out += text.slice(cursor, valueStart) + REDACTED;
-    cursor = valueStart + value.length;
+    cursor = valueEnd;
   }
   return out + text.slice(cursor);
 }
@@ -628,28 +999,12 @@ export function redactText(text: string): string {
   out = redactUrlUserinfo(out);
 
   // 引用符付き複数行 Bearer/Basic/Token（小文字スキーム含む）および Authorization ヘッダーを先に処理する（H1）
-  out = out.replace(AUTH_HEADER, (match, name: string, sep: string, value: string) => {
-    if (isFullyRedactedValue(value)) return match;
-    return `${name}${sep}${REDACTED}`;
-  });
-  out = out.replace(
-    AUTH_SCHEME,
-    (_m, s1: string | undefined, sp1: string | undefined, v1: string | undefined, s2: string | undefined, sp2: string | undefined, v2: string | undefined) => {
-      const scheme = s1 ?? s2 ?? '';
-      const space = sp1 ?? sp2 ?? ' ';
-      const value = v1 ?? v2 ?? '';
-      return `${scheme}${space}${maskValue(value)}`;
-    },
-  );
+  out = redactAuthHeaders(out);
+  out = redactAuthSchemes(out);
 
   out = redactHeaderLines(out);
   out = out.replace(QUOTED_INLINE_COOKIE, (_m, quote: string, name: string, sep: string) => `${quote}${name}${sep}${REDACTED}${quote}`);
-  out = out.replace(INLINE_COOKIE, (match, name: string, sep: string, value: string, offset: number, full: string) => {
-    if (isFullyRedactedValue(value)) return match;
-    const prev = offset > 0 ? full[offset - 1] : '';
-    if ((prev === "'" || prev === '"' || prev === '`') && value.startsWith(`${REDACTED}${prev}`)) return match;
-    return `${name}${sep}${REDACTED}`;
-  });
+  out = redactInlineCookies(out);
 
   out = out.replace(CLI_FLAG, (match, pre: string, flag: string, space: string, value: string) => {
     if (!isSensitiveTextKey(flag)) return match;

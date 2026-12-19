@@ -294,3 +294,261 @@ describe('AO-026: 性能（ReDoS 対策。約 64 KiB の入力が実用的な時
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// 独立レビュー R1（PR #60）の指摘 HIGH-1〜4 / MEDIUM-1〜2 / LOW-1 の回帰テスト
+// ---------------------------------------------------------------------------
+
+/** 伏せ字の直後に英数字・`_` の断片が残っていないこと（`[REDACTED:API_KEY]_QRST…` のような取りこぼしを検出する）。 */
+function assertNoFragmentAfterMark(output: string): void {
+  assert.ok(!/\[REDACTED(?::[A-Z_]+)?\][A-Za-z0-9_]/.test(output), `fragment after mark: ${JSON.stringify(output)}`);
+}
+
+/** 期待どおりの出力になり、秘密値が残らず、再適用しても変わらないこと。 */
+function assertRedacted(input: string, expected: string, secrets: readonly string[]): void {
+  const out = redactText(input);
+  assert.equal(out, expected, `input: ${JSON.stringify(input)}`);
+  for (const secret of secrets) assert.ok(!out.includes(secret), `leaked ${JSON.stringify(secret)} in ${JSON.stringify(out)}`);
+  assertNoFragmentAfterMark(out);
+  assert.equal(redactText(out), out, `冪等: ${JSON.stringify(input)}`);
+}
+
+/** JWT ヘッダー（JSON）から `base64url(ヘッダー).eyJhIjoxfQ.TAILSIGNATURE` を組み立てる（ペイロードは `{"a":1}`）。 */
+function jwtWithHeader(header: string, prefix = ''): string {
+  return `${prefix}${Buffer.from(header, 'utf8').toString('base64url')}.eyJhIjoxfQ.TAILSIGNATURE`;
+}
+
+describe('AO-026 R1 HIGH-1: 同じ形式の一致が重なっても、後続のトークンを残さない', () => {
+  const GH_A = 'ghp' + '_' + 'ABCDEFGHIJKLMNOP';
+  const GH_B = 'ghp' + '_' + 'QRSTUVWXYZ123456';
+  const GH_C = 'gho' + '_' + 'abcdefghijklmnop' + '7890';
+  const LEGACY_A = 'sk' + '-' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV';
+  const LEGACY_B = 'sk' + '-' + 'zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE';
+
+  it('GitHub トークンが連なる形（先頭が前の本体の末尾と重なる）を 1 つにまとめる', () => {
+    assertRedacted(`build${GH_A}${GH_B}`, `build${API_KEY}`, ['QRSTUVWXYZ123456', 'ABCDEFGHIJKLMNOP']);
+    assertRedacted(`build${GH_A}${GH_B}${GH_C}`, `build${API_KEY}`, ['QRSTUVWXYZ123456', '7890']);
+    assertRedacted(`x ${GH_A}${GH_B} y`, `x ${API_KEY} y`, ['QRSTUVWXYZ123456']);
+  });
+
+  it('旧形式の sk- が連なる形（`-` が前の本体を終わらせ、次の開始位置が重なる）でも後続を残さない', () => {
+    assertRedacted(`build${LEGACY_A}${LEGACY_B}`, `build${API_KEY}`, ['zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE', 'tS6rQ5pO4nM3lK2jI1hG0fE']);
+  });
+
+  it('どの形式でも、同じ形式を 2 つ連結しても 1 つにまとまる', () => {
+    for (const token of [GITHUB, GITHUB_OAUTH, GITHUB_PAT, AWS, SLACK, GOOGLE, ANTHROPIC, OPENAI_PROJECT, OPENAI_LEGACY]) {
+      assertRedacted(`build${token}${token}`, `build${API_KEY}`, [token.slice(-12)]);
+    }
+    assertRedacted(`build${JWT}${JWT}`, `build${JWT_MARK}`, ['SigPart_abc-DEF123']);
+  });
+});
+
+describe('AO-026 R1 HIGH-2: 埋め込まれたスキームが後続の認証スキーム・オプション・キーの値を消費しない', () => {
+  it('buildToken の直後に別のスキーム（未引用・複数行引用・エスケープ引用符）が続いても、その値を伏せる', () => {
+    assertRedacted('buildToken Bearer DEMOVALUE', 'buildToken Bearer [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('buildToken Bearer "oneUniqueX\ntwoUniqueY"', 'buildToken Bearer "[REDACTED]"', ['oneUniqueX', 'twoUniqueY']);
+    assertRedacted('buildToken Bearer \\"oneUniqueX twoUniqueY\\"', 'buildToken Bearer [REDACTED]', ['oneUniqueX', 'twoUniqueY']);
+    assertRedacted('buildToken Basic DEMOVALUE', 'buildToken Basic [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('Token Token Bearer DEMOVALUE', 'Token Token Bearer [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('buildBearer Basic Zm9vOmJhcg==', 'buildBearer Basic [REDACTED]', ['Zm9vOmJhcg==']);
+  });
+
+  it('直後が小文字のスキーム + 引用符付きの値でも、その値を伏せる', () => {
+    assertRedacted('buildToken token "oneUniqueX twoUniqueY"', 'buildToken token "[REDACTED]"', ['oneUniqueX', 'twoUniqueY']);
+  });
+
+  it('直後が秘密のコマンドライン引数でも、その値を伏せる', () => {
+    assertRedacted('buildToken --password DEMOVALUE', 'buildToken --password [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('buildBearer --api-key DEMOVALUE next', 'buildBearer --api-key [REDACTED] next', ['DEMOVALUE']);
+    assertRedacted('Token -token "oneUniqueX twoUniqueY" end', 'Token -token "[REDACTED]" end', ['oneUniqueX', 'twoUniqueY']);
+  });
+
+  it('直後が秘密キー（key: value / key=value / "key": "value"）でも、キーと値を 1 つの値として伏せる', () => {
+    assertRedacted('buildToken password: DEMOVALUE', 'buildToken [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('buildToken token=DEMOVALUE end', 'buildToken [REDACTED] end', ['DEMOVALUE']);
+    assertRedacted('buildBearer "password": "oneUniqueX twoUniqueY"', 'buildBearer "[REDACTED]"', ['oneUniqueX', 'twoUniqueY']);
+    assertRedacted('Basic client_secret="oneUniqueX twoUniqueY" end', 'Basic [REDACTED] end', ['oneUniqueX', 'twoUniqueY']);
+  });
+
+  it('従来の挙動を保つ: 単独の値・折り返された継続行・非秘密のオプション', () => {
+    assertRedacted('buildBearer demo', 'buildBearer [REDACTED]', ['demo']);
+    assertRedacted('Bearer abcdefgh\n    ijklmnop\nnext', 'Bearer [REDACTED]\nnext', ['abcdefgh', 'ijklmnop']);
+    assertRedacted('Token --verbose', 'Token [REDACTED]', ['--verbose']);
+    assertRedacted('Bearer token', 'Bearer [REDACTED]', []);
+  });
+});
+
+describe('AO-026 R1 HIGH-3: 署名の区画が次の JWT のヘッダーを兼ねる連なりでも、断片を残さない', () => {
+  const H = 'eyJhbGciOiJIUzI1NiJ9';
+  const P = 'eyJhIjoxfQ';
+
+  it('2 つの JWT が署名の区画を共有して連なる形を 1 つにまとめる', () => {
+    assertRedacted(`build${H}.${P}.${H}.${P}.TAILSIGNATURE`, `build${JWT_MARK}`, ['TAILSIGNATURE', P]);
+  });
+
+  it('3 つ以上連なる形、署名が空の形、後ろに別の語が続く形でも断片を残さない', () => {
+    assertRedacted(`${H}.${P}.${H}.${P}.${H}.${P}.TAILSIGNATURE`, JWT_MARK, ['TAILSIGNATURE']);
+    assertRedacted(`x ${H}.${P}.${H}.${P}.TAILSIGNATURE y`, `x ${JWT_MARK} y`, ['TAILSIGNATURE']);
+    assertRedacted(`${JWT} ${JWT}`, `${JWT_MARK} ${JWT_MARK}`, ['SigPart_abc-DEF123']);
+  });
+});
+
+describe('AO-026 R1 HIGH-4: 長い・URL 形式の最初のキーを持つ正当な JWT ヘッダーも伏せる', () => {
+  it('キーに `:` `/` を含む JSON ヘッダー（reviewer の例）', () => {
+    const jwt = jwtWithHeader('{"https://example.org/key":1,"alg":"HS256"}');
+    assert.equal(jwt, 'eyJodHRwczovL2V4YW1wbGUub3JnL2tleSI6MSwiYWxnIjoiSFMyNTYifQ.eyJhIjoxfQ.TAILSIGNATURE');
+    assertRedacted(jwt, JWT_MARK, ['TAILSIGNATURE', 'eyJhIjoxfQ']);
+    assertRedacted(`x ${jwt} y`, `x ${JWT_MARK} y`, ['TAILSIGNATURE']);
+    assertRedacted(jwtWithHeader('{"https://example.org/key":1,"alg":"HS256"}', 'build'), `build${JWT_MARK}`, ['TAILSIGNATURE']);
+  });
+
+  it('空白・エスケープ・Unicode エスケープを含むキー、先頭のキーが検査の上限を超えて長いヘッダー', () => {
+    for (const header of [
+      '{"alg" : "HS256"}',
+      '{ "alg":"HS256"}'.replace('{ ', '{'),
+      '{"a\\"b":1}',
+      '{"\\u0061lg":"HS256"}',
+      '{"a/b c":1}',
+      `{"${'k'.repeat(120)}":1}`,
+      `{"${'k'.repeat(300)}`.concat('":1}'),
+    ]) {
+      assertRedacted(jwtWithHeader(header), JWT_MARK, ['TAILSIGNATURE']);
+    }
+  });
+
+  it('JSON の最初のキーにならないデコード結果は JWT とみなさない（ファイル名・識別子・不完全な JSON）', () => {
+    for (const header of ['{"abc"}', '{"abcdef', '{abc:1}', '["a"]', '{"a\u0001b":1}', '{"é":1}']) {
+      const text = jwtWithHeader(header);
+      assert.equal(redactText(text), text, header);
+    }
+    for (const name of ['keyJsonParser.test.ts', 'monkeyJsonSchema.generated.d.ts', 'surveyJsonResultsFile.final.md', 'eyJsonHelper.test.ts', 'eyJsonParser.fileLong.name']) {
+      assert.equal(redactText(name), name, name);
+    }
+  });
+});
+
+describe('AO-026 R1 MEDIUM-2: sk-proj- 等と旧形式の sk- は、本体の区画全体で数字などの有無を判定する', () => {
+  it('数字が先頭 60 文字より後ろにある sk-proj- / sk-svcacct- / sk-admin-', () => {
+    for (const kind of ['proj', 'svcacct', 'admin']) {
+      const key = `sk-${kind}-${'Z'.repeat(65)}1234567890`;
+      assertRedacted(`build${key}`, `build${API_KEY}`, ['1234567890']);
+      assertRedacted(`x ${key} y`, `x ${API_KEY} y`, ['1234567890']);
+    }
+    assertRedacted('buildsk' + '-proj-' + 'Z'.repeat(65) + '1234567890', `build${API_KEY}`, ['1234567890']);
+  });
+
+  it('数字が全くない本体や短い本体は、従来どおり伏せない', () => {
+    for (const text of [`task-implementation-${'a'.repeat(5)}`, `risk-admin-${'Z'.repeat(80)}`, `buildsk-proj-${'a1'.repeat(5)}`, `buildsk-admin-${'Z'.repeat(70)}`]) {
+      assert.equal(redactText(text), text, text);
+    }
+  });
+
+  it('旧形式 sk- も、数字・大文字・小文字が先頭 60 文字より後ろにあって揃う形を伏せる', () => {
+    const body = 'a'.repeat(70) + 'B' + '1';
+    assertRedacted(`buildsk-${body}`, `build${API_KEY}`, ['B1']);
+    const lettersOnly = `task-${'z'.repeat(70)}B`;
+    assert.equal(redactText(lettersOnly), lettersOnly, '数字のない本体は伏せない');
+  });
+});
+
+describe('AO-026 R1 LOW-1: task-ant-analysis.ts のような通常のファイル名を sk-ant- として伏せない', () => {
+  it('英数字が直接付いた `sk-ant-` は、実在する形式の構造（小文字 + 数字 2 桁 + `-` + 本体）を要求する', () => {
+    for (const name of ['task-ant-analysis.ts', 'task-ant-analysis-report.md', 'src/task-ant-analysis/index.ts', 'risk-ant-colony-optimization.py', 'desk-ant-AbCdEfGh1', 'disk-ant-api-notes.md']) {
+      assert.equal(redactText(name), name, name);
+    }
+    for (const prefix of ['api03', 'admin01', 'sid01', 'oat01']) {
+      const key = `sk-ant-${prefix}-AbCdEfGhIjKlMnOp_q-R`;
+      for (const [before, after] of [['build', ''], ['task', ''], ['build_', ' tail'], ['(', ')']] as const) {
+        assertRedacted(`use ${before}${key}${after} here`, `use ${before}${API_KEY}${after} here`, ['AbCdEfGhIjKlMnOp']);
+      }
+    }
+  });
+
+  it('単独の語としての `sk-ant-` は従来どおり 8 文字以上で伏せる', () => {
+    assertRedacted('key sk-ant-analysis end', `key ${API_KEY} end`, []);
+    assertRedacted('key sk-ant-12345678 end', `key ${API_KEY} end`, ['12345678']);
+  });
+});
+
+describe('AO-026 R1 MEDIUM-1 と性能: 64 KiB の敵対的入力が 1000ms 未満で終わる', () => {
+  const SIZE = 64 * 1024;
+  const repeat = (unit: string): string => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  const LIMIT_MS = 1_000;
+  const bs = (prefix: string): string => prefix + '\\'.repeat(SIZE - prefix.length);
+
+  const inputs: Record<string, string> = {
+    'buildtoken: + バックスラッシュ列（reviewer の再現入力）': bs('buildtoken: '),
+    'buildtoken: + バックスラッシュ列 + 末尾の引用符': `${bs('buildtoken: ')}"`,
+    'buildtoken: + バックスラッシュ列 + 末尾のエスケープ引用符': `${bs('buildtoken: ')}'x`,
+    'buildtoken: + バックスラッシュと引用符の交互': `buildtoken: ${repeat('\\"')}`,
+    'Authorization: + バックスラッシュ列': bs('Authorization: '),
+    'Proxy-Authorization: + バックスラッシュ列 + 引用符': `${bs('Proxy-Authorization: ')}"`,
+    'log cookie: + バックスラッシュ列': bs('log cookie: '),
+    'Set-Cookie: + バックスラッシュ列 + 引用符': `${bs('x Set-Cookie: ')}'`,
+    'Bearer + バックスラッシュ列': bs('Bearer '),
+    'Token + バックスラッシュ列 + 引用符': `${bs('buildToken ')}"`,
+    'buildtoken: + 引用符のない長い値': `buildtoken: ${'a'.repeat(SIZE)}`,
+    'Authorization: " の連続（閉じない引用符）': repeat('Authorization: "'),
+    'Authorization: \\" の連続': repeat('Authorization: \\"x'),
+    'cookie: \' の連続': repeat("x cookie: '"),
+    'buildtoken: \\\\" の連続': repeat('buildtoken: \\\\x" '),
+    'Bearer \\" の連続': repeat('Bearer \\"'),
+    'Bearer " の連続': repeat('Bearer "'),
+    'Token Bearer の連続（スキームの入れ子）': repeat('Token Bearer '),
+    'Token --password の連続': repeat('Token --password '),
+    'Token password: の連続': repeat('Token password: '),
+    'Token "password": の連続': repeat('Token "password": '),
+    'Token token=x の連続': repeat('Token token=x '),
+    'ghp_ の連続（開始位置の重なり）': repeat('ghp_'),
+    'ghp_ + 16 文字の連続（開始位置の重なり）': repeat('ghp_' + 'a'.repeat(16)),
+    'sk- + 英数字の連続（旧形式の開始位置の重なり）': repeat('sk-' + 'aB1'.repeat(11)),
+    'sk-proj- + 数字なしの長い本体の連続': repeat('sk-proj-' + 'a'.repeat(100)),
+    'sk-proj- の連続': repeat('sk-proj-'),
+    'sk-ant- の連続': repeat('sk-ant-'),
+    'sk-ant-api03- の連続': repeat('sk-ant-api03-'),
+    'eyJ. の連続': repeat('eyJ.'),
+    'eyJhbGciOiJIUzI1NiJ9. の連続（署名がヘッダーを兼ねる連なり）': repeat('eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.'),
+    '長いキーの JWT ヘッダー風の連続': repeat(`eyJ${'a'.repeat(100)}.BBBBBBBB.`),
+  };
+
+  for (const [name, text] of Object.entries(inputs)) {
+    it(name, () => {
+      const started = performance.now();
+      const out = redactText(text);
+      const elapsed = performance.now() - started;
+      assert.equal(typeof out, 'string');
+      assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+    });
+  }
+
+  it('伏せ字化を済ませた出力に再適用しても結果が変わらず、時間も増えない（ghp_ の連続・eyJ. の連続・バックスラッシュ列）', () => {
+    for (const text of [repeat('ghp_' + 'a'.repeat(16)), repeat('eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.'), bs('buildtoken: ')]) {
+      const once = redactText(text);
+      const started = performance.now();
+      assert.equal(redactText(once), once);
+      assert.ok(performance.now() - started < LIMIT_MS);
+    }
+  });
+});
+
+describe('AO-026 R1: 冪等性と断片の非残留', () => {
+  it('R1 の指摘の入力を 2 回適用しても結果が変わらず、伏せ字の直後に断片が残らない', () => {
+    const jwtLong = jwtWithHeader('{"https://example.org/key":1,"alg":"HS256"}', 'build');
+    for (const sample of [
+      'buildghp_ABCDEFGHIJKLMNOPghp_QRSTUVWXYZ123456',
+      'buildToken Bearer DEMOVALUE',
+      'buildToken Bearer "one\ntwo"',
+      'buildToken Bearer \\"one two\\"',
+      'buildToken --password DEMOVALUE',
+      'buildToken password: DEMOVALUE',
+      'buildeyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.TAILSIGNATURE',
+      jwtLong,
+      `buildsk-proj-${'Z'.repeat(65)}1234567890`,
+      'task-ant-analysis.ts',
+    ]) {
+      const once = redactText(sample);
+      assertNoFragmentAfterMark(once);
+      assert.equal(redactText(once), once, sample);
+    }
+  });
+});

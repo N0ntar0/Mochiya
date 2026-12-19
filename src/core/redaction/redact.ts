@@ -113,9 +113,9 @@ const VALUE_CONTINUATION = /(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$
 
 /**
  * `--password abc` / `-token abc` / `--api_key abc` 形式のコマンドライン引数の、名前と直後の空白（値は単語リーダーが読む。値が `-` で始まるものも値）。
- * 直前は、英数字・`_`・`-` 以外（行頭・空白・引用符・括弧・区切り記号。`"--password CANARY` も拾う）。
+ * 直前は、英数字・`_`・`-` 以外（行頭・空白・引用符・括弧・区切り記号。`"--password CANARY` も拾う）、または JSON エスケープ空白（`\n` `\r` `\t`）の直後。
  */
-const CLI_FLAG_HEAD = new RegExp(`(?<![A-Za-z0-9_-])(--?[A-Za-z][A-Za-z0-9_.-]*)(${GAP_CLASS}+)`, 'g');
+const CLI_FLAG_HEAD = new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=\\\\[nrt]))(--?[A-Za-z][A-Za-z0-9_.-]*)(${GAP_CLASS}+)`, 'g');
 
 /**
  * 既知のトークン形式。接頭辞が固有のものは直前の文字を条件にしない（`build_ghp_…` のように英数字が直接付いた形も伏せる）。
@@ -612,7 +612,8 @@ const WINDOWS_HOME_PREFIX = /^[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}/i;
  */
 function windowsHomeEnd(text: string, start: number, end: number): number {
   const prefix = WINDOWS_HOME_PREFIX.exec(text.slice(start, Math.min(end, start + 16)))?.[0].length ?? 0;
-  const nameStart = start + prefix;
+  let nameStart = start + prefix;
+  while (nameStart < end && (text.charCodeAt(nameStart) === 32 || text.charCodeAt(nameStart) === 9)) nameStart += 1;
   let trimmed = end;
   while (trimmed > nameStart && (text.charCodeAt(trimmed - 1) === 32 || text.charCodeAt(trimmed - 1) === 9)) trimmed -= 1;
   let hasBlank = false;
@@ -709,6 +710,19 @@ function quotedCloser(text: string, start: number, end: number): QuoteCloser | u
   const delim = text.slice(start, bs + 1);
   const closeStart = end - delim.length;
   return closeStart > bs && text.startsWith(delim, closeStart) ? { start: closeStart, delim, header: false, paired: true } : undefined;
+}
+
+/**
+ * 値 `[start, …)` の先頭の引用区画（`[start, leadingEnd)`）の閉じ引用符。値の先頭が引用符でなければ、または区画が閉じていなければ undefined。
+ * 連結した値（`"abc"def`）の閉じ引用符は、先頭の区画の閉じ引用符とする（内側の範囲がこれを覆うと、引用が閉じなくなる。`settleRanges`）。
+ */
+function leadingCloser(text: string, start: number, leadingEnd: number, paired = true): QuoteCloser | undefined {
+  if (leadingEnd === -1) return undefined;
+  let bs = start;
+  while (bs < leadingEnd && text.charCodeAt(bs) === 92) bs += 1;
+  const delim = text.slice(start, bs + 1);
+  const closeStart = leadingEnd - delim.length;
+  return closeStart > bs && text.startsWith(delim, closeStart) ? { start: closeStart, delim, header: false, paired } : undefined;
 }
 
 /** ヘッダー値 `[start, end)` の最後の引用符（直前のバックスラッシュを含む）。引用符が 2 個以上あるときだけ（1 個だけなら、開き引用符のみで閉じていない）。 */
@@ -882,7 +896,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
   const take = (valueStart: number, valueEnd: number): number => {
     tookAny = true;
     const end = extend(valueStart, valueEnd);
-    pushRange(ranges, text, valueStart, end, false, { closer: quotedCloser(text, valueStart, valueEnd) });
+    pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, startsQuotedValue(text, valueStart) ? leadingEndOfRead : -1) });
     if (!nested) return end;
     // 値の直前は区切り（`:` `=` 空白・エスケープ空白）なので、値の位置のキーは語の境界にある（`\\n` の直後の `Set-Cookie:` 等）
     escapedBoundary = valueStart;
@@ -892,10 +906,14 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
   // 引用区画を含まない未引用の値は、同じ語の途中から読んでも終端が同じ（`token=token=token=…` や `Cookie:\\Cookie:\\…` で 2 乗時間にならない）ため、直前の読みを使い回す
   let runStart = -1;
   let runEnd = -1;
+  /** 直前の `readValue` で読んだ値の、先頭の引用区画の終端（`take` が閉じ引用符を決める）。 */
+  let leadingEndOfRead = -1;
   const readValue = (valueStart: number): number => {
     const quoted = startsQuotedValue(text, valueStart);
+    leadingEndOfRead = -1;
     if (!quoted && valueStart >= runStart && valueStart < runEnd) return runEnd;
     const end = reader.read(valueStart, 'key', 'end');
+    leadingEndOfRead = reader.leadingEnd;
     if (!quoted && !reader.segments && end > valueStart) {
       runStart = valueStart;
       runEnd = end;
@@ -1199,6 +1217,8 @@ function quoteParityOf(text: string): Uint8Array {
 /** 値の読み方。`read` が値の終端（排他的）を返し、`segments` は引用符の区画を 1 つ以上読んだか。 */
 type WordReader = {
   segments: boolean;
+  /** 直前の `read` で、値の先頭の引用区画が閉じていたときの、その区画の終端（なければ -1）。値の閉じ引用符（`closer`）は、この区画の閉じ引用符。 */
+  leadingEnd: number;
   read: (from: number, mode: WordMode, unclosedLeading: 'end' | 'none') => number;
 };
 
@@ -1209,7 +1229,7 @@ type WordReader = {
  *   キー・スキームの値で、引用符の直前に未引用の文字があり、同じ行の同じ引用符の開きが奇数個あって、直後が区切り・空白・行末のとき
  *   （行の中の文字列を閉じる引用符）は、連結せずにそこで終える。
  * - キー・スキームの値の先頭の引用符が閉じないときは、`unclosedLeading` が `end` なら入力の終わりまで、`none` なら値なし（`from`）。値の途中で閉じない引用符は、
- *   キー・スキームの値ではそこ（直前のバックスラッシュを含めない）で終える。コマンドライン引数の閉じない引用符は、位置を問わずただの文字（空白で終わる語）。
+ *   キー・スキームの値ではそこ（直前のバックスラッシュは含める）で終える。コマンドライン引数の閉じない引用符は、位置を問わずただの文字（空白で終わる語）。
  * - バックスラッシュの連なりに続く空白（空白・タブ・LF・CR・Unicode 空白等）は、個数にかかわらずエスケープされた空白として値に含める。LF・CR は行継続で、続く空白・タブも読み飛ばす。
  *   `\n` `\t` ` ` 等の JSON エスケープ空白は終端。
  * 引用区画を読む費用は入力長の定数倍までに抑える（超えたら、値の途中の引用符は連結せずに終える。2 乗時間を避ける）。
@@ -1220,8 +1240,10 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
   let parity: Uint8Array | undefined;
   const reader: WordReader = {
     segments: false,
+    leadingEnd: -1,
     read(from, mode, unclosedLeading) {
       reader.segments = false;
+      reader.leadingEnd = -1;
       let i = from;
       let segmentEnd = -1;
       while (i < n) {
@@ -1241,7 +1263,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
           }
           const next = text.charCodeAt(bs);
           if (next === 34 || next === 39) quoteAt = bs;
-          else if (matchEscapedSpace(text, i) !== -1) break;
+          else if (mode === 'key' && matchEscapedSpace(text, i) !== -1) break;
           else if (isGapCode(next) || next === 10 || next === 13) {
             i = bs + 1;
             if (next === 13 && text.charCodeAt(i) === 10) i += 1;
@@ -1261,25 +1283,37 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         const leading = i === from;
         if (!leading && budget <= 0) {
           // 引用区画を読む費用の上限を超えた: 値の途中の引用符は連結せずに終える（コマンドライン引数は、ただの文字として続ける）
-          if (mode !== 'cli') break;
+          if (mode !== 'cli') {
+            i = quoteAt;
+            break;
+          }
           i = quoteAt + 1;
           continue;
         }
-        const quotedEnd = matchQuotedAt(text, i, facts);
+        let quotedEnd = matchQuotedAt(text, i, facts);
+        // エスケープした引用符として閉じないときは、バックスラッシュをただの文字として、引用符を通常の引用符として読む（どちらの読み方でも値に含める）
+        if (quotedEnd === -1 && quoteAt !== i) quotedEnd = matchQuotedAt(text, quoteAt, facts);
         if (quotedEnd !== -1) {
           if (!leading && mode !== 'cli') {
             parity ??= quoteParityOf(text);
-            if (parity[quoteAt] === 1 && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) break;
+            if (parity[quoteAt] === 1 && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) {
+              i = quoteAt;
+              break;
+            }
           }
           reader.segments = true;
+          if (leading) reader.leadingEnd = quotedEnd;
           i = quotedEnd;
           segmentEnd = quotedEnd;
           continue;
         }
         if (leading && mode !== 'cli') return unclosedLeading === 'end' ? n : from;
-        // 値の途中で閉じない引用符。行の中の文字列を閉じる引用符（直後が区切り・空白・行末）なら、キー・スキームの値はその手前（バックスラッシュも値に含めない）で終える。
+        // 値の途中で閉じない引用符。行の中の文字列を閉じる引用符（直後が区切り・空白・行末）なら、キー・スキームの値は引用符の手前（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）で終える。
         // そうでなければ（`abc"def` / `abc\"def`）ただの文字として続ける（コマンドライン引数は、位置を問わずただの文字）
-        if (mode !== 'cli' && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) break;
+        if (mode !== 'cli' && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) {
+          i = quoteAt;
+          break;
+        }
         i = quoteAt + 1;
         continue;
       }
@@ -1417,12 +1451,14 @@ function collectAuthSchemeRanges(text: string, ranges: SecretRange[], extend: Va
     const valueStart = m.index + m[0].length;
     const unquotedScheme = isUnquotedAuthScheme(m[1] ?? '');
     let valueEnd = -1;
+    let leadingEnd = -1;
     // 引用符で始まる値は、スキームを問わず対象にする。未引用の値は `Bearer` / `Basic` / `Token` に限り、1 文字から伏せる（AO-027）。閉じない引用符は、未引用の対象のスキームに限り入力の終わりまで
     if (startsQuotedValue(text, valueStart) || unquotedScheme) {
       const end = reader.read(valueStart, 'scheme', unquotedScheme ? 'end' : 'none');
+      leadingEnd = reader.leadingEnd;
       if (end > valueStart && (end - valueStart >= 3 || startsQuotedValue(text, valueStart) || hasWordChar(text, valueStart, end))) valueEnd = extend(valueStart, end);
     }
-    const closer = valueEnd === -1 ? undefined : quotedCloser(text, valueStart, valueEnd);
+    const closer = valueEnd === -1 ? undefined : leadingCloser(text, valueStart, leadingEnd);
     matches.push({ index: m.index, valueStart, valueEnd, covered: false, closer });
   }
   // 後ろから見る: 値の位置のスキームが値を持つ（covered）なら、手前のスキームはその語を値にしない
@@ -1494,7 +1530,8 @@ function collectCliFlagRanges(text: string, ranges: SecretRange[], extend: Value
     const wordEnd = reader.read(valueStart, 'cli', 'end');
     if (wordEnd === valueStart) continue;
     const end = extend(valueStart, wordEnd);
-    pushRange(ranges, text, valueStart, end, false, { closer: quotedCloser(text, valueStart, end) });
+    // コマンドライン引数の引用値は、内側の範囲として閉じ引用符を共有しても「対になった引用」とはみなさない（旧実装は閉じ引用符を持たず、重なる範囲は終端まで覆うとみなしていた）
+    pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, reader.leadingEnd, false) });
   }
 }
 
@@ -1545,8 +1582,8 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
   };
 
   if (hasCloser) {
-    // 区間の最大値を引く疎な表。`ends` は範囲の終端（延長前の値）。`reach` は、対になった閉じ引用符を持つ範囲では、その閉じ引用符の位置
-    // （同じ閉じ引用符を共有する、対になった範囲 = 同じ引用の組は、その閉じ引用符を消費したとはみなさない。開きと閉じの形が違う範囲は、終端まで覆うとみなす）
+    // 区間の最大値を引く疎な表。`ends` は範囲の終端（延長前の値）。`reach` は、対になった閉じ引用符を持つ引用値（ヘッダー値を除く）では、その閉じ引用符の位置
+    // （同じ閉じ引用符を共有する引用値 = 同じ引用の組は、その閉じ引用符を消費したとはみなさない。ヘッダー値・開きと閉じの形が違う範囲は、終端まで覆うとみなす）
     const buildTable = (values: Int32Array): ((lo: number, hi: number) => number) => {
       const levels: Int32Array[] = [values];
       for (let width = 1; width * 2 <= n; width *= 2) {
@@ -1568,7 +1605,7 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
         maxEndIn: buildTable(Int32Array.from(sorted, (range) => range.end)),
         maxReachIn: buildTable(
           Int32Array.from(sorted, (range) => {
-            if (range.closer?.paired === true) return range.closer.start;
+            if (range.closer?.paired === true && !range.closer.header) return range.closer.start;
             // 終端が引用符・バックスラッシュで終わり、すぐ後ろに閉じ引用符が続く範囲（閉じ引用符の直前のバックスラッシュ・引用符だけを覆う形）も、閉じを決められなくするので、重なるものとして扱う
             const last = text.charCodeAt(range.end - 1);
             return range.end + (last === 34 || last === 39 || last === 92 ? 1 : 0);
@@ -1576,6 +1613,15 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
         ),
       });
     let budget = CLOSER_SCAN_BUDGET_FACTOR * text.length;
+    // 閉じ引用符の後ろの語の読みは、同じ語の途中から読んでも終端が同じとみなして使い回す（長い語で範囲ごとに読み直して 2 乗時間になるのを避ける。引用区画の内側の空白で、終端がより長くなるだけ）
+    let wordFrom = -1;
+    let wordTo = -1;
+    const wordEndFrom = (pos: number): number => {
+      if (pos >= wordFrom && pos < wordTo) return wordTo;
+      wordFrom = pos;
+      wordTo = reader.read(pos, 'cli', 'none');
+      return wordTo;
+    };
     for (const range of sorted) {
       for (let step = 0; step < CLOSER_STEPS_PER_RANGE && range.closer !== undefined && budget > 0; step += 1) {
         const closer = range.closer;
@@ -1606,7 +1652,7 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
           range.closer = trailingQuoteCloser(text, range.start, range.end);
         } else {
           // 閉じ引用符の後ろに空白なしで続く語（`"…"x"y`）も同じ値として読む（シェルの語と同じ）
-          range.end = reader.read(closed, 'cli', 'none');
+          range.end = Math.max(range.end, wordEndFrom(closed));
           range.closer = { start: runStart, delim: text.slice(runStart, closed), header: false, paired: true };
         }
       }

@@ -861,7 +861,7 @@ type ValueExtender = (start: number, end: number) => number;
 /**
  * 値の終端を広げる関数を作る（1 つの入力に対して 1 つ。直前に読んだ継続行の連なりを覚える）。値の読み（`createWordReader`）は、連結した引用区画・
  * エスケープ引用符の直後に付いた文字まで終端に含める。ここでは、折り返された継続行だけを足す。
- * - 値の先頭が引用符（`"` / `'`）のとき: そのまま（引用符を保って伏せる）
+ * - 値が引用符（`"` / `'`）で始まり、同じ引用符で終わるとき: そのまま（引用符を保って伏せる）
  * - ほかの値（未引用・エスケープ引用符 `\"…\"` で始まる値）: 折り返された継続行まで含める。継続行の連なりの途中の行末から読んでも終端は同じなので、同じ連なりを何度も読まない
  *   （継続行が長く続く入力で、キーごとに連なりの終わりまで読み直して 2 乗時間になるのを避ける）
  */
@@ -870,7 +870,8 @@ function createValueExtender(text: string): ValueExtender {
   let chainTo = -1;
   return (start, end) => {
     const first = text.charCodeAt(start);
-    if (first === 34 || first === 39) return end;
+    // 引用符で始まり、同じ引用符で終わる値はそのまま。引用区画に未引用の語が続いて終わる値（`"a"x`）は、未引用の値と同じく、折り返された継続行まで含める
+    if ((first === 34 || first === 39) && text.charCodeAt(end - 1) === first) return end;
     const next = text.charCodeAt(end);
     if ((next === 10 || next === 13) && end >= chainFrom && end <= chainTo) return chainTo;
     const to = extendWithContinuation(text, end);

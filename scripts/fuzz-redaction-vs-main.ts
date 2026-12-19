@@ -38,7 +38,7 @@ import { pathToFileURL } from 'node:url';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak';
+type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -319,7 +319,7 @@ const jwtPemPart: PartFactory = (rng, bank) => {
 // ---------------------------------------------------------------------------
 
 /** 文法の部品。`abs` は、この部品が単独で現れたとき、出力に残ってはならない断片。`wrapSafe` は、JSON 文字列化（0〜2 段）で包んでも `abs` が成り立つか。 */
-type GrammarPiece = { text: string; abs: string[]; wrapSafe: boolean };
+type GrammarPiece = { text: string; abs: string[]; wrapSafe: boolean; keeps?: string[] };
 type GrammarFactory = (rng: Rng, bank: CanaryBank) => GrammarPiece;
 
 const ESC_SPACES: readonly string[] = [' ', '\t', '\u00a0', '\u2003', '\u202f', '\u3000', '\u000b', '\f', '\n', '\r\n'];
@@ -460,13 +460,13 @@ const budgetPrefixPart: GrammarFactory = (rng, bank) => {
   return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false };
 };
 
-/** 内容がバックスラッシュで終わる多重 JSON 文字列（段数 1〜4 × 末尾のバックスラッシュ 0〜5 個。独立レビュー R1 の H3）。 */
+/** 内容がバックスラッシュで終わる多重 JSON 文字列（段数 1〜9 × 末尾のバックスラッシュ 0〜5 個。独立レビュー R1 の H3・R2 の H1）。 */
 const nestedTrailingPart: GrammarFactory = (rng, bank) => {
   const tag = bank.next();
   const v = canaryOf(tag);
   const content = `${pick(rng, ['one" two ', 'a\\ b ', 'x"y"', ''])}${v}${'\\'.repeat(Math.floor(rng() * 6))}`;
   let text: string = JSON.stringify({ [pick(rng, ['password', 'token', 'secret'])]: content, user: 'alice' });
-  const depth = 1 + Math.floor(rng() * 4);
+  const depth = 1 + Math.floor(rng() * 9);
   for (let k = 1; k < depth; k += 1) text = JSON.stringify(text);
   return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false };
 };
@@ -481,7 +481,30 @@ const cliEqualsPart: GrammarFactory = (rng, bank) => {
   return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: !needsEscapeInJson(text) };
 };
 
+/**
+ * 引数・値を囲む外側の引用符（コード・JSON の文字列）の中に、`--key=value` / `password="..."` / `--key value` が埋め込まれた形（独立レビュー R2 の M1）。
+ * 秘密値（カナリア）は伏せ、外側の引用符のあとの次の引数・兄弟のキー・次の行（`KEEP` の目印）は、比較元が残すなら残す（`overRedact`）。
+ */
+const embeddedPart: GrammarFactory = (rng, bank) => {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const keep = `KEEP${tag}`;
+  const cred = pick(rng, [`--password=${v}`, `--token=${v}`, `--api_key ${v}`, `--secret=${v}`, `password=${v}`, `token: ${v}`, `password="${v}"`, `Bearer ${v}`]);
+  const q = pick(rng, ['"', "'"]);
+  const text = pick(rng, [
+    `const args = [${q}${cred}${q}, ${q}--${keep}${q}];\nconsole.log(${q}${keep}${q});`,
+    `{"msg":"x ${cred.replaceAll('"', '\\"')}","user":"${keep}"}`,
+    `{"cmd":"run ${cred.replaceAll('"', '\\"')}","user":"${keep}"}`,
+    `foo(${q}${cred}${q}, ${q}${keep}${q})`,
+    `log(${q}${cred}${q}, ${q}${keep}${q});\nnext(${q}${keep}${q})`,
+    `[${q}${cred}${q}, ${q}${keep}${q}, ${q}${keep}2${q}]`,
+    `${q}${cred}${q}\n${keep} line`,
+  ]);
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, keeps: [keep] };
+};
+
 const GRAMMAR_FACTORIES: ReadonlyArray<{ name: string; make: GrammarFactory }> = [
+  { name: 'embedded', make: embeddedPart },
   { name: 'budgetPrefix', make: budgetPrefixPart },
   { name: 'nestedTrailing', make: nestedTrailingPart },
   { name: 'cliEquals', make: cliEqualsPart },
@@ -520,7 +543,7 @@ const TOTAL_WEIGHT = PART_FACTORIES.reduce((sum, f) => sum + f.weight, 0);
 
 const JOINERS: readonly string[] = ['', '', '', ' ', ' ', '\n', '\r\n', '\t', ', ', '; ', ' & ', '"', "'", '\\', '\n  ', ':', '=', '@'];
 
-type Sample = { parts: string[]; joiners: string[]; wrap: number; tags: string[]; extraFragments: string[]; names: string[]; abs: string[] };
+type Sample = { parts: string[]; joiners: string[]; wrap: number; tags: string[]; extraFragments: string[]; names: string[]; abs: string[]; keeps: string[] };
 
 function generate(rng: Rng): Sample {
   const bank = new CanaryBank();
@@ -532,7 +555,7 @@ function generate(rng: Rng): Sample {
     const prefix = pick(rng, ['', '', 'cmd ', '\n', '  ']);
     const suffix = pick(rng, ['', '', ' tail', '\nnext line']);
     const parts = [`${prefix}${piece.text}${suffix}`];
-    return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: piece.abs };
+    return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: piece.abs, keeps: piece.keeps ?? [] };
   }
   // 5 件に 1 件は、文法の部品を 2〜4 個、行（改行）で区切って並べる。行をまたぐ引用符の対応づけは、同じ行の引用符の偶奇には影響しないので、各部品の `abs` は並べても成り立つ
   // （複合入力でも、秘密値と確定できる断片を絶対判定する。比較元と同じ漏れを、差分判定が見逃さない。独立レビュー R1 の M1）
@@ -548,6 +571,8 @@ function generate(rng: Rng): Sample {
       extraFragments: bank.extraFragments,
       names: pieces.map((f) => f.name),
       abs: made.flatMap((m) => m.abs),
+      // 伏せすぎの判定は、部品を 1 つだけ置く入力に限る（複合入力では、ほかの部品の引用符が奇数個になる形が、あとの目印を伏せるのは比較元との差の対象ではない）
+      keeps: [],
     };
   }
   const count = 1 + Math.floor(rng() * 5);
@@ -573,7 +598,7 @@ function generate(rng: Rng): Sample {
   }
   // JSON 文字列化の段数（0〜2）。`\n` や引用符のエスケープの深さが変わる
   const wrap = rng() < 0.8 ? 0 : 1 + Math.floor(rng() * 2);
-  return { parts, joiners, wrap, tags: bank.tags, extraFragments: bank.extraFragments, names, abs: [] };
+  return { parts, joiners, wrap, tags: bank.tags, extraFragments: bank.extraFragments, names, abs: [], keeps: [] };
 }
 
 function render(parts: readonly string[], joiners: readonly string[], wrap: number): string {
@@ -606,7 +631,7 @@ function neutralizeHomeWords(input: string): string {
  * 漏れは、断片ごとに（比較元の偶発・通常の漏れ）を分類し、入力の種別は最も重いもの（`leak` > `leakMainMarker` / `leakMainHome`）。
  * 返す `leakFragments` は、比較元では消えるのに作業ツリーの実装で残った断片の数。
  */
-function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' | 'abs'>, reference: RedactFn, subject: RedactFn): { kinds: FailureKind[]; leakFragments: number; improvedFragments: number } {
+function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' | 'abs' | 'keeps'>, reference: RedactFn, subject: RedactFn): { kinds: FailureKind[]; leakFragments: number; improvedFragments: number } {
   const refOut = reference(input);
   const subOut = subject(input);
   const kinds: FailureKind[] = [];
@@ -637,13 +662,15 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   else if (subject(subOut) !== subOut) kinds.push('idemSub');
   if (hasBrokenMarker(subOut)) kinds.push('marker');
   if (sample.abs.some((fragment) => subOut.includes(fragment))) kinds.push('absLeak');
+  // 伏せすぎ: 秘密値ではない目印（コード・JSON の文字列のあとの次の引数・兄弟のキー・次の行）が、比較元では残るのに、この実装で消えた入力
+  if (sample.keeps.some((fragment) => refOut.includes(fragment) && !subOut.includes(fragment))) kinds.push('overRedact');
   return { kinds, leakFragments, improvedFragments };
 }
 
 /** 失敗を保つ範囲で入力を縮める（部品の削除 → 文字の削除）。 */
 function shrink(sample: Sample, kind: FailureKind, reference: RedactFn, subject: RedactFn): string {
-  // 絶対判定は、部品を削ると「断片だけが残る」自明な入力へ縮むため、縮めずに元の入力を示す
-  if (kind === 'absLeak') return render(sample.parts, sample.joiners, sample.wrap);
+  // 絶対判定・伏せすぎの判定は、部品を削ると目印の断片だけが残る自明な入力へ縮むため、縮めずに元の入力を示す
+  if (kind === 'absLeak' || kind === 'overRedact') return render(sample.parts, sample.joiners, sample.wrap);
   let parts = [...sample.parts];
   let joiners = [...sample.joiners];
   const fails = (text: string): boolean => classify(text, sample, reference, subject).kinds.includes(kind);
@@ -735,7 +762,7 @@ async function main(): Promise<void> {
     ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0 };
+  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0 };
   let improved = 0;
   const improvedByPart = new Map<string, number>();
   let absChecked = 0;
@@ -778,9 +805,9 @@ async function main(): Promise<void> {
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
-  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak === 0 ? 0 : 1;
+  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact === 0 ? 0 : 1;
 }
 
 await main();

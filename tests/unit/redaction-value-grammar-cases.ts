@@ -128,6 +128,16 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R1', name: '引用符を消費する形のあとの折り返し継続行（返却境界で語ごと伏せたあとも残さない）', input: 'secret":"bearer "token:e""c\n DEMOVALUE\n YeZQ', secrets: ['DEMOVALUE', 'YeZQ'] },
   { area: '独立レビュー R1', name: '引用符を消費する形のあと、対のない引用符が残る', input: '-Password\t"Bearer "\n""""\ncZQ"', secrets: ['cZQ'] },
   { area: '独立レビュー R1', name: '同上（単一引用符と二重引用符が混在）', input: "-Password\t'Bearer \"'\n\"\"'\ndZQ\"", secrets: ['dZQ'] },
+  // --- 独立レビュー R2（PR #63）: 深い多重 JSON・引用区画直後のコロン ---
+  // 6 段以上の多重 JSON（開きのバックスラッシュが 31 本以上）× 内容の末尾のバックスラッシュ
+  ...[5, 6, 7, 8, 9, 10].flatMap((depth) =>
+    [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R2', name: `H1: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ end${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
+  ),
+  { area: '独立レビュー R2', name: 'H2: key=引用の値 + `:` + 引用（連結）', input: 'password="one":"two CANARYZQ"', secrets: ['CANARYZQ', 'two'] },
+  { area: '独立レビュー R2', name: 'H2: スキームの引用の値 + `:` + 引用（連結）', input: 'Bearer "a":"two CANARYZQ"', secrets: ['CANARYZQ', 'two'] },
+  { area: '独立レビュー R2', name: 'H2: `--key=` の引用の値 + `:` + 引用（連結）', input: '--password="a":"two CANARYZQ"', secrets: ['CANARYZQ', 'two'] },
+  { area: '独立レビュー R2', name: 'H2: `:` のあとに空白が続く連結', input: 'token: "a":"two CANARYZQ" tail', secrets: ['CANARYZQ', 'two'] },
+  { area: '独立レビュー R2', name: 'M1: 引数全体を囲む外側の引用符の中の --key=value のあとに、CLI の引用連結（H4 の維持）', input: 'run "--password=abc,\\"one CANARYZQ\\""', secrets: ['CANARYZQ', 'one'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
@@ -188,6 +198,13 @@ export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; ke
   { name: 'ファイル名・識別子は伏せない', input: 'see keyJsonParser.test.ts and task-ant-analysis.ts and renewkeyring.config.json', keeps: ['keyJsonParser.test.ts', 'task-ant-analysis.ts', 'renewkeyring.config.json'], secrets: [] },
   { name: '短いスキーム値の誤検出（許容）: `Basic` / `Token` のあとの英単語は伏せる', input: 'Basic is easy to learn. Token is required.', keeps: ['easy to learn.', 'required.'], secrets: [] },
   { name: '引用符で閉じた値は、続く行を継続行として伏せない', input: 'password="abc"\n  NEXTLINE', keeps: ['NEXTLINE'], secrets: ['abc'], boundaryKeeps: ['NEXTLINE'] },
+  // 引数全体を囲む外側の引用符（コード・JSON の文字列）を、`--key=value` の値の引用連結にしない（独立レビュー R2 の M1）
+  { name: 'コードの配列の文字列: `--password=abc` のあとの次の引数・次の行を伏せない', input: 'const args = ["--password=abc", "--verbose"];\nconsole.log("done");', keeps: ['"--verbose"', 'console.log("done");'], secrets: ['abc'], boundaryKeeps: ['"--verbose"', 'console.log("done");'] },
+  { name: 'JSON の文字列値の中の `--password=abc` のあとの兄弟のキーを伏せない', input: '{"msg":"x --password=abc","user":"alice"}', keeps: ['"user":"alice"}'], secrets: ['abc'] },
+  { name: 'JSON の文字列値の中の `--token abc` のあとの兄弟のキーを伏せない', input: '{"cmd":"run --token abc","user":"alice"}', keeps: ['"user":"alice"}'], secrets: ['abc'], boundaryKeeps: ['"user":"alice"}'] },
+  { name: '関数呼び出しの引数の文字列: 次の引数を伏せない', input: "foo('--secret=abc', 'KEEP')", keeps: ["'KEEP')"], secrets: ['abc'], boundaryKeeps: ["'KEEP')"] },
+  { name: 'ログ呼び出しの引数の文字列: 次の引数を伏せない', input: 'log("password=abc", "KEEP")', keeps: ['"KEEP")'], secrets: ['abc'], boundaryKeeps: ['"KEEP")'] },
+  { name: '連結した値の `:` の後ろは伏せない（キー名でない引用区画の直後は連結）', input: 'password="one":"two" tail', keeps: [' tail'], secrets: ['one', 'two'], boundaryKeeps: [' tail'] },
   { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
 ];
 

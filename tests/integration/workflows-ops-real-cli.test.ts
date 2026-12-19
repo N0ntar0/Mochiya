@@ -31,7 +31,7 @@ import { SqliteStorage } from '../../src/storage/index.ts';
 import { parseControllerConfig } from '../../workflows/lib/config.ts';
 import type { ControllerConfig } from '../../workflows/lib/config.ts';
 import { callController } from '../../workflows/lib/controller.ts';
-import { deriveControllerRunId, deriveTaskId, interpretRun } from '../../workflows/lib/dispatch.ts';
+import { SLOT_RELEASED_CODE, deriveControllerRunId, deriveTaskId, interpretRun, settleReleasedLease } from '../../workflows/lib/dispatch.ts';
 import type { Lease } from '../../workflows/lib/dispatch.ts';
 import type { ExecFn } from '../../workflows/lib/exec.ts';
 import { launchTask, loadTaskInput, planTask, prepareTask, reportTask, resolveAttempt } from '../../workflows/lib/ops.ts';
@@ -405,6 +405,47 @@ describe('AO-011 ops × 実 CLI・実サービス', () => {
     assert.deepEqual([replay.status, replay.reason, replay.slotMayBeHeld], ['rejected', 'attempt-failed', false]);
     assert.equal(h.argv.filter((a) => a[0] === 'run').length, runCalls);
     assert.equal(h.runner.launches.length, 1);
+    h.storage.close();
+  });
+
+  it('settle: 実サービスで attempt が終端かつスロット解放済みなら、report を送らず lease を settled（slot-released）にできる。起動中（RUNNING）・スロット保持中は settled にしない', async () => {
+    const h = harness();
+    const heldLease = (workflowRunId: string, attemptId: string | null): Lease => ({ controllerRunId: deriveControllerRunId(workflowRunId, 0), taskId: deriveTaskId(workflowRunId, 0), attemptId, state: 'held', endedWith: null });
+    const reports = (): number => h.argv.filter((a) => a[0] === 'report').length;
+
+    // (1) 起動前の確定拒否（CANCELLED の attempt が残り、スロットは解放済み）: attempt 未束縛の lease でも settled
+    const cancelledFile = writeTask('cancelled before launch');
+    const cancelledDigest = await prepared(h, cancelledFile, 'wf-settle-cancelled');
+    h.runner.failNextLaunchWith = Object.assign(new Error('rejected before launch'), { preLaunchRejected: true });
+    const rejected = await launchTask(h.exec, h.config, req(cancelledFile, 'wf-settle-cancelled', cancelledDigest));
+    assert.deepEqual([rejected.status, rejected.slotMayBeHeld], ['rejected', false]);
+    const cancelledLease = heldLease('wf-settle-cancelled', null);
+    const cancelledBinding = await resolveAttempt(h.exec, h.config, cancelledLease);
+    assert.equal(cancelledBinding.kind, 'terminal');
+    const settledCancelled = settleReleasedLease(cancelledLease, cancelledBinding);
+    assert.deepEqual([settledCancelled?.state, settledCancelled?.endedWith, settledCancelled?.attemptId], ['settled', SLOT_RELEASED_CODE, rejected.attemptId]);
+
+    // (2) 起動中（RUNNING + DISPATCHED + スロット保持）は bound。settled にしない
+    const file = writeTask('running then settled outside');
+    const digest = await prepared(h, file, 'wf-settle-running');
+    const launched = await launchTask(h.exec, h.config, req(file, 'wf-settle-running', digest));
+    assert.equal(launched.status, 'launched');
+    const lease = heldLease('wf-settle-running', launched.attemptId);
+    const running = await resolveAttempt(h.exec, h.config, lease);
+    assert.equal(running.kind, 'bound');
+    assert.equal(settleReleasedLease(lease, running), null);
+
+    // (3) Workflow の外（運用者の `mochiya report`）で精算された: 終端・スロット解放済み。Workflow は report を再送せず settled にする
+    const external = await reportTask(h.exec, h.config, { lease, shown: { controllerRunId: lease.controllerRunId, taskId: lease.taskId, attemptId: String(launched.attemptId) }, workflowRunId: 'wf-settle-running', index: 0, choice: 'failed', evidenceFile: null });
+    assert.equal(external.ok && external.summary.finalized, true);
+    const reportsBefore = reports();
+    const released = await resolveAttempt(h.exec, h.config, lease);
+    assert.deepEqual(released, { kind: 'terminal', attemptId: launched.attemptId, attemptStatus: 'FAILED', slotHeld: false });
+    const settled = settleReleasedLease(lease, released);
+    assert.deepEqual([settled?.state, settled?.endedWith], ['settled', SLOT_RELEASED_CODE]);
+    assert.equal(reports(), reportsBefore, 'settled にするために report を送らない');
+    // 別の attempt に束縛済みの lease は、この終端の attempt の解放で settled にしない
+    assert.equal(settleReleasedLease({ ...lease, attemptId: 'attempt-other' }, released), null);
     h.storage.close();
   });
 

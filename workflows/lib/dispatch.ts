@@ -7,6 +7,7 @@
  * - Workflow は起動後に lease（どの Controller Run / Task / attempt がスロットを持つか）を `store` に記録し、
  *   精算（`report` が `finalized`）が確認できるまで `held` のままにする。run が cancel / stop / paused で終わっても
  *   `onEnd` が lease を残す（`orphaned`）ので、運用者が `mochiya report` で精算できる（docs/manual/workflows-guide.md）。
+ *   例外: `resolve` の時点で attempt が終端かつ Controller の `status` でスロットの解放済みを確認できたときは、`report` を送らず `settled` にする（`settleReleasedLease`）。
  * - 子の終了を確認できないまま `report` を送ってもスロットは解放されない（Controller 側の設計）。ここでも解放済みとみなさない。
  */
 import { createHash } from 'node:crypto';
@@ -288,9 +289,12 @@ export interface Lease {
   taskId: string;
   attemptId: string | null;
   state: LeaseState;
-  /** `orphaned` のとき、Workflow が終わった理由（`cancelled` / `stopped` など）。 */
+  /** `orphaned` のとき、Workflow が終わった理由（`cancelled` / `stopped` など）。`settled` のときは、`report` を経ずに解放済みと確認した場合だけ `SLOT_RELEASED_CODE`、それ以外は null。 */
   endedWith: string | null;
 }
+
+/** `report` を送らずに、Controller の `status` でスロットの解放済みを確認して `settled` にした lease の `endedWith`（固定コード）。 */
+export const SLOT_RELEASED_CODE = 'slot-released';
 
 export function leaseKey(workflowRunId: string, index: number): string {
   return `mochiya/leases/${workflowRunId}/${index}`;
@@ -309,6 +313,23 @@ export function newLease(run: RunSummary): Lease | null {
 export function markLeaseEnded(lease: Lease, outcome: string): Lease {
   if (lease.state !== 'held') return lease;
   return { ...lease, state: 'orphaned', endedWith: /^[a-z-]{1,40}$/.test(outcome) ? outcome : 'ended' };
+}
+
+/**
+ * `held` の lease が指す attempt がすでに終端で、Controller の永続スロットも解放済みなら、`settled`（`endedWith: SLOT_RELEASED_CODE`）にした lease を返す。
+ * 子が終わり、運用者が Workflow の外で精算したなど、Workflow が `report` を送る前にスロットが無くなっていた場合に、lease が `held` → `orphaned` のまま残るのを防ぐ。
+ * `report` は呼ばず、終了確認（`externalTerminationConfirmed`）も送らない: 確認するのは Controller の `status` だけ。
+ *
+ * fail-closed: 次のどれかなら null（lease は変えない）。
+ * - lease が `held` でない（`settled` / `orphaned` は変えない）。
+ * - attempt が終端でない（`bound` / `planned` / `unknown-outcome` / `ambiguous` / `none` / `unreadable`）。
+ * - スロットが残っている、または `activeSlots` を読めない（`slotHeld`。不明は保持とみなす）。
+ * - lease に束縛済みの attempt と、終端の attempt が別（別の attempt の解放を、この lease の解放と読まない）。
+ */
+export function settleReleasedLease(lease: Lease, binding: AttemptBinding): Lease | null {
+  if (lease.state !== 'held' || binding.kind !== 'terminal' || binding.slotHeld) return null;
+  if (lease.attemptId !== null && lease.attemptId !== binding.attemptId) return null;
+  return { ...lease, attemptId: binding.attemptId, state: 'settled', endedWith: SLOT_RELEASED_CODE };
 }
 
 // ---------------------------------------------------------------------------

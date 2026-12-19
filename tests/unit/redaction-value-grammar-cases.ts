@@ -1,0 +1,137 @@
+/**
+ * AO-027（Issue #61）: 値の文法の回帰入力。`redaction-value-grammar.test.ts`（`redactText` 単体）と `failover-and-dag-runner.test.ts`
+ * （dag-runner の返却境界。`completedHandoffs` / `priorHandoffs`）が共有する。
+ *
+ * 入力はすべて匿名の合成値。`secrets` は出力に残ってはならない断片（カナリア）。実在形式の文字列・実機のパスは書かない
+ * （Windows のホームパスのディレクトリ名は連結で組み立てる。配布衛生テスト）。
+ */
+
+export type GrammarCase = {
+  /** 入力が属する文法の要素（AO-004 §4.7 の表の行）。 */
+  area: string;
+  name: string;
+  input: string;
+  /** 出力に残ってはならない断片。 */
+  secrets: readonly string[];
+};
+
+const USERS_DIR = 'Us' + 'ers';
+const HOME_DIR = 'ho' + 'me';
+/** 文字列を 1 段 JSON 文字列化したもの（外側の引用符は付けない）。 */
+const jsonEscaped = (text: string): string => JSON.stringify(text).slice(1, -1);
+
+const NESTED = (depth: number, content: string, key = 'password'): string => {
+  let text = JSON.stringify({ [key]: content });
+  for (let k = 1; k < depth; k += 1) text = JSON.stringify(text);
+  return text;
+};
+
+/** `{"alg":"HS256"}` のように JSON の空白を挟んだ JWT ヘッダーの base64url（先頭 3 文字は `eyA` / `ewk` / `ewo` / `ew0`）。 */
+const jwtHeader = (whitespace: string): string => Buffer.from(`{${whitespace}"alg":"HS256"}`, 'utf8').toString('base64url');
+
+export const GRAMMAR_CASES: readonly GrammarCase[] = [
+  // --- 引用の連結（#61 対象 1） ---
+  { area: '連結', name: '未引用 + 引用', input: 'password=abc"def"', secrets: ['abc', 'def'] },
+  { area: '連結', name: '引用 + 未引用', input: 'password="one"CANARYZQ', secrets: ['CANARYZQ', 'one'] },
+  { area: '連結', name: '--key=未引用 + 引用（空白を含む）', input: '--password=abc"one CANARYZQ"', secrets: ['CANARYZQ', 'one'] },
+  { area: '連結', name: '単一引用と二重引用の連続', input: `password='a'"b CANARYZQ"c`, secrets: ['CANARYZQ'] },
+  { area: '連結', name: 'スキームの値の連結', input: 'Bearer abc"def CANARYZQ"x', secrets: ['CANARYZQ', 'def'] },
+  { area: '連結', name: 'コマンドライン引数の値の連結', input: '--token abc"def CANARYZQ"x', secrets: ['CANARYZQ', 'def'] },
+  { area: '連結', name: 'エスケープ引用符の連結', input: 'password=\\"a CANARYZQ\\"b', secrets: ['CANARYZQ'] },
+  { area: '連結', name: '閉じない引用符で始まる値は入力の終わりまで', input: 'password=\\"abc CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: '連結', name: '閉じない引用符で始まるスキームの値（小文字の token も）', input: 'token "abc CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: '連結', name: '値の途中の閉じない引用符は文字として続ける', input: 'password=abc"def CANARYZQ', secrets: ['abc', 'def'] },
+
+  // --- シェルのエスケープ（#61 対象 2。R4・R5 の追記を含む） ---
+  { area: 'シェルのエスケープ', name: '--key value のエスケープ空白', input: '--password abc\\ CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'シェルのエスケープ', name: '--key=value のエスケープ空白（R4）', input: '--password=abc\\ CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'シェルのエスケープ', name: 'key=value のエスケープ空白（R5）', input: 'password=abc\\ CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'シェルのエスケープ', name: 'key: value のエスケープ空白', input: 'token: abc\\ CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'シェルのエスケープ', name: 'バックスラッシュが偶数個（JSON に包まれた `\\ `）', input: '--password abc\\\\ CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'シェルのエスケープ', name: 'バックスラッシュが 3 個', input: '--password abc\\\\\\ CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'シェルのエスケープ', name: 'エスケープしたタブ', input: '--password abc\\\tCANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'シェルのエスケープ', name: 'スキームの値のエスケープ空白', input: 'Bearer abc\\ CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: '改行による継続', name: '行継続（LF）', input: '--password one\\\ntwoCANARYZQ', secrets: ['CANARYZQ', 'one', 'two'] },
+  { area: '改行による継続', name: '行継続（CRLF）', input: '--password one\\\r\ntwoCANARYZQ', secrets: ['CANARYZQ', 'one', 'two'] },
+  { area: '改行による継続', name: '行継続 + インデント', input: '--password one\\\n  twoCANARYZQ', secrets: ['CANARYZQ', 'one', 'two'] },
+  { area: '改行による継続', name: 'key=value の行継続', input: 'password=one\\\ntwoCANARYZQ', secrets: ['CANARYZQ', 'one', 'two'] },
+
+  // --- 多重 JSON 文字列（#61 対象 3） ---
+  { area: '多重 JSON', name: '1 段（開きと閉じが `\\"`、内容の引用符は `\\\\\\"`）', input: NESTED(2, 'one" two CANARYZQ'), secrets: ['CANARYZQ', 'two'] },
+  { area: '多重 JSON', name: '2 段', input: NESTED(3, 'one" two CANARYZQ'), secrets: ['CANARYZQ', 'two'] },
+  { area: '多重 JSON', name: '3 段', input: NESTED(4, 'one" two CANARYZQ'), secrets: ['CANARYZQ', 'two'] },
+  { area: '多重 JSON', name: '内容にエスケープ空白と引用符', input: NESTED(2, 'a\\ b "c" CANARYZQ', 'token'), secrets: ['CANARYZQ', 'b'] },
+  { area: '多重 JSON', name: '兄弟のキーも含む（api_key）', input: JSON.stringify(JSON.stringify({ api_key: 'x" y CANARYZQ', user: 'alice' })), secrets: ['CANARYZQ'] },
+  { area: '多重 JSON', name: '値の途中に開きと同じ深さの引用符がある', input: `password=${'\\'.repeat(3)}"one ${'\\'.repeat(7)}" CANARYZQ${'\\'.repeat(3)}"`, secrets: ['CANARYZQ', 'one'] },
+
+  // --- CLI の語（#61 対象 4。R1 の追記を含む） ---
+  { area: 'CLI', name: '`_` を含むオプション名', input: '--api_key CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'CLI', name: '`.` を含むオプション名', input: '--access.token CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'CLI', name: 'ハイフンで始まる値', input: '--password -CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'CLI', name: 'ハイフン 2 個で始まる値', input: '--password --CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'CLI', name: '直前に引用符が付いたオプション', input: '"--password CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'CLI', name: '直前に単一引用符が付いたオプション', input: "'--token CANARYZQ", secrets: ['CANARYZQ'] },
+  { area: 'CLI', name: '直前が JSON エスケープの改行', input: 'run\\n--password CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'CLI', name: '空白がフォームフィード（R5）', input: '--password\fCANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'CLI', name: '短い形式のオプション', input: '-token CANARYZQ', secrets: ['CANARYZQ'] },
+
+  // --- Unicode 空白・制御文字の空白（#61 対象 4。R4・R5・R7・R8 の追記を含む） ---
+  { area: 'Unicode 空白', name: 'スキームと値の間が U+3000', input: 'Bearer\u3000CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: 'コマンドライン引数の値の中の U+3000', input: '--password abc\u3000CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'Unicode 空白', name: 'U+00A0（R4）', input: 'Bearer\u00a0CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: 'U+2003（R8）', input: 'Bearer\u2003CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: 'U+2003 のコマンドライン引数（R8）', input: '--password\u2003CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: 'U+202F（R7）', input: 'Bearer\u202fCANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: 'U+202F のコマンドライン引数（R7）', input: '--password\u202fCANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: '垂直タブ（R5）', input: 'Bearer\u000bCANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: '値の後ろが U+2003 で続く', input: 'password=abc\u2003CANARYZQ', secrets: ['CANARYZQ', 'abc'] },
+  { area: 'Unicode 空白', name: 'キーと値の間が U+3000', input: 'password:\u3000CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: 'キーと区切りの間が U+3000', input: 'password\u3000=CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'Unicode 空白', name: 'ゼロ幅スペース', input: 'Bearer\u200bCANARYZQ', secrets: ['CANARYZQ'] },
+
+  // --- JWT ヘッダーの JSON 空白（R4-5。#61 対象 5） ---
+  { area: 'JWT 空白', name: '空白（eyA）', input: `${jwtHeader(' ')}.eyJzdWIiOiJ4In0.SIGNATUREZQ`, secrets: ['SIGNATUREZQ', 'eyJzdWIiOiJ4In0'] },
+  { area: 'JWT 空白', name: 'タブ（ewk）', input: `${jwtHeader('\t')}.eyJzdWIiOiJ4In0.SIGNATUREZQ`, secrets: ['SIGNATUREZQ', 'eyJzdWIiOiJ4In0'] },
+  { area: 'JWT 空白', name: 'LF（ewo）', input: `${jwtHeader('\n')}.eyJzdWIiOiJ4In0.SIGNATUREZQ`, secrets: ['SIGNATUREZQ', 'eyJzdWIiOiJ4In0'] },
+  { area: 'JWT 空白', name: 'CRLF + 空白（ew0）', input: `${jwtHeader('\r\n  ')}.e30.SIGNATUREZQ`, secrets: ['SIGNATUREZQ'] },
+  { area: 'JWT 空白', name: '接頭辞付き', input: `build${jwtHeader(' ')}.eyJzdWIiOiJ4In0.SIGNATUREZQ`, secrets: ['SIGNATUREZQ'] },
+
+  // --- 短い未引用の Bearer 値（R4-6。#61 対象 6） ---
+  { area: '短い Bearer', name: '埋め込まれたスキーム + 2 文字', input: 'buildBearer ab', secrets: ['ab'] },
+  { area: '短い Bearer', name: '1 文字', input: 'Bearer x', secrets: ['x'] },
+  { area: '短い Bearer', name: '大文字', input: 'BEARER Z9', secrets: ['Z9'] },
+  { area: '短い Bearer', name: 'Basic と Token の短い値', input: 'Basic q9 and Token k', secrets: ['q9', ' k'] },
+
+  // --- 引用値の内側にあるヘッダー名・スキームの語（R4 / R5 の 9 件。リテラルの文字列） ---
+  { area: '引用値の内側の語', name: 'R4-1: -Password + 閉じない引用の連なり + Proxy-Authorization', input: '-Password\t"Proxy-Authorization:""" "\ndZQ"', secrets: ['dZQ'] },
+  { area: '引用値の内側の語', name: 'R4-2: ApiKey + エスケープ引用 + Bearer', input: 'ApiKey:d\\"Bearer Q\\\\"\neZQ\\"', secrets: ['eZQ'] },
+  { area: '引用値の内側の語', name: 'R4-3: COOKIE + Proxy-Authorization + エスケープ引用', input: 'COOKIE:"Proxy-Authorization:\\""\nfZQ"', secrets: ['fZQ'] },
+  { area: '引用値の内側の語', name: 'R4-4: Cookie + BEARER + エスケープ引用', input: 'Cookie:""BEARER ZQ\\"\\"\n"eZQ', secrets: ['eZQ'] },
+  { area: '引用値の内側の語', name: 'R4-5: Cookie + Bearer + タブ', input: 'Cookie:"""Bearer\tZQ\\""\ndZQ"', secrets: ['dZQ'] },
+  { area: '引用値の内側の語', name: 'R4-6: 引用付きキー + Authorization', input: '\\"Authorization\\":"Authorization:\\""\ndZQ', secrets: ['dZQ'] },
+  { area: '引用値の内側の語', name: 'R4-7: eAuthorization + 単一引用符', input: 'eAuthorization:"Authorization:\\"\\"\'"\neZQ\'', secrets: ['eZQ'] },
+  { area: '引用値の内側の語', name: 'R4-8: password + token + エスケープ引用', input: 'password="token \\"\\\\"\\eZQ', secrets: ['eZQ'] },
+  { area: '引用値の内側の語', name: 'R4-9: token + JSON エスケープの改行 + Proxy-Authorization', input: 'token\\n:\\n"Proxy-Authorization:d"\n\\"\\"dZQ', secrets: ['dZQ'] },
+  { area: '引用値の内側の語', name: '同じ系統: 閉じ引用符の直前のバックスラッシュだけを覆う', input: 'Cookie:\\"Authorization:d\\"\naZQ', secrets: ['aZQ'] },
+  { area: '引用値の内側の語', name: '同じ系統: 引用値の内側のスキームが次の行の引用符まで', input: 'password="Bearer x\ndeepZQ" tail\nlastZQ', secrets: ['deepZQ'] },
+
+  // --- Windows の空白入りユーザー名・不完全な UNC（R6。#61 のコメント） ---
+  { area: 'ホームパス', name: 'Windows の空白入りユーザー名（名・姓）', input: `C:\\${USERS_DIR}\\Jane CANARYZQ completed tests successfully`, secrets: ['CANARYZQ', 'Jane'] },
+  { area: 'ホームパス', name: 'Windows の空白入りユーザー名 + パス区切り', input: `C:\\${USERS_DIR}\\Jane Mary CANARYZQ\\Documents ok`, secrets: ['CANARYZQ', 'Mary', 'Jane'] },
+  { area: 'ホームパス', name: 'POSIX と WSL の UNC が連結した不完全なパス', input: `/${HOME_DIR}/\\\\wsl$\\u\\${HOME_DIR}\\/\\fZQ`, secrets: ['fZQ'] },
+  { area: 'ホームパス', name: '不完全な UNC の後ろに空白で続く語は残す', input: `/${HOME_DIR}/\\\\wsl$\\u\\${HOME_DIR}\\/\\fZQ tail`, secrets: ['fZQ'] },
+];
+
+/** 出力に残ってはならないが、周辺の語が残ること（過剰に伏せない）を確かめる入力。 */
+export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; keeps: readonly string[]; secrets: readonly string[] }> = [
+  { name: 'Windows の空白入りユーザー名のあとの文章は残す', input: `C:\\${USERS_DIR}\\Jane Doe completed tests successfully`, keeps: ['completed tests successfully'], secrets: ['Jane'] },
+  { name: 'Windows の空白入りユーザー名 + パス区切りは区切り以降を残す', input: `C:\\${USERS_DIR}\\Jane Doe\\Documents ok`, keeps: ['\\Documents ok'], secrets: ['Jane', 'Doe'] },
+  { name: 'JSON の文字列の中の値のあとの兄弟のキーは残す', input: '{"msg":"x password=abc","user":"alice"}', keeps: ['"user":"alice"'], secrets: ['abc'] },
+  { name: 'JSON のエスケープした文字列の中の値のあとの兄弟のキーは残す', input: '{\\"msg\\":\\"x password=abc\\",\\"user\\":\\"alice\\"}', keeps: ['user'], secrets: ['abc'] },
+  { name: 'キーの引用符の直後の `:` は値に含めない', input: 'Bearer "password": "x y"', keeps: ['": '], secrets: ['x y'] },
+  { name: '記号だけの短い値は伏せない（const maxToken = 123;）', input: 'const maxToken = 123;', keeps: ['maxToken = '], secrets: ['123'] },
+  { name: 'ファイル名・識別子は伏せない', input: 'see keyJsonParser.test.ts and task-ant-analysis.ts and renewkeyring.config.json', keeps: ['keyJsonParser.test.ts', 'task-ant-analysis.ts', 'renewkeyring.config.json'], secrets: [] },
+  { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
+];
+
+export { jsonEscaped };

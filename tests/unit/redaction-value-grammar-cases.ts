@@ -136,7 +136,6 @@ const ALL_GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R1', name: 'H4: --key=value のセミコロン・アンパサンド・閉じ括弧のあと', input: '--api_key=a;b\\ CANARYZQ', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R1', name: 'H4: -key=value（短い形式）', input: '-token=a&b"c CANARYZQ"', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R1', name: 'H4: --key=value の波括弧のあと', input: '--secret=a}b\\ CANARYZQ', secrets: ['CANARYZQ'] },
-  { area: '独立レビュー R1', name: '引用区画のあとに未引用の語が続く値の、折り返し継続行', input: 'password="a"x\n  DEMOVALUE\n  TAILVALUE', secrets: ['DEMOVALUE', 'TAILVALUE'] },
   { area: '独立レビュー R1', name: '引用符を消費する形のあとの折り返し継続行（返却境界で語ごと伏せたあとも残さない）', input: 'secret":"bearer "token:e""c\n DEMOVALUE\n YeZQ', secrets: ['DEMOVALUE', 'YeZQ'] },
   { area: '独立レビュー R1', name: '引用符を消費する形のあと、対のない引用符が残る', input: '-Password\t"Bearer "\n""""\ncZQ"', secrets: ['cZQ'] },
   { area: '独立レビュー R1', name: '同上（単一引用符と二重引用符が混在）', input: "-Password\t'Bearer \"'\n\"\"'\ndZQ\"", secrets: ['dZQ'] },
@@ -185,6 +184,9 @@ const ALL_GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R5', name: '引用値の閉じの後ろの語: ヘッダー値 + 次の行の引用符（ファジング）', input: 'ApiKey:"Bearer ""\nCookie:"Q"\ndZQ', secrets: ['dZQ'] },
   { area: '独立レビュー R5', name: '引用値の閉じの後ろの語: 単一引用符が行をまたぐ（ファジング）', input: 'ApiKey:\'Authorization:""\' COOKIE:\'\n\'"\'\ndZQ', secrets: ['dZQ'] },
   { area: '独立レビュー R5', name: '引用値の閉じの後ろの語: 秘密キーの引用値 + スキームの引用（ファジング）', input: '"Authorization":"Authorization:""""\ntoken "e"\ncZQ', secrets: ['cZQ'] },
+  // --- 独立レビュー R6: 次の行を base main より多く伏せない変更（閉じた空でない引用区画を含む値は継続行を取り込まない）の副作用の確認。エスケープした引用符で始まる値は、内側の引用符の対にかかわらず継続行を取り込む（base main と同じ） ---
+  { area: '独立レビュー R6', name: 'エスケープした引用符で始まる値（内側に引用符の対）の継続行', input: 'Password=\\""Q"\\"\n DEMO\n YbZQ', secrets: ['DEMO', 'YbZQ'] },
+  { area: '独立レビュー R6', name: 'エスケープした引用符で始まる値（内側に単一引用符の対）の継続行', input: "token=\\\"'Q'\\\"\n DEMO\n\tYcZQ", secrets: ['DEMO', 'YcZQ'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
@@ -262,6 +264,8 @@ const ALL_GRAMMAR_KEEP_CASES: readonly KeepCase[] = [
   { name: "`args=\"--password=don't\"` の次の行を伏せない（内側の `'` は外側の閉じを越えない）", input: 'args="--password=don\'t"\nname=\'KEEP\'', keeps: ["\nname='KEEP'"], secrets: ['don'], boundaryKeeps: ["\nname='KEEP'"] },
   { name: '同じ行で曖昧なとき、行末まで伏せても、次の行は伏せない（`--password abc"…` + 改行 + 次の行）', input: 'cmd a":b" --password abc"one x" --foo d":d"\nKEEP line', keeps: ['\nKEEP line'], secrets: ['abc', 'one'], boundaryKeeps: ['\nKEEP line'] },
   { name: '前の行は伏せない（フラグの前方）', input: 'KEEP before\ncmd "--password=abc"\'one x\'', keeps: ['KEEP before\n'], secrets: ['abc', 'one'], boundaryKeeps: ['KEEP before\n'] },
+  // 次の行を base main より多く伏せない（独立レビュー R6）。閉じた空でない引用区画を含む値（`"a"x`・`abc"z"`）の後ろの行は、base main と同じく継続行として取り込まない（R1 で足した、`"a"x` の継続行を取り込む規則は、この制約と両立しないため外した）
+  { name: '引用区画のあとに未引用の語が続く値（`"a"x`）の後ろの行は取り込まない（base main と同じ。R6）', input: 'password="a"x\n  DEMOVALUE\n  TAILVALUE', keeps: ['\n  DEMOVALUE\n  TAILVALUE'], secrets: ['"a"x'], boundaryKeeps: ['\n  DEMOVALUE\n  TAILVALUE'] },
   { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
 ];
 

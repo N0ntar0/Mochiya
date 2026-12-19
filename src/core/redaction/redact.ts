@@ -181,6 +181,11 @@ type SecretRange = {
   closer?: QuoteCloser;
   /** 引用区画を連結する前の値の終端（先頭の引用区画の終端、または最初の引用符の手前）。ほかの範囲の閉じ引用符を覆うかどうかは、連結した語の終端ではなくこの位置で決める（旧実装と同じ。`settleRanges`）。 */
   core?: number;
+  /**
+   * 値の規則（`plain` / `mask`）の範囲に限る。`false` なら、統合後の範囲の終端で、折り返し継続行を取り込まない（`extendMergedContinuation`）。引用符で始まる値（`password=""`・`Bearer ''`）と、
+   * コマンドライン引数の値（base main と同じ読みで、継続行を取り込まない）は、継続行を取り込まない。統合した範囲は、値の規則の範囲がすべて `false` のときだけ `false`（未指定は取り込んでよい）。
+   */
+  cont?: boolean;
 };
 
 /**
@@ -728,7 +733,7 @@ function skipSpaceOrEscapedSpace(text: string, pos: number): number {
  */
 
 /** 範囲を追加する。値全体がすでに `[REDACTED]` なら（置換しても変わらないため）追加しない。 */
-function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core'>): void {
+function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core' | 'cont'>): void {
   if (end < start || isFullyRedactedRange(text, start, end)) return;
   ranges.push({ start, end, kind: plain ? 'plain' : 'mask', ...extra });
 }
@@ -792,21 +797,42 @@ function mergeSecretRanges(ranges: SecretRange[]): SecretRange[] {
   const leadOrder = (r: SecretRange): number => (r.kind === 'word' ? 3 : r.kind === 'uuid' || r.kind === 'hex' ? 2 : r.kind === 'email' ? 1 : 0);
   ranges.sort((a, b) => a.start - b.start || leadOrder(a) - leadOrder(b) || b.end - a.end || KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind));
   const merged: SecretRange[] = [];
+  // 値の規則（`plain` / `mask`）の範囲の数と、そのうち継続行を取り込まない（`cont === false`）範囲の数
+  let valueRanges = 0;
+  let suppressed = 0;
+  const settle = (r: SecretRange): SecretRange => {
+    r.cont = valueRanges > 0 && valueRanges === suppressed ? false : undefined;
+    return r;
+  };
   let current = { ...ranges[0]! };
   let leadKind = current.kind;
+  if (current.kind === 'plain' || current.kind === 'mask') {
+    valueRanges = 1;
+    suppressed = current.cont === false ? 1 : 0;
+  }
   for (let k = 1; k < ranges.length; k += 1) {
     const range = ranges[k]!;
     if (range.start <= current.end) {
       const rank = kindRank(range.kind);
       if (rank > kindRank(leadKind)) leadKind = range.kind;
       current = { start: current.start, end: Math.max(current.end, range.end), kind: leadKind };
+      if (range.kind === 'plain' || range.kind === 'mask') {
+        valueRanges += 1;
+        if (range.cont === false) suppressed += 1;
+      }
       continue;
     }
-    merged.push(current);
+    merged.push(settle(current));
     current = { ...range };
     leadKind = current.kind;
+    valueRanges = 0;
+    suppressed = 0;
+    if (current.kind === 'plain' || current.kind === 'mask') {
+      valueRanges = 1;
+      suppressed = current.cont === false ? 1 : 0;
+    }
   }
-  merged.push(current);
+  merged.push(settle(current));
   return merged;
 }
 
@@ -861,7 +887,7 @@ function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange
 function extendMergedContinuation(text: string, merged: SecretRange[]): SecretRange[] {
   let changed = false;
   for (const range of merged) {
-    if (range.kind !== 'plain' && range.kind !== 'mask') continue;
+    if ((range.kind !== 'plain' && range.kind !== 'mask') || range.cont === false) continue;
     const next = text.charCodeAt(range.end);
     if (next !== 10 && next !== 13) continue;
     // 空でない引用値で終わる範囲（`password="abc"`。範囲が語（返却境界）や、キーを含んで始まっていてもよい）は、継続行を伴わない。空の引用（`""`）で終わる範囲は、対象
@@ -904,8 +930,120 @@ function startsQuotedValue(text: string, start: number): boolean {
   return quote === 34 || quote === 39;
 }
 
+/**
+ * 値 `text[start, end)` が、閉じた空でない引用区画（`abc"z"`・`"a"b`・`\"a\"`）を含まないか。折り返し継続行を取り込んでよい値の条件（AO-027 独立レビュー R6）。
+ * 閉じた空でない引用区画を含む値は、base main が継続行を取り込まない（値の終端が引用符で終わる）ので、継続行を取り込まない（次の行を base main より多く伏せない）。
+ * `secret":bearer token:""`（未引用の語に空の引用が続く）と、閉じない引用符（`ab"c`）を含む値は、継続行を取り込む（R1 の裁定）。線形時間（同じ種類の引用符は、次の 1 つまでを探す）。
+ */
+function hasOnlyEmptyQuotes(text: string, start: number, end: number): boolean {
+  let i = start;
+  while (i < end) {
+    const code = text.charCodeAt(i);
+    if (code !== 34 && code !== 39 && code !== 92) {
+      i += 1;
+      continue;
+    }
+    const bs = backslashRunEnd(text, i);
+    const quote = text.charCodeAt(bs);
+    if ((quote !== 34 && quote !== 39) || bs >= end) {
+      i = bs === i ? i + 1 : bs;
+      continue;
+    }
+    const open = text.slice(i, bs + 1);
+    const close = text.indexOf(open, bs + 1);
+    if (close === -1 || close + open.length > end) {
+      i = bs + 1;
+      continue;
+    }
+    if (close !== bs + 1) return false;
+    i = close + open.length;
+  }
+  return true;
+}
+
+/**
+ * 値 `[start, end)` が、折り返し継続行を取り込んでよいかを答える関数（`createValueExtender` の `allows`）。**閉じた空でない引用区画**（`abc"z"`・`"a"b`・`\"a\"`）を含む値は、
+ * base main が継続行を取り込まない（値の終端が引用符で終わる）ので、取り込まない（次の行を base main より多く伏せない。AO-027 独立レビュー R6）。
+ * `secret":bearer token:""`（未引用の語に空の引用が続く）と、閉じない引用符（`ab"c`）を含む値は、取り込む（R1 の裁定）。
+ * 判定は、同じ種類の引用符の隣り合う 2 つ（間が 1 文字以上）が範囲に収まるか。入力ごとに、そうした対の（開始位置の昇順の）表と、後ろ向きの最小の終了位置を 1 回だけ作り、二分探索で答える
+ * （長い値の中で範囲ごとに走査して 2 乗時間にならない）。
+ */
+/** 継続行を取り込んでよいかの判定で、範囲の中を直接見る値の長さの上限（これを超える値は、入力ごとの表で答える）。 */
+const DIRECT_SCAN_LIMIT = 256;
+
+function createContinuationGuard(text: string): (start: number, end: number) => boolean {
+  let starts: Int32Array | undefined;
+  let minEnds: Int32Array | undefined;
+  const build = (): void => {
+    const openStarts: number[] = [];
+    const openEnds: number[] = [];
+    let lastDouble = -1;
+    let lastSingle = -1;
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code !== 34 && code !== 39) continue;
+      // エスケープした引用符（`\"abc\"`）は数えない（base main は、エスケープした引用符の値の後ろの継続行を取り込む）
+      if (i > 0 && text.charCodeAt(i - 1) === 92) continue;
+      const last = code === 34 ? lastDouble : lastSingle;
+      if (last !== -1 && i - last > 1) {
+        openStarts.push(last);
+        openEnds.push(i);
+      }
+      if (code === 34) lastDouble = i;
+      else lastSingle = i;
+    }
+    // 開始位置の昇順に並べ替える（2 種類の引用符の対が入り交じる）
+    const order = openStarts.map((_, k) => k).sort((a, b) => openStarts[a]! - openStarts[b]!);
+    starts = Int32Array.from(order, (k) => openStarts[k]!);
+    const ends = Int32Array.from(order, (k) => openEnds[k]!);
+    minEnds = new Int32Array(ends.length + 1).fill(2147483647);
+    for (let k = ends.length - 1; k >= 0; k -= 1) minEnds[k] = Math.min(minEnds[k + 1]!, ends[k]!);
+  };
+  return (start, end) => {
+    // 短い値は、範囲の中を直接見る（表を作らない。`key=value` が密な入力で、表の費用を払わない）
+    if (end - start <= DIRECT_SCAN_LIMIT) {
+      let lastDouble = -1;
+      let lastSingle = -1;
+      for (let i = start; i < end; i += 1) {
+        const code = text.charCodeAt(i);
+        if ((code !== 34 && code !== 39) || (i > 0 && text.charCodeAt(i - 1) === 92)) continue;
+        const last = code === 34 ? lastDouble : lastSingle;
+        if (last !== -1 && i - last > 1) return false;
+        if (code === 34) lastDouble = i;
+        else lastSingle = i;
+      }
+      return true;
+    }
+    if (starts === undefined) build();
+    let lo = 0;
+    let hi = starts!.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (starts![mid]! >= start) hi = mid;
+      else lo = mid + 1;
+    }
+    return minEnds![lo]! >= end;
+  };
+}
+
+/**
+ * 値の範囲の `SecretRange.cont`。統合後の範囲の終端で継続行を取り込むのは、範囲が行末で終わるときだけなので、行末で終わらない範囲は判定しない（未指定）。
+ * 引用符で始まる値と、閉じた空でない引用区画を含む値は、取り込まない（`false`）。
+ */
+function continuationFlag(text: string, extend: ValueExtender, start: number, end: number): false | undefined {
+  const next = text.charCodeAt(end);
+  if (next !== 10 && next !== 13) return undefined;
+  return startsQuotedValue(text, start) || !extend.allows(start, end) ? false : undefined;
+}
+
 /** 値 `[start, end)` を、伏せたあとに残る断片が出ない終端まで広げる関数（`createValueExtender`）。 */
-type ValueExtender = (start: number, end: number) => number;
+type ValueExtender = ((start: number, end: number) => number) & {
+  /** 値の範囲が、統合後の範囲の終端で折り返し継続行を取り込んでよいか（`SecretRange.cont`）。 */
+  allows: (start: number, end: number) => boolean;
+};
+
+/** コマンドライン引数の値を広げる関数（base main と同じ）。 */
+type CliValueExtender = (start: number, end: number) => number;
 
 /**
  * 値の終端を広げる関数を作る（1 つの入力に対して 1 つ。直前に読んだ継続行の連なりを覚える）。値の読み（`createWordReader`）は、連結した引用区画・
@@ -917,12 +1055,17 @@ type ValueExtender = (start: number, end: number) => number;
 function createValueExtender(text: string): ValueExtender {
   let chainFrom = -1;
   let chainTo = -1;
-  return (start, end) => {
+  const guard = createContinuationGuard(text);
+  const extend = (start: number, end: number): number => {
     const first = text.charCodeAt(start);
     // 引用符で始まり、同じ引用符で終わる値はそのまま。引用区画に未引用の語が続いて終わる値（`"a"x`）は、未引用の値と同じく、折り返された継続行まで含める
     if ((first === 34 || first === 39) && text.charCodeAt(end - 1) === first) return end;
+    // すでに伏せ字だけの値（前の適用の出力。`abc"z"` を伏せた `[REDACTED]`）は、次の行を継続行として取り込まない（1 回目に取り込まなかった次の行を、2 回目に伏せて、base main より多く消さない）
+    if (end - start === REDACTED.length && text.startsWith(REDACTED, start)) return end;
     const next = text.charCodeAt(end);
     if ((next === 10 || next === 13) && end >= chainFrom && end <= chainTo) return chainTo;
+    // 閉じた空でない引用区画を含む値は、継続行を取り込まない（base main と同じ。独立レビュー R6）。継続行が続く可能性があるときだけ判定する（線形）
+    if ((next === 10 || next === 13) && text.charCodeAt(start) !== 92 && !guard(start, end)) return end;
     const to = extendWithContinuation(text, end);
     if (to > end) {
       chainFrom = end;
@@ -930,6 +1073,7 @@ function createValueExtender(text: string): ValueExtender {
     }
     return to;
   };
+  return Object.assign(extend, { allows: guard });
 }
 
 /**
@@ -952,7 +1096,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
   const take = (valueStart: number, valueEnd: number): number => {
     tookAny = true;
     const end = extend(valueStart, valueEnd);
-    pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, startsQuotedValue(text, valueStart) ? leadingEndOfRead : -1), core: coreEndOfRead === -1 ? undefined : coreEndOfRead });
+    pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, startsQuotedValue(text, valueStart) ? leadingEndOfRead : -1), core: coreEndOfRead === -1 ? undefined : coreEndOfRead, cont: continuationFlag(text, extend, valueStart, end) });
     if (!nested) return end;
     // 値の直前は区切り（`:` `=` 空白・エスケープ空白）なので、値の位置のキーは語の境界にある（`\\n` の直後の `Set-Cookie:` 等）
     escapedBoundary = valueStart;
@@ -1869,7 +2013,7 @@ function collectAuthSchemeRanges(text: string, ranges: SecretRange[], extend: Va
     const next = matches[k + 1];
     const valueIsCoveredScheme = next !== undefined && next.index === cur.valueStart && next.covered;
     cur.covered = valueIsCoveredScheme || cur.valueEnd !== -1;
-    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer, core: cur.core });
+    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer, core: cur.core, cont: continuationFlag(text, extend, cur.valueStart, cur.valueEnd) });
   }
 }
 
@@ -2017,7 +2161,7 @@ function attachedRunEnd(text: string, from: number): number {
 }
 
 /** コマンドライン引数の値を広げる関数（base main の `createValueExtender`。エスケープ引用符の値は、直後に付いた文字まで広げる）。 */
-function createCliValueExtender(text: string): ValueExtender {
+function createCliValueExtender(text: string): CliValueExtender {
   let chainFrom = -1;
   let chainTo = -1;
   return (start, end) => {
@@ -2040,7 +2184,7 @@ function createCliValueExtender(text: string): ValueExtender {
  * **コマンドライン引数の値の読みは、AO-029（#64）まで base main（`0478823`）と同じ**（名前・空白・値の探し方・シェルの語の終端・値の延長）。
  * R1-H4 以降に入れたシェルの語としての読み（`--key=value` の語化・引用区画の字句解析との統合・行末の打ち切り・開始位置の拡張）は、収束しなかったため撤去した。
  */
-function collectCliFlagRanges(text: string, ranges: SecretRange[], extend: ValueExtender): void {
+function collectCliFlagRanges(text: string, ranges: SecretRange[], extend: CliValueExtender): void {
   let facts: LegacyQuoteFacts | undefined;
   for (const m of text.matchAll(CLI_FLAG_HEAD)) {
     if (!isSensitiveTextKey(m[1] ?? '')) continue;
@@ -2048,7 +2192,7 @@ function collectCliFlagRanges(text: string, ranges: SecretRange[], extend: Value
     facts ??= legacyQuoteFactsOf(text);
     const wordEnd = readShellWordEnd(text, valueStart, facts);
     if (wordEnd === valueStart) continue;
-    pushRange(ranges, text, valueStart, extend(valueStart, wordEnd), false);
+    pushRange(ranges, text, valueStart, extend(valueStart, wordEnd), false, { cont: false });
   }
 }
 

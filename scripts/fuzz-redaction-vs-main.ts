@@ -524,6 +524,8 @@ const embeddedPart: GrammarFactory = (rng, bank) => {
     // 内側の引用符（アポストロフィ）が、外側の閉じを越えて次の行の引用符と対になる形（独立レビュー R4 の M2）
     () => `args=${q}--password=don't${q}\nname='${mark()}'`,
     () => `${mark()} before\ncmd ${q}${cred}${q}\n${mark()} after`,
+    // 引用値の後ろの行（`name=KEEP`・インデント・タブ・引用符・箇条書き）を、継続行として base main より多く伏せない（独立レビュー R6）
+    () => `${pick(rng, ['--password ', '--password=', 'password=', 'password:', 'Bearer ', 'Cookie:'])}${pick(rng, ['""', "''", 'abc"z"', '"a"b', '\\"\\"', 'abc', '"abc"'])}${pick(rng, ['\n', '\r\n'])}${pick(rng, ['', '    ', '\t'])}${pick(rng, ['name=', '"', '- ', ''])}${mark()}`,
     // 語の直後・`:` の直前の引用符（秘密キーでない）が区画を開く形のあとの行（R4 の H1）
     () => `cmd a":b" ${cred} --foo d":d"\n${mark()} next`,
   ])();

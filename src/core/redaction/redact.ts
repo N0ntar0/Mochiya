@@ -1289,6 +1289,11 @@ function isAfterClosingQuoteCode(code: number): boolean {
   return Number.isNaN(code) || !isWordChar(code);
 }
 
+/** コマンドライン引数の語で、外側の引用符の閉じの直後に来る文字（行末・空白・`,` `;` `)` `]` `}` `:`。引用符・バックスラッシュ・英数字は含めない）。 */
+function isCliAfterClosingQuoteCode(code: number): boolean {
+  return Number.isNaN(code) || isIfsCode(code) || code === 44 || code === 59 || code === 41 || code === 93 || code === 125 || code === 58;
+}
+
 /**
  * 引用符ごとの「同じ行の、その位置より前にある同じ種類・同じ深さ（直前のバックスラッシュの個数。31 まで）の引用符の個数の偶奇」。
  * 奇数なら、その引用符は行の中の文字列を閉じる引用符である可能性が高い（`{"msg":"x password=abc","user":"y"}` の `abc` の直後の `"`）。
@@ -1449,7 +1454,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         // 行の中の文字列を閉じる引用符（引数全体を囲む外側の引用符）は、コマンドライン引数の語でも新しい引用区画の開きにしない（`["--password=abc", "--verbose"]`）
         if (!leading) {
           parity ??= quoteParityOf(text);
-          if (parity[quoteAt] === 1 && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && (!cliLike || (followsUnquotedChar(i) && enclosedAtStart(quoteAt)))) {
+          if (parity[quoteAt] === 1 && (cliLike ? isCliAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && followsUnquotedChar(i) && enclosedAtStart(quoteAt) : isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)))) {
             i = quoteAt;
             break;
           }
@@ -1471,7 +1476,11 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       }
       // 値の途中で閉じない引用符。行の中の文字列を閉じる引用符（直後が区切り・空白・行末）なら、キー・スキームの値は引用符の手前（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）で終える。
       // そうでなければ（`abc"def` / `abc\"def`）ただの文字として続ける（コマンドライン引数は、位置を問わずただの文字）
-      if (isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && (!cliLike || (followsUnquotedChar(i) && (parity ??= quoteParityOf(text))[quoteAt] === 1 && enclosedAtStart(quoteAt)))) {
+      if (
+        cliLike
+          ? isCliAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && followsUnquotedChar(i) && (parity ??= quoteParityOf(text))[quoteAt] === 1 && enclosedAtStart(quoteAt)
+          : isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))
+      ) {
         i = quoteAt;
         break;
       }

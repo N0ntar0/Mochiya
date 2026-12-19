@@ -242,11 +242,11 @@ function normalizeReport(report: unknown, invalidReport: HandoffReport): Handoff
  * 前後に英数字・区切りが直接付くと共通の検出から外れる形（16 進・UUID・ホームパス等）を、語のどこにあっても検出する。
  * 既知のトークン形式（GitHub・AKIA・Slack・AIza・`sk-`）は共通の `redactText` が前後を問わず検出する（Issue #59）ため、ここには持たない。
  * JWT だけは、共通の `redactText` が厳密なヘッダー判定で誤検出を避ける（`keyJsonParser.test.ts` を伏せない）一方、返却する自由文では
- * 取りこぼしを避けるため、ヘッダーのデコードを見ない緩い形（`ey[IJKL]`（`{"` の base64url の接頭辞）+ 区画 2 つ。ペイロードは `e30` の 3 文字から）で検査する。
+ * 取りこぼしを避けるため、ヘッダーのデコードを見ない緩い形（`ey[IJKLA]` / `ew[ko0]`（`{"` と、`{` + JSON の空白 + `"` の base64url の接頭辞）+ 区画 2 つ。ペイロードは `e30` の 3 文字から）で検査する。
  * 正規表現は開始位置の重なりも含めて試すため、目印の重なりによる取りこぼしが起きず、検査量は語の長さにほぼ比例する。
  */
 const UNBOUNDED_FORMS: readonly RegExp[] = [
-  /ey[IJKL][A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}\./,
+  /(?:ey[IJKLA]|ew[ko0])[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}\./,
   /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/,
   /[0-9a-fA-F]{32}/,
   /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,

@@ -124,6 +124,10 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R1', name: 'H4: --key=value のセミコロン・アンパサンド・閉じ括弧のあと', input: '--api_key=a;b\\ CANARYZQ', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R1', name: 'H4: -key=value（短い形式）', input: '-token=a&b"c CANARYZQ"', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R1', name: 'H4: --key=value の波括弧のあと', input: '--secret=a}b\\ CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R1', name: '引用区画のあとに未引用の語が続く値の、折り返し継続行', input: 'password="a"x\n  DEMOVALUE\n  TAILVALUE', secrets: ['DEMOVALUE', 'TAILVALUE'] },
+  { area: '独立レビュー R1', name: '引用符を消費する形のあとの折り返し継続行（返却境界で語ごと伏せたあとも残さない）', input: 'secret":"bearer "token:e""c\n DEMOVALUE\n YeZQ', secrets: ['DEMOVALUE', 'YeZQ'] },
+  { area: '独立レビュー R1', name: '引用符を消費する形のあと、対のない引用符が残る', input: '-Password\t"Bearer "\n""""\ncZQ"', secrets: ['cZQ'] },
+  { area: '独立レビュー R1', name: '同上（単一引用符と二重引用符が混在）', input: "-Password\t'Bearer \"'\n\"\"'\ndZQ\"", secrets: ['dZQ'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),

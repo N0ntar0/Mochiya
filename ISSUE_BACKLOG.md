@@ -43,7 +43,7 @@
 | **AO-022** | [#37 ルーティングの同点解消（設定検証・tier / 推論強度の相対コスト・タイブレーク順）](https://github.com/N0ntar0/Mochiya/issues/37) | Phase 3 - Autonomous Execution（Closed） | Closed | #8, #12（関連） | — |
 | **AO-023** | [#38 CLI に report / status コマンドを追加（完了の確定を CLI から行う）](https://github.com/N0ntar0/Mochiya/issues/38) | Phase 3 - Autonomous Execution（Closed） | Closed | #27（関連） | — |
 | **AO-024** | [#41 Antigravity を委譲可能にする（login --status による認証方式確認・モデルと quotaGroup の対応付け）](https://github.com/N0ntar0/Mochiya/issues/41) | Phase 3 - Autonomous Execution（Closed） | Closed | #22, #26（関連） | — |
-| **AO-025** | [#57 完遂ポリシー：最初の範囲承認 1 回で最後までやり切る（run-to-completion 既定・保留と継続）](https://github.com/N0ntar0/Mochiya/issues/57) | Phase 3 - Autonomous Execution | Open | #10（関連）, #4（関連） | [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md), [AO-001 SHOULD-5](docs/specs/AO-001-design-principles.md), [phase1-skill-guide.md](docs/manual/phase1-skill-guide.md) |
+| **AO-025** | [#57 完遂ポリシー：最初の範囲承認 1 回で最後までやり切る（run-to-completion 既定・保留と継続）](https://github.com/N0ntar0/Mochiya/issues/57) | Phase 3 - Autonomous Execution | Open | #10（関連）, #4（関連）, #59（関連） | [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md), [AO-001 SHOULD-5](docs/specs/AO-001-design-principles.md), [phase1-skill-guide.md](docs/manual/phase1-skill-guide.md) |
 
 ---
 

@@ -2900,8 +2900,20 @@ describe('AO-027 独立レビュー対象（#61）: 返却境界に、値の文�
       GRAMMAR_KEEP_CASES.forEach((c, index) => {
         const text = handoff.decisions[index + 1] ?? '';
         for (const secret of c.secrets) assert.ok(!text.includes(secret), `${label}: ${c.name}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+        // 返却境界は語単位で伏せるため、空白で区切られた通常の語（文章・ファイル名）が残ることだけを確かめる
+        for (const keep of c.boundaryKeeps ?? []) assert.ok(text.includes(keep), `${label}: ${c.name}: ${JSON.stringify(keep)} が消えた ${JSON.stringify(text)}`);
       });
     }
+  });
+
+  it('返却境界の緩い検査: ヘッダーが JSON でなくても、eyA / ewk / ewo / ew0 で始まる区画 + 区画 2 つの語を伏せる', async () => {
+    const inputs = ['buildeyAzzzzzzzz.eyJhIjoxfQ.TAILSIGNATURE', 'buildewkzzzzzzzz.e30.TAILSIGNATURE', 'buildewozzzzzzzz.e30.TAILSIGNATURE', 'buildew0zzzzzzzz.e30.TAILSIGNATURE'];
+    const { completed, prior } = await returnedHandoffs(inputs);
+    for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+      assert.ok(handoff !== undefined, label);
+      inputs.forEach((input, index) => assert.ok(!(handoff.decisions[index + 1] ?? '').includes('TAILSIGNATURE'), `${label}: ${input}`));
+    }
+    for (const input of inputs) assert.equal(hasEmbeddedSecret(input), true, input);
   });
 
   it('hasEmbeddedSecret: JWT ヘッダーの JSON 空白（eyA / ewk / ewo / ew0）を検出する', () => {

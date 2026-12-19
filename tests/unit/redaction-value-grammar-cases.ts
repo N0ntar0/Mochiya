@@ -115,6 +115,18 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '引用値の内側の語', name: '同じ系統: 閉じ引用符の直前のバックスラッシュだけを覆う', input: 'Cookie:\\"Authorization:d\\"\naZQ', secrets: ['aZQ'] },
   { area: '引用値の内側の語', name: '同じ系統: 引用値の内側のスキームが次の行の引用符まで', input: 'password="Bearer x\ndeepZQ" tail\nlastZQ', secrets: ['deepZQ'] },
 
+  // --- 差分ファジング（比較元 0478823）で見つかった入力（最小化したもの） ---
+  { area: '引用値の内側の語', name: 'ファジング: 内側の Authorization が引用符 3 個を含む', input: 'password="Authorization:"""\naZQ', secrets: ['aZQ'] },
+  { area: '引用値の内側の語', name: 'ファジング: 同じ形の閉じ引用符（`\\"`）を、次の行の先まで探す', input: 'password=\\"password=d\\"\n" eZQ\\"', secrets: ['eZQ'] },
+  { area: '引用値の内側の語', name: 'ファジング: エスケープの深さが混在する引用符と次の行', input: 'token:\\"\\\\"\\"\n"dZQ', secrets: ['dZQ'] },
+  { area: '引用値の内側の語', name: 'ファジング: 閉じ引用符のあとの折り返し（継続行）まで読む', input: 'Cookie:"Authorization:"\n"\n eZQ', secrets: ['eZQ'] },
+  { area: 'キー', name: 'ファジング: 数字で始まるキー', input: '2token=CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'キー', name: 'ファジング: UUID に続くハイフン付きのキー', input: '5fed5c4b-9395-eef9-25ae-fbf5038e4ae7-password=\\" cZQ\\"', secrets: ['cZQ'] },
+  { area: 'キー', name: 'ファジング: 引用符の種類が違うキー', input: `'client_secret": CANARYZQ`, secrets: ['CANARYZQ'] },
+  { area: 'キー', name: 'ファジング: 開き引用符のないキー', input: 'client_secret": CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'キー', name: 'ファジング: エスケープした閉じ引用符だけのキー', input: 'client_secret\\": CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: 'キー', name: 'ファジング: トークンのあとのハイフン付きキー', input: `Bearer C"0${'gh' + 'p_'}RYcZQ0123456789x-token: dZQ`, secrets: ['dZQ', 'RYcZQ'] },
+
   // --- Windows の空白入りユーザー名・不完全な UNC（R6。#61 のコメント） ---
   { area: 'ホームパス', name: 'Windows の空白入りユーザー名（名・姓）', input: `C:\\${USERS_DIR}\\Jane CANARYZQ completed tests successfully`, secrets: ['CANARYZQ', 'Jane'] },
   { area: 'ホームパス', name: 'Windows の空白入りユーザー名 + パス区切り', input: `C:\\${USERS_DIR}\\Jane Mary CANARYZQ\\Documents ok`, secrets: ['CANARYZQ', 'Mary', 'Jane'] },
@@ -123,8 +135,8 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
 ];
 
 /** 出力に残ってはならないが、周辺の語が残ること（過剰に伏せない）を確かめる入力。 */
-export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; keeps: readonly string[]; secrets: readonly string[] }> = [
-  { name: 'Windows の空白入りユーザー名のあとの文章は残す', input: `C:\\${USERS_DIR}\\Jane Doe completed tests successfully`, keeps: ['completed tests successfully'], secrets: ['Jane'] },
+export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; keeps: readonly string[]; secrets: readonly string[]; boundaryKeeps?: readonly string[] }> = [
+  { name: 'Windows の空白入りユーザー名のあとの文章は残す', input: `C:\\${USERS_DIR}\\Jane Doe completed tests successfully`, keeps: ['completed tests successfully'], secrets: ['Jane'], boundaryKeeps: ['completed tests successfully'] },
   { name: 'Windows の空白入りユーザー名 + パス区切りは区切り以降を残す', input: `C:\\${USERS_DIR}\\Jane Doe\\Documents ok`, keeps: ['\\Documents ok'], secrets: ['Jane', 'Doe'] },
   { name: 'JSON の文字列の中の値のあとの兄弟のキーは残す', input: '{"msg":"x password=abc","user":"alice"}', keeps: ['"user":"alice"'], secrets: ['abc'] },
   { name: 'JSON のエスケープした文字列の中の値のあとの兄弟のキーは残す', input: '{\\"msg\\":\\"x password=abc\\",\\"user\\":\\"alice\\"}', keeps: ['user'], secrets: ['abc'] },

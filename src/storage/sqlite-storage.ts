@@ -2618,21 +2618,21 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
         const params: SQLInputValue[] = [];
         if (patch.unreflectedPercent !== undefined) {
           sets.push('unreflected_percent = ?');
-          params.push(validate(ReservationWindowSchema.innerType().shape.unreflectedPercent, patch.unreflectedPercent, 'unreflectedPercent'));
+          params.push(validate(ReservationWindowSchema.shape.unreflectedPercent, patch.unreflectedPercent, 'unreflectedPercent'));
         }
         if (patch.baselineRemainingPercent !== undefined) {
           sets.push('baseline_remaining_percent = ?');
           params.push(
-            validate(ReservationWindowSchema.innerType().shape.baselineRemainingPercent, patch.baselineRemainingPercent, 'baselineRemainingPercent'),
+            validate(ReservationWindowSchema.shape.baselineRemainingPercent, patch.baselineRemainingPercent, 'baselineRemainingPercent'),
           );
         }
         if (patch.periodResetsAt !== undefined) {
           sets.push('period_resets_at = ?');
-          params.push(validate(ReservationWindowSchema.innerType().shape.periodResetsAt, patch.periodResetsAt, 'periodResetsAt'));
+          params.push(validate(ReservationWindowSchema.shape.periodResetsAt, patch.periodResetsAt, 'periodResetsAt'));
         }
         if (patch.baselineObservedAt !== undefined) {
           sets.push('baseline_observed_at = ?');
-          params.push(validate(ReservationWindowSchema.innerType().shape.baselineObservedAt, patch.baselineObservedAt, 'baselineObservedAt'));
+          params.push(validate(ReservationWindowSchema.shape.baselineObservedAt, patch.baselineObservedAt, 'baselineObservedAt'));
         }
         if (sets.length === 0) return;
         this.#requireChanged(
@@ -2705,7 +2705,7 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
         ).map(toSlot),
       endSlot: (slotId, status, endedAt) => {
         const s = validate(ExecutionSlotStatusSchema.exclude(['held']), status, 'slot status');
-        const at = validate(ExecutionSlotRecordSchema.innerType().shape.acquiredAt, endedAt, 'endedAt');
+        const at = validate(ExecutionSlotRecordSchema.shape.acquiredAt, endedAt, 'endedAt');
         this.#requireChanged(
           this.#run("UPDATE execution_slots SET status = ?, ended_at = ? WHERE slot_id = ? AND status = 'held'", s, at, slotId),
           'held execution slot',
@@ -2716,8 +2716,8 @@ export class SqliteStorage implements QuotaStorage, LaunchStageStorage, Analytic
         return row === undefined ? 1 : int(row, 'max_slots');
       },
       setSlotPolicy: (maxSlots, updatedAt) => {
-        const n = validate(ExecutionSlotRecordSchema.innerType().shape.slotLimit, maxSlots, 'maxSlots');
-        const at = validate(ExecutionSlotRecordSchema.innerType().shape.acquiredAt, updatedAt, 'updatedAt');
+        const n = validate(ExecutionSlotRecordSchema.shape.slotLimit, maxSlots, 'maxSlots');
+        const at = validate(ExecutionSlotRecordSchema.shape.acquiredAt, updatedAt, 'updatedAt');
         this.#run(
           `INSERT INTO slot_policy (id, max_slots, updated_at) VALUES (1, ?, ?)
            ON CONFLICT(id) DO UPDATE SET max_slots = excluded.max_slots, updated_at = excluded.updated_at`,

@@ -89,7 +89,7 @@ export const ScoredAxisSchema = z
   .strict()
   .superRefine((axis, ctx) => {
     if (axis.range && axis.range.low > axis.range.high) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['range'], message: 'range.low must be <= range.high' });
+      ctx.addIssue({ code: 'custom', path: ['range'], message: 'range.low must be <= range.high' });
     }
   });
 export type ScoredAxis = z.infer<typeof ScoredAxisSchema>;
@@ -136,13 +136,13 @@ export const DemandEntrySchema = z
   .superRefine((entry, ctx) => {
     if (entry.unit === 'window-percent') {
       if (entry.low === undefined || entry.high === undefined) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'window-percent entries require low and high' });
+        ctx.addIssue({ code: 'custom', message: 'window-percent entries require low and high' });
       } else if (entry.low > entry.high || entry.high > 100) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'require 0 <= low <= high <= 100' });
+        ctx.addIssue({ code: 'custom', message: 'require 0 <= low <= high <= 100' });
       }
     } else if (entry.low !== undefined || entry.high !== undefined) {
       // 不明な使用量を数値で埋めて「残量あり」と見せかけることを防ぐ（AO-001 MUST-2）。
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'unknown entries must omit low/high' });
+      ctx.addIssue({ code: 'custom', message: 'unknown entries must omit low/high' });
     }
   });
 export type DemandEntry = z.infer<typeof DemandEntrySchema>;
@@ -151,7 +151,7 @@ export const EstimatedDemandSchema = z
   .object({
     entries: z.array(DemandEntrySchema),
     /** 親の分析・レビュー・統合を含めた合計の上側見積り（プール別、不明は null） */
-    totalUpperByPool: z.record(z.number().finite().min(0).nullable()),
+    totalUpperByPool: z.record(z.string(), z.number().finite().min(0).nullable()),
     estimatedWallClockMinutes: z
       .object({ low: FiniteNonNegative, high: FiniteNonNegative })
       .strict()
@@ -163,7 +163,7 @@ export const EstimatedDemandSchema = z
     // I6: 親の消費を必ず含める
     if (!demand.entries.some((e) => PARENT_DEMAND_ROLES.includes(e.role))) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['entries'],
         message: `I6: estimatedDemand must include a parent consumption entry (${PARENT_DEMAND_ROLES.join(' | ')})`,
       });
@@ -215,7 +215,7 @@ export const TaskAnalysisSchema = z
         const p = paths[i];
         if (p !== undefined && normalizeRepoRelPath(p) === null) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: ['scope', field, i],
             message: `scope.${field} contains invalid or repo-escaping path`,
           });
@@ -293,7 +293,7 @@ export const ModeCandidateSchema = z
     eligible: z.boolean(),
     /** 理由コード（例: RISK_GATE, NO_NET_BENEFIT, 抑止コード） */
     rejectedBy: z.array(z.string()),
-    planDemandUpper: z.record(z.number().finite().min(0).nullable()).optional(),
+    planDemandUpper: z.record(z.string(), z.number().finite().min(0).nullable()).optional(),
     wallClockMinutes: FiniteNonNegative.optional(),
   })
   .strict();
@@ -386,7 +386,7 @@ export const ExecutionModeDecisionSchema = z
   .strict()
   .superRefine((d, ctx) => {
     const issue = (message: string, path: (string | number)[] = []): void => {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+      ctx.addIssue({ code: 'custom', path, message });
     };
     const highRisk = d.riskLevel === 'high' || d.riskLevel === 'critical';
     const writeUnits = d.units.filter((u) => WRITE_UNIT_ROLES.includes(u.role));
@@ -528,14 +528,14 @@ export const TaskPacketSchema = z
     // I8: plan / review 修飾子は書込ロールおよび書込許可パスを禁止する
     if (readOnlyModifier && packet.meta !== undefined && WRITE_UNIT_ROLES.includes(packet.meta.role)) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['meta', 'role'],
         message: `I8: modifier ${packet.meta.modifier} must not use write role ${packet.meta.role}`,
       });
     }
     if ((readOnlyModifier || !writes) && packet.allowedPaths.length > 0) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['allowedPaths'],
         message: 'I8: read-only modifier or role must have empty allowedPaths',
       });
@@ -543,7 +543,7 @@ export const TaskPacketSchema = z
     // I7: 書込ロール（またはロール不明）のパケットは allowedPaths が空であってはならない
     if (!readOnlyModifier && writes && packet.allowedPaths.length < 1) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['allowedPaths'],
         message: 'I7: allowedPaths must be non-empty for write roles',
       });
@@ -558,7 +558,7 @@ export const TaskPacketSchema = z
         const p = paths[i];
         if (p !== undefined && normalizeRepoRelPath(p) === null) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: [field, i],
             message: `${field} contains invalid or repo-escaping path`,
           });
@@ -571,14 +571,14 @@ export const TaskPacketSchema = z
       if (ap === undefined || normalizeRepoRelPath(ap) === null) continue;
       if (packet.excludedPaths.some((ex) => isPathWithinInsensitive(ap, ex))) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['allowedPaths', i],
           message: 'allowedPaths contradicts excludedPaths',
         });
       }
       if (packet.readOnlyPaths.some((ro) => isPathWithinInsensitive(ap, ro))) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['allowedPaths', i],
           message: 'allowedPaths contradicts readOnlyPaths',
         });
@@ -590,14 +590,14 @@ export const TaskPacketSchema = z
       // R4-MED-2: allowedPaths と対称に、`readOnlyPaths` 自体が `excludedPaths` の内側にある矛盾を拒否（親ディレクトリ + 配下カーブアウトは許可）
       if (packet.excludedPaths.some((ex) => isPathWithinInsensitive(ro, ex))) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['readOnlyPaths', i],
           message: 'readOnlyPaths contradicts excludedPaths',
         });
       }
     }
     if (packet.meta?.mode === 'D' && packet.baseCommit === null) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['baseCommit'], message: 'mode D requires baseCommit' });
+      ctx.addIssue({ code: 'custom', path: ['baseCommit'], message: 'mode D requires baseCommit' });
     }
   });
 export type TaskPacket = z.infer<typeof TaskPacketSchema>;
@@ -664,7 +664,7 @@ export const BillingEvidenceSchema = z
   .superRefine((v, ctx) => {
     // R2-1 / AO-005 §5.2: unknown 以外（subscription-verified / paid-api）は 1 件以上の根拠ラベルを必須にする
     if (v.class !== 'unknown' && v.evidence.length === 0) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['evidence'], message: 'verified billing class requires non-empty evidence' });
+      ctx.addIssue({ code: 'custom', path: ['evidence'], message: 'verified billing class requires non-empty evidence' });
     }
   });
 export type BillingEvidence = z.infer<typeof BillingEvidenceSchema>;
@@ -706,7 +706,8 @@ export const QuotaWindowSchema = z
   .strict();
 export type QuotaWindow = z.infer<typeof QuotaWindowSchema>;
 
-export const PoolSnapshotSchema = z
+/** `PoolSnapshotSchema` から相互制約（superRefine）を除いた形。窓だけ緩める見出し検証のために `extend` する側で使う。 */
+export const PoolSnapshotBaseSchema = z
   .object({
     snapshotId: NonEmptyString,
     poolId: NonEmptyString,
@@ -719,12 +720,13 @@ export const PoolSnapshotSchema = z
     windows: z.array(QuotaWindowSchema),
     errors: z.array(z.string()),
   })
-  .strict()
-  .superRefine((snap, ctx) => {
-    if (snap.schemaStatus === 'invalid' && snap.windows.length > 0) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['windows'], message: 'invalid snapshots must have no windows' });
-    }
-  });
+  .strict();
+
+export const PoolSnapshotSchema = PoolSnapshotBaseSchema.superRefine((snap, ctx) => {
+  if (snap.schemaStatus === 'invalid' && snap.windows.length > 0) {
+    ctx.addIssue({ code: 'custom', path: ['windows'], message: 'invalid snapshots must have no windows' });
+  }
+});
 export type PoolSnapshot = z.infer<typeof PoolSnapshotSchema>;
 
 /** AO-005 §7.2: 全値が有限で 0 <= lower <= expected <= upper <= 100。 */
@@ -768,7 +770,7 @@ export const DecisionRecordSchema = z
     catalogVersion: z.string(),
     weightPreset: NonEmptyString,
     snapshotIds: z.array(z.string()),
-    planEpochs: z.record(z.number().int().min(0)),
+    planEpochs: z.record(z.string(), z.number().int().min(0)),
     requested: z.object({ routeId: z.string().nullable(), source: z.enum(['user', 'router']) }).strict(),
     selected: z
       .object({ planId: NonEmptyString, routeIds: z.array(NonEmptyString), score: z.number().finite() })
@@ -791,7 +793,7 @@ export const DecisionRecordSchema = z
         .object({
           planId: NonEmptyString,
           score: z.number().finite().nullable(),
-          components: z.record(z.number().finite()).optional(),
+          components: z.record(z.string(), z.number().finite()).optional(),
         })
         .strict(),
     ),
@@ -812,7 +814,7 @@ export const DecisionRecordSchema = z
     // 課金区分が確認できていない経路を verified と記録しない
     if (d.billingPath.verification === 'verified' && d.billingPath.class === 'unknown') {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['billingPath'],
         message: "billingPath class 'unknown' cannot be 'verified'",
       });
@@ -901,7 +903,7 @@ export type MinEffortByComplexity = z.infer<typeof MinEffortByComplexitySchema>;
 export const CURRENT_POLICY_VERSION = 1;
 
 /**
- * 構造のみ（相互制約なし）の policies スキーマ。`deepPartial()` で階層上書き用スキーマを作るために分離している。
+ * 構造のみ（相互制約なし）の policies スキーマ。階層上書き用スキーマ（loader.ts の `deepPartial`）を作るために分離している。
  * 相互制約は `PolicyConfigSchema` の superRefine で検証する。
  */
 export const PolicyConfigBaseSchema = z
@@ -953,7 +955,7 @@ export const PolicyConfigBaseSchema = z
     routing: z
       .object({
         weightPreset: NonEmptyString,
-        weightPresets: z.record(WeightSetSchema),
+        weightPresets: z.record(z.string(), WeightSetSchema),
         directPreferenceMargin: z.number().finite().min(0),
         preferenceBonus: z.number().finite().min(0),
         tieEpsilon: z.number().finite().min(0),
@@ -973,7 +975,7 @@ export const PolicyConfigBaseSchema = z
 
 export const PolicyConfigSchema = PolicyConfigBaseSchema.superRefine((p, ctx) => {
   const issue = (message: string, path: (string | number)[]): void => {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+    ctx.addIssue({ code: 'custom', path, message });
   };
   const bands = p.quota.pressureBands;
   if (!(bands.normal > bands.conserve && bands.conserve > bands.preserve && bands.preserve >= 10)) {
@@ -1033,11 +1035,11 @@ export type PolicyConfig = z.infer<typeof PolicyConfigSchema>;
  * 適性が全経路で既定の 50 になる設定ミスを招くため、`check:config` / `doctor` / 設定読込のすべてで拒否する。
  * エラーにはキー名のみ含め、値は含めない。
  */
-export const SuitabilityPriorsSchema = z.record(Percent).superRefine((priors, ctx) => {
+export const SuitabilityPriorsSchema = z.record(z.string(), Percent).superRefine((priors, ctx) => {
   for (const key of Object.keys(priors)) {
     if (!TaskKindSchema.safeParse(key).success) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: [key],
         message: `suitabilityPriors key must be a TaskKind (${TaskKindSchema.options.join(' | ')})`,
       });
@@ -1137,12 +1139,12 @@ export const ModelsConfigSchema = z
   .superRefine((m, ctx) => {
     const poolIds = new Set(m.pools.map((p) => p.id));
     if (poolIds.size !== m.pools.length) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['pools'], message: 'pool ids must be unique' });
+      ctx.addIssue({ code: 'custom', path: ['pools'], message: 'pool ids must be unique' });
     }
     m.bindings.forEach((b, i) => {
       if (!poolIds.has(b.accountPoolId)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['bindings', i, 'accountPoolId'],
           message: `unknown accountPoolId '${b.accountPoolId}'`,
         });
@@ -1151,7 +1153,7 @@ export const ModelsConfigSchema = z
     m.bindings.forEach((b, i) => {
       if (b.billingAttestation !== undefined && b.match.quotaGroup === undefined) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['bindings', i, 'billingAttestation'],
           message: 'billingAttestation is only supported on bindings with match.quotaGroup (Antigravity)',
         });
@@ -1171,7 +1173,7 @@ export const ModelsConfigSchema = z
         groupToPool.set(groupKey, b.accountPoolId);
       } else if (boundPool !== b.accountPoolId) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['bindings', i, 'accountPoolId'],
           message: `quotaGroup '${quotaGroup}' of provider '${b.match.providerInstanceId}' is bound to more than one accountPoolId`,
         });
@@ -1182,7 +1184,7 @@ export const ModelsConfigSchema = z
         groupPools.set(key, { quotaGroup, index: i });
       } else if (first.quotaGroup !== quotaGroup) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['bindings', i, 'accountPoolId'],
           message: `accountPoolId '${b.accountPoolId}' is shared by different quotaGroups of provider '${b.match.providerInstanceId}'; each quotaGroup needs its own accountPoolId`,
         });
@@ -1200,7 +1202,7 @@ export const ModelsConfigSchema = z
         poolGrouping.set(key, grouped);
       } else if (seen !== grouped) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['bindings', i, 'accountPoolId'],
           message: `accountPoolId '${b.accountPoolId}' of provider '${b.match.providerInstanceId}' mixes bindings with and without match.quotaGroup`,
         });
@@ -1213,7 +1215,7 @@ export const ModelsConfigSchema = z
         const key = `${b.match.providerInstanceId}\u0000${modelId}`;
         if (boundModels.has(key)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             path: ['bindings', i, 'match', 'modelIds'],
             message: `modelId '${modelId}' is listed in more than one binding of provider '${b.match.providerInstanceId}'`,
           });
@@ -1227,7 +1229,7 @@ export const ModelsConfigSchema = z
       const key = `${p.providerInstanceId}\u0000${p.modelId}`;
       if (seen.has(key)) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: 'custom',
           path: ['profiles', i],
           message: 'profiles must be unique per (providerInstanceId, modelId)',
         });
@@ -1405,7 +1407,7 @@ export type UsagePoolBinding = z.infer<typeof UsagePoolBindingSchema>;
 /** 候補ルート（AO-005 §2.2）。`routeId` は `<providerInstanceId>::<modelId>::<reasoningEffort>`。 */
 export const RouteCandidateSchema = RouteKeySchema.extend({
   routeId: NonEmptyString,
-  providerOptions: z.record(z.union([z.string(), z.boolean()])),
+  providerOptions: z.record(z.string(), z.union([z.string(), z.boolean()])),
   usagePool: UsagePoolBindingSchema,
   billing: BillingEvidenceSchema,
   allowedInvocations: z.array(InvocationKindSchema),
@@ -1551,7 +1553,7 @@ export const QuotaReservationRecordSchema = z
     routeId: NonEmptyString,
     status: ReservationStatusSchema,
     poolIds: z.array(NonEmptyString).min(1),
-    planEpochs: z.record(z.number().int().min(0)),
+    planEpochs: z.record(z.string(), z.number().int().min(0)),
     snapshotIds: z.array(z.string()),
     windows: z.array(ReservationWindowSchema).min(1),
     createdAt: IsoTimestamp,
@@ -1796,16 +1798,16 @@ export const ExecutionRecordSchema = z
     // `exact` / `aggregate-delta` は値を持つ観測を伴い、`unknown` は観測値を持たない
     const anyObserved = r.observed.some((o) => o.observedPercent !== null);
     if (r.observedAttribution === 'unknown' && (anyObserved || r.observedSource !== 'none')) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['observedAttribution'], message: "attribution 'unknown' must have no observed values and source 'none'" });
+      ctx.addIssue({ code: 'custom', path: ['observedAttribution'], message: "attribution 'unknown' must have no observed values and source 'none'" });
     }
     if (r.observedAttribution !== 'unknown' && !anyObserved) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['observedAttribution'], message: 'a known attribution requires an observed value' });
+      ctx.addIssue({ code: 'custom', path: ['observedAttribution'], message: 'a known attribution requires an observed value' });
     }
     if (r.observedAttribution === 'aggregate-delta' && r.observedSource !== 'quota-window-delta') {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['observedSource'], message: "'aggregate-delta' must come from quota-window-delta" });
+      ctx.addIssue({ code: 'custom', path: ['observedSource'], message: "'aggregate-delta' must come from quota-window-delta" });
     }
     if (r.observedAttribution === 'exact' && r.observedSource === 'quota-window-delta') {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['observedSource'], message: "a window delta is never 'exact'" });
+      ctx.addIssue({ code: 'custom', path: ['observedSource'], message: "a window delta is never 'exact'" });
     }
   });
 export type ExecutionRecord = z.infer<typeof ExecutionRecordSchema>;
@@ -1824,7 +1826,7 @@ export const PolicyHistoryEntrySchema = z
       .regex(/^[0-9a-f]{16,64}$/)
       .nullable(),
     /** トップレベルのセクション名 → 短いハッシュ。直前の版との比較で変更セクションを示す。 */
-    sections: z.record(z.string().regex(/^[0-9a-f]{16}$/)),
+    sections: z.record(z.string(), z.string().regex(/^[0-9a-f]{16}$/)),
     recordedAt: IsoTimestamp,
   })
   .strict();

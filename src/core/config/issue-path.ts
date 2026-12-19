@@ -6,12 +6,15 @@
  * 「`array(record(...))` の中」「ルート自体が record」のような形を見分けられないため、呼び出し側が渡す
  * **ルートスキーマを実際に辿って**各要素を判定する。
  *
- * - `object`: スキーマが定義する固定のフィールド名だけを残す。それ以外（passthrough / catchall の未知キー）は `<key>`
+ * Zod 4 では各スキーマの定義が `schema._zod.def`（`def.type` が種別）に入る。`refine` / `superRefine` / `brand` は
+ * スキーマを包まず、`transform` は `pipe`（入力側と出力側）として表れる。
+ *
+ * - `object`: スキーマが定義する固定のフィールド名だけを残す。それ以外（`catchall` が `never` 以外 = looseObject 等の未知キー）は `<key>`
  * - `record`: キーは常に `<key>`（固定フィールド名と同じ文字列でも伏せる）。値のスキーマへ進む
  * - `array` / `tuple` / `set`: 数値の添字を残す
- * - `union` / `discriminatedUnion` / `intersection` / `pipeline`: 全ての選択肢を候補として辿る。
+ * - `union`（discriminatedUnion を含む）/ `intersection` / `pipe`: 全ての選択肢を候補として辿る。
  *   候補のうち 1 つでも「利用者のキー」として扱うものがあれば `<key>` にする
- * - optional / nullable / default / effects / lazy / branded / catch / readonly は包みを外して辿る
+ * - optional / nullable / nonoptional / default / prefault / catch / readonly / lazy は包みを外して辿る
  * - 辿れなくなった（スキーマ不明・想定外の形）以降の文字列要素は `<key>`（取りこぼしは「出さない」側へ倒れる）
  * ルートスキーマが無いとき（任意の `ZodError` の要約など）は、数値の添字以外の全要素を `<key>` にする。
  */
@@ -25,7 +28,7 @@ const MAX_CANDIDATES = 64;
 type Def = Record<string, unknown>;
 
 function defOf(schema: unknown): Def | null {
-  const def = (schema as { _def?: unknown } | null)?._def;
+  const def = (schema as { _zod?: { def?: unknown } } | null)?._zod?.def;
   return typeof def === 'object' && def !== null ? (def as Def) : null;
 }
 
@@ -53,43 +56,37 @@ function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; truncated: bo
     const push = (schema: unknown): void => {
       queue.push({ schema, depth: item.depth + 1 });
     };
-    switch (def['typeName']) {
-      case 'ZodOptional':
-      case 'ZodNullable':
-      case 'ZodDefault':
-      case 'ZodCatch':
-      case 'ZodReadonly':
+    switch (def['type']) {
+      case 'optional':
+      case 'nullable':
+      case 'nonoptional':
+      case 'default':
+      case 'prefault':
+      case 'catch':
+      case 'readonly':
         push(def['innerType']);
         break;
-      case 'ZodBranded':
-        push(def['type']);
-        break;
-      case 'ZodEffects':
-        push(def['schema']);
-        break;
-      case 'ZodLazy':
+      case 'lazy':
         if (typeof def['getter'] === 'function') push((def['getter'] as () => unknown)());
         break;
-      case 'ZodPipeline':
+      case 'pipe':
         push(def['in']);
         push(def['out']);
         break;
-      case 'ZodUnion':
-      case 'ZodDiscriminatedUnion': {
+      case 'union': {
         const options = def['options'];
         if (Array.isArray(options)) for (const option of options) push(option);
-        else if (options instanceof Map) for (const option of options.values()) push(option);
         break;
       }
-      case 'ZodIntersection':
+      case 'intersection':
         push(def['left']);
         push(def['right']);
         break;
-      case 'ZodObject':
-      case 'ZodRecord':
-      case 'ZodArray':
-      case 'ZodTuple':
-      case 'ZodSet':
+      case 'object':
+      case 'record':
+      case 'array':
+      case 'tuple':
+      case 'set':
         out.push(def);
         break;
       default:
@@ -101,14 +98,19 @@ function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; truncated: bo
 }
 
 function shapeOf(def: Def): Record<string, unknown> {
-  const shape = typeof def['shape'] === 'function' ? (def['shape'] as () => unknown)() : def['shape'];
+  const shape = def['shape'];
   return typeof shape === 'object' && shape !== null ? (shape as Record<string, unknown>) : {};
 }
 
-/** `catchall` が `ZodNever` 以外（= 未知キーを受け入れる値のスキーマ）なら、それを返す。 */
+/**
+ * `catchall` が `never` 以外（= 未知キーを受け入れる値のスキーマ）なら、それを返す。
+ * Zod 4 の `looseObject`（旧 passthrough）は `catchall: unknown`、`strictObject` は `catchall: never`、
+ * 通常の object（未知キーを捨てる）は `catchall` なし。
+ */
 function catchallOf(def: Def): unknown {
   const catchall = def['catchall'];
-  return defOf(catchall)?.['typeName'] === 'ZodNever' ? undefined : catchall;
+  if (catchall === undefined || catchall === null) return undefined;
+  return defOf(catchall)?.['type'] === 'never' ? undefined : catchall;
 }
 
 /** 候補スキーマ群に対して、文字列の要素 1 つ分を進める。 */
@@ -119,22 +121,24 @@ function stepString(candidates: readonly unknown[], segment: string): { text: st
   const { defs, truncated } = concreteDefs(candidates);
   if (truncated) return { text: DYNAMIC_KEY_PLACEHOLDER, next: [], truncated };
   for (const def of defs) {
-    switch (def['typeName']) {
-      case 'ZodObject': {
+    switch (def['type']) {
+      case 'object': {
         const shape = shapeOf(def);
         if (Object.prototype.hasOwnProperty.call(shape, segment)) {
           fixedField = true;
           next.push(shape[segment]);
         } else {
-          // passthrough / catchall の未知キーだけが利用者のキーとしてパスに入る
-          // （`strict` / `strip` の未知キーはパスに入らない。union の他の選択肢が持つ名前は、この選択肢には無関係）
+          // looseObject / catchall の未知キーだけが利用者のキーとしてパスに入る
+          // （strictObject / 通常の object の未知キーはパスに入らない。union の他の選択肢が持つ名前は、この選択肢には無関係）
           const catchall = catchallOf(def);
-          if (catchall !== undefined) next.push(catchall);
-          if (catchall !== undefined || def['unknownKeys'] === 'passthrough') dynamicKey = true;
+          if (catchall !== undefined) {
+            next.push(catchall);
+            dynamicKey = true;
+          }
         }
         break;
       }
-      case 'ZodRecord':
+      case 'record':
         dynamicKey = true;
         next.push(def['valueType']);
         break;
@@ -154,14 +158,14 @@ function stepIndex(candidates: readonly unknown[], index: number): unknown[] {
   // 打ち切った場合は候補を捨てる（以降の文字列は全て `<key>` になる）
   if (truncated) return [];
   for (const def of defs) {
-    switch (def['typeName']) {
-      case 'ZodArray':
-        next.push(def['type']);
+    switch (def['type']) {
+      case 'array':
+        next.push(def['element']);
         break;
-      case 'ZodSet':
+      case 'set':
         next.push(def['valueType']);
         break;
-      case 'ZodTuple': {
+      case 'tuple': {
         const items = def['items'];
         if (Array.isArray(items) && index < items.length) next.push(items[index]);
         else if (def['rest'] !== null && def['rest'] !== undefined) next.push(def['rest']);
@@ -179,7 +183,7 @@ function stepIndex(candidates: readonly unknown[], index: number): unknown[] {
  * `rootSchema` は、そのパスを出した検証に使ったルートスキーマ（複数ならそれぞれを候補として辿る）。
  * 省略時は、数値の添字以外の全要素を `<key>` にする。
  */
-export function safeIssuePath(path: ReadonlyArray<string | number>, rootSchema?: object | ReadonlyArray<object>): string {
+export function safeIssuePath(path: ReadonlyArray<PropertyKey>, rootSchema?: object | ReadonlyArray<object>): string {
   if (path.length === 0) return '(root)';
   let candidates: unknown[] = rootSchema === undefined ? [] : Array.isArray(rootSchema) ? [...rootSchema] : [rootSchema];
   return path

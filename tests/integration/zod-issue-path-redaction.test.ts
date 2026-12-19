@@ -183,7 +183,7 @@ describe('インストール台帳の検証理由に未知キー・record のキ
 });
 
 describe('safeIssuePath: ルートスキーマを辿って、利用者のキーだけを <key> にする', () => {
-  const Local = z.object({ outer: z.record(z.object({ inner: z.number() })), plain: z.object({ leaf: z.string() }) });
+  const Local = z.object({ outer: z.record(z.string(), z.object({ inner: z.number() })), plain: z.object({ leaf: z.string() }) });
 
   it('ルートスキーマが無ければ、数値の添字以外は全て <key>（取りこぼしは出さない側）', () => {
     assert.equal(safeIssuePath(['outer', SENTINEL, 'inner']), '<key>.<key>.<key>');
@@ -200,7 +200,7 @@ describe('safeIssuePath: ルートスキーマを辿って、利用者のキー�
   });
 
   it('R2: array(record(...)) の中の record キーは、固定フィールド名と同名でも <key>', () => {
-    const Outer = z.object({ outer: z.array(z.record(z.number())) });
+    const Outer = z.object({ outer: z.array(z.record(z.string(), z.number())) });
     assert.equal(safeIssuePath(['outer', 0, COLLIDING], Outer), 'outer.0.<key>');
     assert.equal(safeIssuePath(['outer', 3, SENTINEL], Outer), 'outer.3.<key>');
     // 実際の Zod が出すパスでも確かめる
@@ -221,7 +221,7 @@ describe('safeIssuePath: ルートスキーマを辿って、利用者のキー�
   });
 
   it('R2: optional / nullable / default / effects / lazy / pipeline / branded / readonly の包みを外して辿る', () => {
-    const Inner = z.record(z.object({ modelId: z.number() }));
+    const Inner = z.record(z.string(), z.object({ modelId: z.number() }));
     type Node = { child?: Node | undefined };
     const Wrapped = z.object({
       opt: Inner.optional(),
@@ -229,7 +229,7 @@ describe('safeIssuePath: ルートスキーマを辿って、利用者のキー�
       def: Inner.default({}),
       eff: Inner.refine(() => true),
       lazy: z.lazy(() => Inner),
-      pipe: z.pipeline(Inner, z.record(z.unknown())),
+      pipe: z.pipe(Inner, z.record(z.string(), z.object({ modelId: z.number() }))),
       brand: Inner.brand<'b'>(),
       ro: Inner.readonly(),
       catchy: Inner.catch({}),
@@ -243,7 +243,7 @@ describe('safeIssuePath: ルートスキーマを辿って、利用者のキー�
 
   it('R2: tuple / set は添字を残し、catchall / passthrough の未知キーは <key>', () => {
     const Shape = z.object({
-      pair: z.tuple([z.object({ a: z.number() }), z.record(z.number())]),
+      pair: z.tuple([z.object({ a: z.number() }), z.record(z.string(), z.number())]),
       tags: z.set(z.object({ t: z.number() })),
       extra: z.object({ known: z.number() }).catchall(z.object({ known: z.number() })),
       open: z.object({ known: z.number() }).passthrough(),
@@ -258,7 +258,7 @@ describe('safeIssuePath: ルートスキーマを辿って、利用者のキー�
 
   it('R2: union / discriminatedUnion は選択肢を全て候補にし、一つでも利用者キーなら <key>', () => {
     const Union = z.object({
-      u: z.union([z.object({ modelId: z.number() }), z.record(z.number())]),
+      u: z.union([z.object({ modelId: z.number() }), z.record(z.string(), z.number())]),
       v: z.union([z.object({ modelId: z.number() }), z.object({ other: z.number() })]),
       d: z.discriminatedUnion('kind', [z.object({ kind: z.literal('a'), aField: z.number() }), z.object({ kind: z.literal('b'), bField: z.number() })]),
     });
@@ -268,6 +268,58 @@ describe('safeIssuePath: ルートスキーマを辿って、利用者のキー�
     assert.equal(safeIssuePath(['d', 'aField'], Union), 'd.aField');
     assert.equal(safeIssuePath(['d', 'bField'], Union), 'd.bField');
     assert.equal(safeIssuePath(['d', SENTINEL], Union), 'd.<key>');
+  });
+
+  it('Zod 4: looseObject / strictObject / prefault / nonoptional / transform（pipe）と、record のキー検証（invalid_key）の実際の issue パス', () => {
+    const Shape = z.object({
+      rec: z.record(z.string().regex(/^[1-5]$/), z.number()),
+      loose: z.looseObject({ known: z.number() }),
+      strict: z.strictObject({ a: z.number() }),
+      non: z.object({ modelId: z.number() }).nonoptional(),
+      pre: z.object({ modelId: z.number() }).prefault({ modelId: 1 }),
+      tr: z.record(z.string(), z.number()).transform((value) => value),
+    });
+    assert.equal(safeIssuePath(['loose', SENTINEL], Shape), 'loose.<key>');
+    assert.equal(safeIssuePath(['loose', 'known'], Shape), 'loose.known');
+    assert.equal(safeIssuePath(['strict', SENTINEL], Shape), 'strict.<key>');
+    assert.equal(safeIssuePath(['strict', 'a'], Shape), 'strict.a');
+    assert.equal(safeIssuePath(['non', 'modelId'], Shape), 'non.modelId');
+    assert.equal(safeIssuePath(['pre', 'modelId'], Shape), 'pre.modelId');
+    assert.equal(safeIssuePath(['tr', SENTINEL], Shape), 'tr.<key>');
+    // 実際の Zod が出す issue（record のキーが検証に落ちると `invalid_key`、パスにキーが入る）
+    const parsed = Shape.safeParse({ rec: { [SENTINEL]: 1 }, loose: { known: 1 }, strict: { a: 1 }, non: { modelId: 1 }, pre: {}, tr: { [SENTINEL]: 'x' } });
+    assert.ok(!parsed.success);
+    assert.ok(parsed.error.issues.some((i) => i.code === 'invalid_key' && i.path.includes(SENTINEL)), 'fixture: invalid_key のパスにキーが入る');
+    for (const issue of parsed.error.issues) assert.ok(!safeIssuePath(issue.path, Shape).includes(SENTINEL), issue.code);
+    assert.ok(!JSON.stringify(summarizeError(parsed.error)).includes(SENTINEL));
+  });
+
+  it('Zod 4: union の別の選択肢が looseObject / catchall なら、固定フィールド名と同名でも <key>。strictObject なら残す。配列・tuple・set に文字列の要素は <key>', () => {
+    const Shape = z.object({
+      loose: z.union([z.object({ modelId: z.number() }), z.looseObject({ known: z.number() })]),
+      catch: z.union([z.object({ modelId: z.number() }), z.object({ known: z.number() }).catchall(z.number())]),
+      strict: z.union([z.object({ modelId: z.number() }), z.strictObject({ known: z.number() })]),
+      list: z.array(z.object({ modelId: z.number() })),
+      pair: z.tuple([z.object({ modelId: z.number() })]),
+      tags: z.set(z.object({ modelId: z.number() })),
+    });
+    assert.equal(safeIssuePath(['loose', 'modelId'], Shape), 'loose.<key>');
+    assert.equal(safeIssuePath(['catch', 'modelId'], Shape), 'catch.<key>');
+    assert.equal(safeIssuePath(['strict', 'modelId'], Shape), 'strict.modelId');
+    assert.equal(safeIssuePath(['list', 'modelId'], Shape), 'list.<key>');
+    assert.equal(safeIssuePath(['pair', 'modelId'], Shape), 'pair.<key>');
+    assert.equal(safeIssuePath(['tags', 'modelId'], Shape), 'tags.<key>');
+  });
+
+  it('Zod 4: 想定外の種別（map・未知の def.type・def の無い値）は辿れないので、以降の文字列要素を <key> にする', () => {
+    const WithMap = z.object({ m: z.map(z.string(), z.object({ modelId: z.number() })) });
+    assert.equal(safeIssuePath(['m', SENTINEL, 'modelId'], WithMap), 'm.<key>.<key>');
+    const unknown = { _zod: { def: { type: 'zzUnknownNode' } } };
+    assert.equal(safeIssuePath(['a', 'b'], unknown), '<key>.<key>');
+    assert.equal(safeIssuePath(['a', 'b'], {}), '<key>.<key>');
+    assert.equal(safeIssuePath(['a', 'b'], z.object({ a: z.object({ b: z.number() }) })), 'a.b');
+    assert.equal(safeIssuePath(['a', 'b'], z.object({ a: {} as unknown as z.ZodType })), 'a.<key>');
+    assert.equal(safeIssuePath([Symbol('s'), 'a'], z.object({ a: z.number() })), '<key>.<key>');
   });
 
   it('複数のルートスキーマを渡すと全て候補にする', () => {
@@ -329,7 +381,7 @@ describe('R4: summarizeError は ZodError と名乗るだけのエラーを信�
 describe('Issue #47 R2: 探索上限・偽の issue コード', () => {
   it('R2-1: union の候補数上限で打ち切ったら、固定フィールド名と同名でも <key> にする', () => {
     const obj = z.object({ modelId: z.number() });
-    const rec = z.record(z.string().min(2));
+    const rec = z.record(z.string(), z.string().min(2));
     const schema = z.union([...Array<typeof obj>(63).fill(obj), rec] as unknown as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]]);
     const result = schema.safeParse({ modelId: 'x' });
     assert.equal(result.success, false);
@@ -337,13 +389,27 @@ describe('Issue #47 R2: 探索上限・偽の issue コード', () => {
   });
 
   it('R2-1: 包みの深さ上限で打ち切ったら、以降の要素を <key> にする', () => {
-    let deep: z.ZodTypeAny = z.record(z.string().min(2));
+    let deep: z.ZodTypeAny = z.record(z.string(), z.string().min(2));
     for (let i = 0; i < 33; i++) deep = deep.optional();
     const schema = z.union([z.object({ modelId: z.number() }), deep]);
     const result = schema.safeParse({ modelId: 'x' });
     assert.equal(result.success, false);
     for (const issue of result.error!.issues) assert.equal(safeIssuePath(issue.path, schema).includes('modelId'), false);
     assert.equal(safeIssuePath(['modelId', 'entries'], schema), '<key>.<key>');
+  });
+
+  it('Zod 4 の issue コード（invalid_key / invalid_value / invalid_format ほか）は偽物扱いせず パス:コード にする。Zod 3 の旧コードは固定文言', () => {
+    for (const code of ['invalid_type', 'too_big', 'too_small', 'invalid_format', 'not_multiple_of', 'unrecognized_keys', 'invalid_union', 'invalid_key', 'invalid_element', 'invalid_value', 'custom']) {
+      const real = Object.assign(new Error('ignored'), { name: 'ZodError', issues: [{ path: ['a'], code }] });
+      assert.equal(summarizeError(real).message, `schema validation failed (<key>:${code})`, code);
+    }
+    for (const code of ['invalid_enum_value', 'invalid_literal', 'invalid_string', 'invalid_union_discriminator', 'invalid_date', 'invalid_arguments', 'invalid_return_type', 'unrecognized_key']) {
+      const stale = Object.assign(new Error('ignored'), { name: 'ZodError', issues: [{ path: ['a'], code }] });
+      assert.deepEqual(summarizeError(stale), { name: 'ZodError', message: 'schema validation failed' }, code);
+    }
+    const parsed = z.object({ k: z.enum(['a']), f: z.string().email() }).safeParse({ k: 'zz', f: 'x' });
+    assert.ok(!parsed.success);
+    assert.equal(summarizeError(parsed.error).message, 'schema validation failed (<key>:invalid_value, <key>:invalid_format)');
   });
 
   it('R2-2: Zod に無い code を名乗る偽の ZodError は固定文言にする', () => {

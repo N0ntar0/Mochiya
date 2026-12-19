@@ -53,7 +53,7 @@ export const LiveCatalogSchema = z
     const seen = new Set<string>();
     catalog.providers.forEach((provider, index) => {
       if (seen.has(provider.providerInstanceId)) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['providers', index, 'providerInstanceId'], message: 'duplicate provider' });
+        ctx.addIssue({ code: 'custom', path: ['providers', index, 'providerInstanceId'], message: 'duplicate provider' });
       }
       seen.add(provider.providerInstanceId);
     });

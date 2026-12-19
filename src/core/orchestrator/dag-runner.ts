@@ -14,7 +14,10 @@
  *   すべて永続化された合算リトライ予算に服する。品質ゲート不合格は `SUCCEEDED` へ進めない。
  * - 完遂ポリシー（AO-025）: `run-to-completion`（既定）では「保留可能な停止」（`INPUT_REQUIRED` のみ）を起こしたステップと
  *   その推移的依存先だけを保留し、依存しないステップは最後まで進めて、保留一覧つきで Run を `PAUSED` にする。
+ *   保留の前提は (1) 外部実行の終了確認済み（`finalized`。未確認なら `AWAITING_TERMINATION` で全体停止）かつ
+ *   (2) 入力待ちが単体のものと確認できること（`isDeferrableInputWait`。使用量・承認・権限・課金の証拠が併存すれば全体停止）。
  *   安全系の停止は従来どおり即座に全体を止める。`stepwise` は最初の停止で全体停止する従来の挙動。
+ *   保留で `PAUSED` にした Run を再開するときは、返された `completedHandoffs` を `priorHandoffs` として渡す。
  * - チェックポイント・返却値の自由文はすべて `redactText` を通す。生の stderr・例外本文は保存しない。
  */
 import type { Storage } from '../contracts/ports.ts';
@@ -35,7 +38,7 @@ import { handleQuotaFailover } from '../failover/failover.ts';
 import type { QuotaFailoverDependencies, QuotaFailoverResult, QuotaFailoverRouting } from '../failover/failover.ts';
 import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
-import { canonicalRouteId, evaluateRetryBudget } from '../recovery/failure-classifier.ts';
+import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
 import { redactText, summarizeError } from '../redaction/redact.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
@@ -116,6 +119,12 @@ export interface StepExecutorPort {
   execute(step: DagStep, context: StepExecutionContext): Promise<StepExecutionOutcome>;
 }
 
+/** 完了済みステップに紐づく Handoff（再開時に品質ゲートへ引き継ぐため、ステップ ID と対にして持つ）。 */
+export interface StepHandoff {
+  stepId: string;
+  handoff: Handoff;
+}
+
 export interface QualityGateContext {
   runId: string;
   mode: ExecutionMode;
@@ -160,6 +169,21 @@ export const MAX_CHILD_CONCURRENCY = 3;
 function clip(text: string, max: number): string {
   const line = redactText(text).replace(/\s+/g, ' ').trim();
   return line.length <= max ? line : `${line.slice(0, Math.max(0, max - 1))}…`;
+}
+
+/** Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。 */
+function redactHandoff(handoff: Handoff): Handoff {
+  return {
+    decisions: handoff.decisions.map(redactText),
+    changedFiles: handoff.changedFiles.map(redactText),
+    testResults: handoff.testResults.map((t) => ({
+      command: redactText(t.command),
+      result: t.result,
+      ...(t.evidence === undefined ? {} : { evidence: redactText(t.evidence) }),
+    })),
+    unresolved: handoff.unresolved.map(redactText),
+    ...(handoff.report === undefined ? {} : { report: { ...handoff.report, scopeDeviation: handoff.report.scopeDeviation.map(redactText) } }),
+  };
 }
 
 function sameRoute(a: RouteKey, b: RouteKey): boolean {
@@ -532,6 +556,13 @@ export interface DagRunInput {
   approvalGates?: readonly ApprovalGateId[];
   /** 再開時に完了済みとして扱うステップ。 */
   completedStepIds?: readonly string[];
+  /**
+   * 再開時に引き継ぐ、完了済みステップの Handoff。保留（`STEPS_DEFERRED`）などで `PAUSED` になった Run を再開するときは、
+   * 直前の結果の `completedHandoffs` をそのまま渡す（渡さないと初回に完了したステップの検証結果・未解決事項が
+   * 最終品質ゲートへ届かない）。`completedStepIds` に含まれないステップの Handoff は無視する。
+   * 省略時は従来どおり空から始める（互換）。
+   */
+  priorHandoffs?: readonly StepHandoff[];
 }
 
 export type DagHaltReason =
@@ -559,6 +590,8 @@ export type DagHaltReason =
  * `INPUT_REQUIRED`（`permission_or_input_required` の失敗）だけを対象にする。理由: 停止の原因がそのステップ単体の
  * 入力・権限待ちで、使用量・課金・承認ゲート・品質・結果不明といった「全体の安全」に関わる状態を変えないため。
  * 独立ステップは各自の権限と承認範囲の内側で動き続けるので、継続しても安全制約は緩まない。
+ * 保留するのは、外部実行の終了が確認済み（`finalized`）で、使用量・承認・権限・課金の証拠が併存しない単体の入力待ち
+ * （`isDeferrableInputWait`）に限る。終了未確認は `AWAITING_TERMINATION`、証拠が併存するものは `INPUT_REQUIRED` で全体停止する。
  * それ以外（NO_SAFE_SUBSCRIPTION_POOL / FAILOVER_UNAVAILABLE / DELEGATION_AUDIT_VIOLATION / QUALITY_GATE_FAILED /
  * APPROVAL_* / RETRY_LIMIT_EXCEEDED / STEP_OUTCOME_UNKNOWN / AWAITING_TERMINATION / MODE_TRANSITION_REJECTED /
  * STEP_CANCELLED / FAILURE_INSPECT / STEP_FAILED）は保留せず従来どおり全体停止する。
@@ -591,6 +624,11 @@ export interface DagRunResult {
   failover?: QuotaFailoverResult;
   /** 保留されたステップの一覧（`run-to-completion` で保留が生じたときだけ付く。`stepwise` では付かない）。 */
   deferred?: DeferredStep[];
+  /**
+   * 完了済みステップの Handoff（伏せ字化済み。保留つきの `PAUSED` で付く）。再開時は `DagRunInput.priorHandoffs` へ渡す。
+   * 完了済みステップの Handoff が無いときは付かない。
+   */
+  completedHandoffs?: StepHandoff[];
 }
 
 export interface ModeTransitionInput {
@@ -637,7 +675,7 @@ interface RunState {
   runId: string;
   mode: ExecutionMode;
   completed: Set<string>;
-  handoffs: Handoff[];
+  handoffs: StepHandoff[];
   routeOverride: Map<string, RouteKey>;
   executions: Map<string, number>;
   /** 保留可能な停止を起こしたステップ（依存先は含まない。完了時に `#deferredList` で展開する）。 */
@@ -705,11 +743,13 @@ export class AutonomousDagRunner {
       return { status: 'rejected', reason: 'RUN_NOT_RUNNABLE', runStatus: run.status, details: [`run-status:${run.status}`], ...base(input.mode, []) };
     }
 
+    const completed = new Set(input.completedStepIds ?? []);
     const state: RunState = {
       runId,
       mode: input.mode,
-      completed: new Set(input.completedStepIds ?? []),
-      handoffs: [],
+      completed,
+      // 再開時の引き継ぎ。完了済みでないステップの Handoff は取り込まない
+      handoffs: (input.priorHandoffs ?? []).filter((h) => completed.has(h.stepId)).map((h) => ({ stepId: h.stepId, handoff: h.handoff })),
       routeOverride: new Map(),
       executions: new Map(),
       deferred: new Map(),
@@ -761,7 +801,7 @@ export class AutonomousDagRunner {
     }
     let verdict: QualityGateVerdict;
     try {
-      verdict = await this.#qualityGate.evaluate({ runId, mode: state.mode, completedStepIds: [...state.completed], handoffs: state.handoffs });
+      verdict = await this.#qualityGate.evaluate({ runId, mode: state.mode, completedStepIds: [...state.completed], handoffs: state.handoffs.map((h) => h.handoff) });
     } catch {
       verdict = { passed: false, reasons: ['quality-gate-unavailable'] };
     }
@@ -836,7 +876,7 @@ export class AutonomousDagRunner {
     // （安全系の停止が保留より優先。保留が既にあれば一覧は添える）
     if (halt !== null) {
       const deferred = this.#deferredList(state, order, steps);
-      return { ...halt, completedStepIds: [...state.completed], ...(deferred.length === 0 ? {} : { deferred }) };
+      return { ...halt, completedStepIds: [...state.completed], ...(deferred.length === 0 ? {} : { deferred, ...this.#handoffsFor(state) }) };
     }
     if (state.deferred.size > 0) {
       const deferred = this.#deferredList(state, order, steps);
@@ -881,7 +921,16 @@ export class AutonomousDagRunner {
     return {
       ...this.#result(state, 'paused', 'STEPS_DEFERRED', [`deferred=${deferred.length}`, 'quality-gate-skipped:deferred-steps'], undefined, { checkpoint }),
       deferred: [...deferred],
+      ...this.#handoffsFor(state),
     };
+  }
+
+  /** 完了済みステップの Handoff を伏せ字化して返す（再開時に `priorHandoffs` へ渡す。ステップ ID は `completedStepIds` と同じ生の値。無ければ空）。 */
+  #handoffsFor(state: RunState): { completedHandoffs?: StepHandoff[] } {
+    const completedHandoffs = state.handoffs
+      .filter((h) => state.completed.has(h.stepId))
+      .map((h): StepHandoff => ({ stepId: h.stepId, handoff: redactHandoff(h.handoff) }));
+    return completedHandoffs.length === 0 ? {} : { completedHandoffs };
   }
 
   /**
@@ -904,7 +953,7 @@ export class AutonomousDagRunner {
       return { kind: 'halt', result: this.#halt(state, 'STEP_OUTCOME_UNKNOWN', [`step=${step.stepId}`, `error=${settled.error.name}`], { stepId: step.stepId }) };
     }
     const outcome = settled.outcome;
-    if (outcome.handoff !== undefined) state.handoffs.push(outcome.handoff);
+    if (outcome.handoff !== undefined) state.handoffs.push({ stepId: step.stepId, handoff: outcome.handoff });
 
     // 子の終了ごとの再委譲事後監査（検査不能は違反扱い）
     let audit: { violated: boolean; violations: string[] };
@@ -924,7 +973,9 @@ export class AutonomousDagRunner {
 
     if (outcome.status === 'succeeded') return { kind: 'completed' };
     if (alreadyHalted) {
-      this.#recordFailureOnly(step, outcome);
+      // 停止後に終わった子でも、終了確認済みの単体入力待ちだけは保留一覧へ載せる（最初の停止理由は維持し、再試行・新規起動はしない）
+      const failure = this.#recordFailureOnly(step, outcome);
+      if (failure !== null && this.#isDeferrableFailure(failure, outcome.signal)) return { kind: 'defer', reason: 'INPUT_REQUIRED' };
       return { kind: 'halt', result: this.#result(state, 'paused', 'STEP_FAILED', [], step.stepId) };
     }
     return this.#handleFailure(state, step, outcome);
@@ -978,12 +1029,16 @@ export class AutonomousDagRunner {
     const kind = failure.classification.kind;
     switch (failure.nextAction) {
       case 'await_termination':
-        return { kind: 'halt', result: this.#result(state, 'awaiting_termination', 'AWAITING_TERMINATION', [`step=${step.stepId}`], step.stepId) };
+        return this.#awaitTermination(state, step);
       case 'retry_same_route':
         return failure.retryAllowed ? { kind: 'retry' } : halt('RETRY_LIMIT_EXCEEDED', [failure.budget.reason]);
       case 'pause_for_user':
-        // 保留可能な停止（run-to-completion）: このステップと依存先だけ止め、独立ステップは進める
-        if (this.#completionPolicy === 'run-to-completion') return { kind: 'defer', reason: 'INPUT_REQUIRED' };
+        if (this.#completionPolicy === 'run-to-completion') {
+          // 外部実行の終了が未確認なら保留せず全体停止する（実行が生きたまま独立ステップを起動しない・予約を強制解放しない）
+          if (!failure.finalized) return this.#awaitTermination(state, step);
+          // 保留可能な停止: このステップと依存先だけ止め、独立ステップは進める
+          if (this.#isDeferrableFailure(failure, outcome.signal)) return { kind: 'defer', reason: 'INPUT_REQUIRED' };
+        }
         return halt('INPUT_REQUIRED', [`failure=${kind}`]);
       case 'stop':
         return halt('STEP_CANCELLED', [`failure=${kind}`]);
@@ -1005,15 +1060,34 @@ export class AutonomousDagRunner {
     }
   }
 
-  /** 停止済みの DAG で後から終了したステップの失敗を記録だけする（フェイルオーバー・状態遷移はしない）。 */
-  #recordFailureOnly(step: DagStep, outcome: Extract<StepExecutionOutcome, { status: 'failed' }>): void {
+  /** 終了未確認の失敗による全体停止（フェイルオーバー経路の `await_termination` と同じ結果。予約・スロットは照合まで保持する）。 */
+  #awaitTermination(state: RunState, step: DagStep): StepDisposition {
+    return { kind: 'halt', result: this.#result(state, 'awaiting_termination', 'AWAITING_TERMINATION', [`step=${step.stepId}`], step.stepId) };
+  }
+
+  /**
+   * 失敗を保留（`INPUT_REQUIRED`）に回してよいか。`run-to-completion` で、外部実行の終了が確認済み（`finalized`）、次の行動が
+   * 入力待ちで、かつ単体の入力待ちと確認できる（`isDeferrableInputWait`。使用量・承認・権限・課金の証拠が併存しない）ときだけ true。
+   */
+  #isDeferrableFailure(failure: FailureRecordResult, signal: FailureSignal): boolean {
+    return (
+      this.#completionPolicy === 'run-to-completion' &&
+      failure.finalized &&
+      failure.nextAction === 'pause_for_user' &&
+      isDeferrableInputWait(signal)
+    );
+  }
+
+  /** 停止済みの DAG で後から終了したステップの失敗を記録だけする（フェイルオーバー・状態遷移はしない）。記録できなければ null。 */
+  #recordFailureOnly(step: DagStep, outcome: Extract<StepExecutionOutcome, { status: 'failed' }>): FailureRecordResult | null {
     try {
-      this.#controller.classifyAndRecordFailure(step.taskId, outcome.attemptId, outcome.signal, {
+      return this.#controller.classifyAndRecordFailure(step.taskId, outcome.attemptId, outcome.signal, {
         externalTerminationConfirmed: outcome.externalTerminationConfirmed,
         ...(outcome.internalRetryCount === undefined ? {} : { internalRetryCount: outcome.internalRetryCount }),
       });
     } catch {
       // 既に終端の attempt など。記録できなくても停止状態は維持する
+      return null;
     }
   }
 

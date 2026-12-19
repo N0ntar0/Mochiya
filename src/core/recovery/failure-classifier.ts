@@ -196,6 +196,46 @@ export function classifyFailure(signal: FailureSignal): FailureClassification {
   return result('unknown', hasResetAt ? ['rateLimitResetAt-without-quota-evidence'] : []);
 }
 
+/** ステップ単体の入力待ちだけを表す状態（承認・権限の待ちは含めない）。 */
+const PURE_INPUT_STATUSES: ReadonlySet<string> = new Set(['needsinput', 'waiting', 'waitingforinput', 'awaitinginput']);
+const PURE_INPUT_CODES: ReadonlySet<string> = new Set(['needsinput', 'inputrequired']);
+const PURE_INPUT_MESSAGE = /\b(?:needs? (?:user )?input|input required|waiting for (?:user )?input|awaiting (?:user )?input)\b/i;
+/** 承認・権限の要求/拒否（全体の安全に関わる状態）を示す自由文。 */
+const APPROVAL_OR_PERMISSION_MESSAGE =
+  /\b(?:permission (?:denied|required)|approval(?: required)?|approve[ds]?|requires? (?:user )?approval|awaiting (?:user )?approval|needs? approval|access denied|forbidden)\b/i;
+/** 使用量・レート制限・課金を示す自由文（分類器の QUOTA_MESSAGE より広く取り、取りこぼしを避ける）。 */
+const QUOTA_OR_BILLING_MESSAGE =
+  /\b(?:quota|rate[ _-]?limit(?:ed)?|usage[ _-]?limit|too many requests|(?:http|status|code|error)[ :_-]*429|429|billing|payment|paid|credits?|insufficient (?:funds|balance)|overage|out of (?:credits?|usage)|limit (?:reached|exceeded))\b/i;
+
+/**
+ * 失敗が「そのステップ単体の入力待ち」と明確に確認でき、独立したステップを止めずに保留してよいかを判定する（AO-025）。
+ * `classifyFailure` の分類結果は変えず、完遂ポリシーの保留可否だけを保守的に判断する別関数。
+ *
+ * true にする条件（すべて満たすこと）:
+ * - 分類が `permission_or_input_required` である。
+ * - 入力待ちの積極的な証拠がある: 状態が `needs-input` / `waiting` / `waiting-for-input` / `awaiting-input`、
+ *   `errorCode` が `needs_input` / `input_required`、またはメッセージが入力待ちの語句。`exitCode: 2` だけでは足りない。
+ *
+ * 次のどれかが併存するときは false（従来どおり全体停止）:
+ * - 承認・権限の要求/拒否（状態 `approval-required` / `permission-required` 等、`errorCode` が `permission_denied` / `approval_required`、
+ *   メッセージの "approval required" / "permission denied" など）。
+ * - 使用量・レート制限・課金の証拠（`quota` / `rate limit` / `429` / `billing` 等のメッセージ、`rateLimitResetAt`）。
+ * - 上記以外の `errorCode`（意味を確認できないコードは安全側に倒す）。
+ */
+export function isDeferrableInputWait(signal: FailureSignal): boolean {
+  if (classifyFailure(signal).kind !== 'permission_or_input_required') return false;
+  const status = typeof signal.status === 'string' ? normalizeToken(signal.status) : '';
+  const code = typeof signal.errorCode === 'string' ? normalizeToken(signal.errorCode) : '';
+  const message = typeof signal.message === 'string' ? signal.message : '';
+
+  if (typeof signal.rateLimitResetAt === 'string' && signal.rateLimitResetAt !== '') return false;
+  if (code !== '' && !PURE_INPUT_CODES.has(code)) return false;
+  if (status !== '' && !PURE_INPUT_STATUSES.has(status)) return false;
+  if (APPROVAL_OR_PERMISSION_MESSAGE.test(message) || QUOTA_OR_BILLING_MESSAGE.test(message) || QUOTA_MESSAGE.test(message)) return false;
+
+  return PURE_INPUT_STATUSES.has(status) || PURE_INPUT_CODES.has(code) || PURE_INPUT_MESSAGE.test(message);
+}
+
 // ---------------------------------------------------------------------------
 // 累積リトライ予算
 // ---------------------------------------------------------------------------

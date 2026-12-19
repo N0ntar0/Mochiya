@@ -46,6 +46,7 @@ import type {
   ParentThreadControlPort,
   ParentThreadState,
   QualityGateCheckPort,
+  QualityGateContext,
   QualityGateVerdict,
   StepExecutionContext,
   StepExecutionOutcome,
@@ -53,6 +54,8 @@ import type {
   WorktreeEligibility,
 } from '../../src/core/orchestrator/index.ts';
 import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
+import { classifyFailure, isDeferrableInputWait } from '../../src/core/recovery/failure-classifier.ts';
+import type { FailureSignal } from '../../src/core/recovery/failure-classifier.ts';
 import { QuotaReservationManager } from '../../src/core/quota/reservation.ts';
 import { displayRouteId } from '../../src/core/router/router.ts';
 import type { RouterRoute, RouterTask } from '../../src/core/router/router.ts';
@@ -615,8 +618,10 @@ class FakeExecutor implements StepExecutorPort {
 class FakeQualityGate implements QualityGateCheckPort {
   verdict: QualityGateVerdict = { passed: true, reasons: [] };
   calls = 0;
-  evaluate(): Promise<QualityGateVerdict> {
+  lastContext: QualityGateContext | null = null;
+  evaluate(context?: QualityGateContext): Promise<QualityGateVerdict> {
     this.calls += 1;
+    this.lastContext = context ?? null;
     return Promise.resolve(this.verdict);
   }
 }
@@ -1441,5 +1446,309 @@ describe('AutonomousDagRunner: 完遂ポリシー（AO-025）', () => {
     assert.ok(!JSON.stringify(res).includes(SECRET), JSON.stringify(res));
     assert.ok(!allPersistedText(h).includes(SECRET));
     h.storage.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AO-025 独立レビュー Round 1 回帰
+// ---------------------------------------------------------------------------
+
+describe('AO-025 独立レビュー Round 1: 保留の前提条件（終了確認・安全証拠・停止後の保留・Handoff 引き継ぎ）', () => {
+  const PURE_INPUT: FailureSignal = { status: 'needs-input', message: `permission needed Authorization: Bearer ${SECRET}` };
+  const failed = (signal: FailureSignal, externalTerminationConfirmed = true, extra: Partial<Extract<StepExecutionOutcome, { status: 'failed' }>> = {}): StepExecutionOutcome => ({
+    status: 'failed',
+    attemptId: '',
+    signal,
+    externalTerminationConfirmed,
+    ...extra,
+  });
+
+  /** 実際に attempt を起動し、`failing` が返した失敗を（起動した attemptId つきで）返すエグゼキューター。成功は `ok` で上書きできる。 */
+  function handler(
+    h: DagHarness,
+    failing: (stepId: string, calls: number) => StepExecutionOutcome | null,
+    options: { delayMs?: (stepId: string) => number; ok?: (stepId: string) => StepExecutionOutcome } = {},
+  ) {
+    const counts = new Map<string, number>();
+    return async (step: DagStep): Promise<StepExecutionOutcome> => {
+      const n = (counts.get(step.stepId) ?? 0) + 1;
+      counts.set(step.stepId, n);
+      const failure = failing(step.stepId, n);
+      // 失敗するステップは起動（attempt 作成）してから、終了を遅らせる（停止後に終わる並列の子を再現する）
+      const attemptId = failure !== null && failure.status === 'failed' ? await dispatch(h, step.taskId, keyOf(R_A)) : '';
+      const delay = options.delayMs?.(step.stepId) ?? 0;
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      if (failure === null || failure.status !== 'failed') return options.ok?.(step.stepId) ?? { status: 'succeeded' };
+      return { ...failure, attemptId };
+    };
+  }
+
+  const failoverRouting = { routes: [R_A, R_B], plans: [plan(R_A), plan(R_B)], routerTask: ROUTER_TASK, catalogVersion: 'catalog-test' };
+
+  describe('R1-1: 終了未確認の入力待ちは保留せず AWAITING_TERMINATION で全体停止する', () => {
+    for (const mode of ['C', 'D'] as const) {
+      for (const withFailover of [false, true]) {
+        it(`Mode ${mode} / フェイルオーバー${withFailover ? 'あり' : 'なし'}`, async () => {
+          const h = dagHarness({ failover: withFailover });
+          const steps = independentSteps(h, 3).map((s) => (withFailover ? { ...s, failover: failoverRouting } : s)) as DagStep[];
+          h.executor.handler = handler(h, (id) => (id === 's1' ? failed(PURE_INPUT, false) : null));
+          const res = await h.dag.run({ runId: h.runId, mode, steps });
+
+          assert.equal(res.status, 'awaiting_termination', JSON.stringify(res));
+          assert.equal(res.reason, 'AWAITING_TERMINATION');
+          assert.equal(res.stepId, 's1');
+          assert.equal(res.deferred, undefined, '終了未確認のステップは保留一覧に載せない');
+          assert.equal(h.gate.calls, 0);
+          // 外部実行が生きている可能性があるので、s1 以外の新規起動は並列上限の内側だけ（Mode C は s1 だけ）。s3 は起動しない
+          assert.equal(h.executor.calls.some((c) => c.stepId === 's3'), false, '停止後に後続を起動しない');
+          if (mode === 'C') assert.deepEqual(h.executor.calls.map((c) => c.stepId), ['s1']);
+          assert.ok(h.executor.maxActive <= h.dag.concurrencyFor(mode), '同時実行数が上限を超えない');
+          // 予約・排他は照合まで保持（強制終端しない）
+          const attempt = h.storage.attempts.listByTask(steps[0]!.taskId)[0];
+          assert.equal(attempt?.endedAt, null);
+          assert.equal(attempt?.status !== 'FAILED', true);
+          h.storage.close();
+        });
+      }
+    }
+
+    it('終了確認済みの入力待ちは従来どおり保留される（回帰）', async () => {
+      const h = dagHarness();
+      h.executor.handler = handler(h, (id) => (id === 's1' ? failed(PURE_INPUT, true) : null));
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+      assert.equal(res.reason, 'STEPS_DEFERRED');
+      assert.deepEqual(res.deferred, [{ stepId: 's1', reason: 'INPUT_REQUIRED' }]);
+      assert.deepEqual([...res.completedStepIds], ['s2']);
+      h.storage.close();
+    });
+
+    it('stepwise の終了未確認の入力待ちは従来どおり INPUT_REQUIRED（互換）', async () => {
+      const h = dagHarness({ policy: { ...policy, completionPolicy: 'stepwise' } });
+      h.executor.handler = handler(h, (id) => (id === 's1' ? failed(PURE_INPUT, false) : null));
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+      assert.equal(res.reason, 'INPUT_REQUIRED');
+      assert.equal('deferred' in res, false);
+      h.storage.close();
+    });
+  });
+
+  describe('R1-2: 使用量・承認・権限・課金の証拠が併存する入力待ちは保留しない', () => {
+    const coexist: Array<{ name: string; signal: FailureSignal }> = [
+      { name: 'quota 併存（status + メッセージ）', signal: { status: 'needs-input', message: 'Quota exceeded. User input required.' } },
+      { name: 'レート制限 + rateLimitResetAt', signal: { status: 'needs-input', message: 'input required', rateLimitResetAt: iso(3600) } },
+      { name: '429 併存', signal: { status: 'waiting', message: 'HTTP 429 too many requests; waiting for input' } },
+      { name: '課金の証拠', signal: { status: 'needs-input', message: 'billing issue: payment required, input required' } },
+      { name: 'approval required（メッセージ）', signal: { status: 'needs-input', message: 'approval required before continuing' } },
+      { name: 'approval required（状態）', signal: { status: 'approval-required' } },
+      { name: 'permission denied（errorCode）', signal: { errorCode: 'permission_denied', message: 'denied' } },
+      { name: 'permission denied（メッセージ）', signal: { status: 'needs-input', message: 'Permission denied: cannot write' } },
+      { name: 'exitCode 2 だけ（入力待ちの積極的な証拠なし）', signal: { exitCode: 2 } },
+      { name: '意味の確認できない errorCode', signal: { status: 'needs-input', errorCode: 'something_else' } },
+    ];
+    const deferrable: Array<{ name: string; signal: FailureSignal }> = [
+      { name: '純粋な needs-input', signal: PURE_INPUT },
+      { name: 'waiting-for-input', signal: { status: 'waiting_for_input' } },
+      { name: 'errorCode input_required', signal: { errorCode: 'input_required' } },
+      { name: 'メッセージだけ（Waiting for user input）', signal: { message: 'Waiting for user input' } },
+      { name: 'exitCode 2 + needs-input', signal: { exitCode: 2, status: 'needs-input' } },
+    ];
+
+    it('isDeferrableInputWait: 併存ケースは false、純粋な入力待ちだけ true', () => {
+      for (const c of coexist) assert.equal(isDeferrableInputWait(c.signal), false, c.name);
+      for (const c of deferrable) assert.equal(isDeferrableInputWait(c.signal), true, c.name);
+      assert.equal(isDeferrableInputWait({ status: 'cancelled' }), false, '取消は入力待ちではない');
+      assert.equal(isDeferrableInputWait({ errorCode: 'test_failure', message: 'input required' }), false, 'errorCode の分類を優先');
+      assert.equal(isDeferrableInputWait({ message: 'segfault' }), false);
+    });
+
+    it('分類器の既存出力は変えない（stepwise の互換）', () => {
+      for (const c of [...coexist, ...deferrable]) {
+        const before = classifyFailure(c.signal);
+        isDeferrableInputWait(c.signal);
+        assert.deepEqual(classifyFailure(c.signal), before, c.name);
+      }
+      assert.equal(classifyFailure({ status: 'needs-input', message: 'Quota exceeded. User input required.' }).kind, 'permission_or_input_required');
+      assert.equal(classifyFailure({ status: 'needs-input', message: 'Quota exceeded. User input required.' }).action, 'pause_for_user');
+      assert.equal(classifyFailure({ status: 'approval-required' }).kind, 'permission_or_input_required');
+      assert.equal(classifyFailure({ errorCode: 'permission_denied' }).kind, 'permission_or_input_required');
+      assert.equal(classifyFailure({ exitCode: 2 }).kind, 'permission_or_input_required');
+    });
+
+    for (const c of coexist) {
+      it(`DAG: ${c.name} → INPUT_REQUIRED で全体停止（独立ステップを進めない）`, async () => {
+        const h = dagHarness();
+        h.executor.handler = handler(h, (id) => (id === 's1' ? failed(c.signal, true) : null));
+        const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 3) });
+        assert.equal(res.reason, 'INPUT_REQUIRED', JSON.stringify(res));
+        assert.equal(res.stepId, 's1');
+        assert.equal(res.deferred, undefined);
+        assert.deepEqual(h.executor.calls.map((x) => x.stepId), ['s1']);
+        assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+        h.storage.close();
+      });
+    }
+
+    it('DAG: 純粋な needs-input は保留して独立ステップを進める', async () => {
+      const h = dagHarness();
+      h.executor.handler = handler(h, (id) => (id === 's1' ? failed({ status: 'needs-input' }, true) : null));
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 3) });
+      assert.equal(res.reason, 'STEPS_DEFERRED');
+      assert.deepEqual([...res.completedStepIds].sort(), ['s2', 's3']);
+      h.storage.close();
+    });
+
+    it('stepwise は併存の有無にかかわらず従来どおり INPUT_REQUIRED（分類結果が不変）', async () => {
+      for (const c of [coexist[0]!, deferrable[0]!]) {
+        const h = dagHarness({ policy: { ...policy, completionPolicy: 'stepwise' } });
+        h.executor.handler = handler(h, (id) => (id === 's1' ? failed(c.signal, true) : null));
+        const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+        assert.equal(res.reason, 'INPUT_REQUIRED', c.name);
+        assert.deepEqual(res.details, ['failure=permission_or_input_required']);
+        h.storage.close();
+      }
+    });
+  });
+
+  describe('R1-3: 並列停止後に終わった入力待ちステップも保留一覧に載る（終了順に依存しない）', () => {
+    /** s1: 安全系停止（キャンセル）、s2: 入力待ち、s3 は s2 の依存先。Mode D で s1 / s2 が並列。 */
+    async function runBoth(order: 'safety-first' | 'input-first', inputSignal: FailureSignal = PURE_INPUT, inputConfirmed = true) {
+      const h = dagHarness();
+      const [a, b, c] = independentSteps(h, 3);
+      const steps = [a, b, { ...c, dependsOn: ['s2'] }] as DagStep[];
+      h.executor.handler = handler(
+        h,
+        (id) => (id === 's1' ? failed({ status: 'cancelled' }, true) : id === 's2' ? failed(inputSignal, inputConfirmed) : null),
+        // どちらも起動（attempt 作成）が済んでから終了する。先に終わる側が 15ms、後から終わる側が 60ms
+        { delayMs: (id) => ((id === 's1') === (order === 'safety-first') ? 15 : 60) },
+      );
+      const res = await h.dag.run({ runId: h.runId, mode: 'D', steps });
+      return { h, res };
+    }
+
+    for (const order of ['safety-first', 'input-first'] as const) {
+      it(`${order}: 最初の安全系停止の理由を維持し、s2 と依存先 s3 を保留一覧へ載せる（再試行・新規起動はしない）`, async () => {
+        const { h, res } = await runBoth(order);
+        assert.equal(res.reason, 'STEP_CANCELLED', JSON.stringify(res));
+        assert.equal(res.stepId, 's1');
+        assert.deepEqual(res.deferred, [
+          { stepId: 's2', reason: 'INPUT_REQUIRED' },
+          { stepId: 's3', reason: 'BLOCKED_BY_DEFERRED' },
+        ]);
+        assert.deepEqual(h.executor.calls.map((c) => c.stepId).sort(), ['s1', 's2'], 's3 は起動しない・s2 は再試行しない');
+        assert.equal(h.gate.calls, 0);
+        assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
+        h.storage.close();
+      });
+    }
+
+    it('停止後に終わった入力待ちでも、終了未確認・安全証拠の併存・stepwise は保留一覧に載せない', async () => {
+      const unconfirmed = await runBoth('safety-first', PURE_INPUT, false);
+      assert.equal(unconfirmed.res.deferred, undefined, '終了未確認');
+      unconfirmed.h.storage.close();
+      const quotaCoexist = await runBoth('safety-first', { status: 'needs-input', message: 'Quota exceeded. User input required.' });
+      assert.equal(quotaCoexist.res.deferred, undefined, '使用量制限の併存');
+      quotaCoexist.h.storage.close();
+
+      const h = dagHarness({ policy: { ...policy, completionPolicy: 'stepwise' } });
+      h.executor.handler = handler(h, (id) => (id === 's1' ? failed({ status: 'cancelled' }, true) : id === 's2' ? failed(PURE_INPUT, true) : null), {
+        delayMs: (id) => (id === 's2' ? 60 : 15),
+      });
+      const res = await h.dag.run({ runId: h.runId, mode: 'D', steps: independentSteps(h, 2) });
+      assert.equal(res.reason, 'STEP_CANCELLED');
+      assert.equal('deferred' in res, false);
+      h.storage.close();
+    });
+  });
+
+  describe('R1-4: 保留から再開しても完了済みステップの Handoff が最終品質ゲートへ渡る', () => {
+    const handoff = (tag: string): Handoff => ({
+      decisions: [`decision-${tag}`],
+      changedFiles: [`src/${tag}.ts`],
+      testResults: [{ command: `npm test ${tag}`, result: 'pass' }],
+      unresolved: [`open-${tag}`],
+    });
+    /** s1 → s2（初回は入力待ち）、s3 は独立。 */
+    function steps(h: Harness): DagStep[] {
+      const [a, b, c] = independentSteps(h, 3);
+      return [a, { ...b, dependsOn: ['s1'] }, c] as DagStep[];
+    }
+    const decisionsSeen = (h: DagHarness): string[] => (h.gate.lastContext?.handoffs ?? []).flatMap((x) => x.decisions).sort();
+
+    async function firstRun(h: DagHarness) {
+      let s2Calls = 0;
+      h.executor.handler = handler(
+        h,
+        (id) => (id === 's2' && (s2Calls += 1) === 1 ? failed(PURE_INPUT, true, { handoff: handoff('s2-failed') }) : null),
+        { ok: (id) => ({ status: 'succeeded', handoff: handoff(id) }) },
+      );
+      const first = await h.dag.run({ runId: h.runId, mode: 'C', steps: steps(h) });
+      assert.equal(first.reason, 'STEPS_DEFERRED', JSON.stringify(first));
+      return first;
+    }
+
+    it('保留の返却値に完了済みステップの Handoff（伏せ字化済み）が付き、未完了ステップの Handoff は含まない', async () => {
+      const h = dagHarness();
+      const first = await firstRun(h);
+      assert.deepEqual(first.completedHandoffs?.map((x) => x.stepId).sort(), ['s1', 's3']);
+      assert.ok(!JSON.stringify(first).includes('s2-failed'), '保留（未完了）ステップの Handoff は含めない');
+      h.storage.close();
+    });
+
+    it('priorHandoffs を渡して再開すると、品質ゲートが初回分と再開分の Handoff を受け取る', async () => {
+      const h = dagHarness();
+      const first = await firstRun(h);
+      h.controller.transitionRun(h.runId, 'REPLAN');
+      const resumed = await h.dag.run({
+        runId: h.runId,
+        mode: 'C',
+        steps: steps(h),
+        completedStepIds: first.completedStepIds,
+        ...(first.completedHandoffs === undefined ? {} : { priorHandoffs: first.completedHandoffs }),
+      });
+      assert.equal(resumed.status, 'succeeded', JSON.stringify(resumed));
+      assert.equal(h.gate.calls, 1);
+      assert.deepEqual(decisionsSeen(h), ['decision-s1', 'decision-s2', 'decision-s3'], '初回完了分（s1 / s3）と再開分（s2）がそろう');
+      h.storage.close();
+    });
+
+    it('completedStepIds に無いステップの priorHandoffs は無視する', async () => {
+      const h = dagHarness();
+      const first = await firstRun(h);
+      h.controller.transitionRun(h.runId, 'REPLAN');
+      await h.dag.run({
+        runId: h.runId,
+        mode: 'C',
+        steps: steps(h),
+        completedStepIds: first.completedStepIds,
+        priorHandoffs: [...(first.completedHandoffs ?? []), { stepId: 's2', handoff: handoff('stale-s2') }, { stepId: 'unknown', handoff: handoff('stale-unknown') }],
+      });
+      assert.deepEqual(decisionsSeen(h), ['decision-s1', 'decision-s2', 'decision-s3']);
+      h.storage.close();
+    });
+
+    it('priorHandoffs を省略した既存の再開は従来どおり動く（互換: 再開分だけが渡る）', async () => {
+      const h = dagHarness();
+      const first = await firstRun(h);
+      h.controller.transitionRun(h.runId, 'REPLAN');
+      const resumed = await h.dag.run({ runId: h.runId, mode: 'C', steps: steps(h), completedStepIds: first.completedStepIds });
+      assert.equal(resumed.status, 'succeeded');
+      assert.deepEqual(decisionsSeen(h), ['decision-s2']);
+      h.storage.close();
+    });
+
+    it('返す Handoff の自由文は伏せ字化される', async () => {
+      const h = dagHarness();
+      h.executor.handler = handler(h, (id) => (id === 's2' ? failed(PURE_INPUT, true) : null), {
+        ok: (id) => ({
+          status: 'succeeded',
+          handoff: { ...handoff(id), decisions: [`token Authorization: Bearer ${SECRET}`], unresolved: [`password='${SECRET}'`], testResults: [{ command: 'npm test', result: 'fail', evidence: `Authorization: Bearer ${SECRET}` }] },
+        }),
+      });
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: steps(h) });
+      assert.equal(res.reason, 'STEPS_DEFERRED');
+      assert.ok((res.completedHandoffs?.length ?? 0) > 0);
+      assert.ok(!JSON.stringify(res).includes(SECRET), JSON.stringify(res));
+      h.storage.close();
+    });
   });
 });

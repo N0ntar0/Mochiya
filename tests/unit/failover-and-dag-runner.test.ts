@@ -2176,6 +2176,10 @@ describe('AO-025 独立レビュー Round 6', () => {
     'buildsecret\\n\\r=demo',
     'build/mnt/c/users/demo/file',
     'build/MNT/C/USERS/demo/file',
+    // R10: 窓の長さを超えるエスケープ空白（境界の前後）・Unicode エスケープ・多重バックスラッシュ
+    ...[28, 29, 30, 120].map((n) => 'buildtoken' + '\\t'.repeat(n) + '=demo'),
+    'buildtoken' + '\\u0020'.repeat(10) + '=demo',
+    'buildpwd' + '\\\\\\U000A'.repeat(12) + ':demo',
   ];
   const leaked = (text: string): string[] => [...BODIES.filter((t) => text.includes(t) || text.includes(t.slice(4, 24))), ...overlapping.filter((t) => text.includes(t))];
 

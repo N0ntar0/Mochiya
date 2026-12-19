@@ -111,6 +111,11 @@ const AUTH_SCHEME_WORD = new RegExp(`(bearer|basic|token)(${GAP_CLASS}+)`, 'gi')
 /** 未引用の値が、改行で折り返された継続トークン（行末まで）を伴う場合の続き。スキーム・秘密キー・コマンドライン引数の未引用の値に共通して使う。 */
 const VALUE_CONTINUATION = /(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*/y;
 
+/**
+ * `--password abc` / `-token abc` 形式のコマンドライン引数の、名前と直後の空白（値は `readShellWordEnd` が読む）。直前は行頭か空白。
+ * **base main（`0478823`）と同じ。コマンドライン引数の値の文法（`--key=value`・エスケープ空白の直後・引用区画との関係・名前の `_` `.`）は AO-029（#64）で扱う。**
+ */
+const CLI_FLAG_HEAD = /(?<=^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)/gm;
 
 /**
  * 既知のトークン形式。接頭辞が固有のものは直前の文字を条件にしない（`build_ghp_…` のように英数字が直接付いた形も伏せる）。
@@ -928,41 +933,6 @@ function createValueExtender(text: string): ValueExtender {
 }
 
 /**
- * 識別子 `[i, keyEnd)` の途中に、コマンドライン引数の名前（`-` / `--` + 英字。直前が `isCliFlagName` の条件を満たす）があるか
- * （`run.--password=abc` / `run.-password=abc` はキー走査では 1 つの識別子になるが、後半はコマンドライン引数の名前）。開始の判定は `isCliFlagName` の 1 つだけ。
- */
-function identEmbedsFlag(text: string, i: number, keyEnd: number): boolean {
-  for (let k = i + 1; k < keyEnd; k += 1) {
-    if (text.charCodeAt(k) !== 45) continue;
-    let q = k;
-    while (q < keyEnd && text.charCodeAt(q) === 45) q += 1;
-    if (q < keyEnd && isAsciiLetterCode(text.charCodeAt(q)) && isCliFlagName(text, q)) return true;
-    k = q;
-  }
-  return false;
-}
-
-function isAsciiLetterCode(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-/**
- * 位置 `i` から始まる名前が、`-` / `--` の直後のコマンドライン引数の名前（`--password=abc` / `--password abc`）か。直前の `-` の列は 1〜2 個で、その前が語の文字でない
- * （または JSON エスケープ空白の直後）。空白形（`--key value`）と `=` 形（`--key=value`）の両方の開始位置の判定は、この関数 1 つ（AO-027 独立レビュー R4-M1）。
- */
-function isCliFlagName(text: string, i: number): boolean {
-  let j = i;
-  while (j > 0 && text.charCodeAt(j - 1) === 45) j -= 1;
-  const dashes = i - j;
-  if (dashes !== 1 && dashes !== 2) return false;
-  if (j === 0 || !isWordChar(text.charCodeAt(j - 1))) return true;
-  // JSON エスケープ空白（`\n` `\r` `\t` `\u0020` `\u0009` `\u000a` `\u000d`。`matchEscapedSpace` と同じ集合）の直後
-  const last = text.charCodeAt(j - 1);
-  if ((last === 110 || last === 114 || last === 116) && j >= 2 && text.charCodeAt(j - 2) === 92) return true;
-  return j >= 6 && text.charCodeAt(j - 6) === 92 && /^[uU](?:0020|0009|000[aAdD])$/.test(text.slice(j - 5, j));
-}
-
-/**
  * 線形時間 O(N) のキー・値スキャナ（R5-HIGH-1 / R5-LOW-1 / R5-LOW-2）。伏せる値の範囲を原文から集める。
  * - `key=value` / `key: value` / `"key"\n:\n"value"` / 多重 JSON 文字列化（`\"` / `\\\"` / `\n` / `\t` / `\u000a`）をすべて検出し、
  *   秘密キーのときだけ値の範囲を返す。未引用の値は、折り返された継続行まで含める。
@@ -995,17 +965,10 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
   /** 直前の `readValue` で読んだ値の、先頭の引用区画の終端（`take` が閉じ引用符を決める）。 */
   let leadingEndOfRead = -1;
   let coreEndOfRead = -1;
-  const readValue = (valueStart: number, cliValue = false): number => {
+  const readValue = (valueStart: number): number => {
     const quoted = startsQuotedValue(text, valueStart);
     leadingEndOfRead = -1;
     coreEndOfRead = -1;
-    if (cliValue) {
-      // `--key=value` のコマンドライン引数の値は、空白だけで終わるシェルの語（`,` `;` `&` `}` で終わらない。AO-027）
-      const end = reader.read(valueStart, 'cliEq', 'end');
-      leadingEndOfRead = reader.leadingEnd;
-      coreEndOfRead = reader.coreEnd;
-      return end;
-    }
     if (!quoted && valueStart >= runStart && valueStart < runEnd) return runEnd;
     const end = reader.read(valueStart, 'key', 'end');
     leadingEndOfRead = reader.leadingEnd;
@@ -1154,7 +1117,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
         continue;
       }
       const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
-      const valueEnd = readValue(valueStart, text.charCodeAt(sepPos) === 61 && (isCliFlagName(text, i) || identEmbedsFlag(text, i, keyEnd)));
+      const valueEnd = readValue(valueStart);
       i = valueEnd <= valueStart ? valueStart : take(valueStart, valueEnd);
       continue;
     }
@@ -1312,8 +1275,8 @@ function isGapCode(code: number): boolean {
   );
 }
 
-/** 値を読む文脈。`key` は秘密キーの値、`scheme` は認証スキームの値、`cli` はコマンドライン引数の値（シェルの語）、`cliEq` は `--key=value` 形式のコマンドライン引数の値（`cli` と同じ語で、閉じない先頭の引用符は入力の終わりまで）。 */
-type WordMode = 'key' | 'scheme' | 'cli' | 'cliEq';
+/** 値を読む文脈。`key` は秘密キーの値、`scheme` は認証スキームの値、`word` は引用値の閉じ引用符の後ろに空白なしで続く語（シェルの語。`settleRanges` の延長だけが使う。コマンドライン引数の値の読みは、AO-029（#64）まで main と同じ `readShellWordEnd`）。 */
+type WordMode = 'key' | 'scheme' | 'word';
 
 /** 秘密キーの未引用の値を終える構造の記号（`,` `;` `&` `}` とバッククォート）。 */
 function isKeyStopCode(code: number): boolean {
@@ -1470,10 +1433,10 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
     return text.slice(a, b);
   };
 
-  /** 閉じ引用符の探し方 `tier` で 1 回読む。`bound` は、値を囲む引用区画の閉じ引用符の扱い: `bounded` はそこで打ち切る、`free` は区画がないものとして読む（シェルの引用の開き）、`through` は閉じ引用符を区画の閉じとして読み飛ばし、その後ろをシェルの語として読み続ける。 */
+  /** 閉じ引用符の探し方 `tier` で 1 回読む。`bound` は、値を囲む引用区画の閉じ引用符の扱い（`word` の統合読みだけが使う）: `bounded` はそこで打ち切る、`free` は区画がないものとして読む、`through` は閉じを区画の閉じとして読み飛ばし、その後ろをシェルの語として読み続ける。 */
   const scan = (from: number, mode: WordMode, unclosedLeading: 'end' | 'none', tier: QuoteTier, bound: 'bounded' | 'free' | 'through' = 'bounded'): Scan => {
-    // コマンドライン引数の値（`--key value` の `cli`、`--key=value` の `cliEq`）は、空白だけで終わるシェルの語。閉じない先頭の引用符は、`cli` ではただの文字、`cliEq` では入力の終わりまで（キーの値と同じ）
-    const cliLike = mode === 'cli' || mode === 'cliEq';
+    // `word`（閉じ引用符の後ろの語。空白だけで終わるシェルの語）は、閉じない先頭の引用符をただの文字として読む
+    const cliLike = mode === 'word';
     const result: Scan = { end: from, segments: false, leadingEnd: -1, coreEnd: -1, sawEscaped: false, special: false, spans: [], moreSpans: [] };
     let i = from;
     let segmentEnd = -1;
@@ -1519,7 +1482,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       // 引用符（`i` から `quoteAt` までがバックスラッシュ）
       if (quoteAt === limit) {
         if (bound === 'through') {
-          // 区画の閉じ引用符を読み飛ばし、その後ろは区画の外のシェルの語（`"--password=abc"'one CANARY'` の `'one CANARY'`、`"--password=abc""x y CANARY"`）
+          // 区画の閉じ引用符を読み飛ばし、その後ろは区画の外のシェルの語
           i = quoteAt + 1;
           limit = -1;
           continue;
@@ -1539,12 +1502,12 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       // エスケープした引用符として閉じないときは、バックスラッシュをただの文字として、引用符を通常の引用符として読む（どちらの読み方でも値に含める）。
       // コマンドライン引数（シェルの語）では、奇数個のバックスラッシュのあとの引用符は、リテラルの引用符（開きにしない。`abc\"def"one CANARY"` の `"one CANARY"` が引用区画）
       let spanStart = i;
-      if (quotedEnd === -1 && quoteAt !== i && !(cliLike && (quoteAt - i) % 2 === 1)) {
+      if (quotedEnd === -1 && quoteAt !== i) {
         quotedEnd = matchQuotedAt(text, quoteAt, facts);
         spanStart = quoteAt;
       }
-      // コマンドライン引数では、値を囲む引用区画の閉じ引用符を越えて閉じる引用符は、値の中の区画ではない（`args="--password=don't"` + 改行 + `name='KEEP'` の `'`。独立レビュー R4-M2）。先頭の区画は従来どおり
-      if (cliLike && quotedEnd > limit && limit !== -1 && !leading) quotedEnd = -1;
+      // 秘密キーの値が引用区画の中から始まるとき、確定した区画の閉じ引用符を越えて、次の行の引用符と対になる区画は読まない（`args="--password=don't"` + 改行 + `name='KEEP'`。先頭の区画を除く）
+      if ((mode === 'key' || mode === 'word') && quotedEnd > limit && limit !== -1 && !leading) quotedEnd = -1;
       if (quotedEnd !== -1) {
         result.segments = true;
         result.spans.push(spanStart, quotedEnd);
@@ -1555,7 +1518,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         segmentStart = spanStart;
         continue;
       }
-      if (leading && mode !== 'cli') {
+      if (leading && mode !== 'word') {
         result.end = unclosedLeading === 'end' ? n : from;
         result.coreEnd = result.end;
         result.special = true;
@@ -1567,7 +1530,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
         i = quoteAt;
         break;
       }
-      // コマンドライン引数が引用区画の中にあり、閉じない引用符（`{"cmd":"--password abc\" CANARY"}` の `\"`）があるときは、閉じない引用符の後ろは区画の終わりまで値（シェルでは、閉じない引用符は入力の終わりまで続く）
+      // 引用区画の中にある語（`word`）の閉じない引用符（`{"cmd":"x abc\" CANARY"}` の `\"`）は、区画の終わりまでを値とする（閉じ引用符の後ろを、閉じない引用符のあとの語として残さない）
       if (cliLike && limit > quoteAt && bound === 'bounded') {
         i = limit;
         break;
@@ -1581,32 +1544,24 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
   };
 
   /**
-   * 1 回の読み。コマンドライン引数の語が、同じ行で閉じる引用区画の中から始まるとき（`["--password=abc", "--verbose"]`、`cmd a":b" --password abc"one CANARY"`）は、
-   * 同じ引用符が「外側の区画の閉じ」とも「シェルの引用の開き」とも読める。この曖昧さは、**両方の読みの範囲を統合する**（漏れより伏せすぎを選ぶ。独立レビュー R4 の親の裁定）:
-   * 区画の閉じで打ち切る読みと、打ち切らないシェルの語としての読みのうち、後者が長いときは、後者を**フラグのある行の行末で打ち切って**採る（行をまたいで延ばさない）。
-   * 区画の外から始まるとき（曖昧でないとき）は、シェルの語としての読みだけ（行をまたぐ引用・行継続を含む値もそのまま）。
+   * 1 回の読み。引用値の閉じ引用符の後ろの語（`word`。`settleRanges` の延長だけが使う）が、同じ行で閉じる引用区画の中から始まるときは、
+   * 同じ引用符が「外側の区画の閉じ」とも「シェルの引用の開き」とも読める。この曖昧さは、**両方の読みの範囲を統合する**（漏れより伏せすぎを選ぶ。AO-027 独立レビュー R4 の裁定）:
+   * 区画の閉じで打ち切る読みと、区画がないものとして読む読み（`free`）・閉じを区画の閉じとして読み飛ばして続ける読み（`through`）のうち、最も長いものを採る。
+   * 区画の外から始まるとき（曖昧でないとき）は、シェルの語としての読みだけ。**コマンドライン引数の値の読みには使わない**（AO-029 / #64 まで、base main と同じ）。
    */
   const scanWord = (from: number, mode: WordMode, unclosedLeading: 'end' | 'none', tier: QuoteTier): Scan => {
     const bounded = scan(from, mode, unclosedLeading, tier);
-    if ((mode !== 'cli' && mode !== 'cliEq') || enclosureOf(from) === -1) return bounded;
-    let merged: Scan = { ...bounded, moreSpans: [] };
+    if (mode !== 'word' || enclosureOf(from) === -1) return bounded;
+    const merged: Scan = { ...bounded, moreSpans: [] };
     for (const bound of ['free', 'through'] as const) {
       const shell = scan(from, mode, unclosedLeading, tier, bound);
       merged.moreSpans.push(shell.spans);
       if (shell.end <= merged.end) continue;
-      let end = merged.end;
-      while (end < shell.end && text.charCodeAt(end) !== 10 && text.charCodeAt(end) !== 13) end += 1;
-      if (end <= merged.end) continue;
-      merged = {
-        end,
-        segments: merged.segments || shell.segments,
-        leadingEnd: merged.leadingEnd !== -1 ? merged.leadingEnd : shell.leadingEnd !== -1 && shell.leadingEnd <= end ? shell.leadingEnd : -1,
-        coreEnd: merged.end > from ? merged.coreEnd : Math.min(shell.coreEnd, end),
-        sawEscaped: merged.sawEscaped || shell.sawEscaped,
-        special: merged.special || shell.special,
-        spans: merged.spans,
-        moreSpans: merged.moreSpans,
-      };
+      merged.end = shell.end;
+      merged.segments ||= shell.segments;
+      if (merged.leadingEnd === -1) merged.leadingEnd = shell.leadingEnd;
+      merged.sawEscaped ||= shell.sawEscaped;
+      merged.special ||= shell.special;
     }
     return merged;
   };
@@ -1669,7 +1624,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
   // 語の途中から読んでも、引用区画の外から始めれば終端が同じ（`Bearer　a` + `Bearer　a` + … の空白なしの連続で、スキームごとに末尾まで読んで 2 乗時間になるのを避ける）。
   // 直前の読みの語（終端と、読み方ごとの引用区画の一覧）を覚えて、その語の引用区画の外から始まる読みに使う。語の先頭が引用符・バックスラッシュ・`:` のときは使わない
   type Run = { from: number; to: number; firstSegment: number; limit: number; spanLists: number[][] };
-  const runs: Record<WordMode, Run | undefined> = { key: undefined, scheme: undefined, cli: undefined, cliEq: undefined };
+  const runs: Record<WordMode, Run | undefined> = { key: undefined, scheme: undefined, word: undefined };
   const reader: WordReader = {
     segments: false,
     leadingEnd: -1,
@@ -1971,40 +1926,130 @@ function collectCookieRanges(text: string, facts: QuoteFacts, ranges: SecretRang
   }
 }
 
-/** `--password abc` / `-token abc` / `--api_key abc` 形式のコマンドライン引数（名前が秘密キー）の値の範囲を集める。名前の判定は単独・埋め込みを問わず `isSensitiveTextKey`。 */
-function collectCliFlagRanges(text: string, ranges: SecretRange[], extend: ValueExtender, reader: WordReader): void {
-  const n = text.length;
-  // `-` / `--` + 英字 + 名前の文字 + 空白。開始の判定は `isCliFlagName`（`=` 形と共通）。名前の途中から始まる候補は、同じ名前の終端で同じ結果になるので、名前の終端から続ける（線形時間）
-  let dash = text.indexOf('-');
-  while (dash !== -1) {
-    let nameStart = dash;
-    while (nameStart < n && text.charCodeAt(nameStart) === 45) nameStart += 1;
-    let next = nameStart;
-    if (nameStart - dash <= 2 && nameStart < n && isAsciiLetterCode(text.charCodeAt(nameStart)) && isCliFlagName(text, nameStart)) {
-      let nameEnd = nameStart + 1;
-      while (nameEnd < n && isCliNameCode(text.charCodeAt(nameEnd))) nameEnd += 1;
-      next = nameEnd;
-      let valueStart = nameEnd;
-      while (valueStart < n && isGapCode(text.charCodeAt(valueStart))) valueStart += 1;
-      if (valueStart > nameEnd) {
-        next = valueStart;
-        if (isSensitiveTextKey(text.slice(dash, nameEnd))) {
-          const wordEnd = reader.read(valueStart, 'cli', 'end');
-          if (wordEnd > valueStart) {
-            const end = extend(valueStart, wordEnd);
-            // コマンドライン引数の引用値は、内側の範囲として閉じ引用符を共有しても「対になった引用」とはみなさない（旧実装は閉じ引用符を持たず、重なる範囲は終端まで覆うとみなしていた）
-            pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, reader.leadingEnd, false) });
-          }
-        }
-      }
+/**
+ * base main（`0478823`）の引用符の事実と引用区画の読み。**コマンドライン引数の値の読みだけが使う**（AO-029 / #64 まで、base main と同じ範囲を返す。
+ * AO-027 で改良した閉じ引用符の探し方〔`QuoteFacts.lastQuoteByRun`・`QuoteTier`〕は、キー・スキーム・ヘッダー・Cookie の読みに使う）。
+ */
+type LegacyQuoteFacts = { lastUnescapedDouble: number; lastUnescapedSingle: number; lastBackslashedQuote: number };
+
+function legacyQuoteFactsOf(text: string): LegacyQuoteFacts {
+  const facts: LegacyQuoteFacts = { lastUnescapedDouble: -1, lastUnescapedSingle: -1, lastBackslashedQuote: -1 };
+  let run = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 92) {
+      run += 1;
+      continue;
     }
-    dash = text.indexOf('-', next);
+    if (code === 34 || code === 39) {
+      if (run % 2 === 0) {
+        if (code === 34) facts.lastUnescapedDouble = i;
+        else facts.lastUnescapedSingle = i;
+      }
+      if (run > 0) facts.lastBackslashedQuote = i;
+    }
+    run = 0;
   }
+  return facts;
 }
 
-/** コマンドライン引数の名前に使う文字（英数字・`_`・`.`・`-`）。 */
-function isCliNameCode(code: number): boolean {
-  return isAsciiLetterCode(code) || (code >= 48 && code <= 57) || code === 95 || code === 46 || code === 45;
+/** base main の `matchQuotedAt`（多重エスケープ引用符 `\\+["']` は、直前がバックスラッシュの次の引用符まで。`"…"` / `'…'` は `\` が次の 1 文字を飲み込む）。 */
+function legacyMatchQuotedAt(text: string, i: number, facts: LegacyQuoteFacts): number {
+  const n = text.length;
+  const code = text.charCodeAt(i);
+  if (code === 92) {
+    const bs = backslashRunEnd(text, i);
+    const quote = bs < n ? text.charCodeAt(bs) : -1;
+    if ((quote !== 34 && quote !== 39) || facts.lastBackslashedQuote < bs + 2) return -1;
+    for (let k = bs + 2; k < n; k += 1) {
+      const c = text.charCodeAt(k);
+      if ((c === 34 || c === 39) && text.charCodeAt(k - 1) === 92) return k + 1;
+    }
+    return -1;
+  }
+  if ((code === 34 && facts.lastUnescapedDouble > i) || (code === 39 && facts.lastUnescapedSingle > i)) {
+    for (let k = i + 1; k < n; k += 1) {
+      const c = text.charCodeAt(k);
+      if (c === 92) k += 1;
+      else if (c === code) return k + 1;
+    }
+  }
+  return -1;
+}
+
+function isSpaceCode(code: number): boolean {
+  return (code >= 9 && code <= 13) || code === 32 || code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+}
+
+/**
+ * シェルの語（空白で終わる。引用符付きの部分は空白を含んでよく、エスケープされた引用符 `\"…\"` も 1 つのまとまりとして読む）の終端。
+ * 閉じない引用符は、ただの文字として読む。コマンドライン引数の値の読み（base main と同じ。AO-029 まで）。
+ */
+function readShellWordEnd(text: string, from: number, facts: LegacyQuoteFacts): number {
+  const n = text.length;
+  let i = from;
+  while (i < n) {
+    const code = text.charCodeAt(i);
+    if (isSpaceCode(code)) break;
+    if (code === 92 || code === 34 || code === 39) {
+      const quotedEnd = legacyMatchQuotedAt(text, i, facts);
+      if (quotedEnd !== -1) {
+        i = quotedEnd;
+        continue;
+      }
+      i = code === 92 ? backslashRunEnd(text, i) : i + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+/** `from` から、空白・引用符・区切り・バックスラッシュのいずれかまで（値の直後に空白なしで付いた文字）の終端。 */
+function attachedRunEnd(text: string, from: number): number {
+  let i = from;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (isSpaceCode(code) || code === 34 || code === 39 || code === 96 || code === 44 || code === 59 || code === 38 || code === 125 || code === 92) break;
+    i += 1;
+  }
+  return i;
+}
+
+/** コマンドライン引数の値を広げる関数（base main の `createValueExtender`。エスケープ引用符の値は、直後に付いた文字まで広げる）。 */
+function createCliValueExtender(text: string): ValueExtender {
+  let chainFrom = -1;
+  let chainTo = -1;
+  return (start, end) => {
+    const first = text.charCodeAt(start);
+    if (first === 34 || first === 39) return end;
+    const base = startsQuotedValue(text, start) ? attachedRunEnd(text, end) : end;
+    const next = text.charCodeAt(base);
+    if ((next === 10 || next === 13) && base >= chainFrom && base <= chainTo) return chainTo;
+    const to = extendWithContinuation(text, base);
+    if (to > base) {
+      chainFrom = base;
+      chainTo = to;
+    }
+    return to;
+  };
+}
+
+/**
+ * `--password abc` / `-token abc` 形式のコマンドライン引数（名前が秘密キー）の値の範囲を集める。名前の判定は単独・埋め込みを問わず `isSensitiveTextKey`。
+ * **コマンドライン引数の値の読みは、AO-029（#64）まで base main（`0478823`）と同じ**（名前・空白・値の探し方・シェルの語の終端・値の延長）。
+ * R1-H4 以降に入れたシェルの語としての読み（`--key=value` の語化・引用区画の字句解析との統合・行末の打ち切り・開始位置の拡張）は、収束しなかったため撤去した。
+ */
+function collectCliFlagRanges(text: string, ranges: SecretRange[], extend: ValueExtender): void {
+  let facts: LegacyQuoteFacts | undefined;
+  for (const m of text.matchAll(CLI_FLAG_HEAD)) {
+    if (!isSensitiveTextKey(m[1] ?? '')) continue;
+    const valueStart = m.index + m[0].length;
+    facts ??= legacyQuoteFactsOf(text);
+    const wordEnd = readShellWordEnd(text, valueStart, facts);
+    if (wordEnd === valueStart) continue;
+    pushRange(ranges, text, valueStart, extend(valueStart, wordEnd), false);
+  }
 }
 
 /** 昇順の配列 `values` のうち、`predicate` が真の最後の位置（なければ -1）。`predicate` は昇順に対して真から偽へ単調に変わるものに限る。 */
@@ -2084,7 +2129,7 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
     const wordEndFrom = (pos: number): number => {
       if (pos >= wordFrom && pos < wordTo) return wordTo;
       wordFrom = pos;
-      wordTo = reader.read(pos, 'cli', 'none');
+      wordTo = reader.read(pos, 'word', 'none');
       return wordTo;
     };
     // 位置 `pos` 以降の、同じ種類の引用符（バックスラッシュの個数を問わない）の個数と、最後の位置。範囲を伸ばすときだけ作る接尾辞の和（入力長に比例し、種類ごとに 1 回だけ作る）
@@ -2214,7 +2259,7 @@ function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector): s
   collectHeaderLineRanges(text, facts, ranges);
   const conditional: ConditionalRange[] = [];
   collectCookieRanges(text, facts, ranges, conditional);
-  collectCliFlagRanges(text, ranges, extend, reader);
+  collectCliFlagRanges(text, ranges, createCliValueExtender(text));
   collectKeyValueRanges(text, ranges, extend, reader);
   collectTokenRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts, reader);

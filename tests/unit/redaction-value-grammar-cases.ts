@@ -6,6 +6,8 @@
  * （Windows のホームパスのディレクトリ名は連結で組み立てる。配布衛生テスト）。
  */
 
+import { CLI_DEFERRED_INPUTS, CLI_DEFERRED_MAIN_OUTPUTS } from './redaction-cli-deferred-fixtures.ts';
+
 export type GrammarCase = {
   /** 入力が属する文法の要素（AO-004 §4.7 の表の行）。 */
   area: string;
@@ -14,6 +16,16 @@ export type GrammarCase = {
   /** 出力に残ってはならない断片。 */
   secrets: readonly string[];
 };
+
+/** 出力そのものを固定していた入力（`redaction-value-grammar.test.ts`）のうち、#64 で扱うもの。 */
+const CLI_DEFERRED_EXTRA_INPUTS: ReadonlyArray<readonly [name: string, input: string]> = [
+  ['エスケープ空白は値に含める', '--password abc\\ CANARYZQ done'],
+  ['行継続は値に含める', '--password one\\\ntwoCANARYZQ done'],
+  ['`_` を含むオプション名', '--api_key CANARYZQ'],
+  ['ハイフンで始まる値', '--password -CANARYZQ'],
+  ['U+3000 の中の値', '--password abc\u3000CANARYZQ end'],
+  ['H4: --key=value はコンマのあとも値', '--password=abc,"one CANARYZQ" next'],
+];
 
 const USERS_DIR = 'Us' + 'ers';
 const HOME_DIR = 'ho' + 'me';
@@ -29,7 +41,7 @@ const NESTED = (depth: number, content: string, key = 'password'): string => {
 /** `{"alg":"HS256"}` のように JSON の空白を挟んだ JWT ヘッダーの base64url（先頭 3 文字は `eyA` / `ewk` / `ewo` / `ew0`）。 */
 const jwtHeader = (whitespace: string): string => Buffer.from(`{${whitespace}"alg":"HS256"}`, 'utf8').toString('base64url');
 
-export const GRAMMAR_CASES: readonly GrammarCase[] = [
+const ALL_GRAMMAR_CASES: readonly GrammarCase[] = [
   // --- 引用の連結（#61 対象 1） ---
   { area: '連結', name: '未引用 + 引用', input: 'password=abc"def"', secrets: ['abc', 'def'] },
   { area: '連結', name: '引用 + 未引用', input: 'password="one"CANARYZQ', secrets: ['CANARYZQ', 'one'] },
@@ -169,6 +181,10 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R4', name: 'M1: 大文字の `\\U0020` の直後の CLI（空白形）', input: '"run\\U0020--password CANARYZQ"', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R4', name: 'M1: 大文字の `\\U0020` の直後の CLI（`=` 形）', input: '"run\\U0020--password=abc,\\"one CANARYZQ\\""', secrets: ['CANARYZQ', 'one'] },
   { area: '独立レビュー R4', name: 'M1: 識別子の途中の `-`（単一）の直後の CLI（空白形）', input: 'run.-password CANARYZQ', secrets: ['CANARYZQ'] },
+  // --- 独立レビュー R5（PR #63）: コマンドライン引数の読みを base main に戻したあとも、引用値の閉じ引用符の後ろの語（`settleRanges` の延長）は、区画の中の読み（統合・行末の打ち切り・`\"` のリテラル）を使う ---
+  { area: '独立レビュー R5', name: '引用値の閉じの後ろの語: ヘッダー値 + 次の行の引用符（ファジング）', input: 'ApiKey:"Bearer ""\nCookie:"Q"\ndZQ', secrets: ['dZQ'] },
+  { area: '独立レビュー R5', name: '引用値の閉じの後ろの語: 単一引用符が行をまたぐ（ファジング）', input: 'ApiKey:\'Authorization:""\' COOKIE:\'\n\'"\'\ndZQ', secrets: ['dZQ'] },
+  { area: '独立レビュー R5', name: '引用値の閉じの後ろの語: 秘密キーの引用値 + スキームの引用（ファジング）', input: '"Authorization":"Authorization:""""\ntoken "e"\ncZQ', secrets: ['cZQ'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
@@ -219,7 +235,9 @@ export const KEY_SCHEME_CONTINUATION_CASES: readonly GrammarCase[] = ['secret":'
 );
 
 /** 出力に残ってはならないが、周辺の語が残ること（過剰に伏せない）を確かめる入力。 */
-export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; keeps: readonly string[]; secrets: readonly string[]; boundaryKeeps?: readonly string[] }> = [
+type KeepCase = { name: string; input: string; keeps: readonly string[]; secrets: readonly string[]; boundaryKeeps?: readonly string[] };
+
+const ALL_GRAMMAR_KEEP_CASES: readonly KeepCase[] = [
   { name: 'Windows の空白入りユーザー名のあとの文章は残す', input: `C:\\${USERS_DIR}\\Jane Doe completed tests successfully`, keeps: ['completed tests successfully'], secrets: ['Jane'], boundaryKeeps: ['completed tests successfully'] },
   { name: 'Windows の空白入りユーザー名 + パス区切りは区切り以降を残す', input: `C:\\${USERS_DIR}\\Jane Doe\\Documents ok`, keeps: ['\\Documents ok'], secrets: ['Jane', 'Doe'] },
   { name: 'JSON の文字列の中の値のあとの兄弟のキーは残す', input: '{"msg":"x password=abc","user":"alice"}', keeps: ['"user":"alice"'], secrets: ['abc'] },
@@ -246,5 +264,24 @@ export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; ke
   { name: '前の行は伏せない（フラグの前方）', input: 'KEEP before\ncmd "--password=abc"\'one x\'', keeps: ['KEEP before\n'], secrets: ['abc', 'one'], boundaryKeeps: ['KEEP before\n'] },
   { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
 ];
+
+/**
+ * コマンドライン引数の値の文法（`--key value` / `--key=value` / `-key` の値・開始位置・引用区画との関係・エスケープ空白・行継続）は、
+ * 収束しないため AO-029（Issue #64）へ切り出した（独立レビュー R5 の親の裁定）。この PR は base main（\`0478823\`）と同じ読みで、
+ * これらの入力は「漏れがない」ことを確かめる回帰入力ではなく、**現状（main と同じ出力）に固定する**既知の取りこぼし（`redaction-cli-deferred-fixtures.ts`）。
+ */
+const DEFERRED = new Set<string>(CLI_DEFERRED_INPUTS);
+
+/** 漏れがないことを確かめる回帰入力（#64 で扱う入力を除く）。 */
+export const GRAMMAR_CASES: readonly GrammarCase[] = ALL_GRAMMAR_CASES.filter((c) => !DEFERRED.has(c.input));
+/** 周辺を保つことを確かめる入力（#64 で扱う入力を除く）。 */
+export const GRAMMAR_KEEP_CASES: readonly KeepCase[] = ALL_GRAMMAR_KEEP_CASES.filter((c) => !DEFERRED.has(c.input));
+
+/** #64（AO-029）で扱う入力。名前・入力・base main の出力（単体・返却境界）。 */
+export const CLI_DEFERRED_CASES: ReadonlyArray<{ name: string; input: string; unit: string; boundary: string }> = [
+  ...ALL_GRAMMAR_CASES.filter((c) => DEFERRED.has(c.input)).map((c) => ({ name: `[${c.area}] ${c.name}`, input: c.input })),
+  ...ALL_GRAMMAR_KEEP_CASES.filter((c) => DEFERRED.has(c.input)).map((c) => ({ name: `[keep] ${c.name}`, input: c.input })),
+  ...CLI_DEFERRED_EXTRA_INPUTS.map(([name, input]) => ({ name: `[出力の固定] ${name}`, input })),
+].map((c) => ({ ...c, unit: CLI_DEFERRED_MAIN_OUTPUTS[c.input]?.unit ?? '', boundary: CLI_DEFERRED_MAIN_OUTPUTS[c.input]?.boundary ?? '' }));
 
 export { jsonEscaped };

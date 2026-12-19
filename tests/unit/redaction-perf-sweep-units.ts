@@ -72,7 +72,7 @@ export const SWEEP_EMPTY_SEGMENTS: readonly SweepShape[] = EMPTY_SEGMENTS.flatMa
  * 反復する前半（ヘッダー・キー・空の区画・スキーム）+ 長い末尾（バックスラッシュ + 改行、空白・制御文字、引用符なしの長い語）の組み合わせ（独立レビュー R4）。
  * 前半が多数の範囲を作り、末尾が同じ位置まで読まれる（各範囲が同じ末尾を読み直す・切り出す）ときの 2 乗時間を見る。
  */
-export const FRONT_UNITS: readonly string[] = ['Cookie:"pwd="\n', 'Cookie: "x"\n', 'Authorization:"a"\n', 'pwd=""', "password=''", '--password ""', '--password=""', 'Bearer ""', 'Basic ""', '"secret":""', 'token:"" ', 'Set-Cookie: "a=1"\n'];
+export const FRONT_UNITS: readonly string[] = ['Cookie:"pwd="\n', 'Cookie: "x"\n', 'Authorization:"a"\n', 'pwd=""', "password=''", '--password ""', '--password=""', 'Bearer ""', 'Basic ""', '"secret":""', 'token:"" ', 'Set-Cookie: "a=1"\n', '"--pwd=x"\n', "'--password abc'\n"];
 /** 長い末尾: `[先頭の 1 文字列, 反復する単位]`。 */
 export const TAIL_UNITS: ReadonlyArray<readonly [string, string]> = [
   ['', '\\\n '],
@@ -115,6 +115,7 @@ export const SWEEP_SHAPES_REPRESENTATIVE: readonly SweepShape[] = [
   ...SWEEP_FRONT_TAIL.filter((shape, index) => index % 2 === 0),
   // 独立レビュー R4 の再現式そのもの
   { name: 'R4-H3', build: (size) => ('Cookie:"pwd="\n'.repeat(Math.floor(size / 28)) + '"' + '\\\n '.repeat(size)).slice(0, size) },
+  { name: 'R5-H4', build: (size) => repeatTo('"--pwd=x"\n', size) },
   { name: 'R4-H4', build: (size) => 'pwd=""'.repeat(Math.floor(size / 12)) + 'a' + '\v'.repeat(size / 2 - 1) },
 ];
 

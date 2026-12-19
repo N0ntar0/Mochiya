@@ -60,7 +60,7 @@ import type {
   WorktreeEligibility,
 } from '../../src/core/orchestrator/index.ts';
 import { LEAK_FRAGMENTS, MATRIX_VALUE_FORMS, matrixInputs } from './redaction-context-matrix-cases.ts';
-import { GRAMMAR_CASES, GRAMMAR_KEEP_CASES } from './redaction-value-grammar-cases.ts';
+import { GRAMMAR_CASES, GRAMMAR_KEEP_CASES, KEY_SCHEME_CONTINUATION_CASES } from './redaction-value-grammar-cases.ts';
 import { redactText } from '../../src/core/redaction/redact.ts';
 import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
 import { classifyFailure, isDeferrableInputWait } from '../../src/core/recovery/failure-classifier.ts';
@@ -2914,6 +2914,20 @@ describe('AO-027 独立レビュー対象（#61）: 返却境界に、値の文�
       inputs.forEach((input, index) => assert.ok(!(handoff.decisions[index + 1] ?? '').includes('TAILSIGNATURE'), `${label}: ${input}`));
     }
     for (const input of inputs) assert.equal(hasEmbeddedSecret(input), true, input);
+  });
+
+  it('キー + スキーム語 + 継続行の組み合わせ: completedHandoffs と priorHandoffs 経由の返却値に残らない', async () => {
+    const { completed, prior } = await returnedHandoffs(KEY_SCHEME_CONTINUATION_CASES.map((c) => c.input));
+    for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+      assert.ok(handoff !== undefined, label);
+      const failures: string[] = [];
+      KEY_SCHEME_CONTINUATION_CASES.forEach((c, index) => {
+        const text = handoff.decisions[index + 1] ?? '';
+        for (const secret of c.secrets) if (text.includes(secret)) failures.push(`${label}: ${c.name}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+        if (redactText(text) !== text) failures.push(`${label}: ${c.name}: 冪等でない ${JSON.stringify(text)}`);
+      });
+      assert.equal(failures.length, 0, `${failures.length} 件が失敗:\n${failures.slice(0, 8).join('\n')}`);
+    }
   });
 
   it('H2: 引用区画を伴うスキームの連続（64 KiB）が、返却境界でも 1000ms 未満で終わる', () => {

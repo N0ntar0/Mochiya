@@ -156,6 +156,27 @@ export const GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: 'ホームパス', name: '不完全な UNC の後ろに空白で続く語は残す', input: `/${HOME_DIR}/\\\\wsl$\\u\\${HOME_DIR}\\/\\fZQ tail`, secrets: ['fZQ'] },
 ];
 
+/**
+ * キー + スキーム語 + 値 + 折り返し継続行の組み合わせ（独立レビュー R1 の裁定）。キーは引用符あり・なし・開き引用符なし、スキームは `Bearer` / `Basic` / `Token` / `bearer`、
+ * 値は未引用・引用符を含む語、継続行は LF・CRLF・空白・タブ。1 回目から継続行まで伏せる。
+ */
+export const KEY_SCHEME_CONTINUATION_CASES: readonly GrammarCase[] = ['secret":', '"secret":', 'secret:', 'secret='].flatMap((key) =>
+  ['Bearer', 'Basic', 'Token', 'bearer'].flatMap((scheme) =>
+    ['abc', 'token:""', 'ab"c'].flatMap((value) =>
+      ['\n', '\r\n'].flatMap((eol) =>
+        ['  ', '\t'].map(
+          (indent): GrammarCase => ({
+            area: '独立レビュー R1',
+            name: `キー ${JSON.stringify(key)} + ${scheme} + 値 ${JSON.stringify(value)} + 継続行 ${JSON.stringify(eol + indent)}`,
+            input: `${key}${scheme} ${value}${eol}${indent}DEMOVALUE${eol}${indent}TAILVALUE`,
+            secrets: ['DEMOVALUE', 'TAILVALUE'],
+          }),
+        ),
+      ),
+    ),
+  ),
+);
+
 /** 出力に残ってはならないが、周辺の語が残ること（過剰に伏せない）を確かめる入力。 */
 export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; keeps: readonly string[]; secrets: readonly string[]; boundaryKeeps?: readonly string[] }> = [
   { name: 'Windows の空白入りユーザー名のあとの文章は残す', input: `C:\\${USERS_DIR}\\Jane Doe completed tests successfully`, keeps: ['completed tests successfully'], secrets: ['Jane'], boundaryKeeps: ['completed tests successfully'] },
@@ -166,6 +187,7 @@ export const GRAMMAR_KEEP_CASES: ReadonlyArray<{ name: string; input: string; ke
   { name: '記号だけの短い値は伏せない（const maxToken = 123;）', input: 'const maxToken = 123;', keeps: ['maxToken = '], secrets: ['123'] },
   { name: 'ファイル名・識別子は伏せない', input: 'see keyJsonParser.test.ts and task-ant-analysis.ts and renewkeyring.config.json', keeps: ['keyJsonParser.test.ts', 'task-ant-analysis.ts', 'renewkeyring.config.json'], secrets: [] },
   { name: '短いスキーム値の誤検出（許容）: `Basic` / `Token` のあとの英単語は伏せる', input: 'Basic is easy to learn. Token is required.', keeps: ['easy to learn.', 'required.'], secrets: [] },
+  { name: '引用符で閉じた値は、続く行を継続行として伏せない', input: 'password="abc"\n  NEXTLINE', keeps: ['NEXTLINE'], secrets: ['abc'], boundaryKeeps: ['NEXTLINE'] },
   { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
 ];
 

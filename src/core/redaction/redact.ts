@@ -827,8 +827,31 @@ function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange
 }
 
 /** 統合した範囲を一括で置換する。 */
+/**
+ * 統合した値の範囲（`plain` / `mask`）が行末で終わるとき、続く折り返し継続行（行頭が空白で、4 文字以上の語だけの行）も含める（AO-027）。
+ * 継続行は、値ごとの範囲の終端で判定すると、統合したあとの終端（`secret":bearer token:""` の `token:` と `""` のように、別の規則が集めた隣り合う範囲）では判定されず、
+ * 1 回目で伏せたあとにスキームの文脈が消えて、継続行が残る。空でない引用値で終わる範囲は、継続行を伴わない（`extend` と同じ）。
+ */
+function extendMergedContinuation(text: string, merged: SecretRange[]): SecretRange[] {
+  let changed = false;
+  for (const range of merged) {
+    if (range.kind !== 'plain' && range.kind !== 'mask') continue;
+    const next = text.charCodeAt(range.end);
+    if (next !== 10 && next !== 13) continue;
+    // 空でない引用値で終わる範囲（`password="abc"`。範囲が語（返却境界）や、キーを含んで始まっていてもよい）は、継続行を伴わない。空の引用（`""`）で終わる範囲は、対象
+    const last = text.charCodeAt(range.end - 1);
+    if ((last === 34 || last === 39) && range.end - 2 >= range.start && text.charCodeAt(range.end - 2) !== last) continue;
+    const to = extendWithContinuation(text, range.end);
+    if (to > range.end) {
+      range.end = to;
+      changed = true;
+    }
+  }
+  return changed ? mergeSecretRanges(merged) : merged;
+}
+
 function applySecretRanges(text: string, ranges: SecretRange[]): string {
-  const merged = absorbExistingMarkers(text, mergeSecretRanges(ranges));
+  const merged = absorbExistingMarkers(text, extendMergedContinuation(text, mergeSecretRanges(ranges)));
   if (merged.length === 0) return text;
   let out = '';
   let cursor = 0;

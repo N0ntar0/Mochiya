@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { redactText, redactTextPass } from '../../src/core/redaction/redact.ts';
-import { GRAMMAR_CASES, GRAMMAR_KEEP_CASES } from './redaction-value-grammar-cases.ts';
+import { GRAMMAR_CASES, GRAMMAR_KEEP_CASES, KEY_SCHEME_CONTINUATION_CASES } from './redaction-value-grammar-cases.ts';
 
 /** 完全な伏せ字。これを除いたあとに伏せ字の断片が残っていれば、後続の規則で分断されたとみなす。 */
 const COMPLETE_MARKER = /\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g;
@@ -42,6 +42,18 @@ describe('AO-027: 値の文法の回帰入力（#61 に記録された全入力�
       assert.equal(current, redactText(c.input), c.name);
     }
   });
+});
+
+describe('AO-027: キー + スキーム語 + 継続行の組み合わせは、1 回目から継続行まで伏せる', () => {
+  for (const c of KEY_SCHEME_CONTINUATION_CASES) {
+    it(c.name, () => {
+      const first = redactTextPass(c.input);
+      for (const secret of c.secrets) assert.ok(!first.includes(secret), `1 回目で leaked ${JSON.stringify(secret)} in ${JSON.stringify(first)}`);
+      const out = redactText(c.input);
+      assert.equal(redactText(out), out);
+      assertMarkersIntact(out, JSON.stringify(c.input));
+    });
+  }
 });
 
 describe('AO-027: 過剰に伏せない（周辺の語・構造・ファイル名を保つ）', () => {

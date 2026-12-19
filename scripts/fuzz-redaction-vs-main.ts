@@ -735,6 +735,11 @@ function afterEnclosingClose(rawInput: string, fragment: string): boolean {
       continue;
     }
     const quote = input.charCodeAt(quoteAt);
+    // 区画の字句解析と同じ規則: 区画の外で、単語の文字の直後・`:` の直前の引用符（`secret": x` のキーの閉じ引用符）は区画を開かない
+    if (open === -1 && run === 0 && quoteAt > lineStart && /[A-Za-z0-9_]/.test(input[quoteAt - 1] ?? '') && input[quoteAt + 1] === ':') {
+      i = quoteAt + 1;
+      continue;
+    }
     if (open === -1) {
       open = quoteAt;
       kind = quote;

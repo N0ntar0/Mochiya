@@ -56,6 +56,21 @@ describe('AO-027: キー + スキーム語 + 継続行の組み合わせは、1 
   }
 });
 
+describe('AO-027 R3-H2: 引用区画の直後の `:` は、キー走査が回収できるキー名のときだけ値の終端（1 回目の redactTextPass で判定する）', () => {
+  // 固定点まで繰り返すと 2 回目の置換が残りを伏せるため、1 回目の出力で値が残らないことを固定する
+  for (const name of ['password!', 'password foo', 'p a s s w o r d', 'secret#', '[REDACTED]', 'pass.word']) {
+    for (const [label, input] of [['キー', `password="${name}":"two CANARYZQ"`], ['スキーム', `Bearer "${name}":"two CANARYZQ"`]] as const) {
+      it(`${label} + ${JSON.stringify(name)}: 1 回目で値が残らない`, () => {
+        const first = redactTextPass(input);
+        assert.ok(!first.includes('CANARYZQ') && !first.includes('two'), first);
+      });
+    }
+  }
+  it('キー名として読める秘密キーの引用の直後の `:` は区切り（キーと値）', () => {
+    assert.equal(redactTextPass('Bearer "password": "x"'), 'Bearer "[REDACTED]": "[REDACTED]"');
+  });
+});
+
 describe('AO-027: 過剰に伏せない（周辺の語・構造・ファイル名を保つ）', () => {
   for (const c of GRAMMAR_KEEP_CASES) {
     it(c.name, () => {

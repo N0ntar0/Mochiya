@@ -40,3 +40,45 @@ export function timeOf(fn: () => unknown): number {
   fn();
   return performance.now() - started;
 }
+
+/** 長い単一の区画の形（独立レビュー R3）: 大きさ（文字数）から入力を作る。 */
+export type SweepShape = { name: string; build: (size: number) => string };
+
+/** 長い区画の前（キー・スキーム・コマンドライン引数・引用符の開き）。 */
+export const SHAPE_PREFIXES: readonly string[] = ['password="', "password='", 'password=', '--password ', '--password=', '--password "', 'Bearer ', 'Bearer "', '"secret": "', 'secret\\": \\"', 'Cookie: "', 'Authorization: "'];
+/** 長い区画の本体（1 文字の反復）。バックスラッシュ列・引用区画の中身・空白列（ASCII・タブ・全角・ゼロ幅）。 */
+export const SHAPE_BODIES: readonly string[] = ['\\', 'a', ' ', '\t', '　', '​', '"', '\\"'];
+/** 長い区画のあと（閉じ引用符・終端記号・次のキー・継続行）。 */
+export const SHAPE_TERMINATORS: readonly string[] = ['', 'x":"abc"', '"', '",x', '"\n', '}\n', '\n  DEMOVALUE', ' --password a', '":"b"', '\\'];
+
+/** 長い単一の区画 × 前 × 終端（12 × 8 × 10 = 960 形）。 */
+export const SWEEP_LONG_SEGMENTS: readonly SweepShape[] = SHAPE_PREFIXES.flatMap((prefix) =>
+  SHAPE_BODIES.flatMap((body) =>
+    SHAPE_TERMINATORS.map((terminator) => ({
+      name: JSON.stringify(`${prefix}${body}…${terminator}`),
+      build: (size: number) => `${prefix}${body.repeat(Math.max(1, Math.floor((size - prefix.length - terminator.length) / body.length)))}${terminator}`,
+    })),
+  ),
+);
+
+/** 空の区画の反復（`pwd=""` 等）。区切りは、なし・空白・`,`・改行。 */
+export const EMPTY_SEGMENTS: readonly string[] = ['pwd=""', 'password=""', "password=''", 'password=\\"\\"', '--password ""', '--password=""', 'Bearer ""', 'Basic ""', '"secret": ""', 'token:""', 'Cookie: ""', 'Authorization: ""'];
+export const EMPTY_JOINERS: readonly string[] = ['', ' ', ',', '\n'];
+export const SWEEP_EMPTY_SEGMENTS: readonly SweepShape[] = EMPTY_SEGMENTS.flatMap((segment) =>
+  EMPTY_JOINERS.map((joiner) => ({ name: JSON.stringify(`${segment}${joiner}…`), build: (size: number) => repeatTo(`${segment}${joiner}`, size) })),
+);
+
+/** CI の性能回帰テストに使う代表: 前 6 × 本体 4（バックスラッシュ列・文字・ASCII 空白・全角空白）× 終端すべて（240 形）+ 空の区画の反復すべて（48 形）。 */
+const REPRESENTATIVE_PREFIXES = new Set(['password="', '--password ', '--password=', 'Bearer ', '"secret": "', 'Cookie: "']);
+const REPRESENTATIVE_BODIES = new Set(['\\', 'a', ' ', '　']);
+export const SWEEP_SHAPES_REPRESENTATIVE: readonly SweepShape[] = [
+  ...SHAPE_PREFIXES.filter((prefix) => REPRESENTATIVE_PREFIXES.has(prefix)).flatMap((prefix) =>
+    SHAPE_BODIES.filter((body) => REPRESENTATIVE_BODIES.has(body)).flatMap((body) =>
+      SHAPE_TERMINATORS.map((terminator) => ({
+        name: JSON.stringify(`${prefix}${body}…${terminator}`),
+        build: (size: number) => `${prefix}${body.repeat(Math.max(1, Math.floor((size - prefix.length - terminator.length) / body.length)))}${terminator}`,
+      })),
+    ),
+  ),
+  ...SWEEP_EMPTY_SEGMENTS,
+];

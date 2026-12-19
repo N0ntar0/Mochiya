@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { redactReturnedText } from '../../src/core/orchestrator/dag-runner.ts';
 import { redactText } from '../../src/core/redaction/redact.ts';
-import { repeatTo, SWEEP_REPRESENTATIVE, timeOf } from './redaction-perf-sweep-units.ts';
+import { repeatTo, SWEEP_REPRESENTATIVE, SWEEP_SHAPES_REPRESENTATIVE, timeOf } from './redaction-perf-sweep-units.ts';
 
 const LIMIT_MS = 1_000;
 /** 32 → 64 KiB の伸びの上限（線形なら 2 倍。2 乗なら 4 倍）。小さい時間は揺れが大きいので、64 KiB が `NOISE_MS` を超えるときだけ見る。 */
@@ -59,6 +59,18 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
         const [t32, t64, t128] = [32, 64, 128].map((kib) => timeOf(() => fn(build(kib * 1024)))) as [number, number, number];
         if (t128 >= 4 * LIMIT_MS) failures.push(`${name}: 128 KiB が ${t128.toFixed(0)} ms`);
         else if (t64 >= LIMIT_MS) failures.push(`${name}: 64 KiB が ${t64.toFixed(0)} ms`);
+        else if (t128 > NOISE_MS && t128 / Math.max(t64, 1) > GROWTH_LIMIT && t64 / Math.max(t32, 1) > GROWTH_LIMIT) failures.push(`${name}: ${t32.toFixed(0)} → ${t64.toFixed(0)} → ${t128.toFixed(0)} ms（2 乗傾向）`);
+      }
+      assert.equal(failures.length, 0, `${label}: ${failures.slice(0, 8).join('\n')}`);
+    }
+  });
+
+  it('R3: 長い単一の区画（前 × 本体 × 終端）と空の区画の反復の代表（288 形）が、32 → 64 → 128 KiB で 2 乗傾向にならない', () => {
+    for (const [label, fn] of targets) {
+      const failures: string[] = [];
+      for (const { name, build } of SWEEP_SHAPES_REPRESENTATIVE) {
+        const [t32, t64, t128] = [32, 64, 128].map((kib) => timeOf(() => fn(build(kib * 1024)))) as [number, number, number];
+        if (t64 >= LIMIT_MS) failures.push(`${name}: 64 KiB が ${t64.toFixed(0)} ms`);
         else if (t128 > NOISE_MS && t128 / Math.max(t64, 1) > GROWTH_LIMIT && t64 / Math.max(t32, 1) > GROWTH_LIMIT) failures.push(`${name}: ${t32.toFixed(0)} → ${t64.toFixed(0)} → ${t128.toFixed(0)} ms（2 乗傾向）`);
       }
       assert.equal(failures.length, 0, `${label}: ${failures.slice(0, 8).join('\n')}`);

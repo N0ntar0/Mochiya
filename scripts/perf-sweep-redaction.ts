@@ -8,7 +8,7 @@
  */
 import { redactReturnedText } from '../src/core/orchestrator/dag-runner.ts';
 import { redactText } from '../src/core/redaction/redact.ts';
-import { repeatTo, SWEEP_FULL, timeOf } from '../tests/unit/redaction-perf-sweep-units.ts';
+import { repeatTo, SWEEP_EMPTY_SEGMENTS, SWEEP_FULL, SWEEP_LONG_SEGMENTS, timeOf } from '../tests/unit/redaction-perf-sweep-units.ts';
 
 function argValue(name: string, fallback: number): number {
   const at = process.argv.indexOf(name);
@@ -41,8 +41,24 @@ for (const [label, fn] of targets) {
   }
   summary[label] = entry;
 }
+// 長い単一の区画 × 前 × 終端、空の区画の反復（独立レビュー R3）。32 → 64 → 128 KiB の伸びで 2 乗傾向を見る
+const shapeSizes = [32, 64, 128];
+for (const [label, fn] of targets) {
+  const entry = { units: 0, max64: 0, maxUnit: '', over: [] as string[], quadratic: [] as string[] };
+  for (const { name, build } of [...SWEEP_LONG_SEGMENTS, ...SWEEP_EMPTY_SEGMENTS]) {
+    const [t32, t64, t128] = shapeSizes.map((kib) => timeOf(() => fn(build(kib * 1024)))) as [number, number, number];
+    entry.units += 1;
+    if (t128 > entry.max64) {
+      entry.max64 = t128;
+      entry.maxUnit = name;
+    }
+    if (t64 >= limit) entry.over.push(`${name}: ${t64.toFixed(0)} ms`);
+    else if (t128 > noise && t128 / Math.max(t64, 1) > growthLimit && t64 / Math.max(t32, 1) > growthLimit) entry.quadratic.push(`${name}: ${t32.toFixed(0)} -> ${t64.toFixed(0)} -> ${t128.toFixed(0)} ms`);
+  }
+  summary[`${label}:shapes(128KiB)`] = entry;
+}
 for (const [label, e] of Object.entries(summary)) {
-  console.log(JSON.stringify({ target: label, units: e.units, sizesKiB: sizes, max64Ms: Math.round(e.max64), maxUnit: e.maxUnit, over: e.over.length, quadratic: e.quadratic.length }));
+  console.log(JSON.stringify({ target: label, units: e.units, sizesKiB: label.includes('shapes') ? shapeSizes : sizes, maxLargestMs: Math.round(e.max64), maxUnit: e.maxUnit, over: e.over.length, quadratic: e.quadratic.length }));
   for (const line of [...e.over, ...e.quadratic].slice(0, 20)) console.log(`  ${label}\t${line}`);
 }
 console.log(JSON.stringify({ seconds: Math.round((Date.now() - started) / 1000) }));

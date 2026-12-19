@@ -8,6 +8,7 @@
  * 実行: node --test tests/unit/redaction-embedded-tokens.test.ts
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { isSensitiveKey, redactText, redactTextPass, redactTextWithPassLimit, redactValue } from '../../src/core/redaction/redact.ts';
 import { LEAK_FRAGMENTS, MATRIX_EXTRA_PREFIXES, MATRIX_VALUE_FORMS, matrixInputs } from './redaction-context-matrix-cases.ts';
@@ -1386,6 +1387,172 @@ describe('AO-026 R5: 性能（64 KiB の敵対的入力が 1000ms 未満で終�
     'トークンとメールアドレスの鎖': repeat(`${GH_TOKEN}@a.bb`),
     '伏せ字とホームパスの連続': repeat(`C:\\${USERS_DIR}\\a[REDACTED:API_KEY] `),
     '伏せ字の連続': repeat('[REDACTED:API_KEY]'),
+  };
+
+  for (const [name, text] of Object.entries(inputs)) {
+    it(name, () => {
+      const started = performance.now();
+      const once = redactText(text);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+      assert.equal(redactText(once), once, '冪等');
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 独立レビュー R6（PR #60）の指摘 R6-1 / R6-2 / R6-3 の回帰テスト（すべて合成値）
+// ---------------------------------------------------------------------------
+
+describe('AO-026 R6-1: UUID・16 進値も、メール・JWT・トークンと同じ原文から範囲を集めて統合する（交差しても値を残さない）', () => {
+  const UUID_VALUE = 'abcdef12-3456-7890-1234-123456789abc';
+  const HEX_VALUE = 'abcdef12'.repeat(4);
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+  const PEM_BLOCK = '-----BEGIN ' + 'PRIVATE KEY-----\nPEMBODYZQ\n-----END ' + 'PRIVATE KEY-----';
+
+  /** 出力に残ってはならない値の断片（UUID の各区画・16 進値の各部分）。 */
+  const UUID_FRAGMENTS = ['abcdef12', '3456', '7890', '1234', '123456789abc'];
+  const cases: ReadonlyArray<{ name: string; input: string; expected?: string; secrets: readonly string[] }> = [
+    { name: 'R6-1 メールのドメインと UUID の先頭が重なる（2 つ目の `@`）', input: `a@b.cc@host.${UUID_VALUE}`, expected: '[REDACTED:EMAIL]', secrets: UUID_FRAGMENTS },
+    { name: 'R6-1 メールのドメインと 16 進値が重なる', input: `a@b.cc@host.${HEX_VALUE}`, expected: '[REDACTED:EMAIL]', secrets: ['abcdef12'] },
+    { name: 'R6-1 単独のメールと UUID の交差（main でも UUID の末尾が残った形）', input: `a@host.${UUID_VALUE}`, expected: '[REDACTED:EMAIL]', secrets: UUID_FRAGMENTS },
+    { name: 'R6-1 単独のメールと 16 進値の交差', input: `a@host.${HEX_VALUE}`, expected: '[REDACTED:EMAIL]', secrets: ['abcdef12'] },
+    { name: 'R6-1 UUID がローカル部になる', input: `${UUID_VALUE}@host.example`, expected: '[REDACTED:EMAIL]', secrets: UUID_FRAGMENTS },
+    { name: 'R6-1 16 進値がローカル部になる', input: `${HEX_VALUE}@host.example`, expected: '[REDACTED:EMAIL]', secrets: ['abcdef12'] },
+    { name: 'R6-1 大文字の UUID', input: `a@b.cc@host.${UUID_VALUE.toUpperCase()}`, secrets: UUID_FRAGMENTS.map((f) => f.toUpperCase()) },
+    { name: 'R6-1 メールの後ろに空白で区切った UUID（交差しない）', input: `a@b.cc ${UUID_VALUE}`, expected: '[REDACTED:EMAIL] [REDACTED:UUID]', secrets: UUID_FRAGMENTS },
+    { name: 'R6-1 URL 認証情報のあとの 16 進値', input: `https://user:secret@host.${HEX_VALUE}`, secrets: ['abcdef12', 'secret'] },
+    { name: 'R6-1 トークンの直後に UUID が続く（トークンの置換で新しく語境界ができる形）', input: `${'AKIA' + 'ABCDEFGHIJKLMNOP'}${UUID_VALUE}`, secrets: UUID_FRAGMENTS },
+    { name: 'R6-1 トークンの直後に 16 進値が続く', input: `${'AKIA' + 'ABCDEFGHIJKLMNOP'}${HEX_VALUE}`, secrets: ['abcdef12'] },
+    { name: 'R6-1 ホームパスのユーザー名が UUID', input: `/${'ho' + 'me'}/${UUID_VALUE}/file`, secrets: UUID_FRAGMENTS },
+    { name: 'R6-1 JWT の署名の区画が 16 進値', input: `eyJhbGciOiJub25lIn0.eyJhIjoxfQ.${HEX_VALUE}`, expected: '[REDACTED:JWT]', secrets: ['abcdef12'] },
+    { name: 'R6-1 JWT の直後に UUID が続く', input: `eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig ${UUID_VALUE}`, expected: '[REDACTED:JWT] [REDACTED:UUID]', secrets: UUID_FRAGMENTS },
+    { name: 'R6-1 UUID の直後に、ドライブ文字（16 進の文字）で始まるホームパスが続く（置換で語境界ができる形。メールのドメインとも交差）', input: `a@b.cc@t.faeb1a5d-25a1-ccb8-274d-9733bf26e262c:/${USERS_DIR}/Q`, secrets: ['1a5d-25a1', '9733bf26e262'] },
+    { name: 'R6-1 16 進値の直後に、ドライブ文字で始まるホームパスが続く', input: `${HEX_VALUE}c:/${USERS_DIR}/Q`, expected: '<HOME>', secrets: ['abcdef12'] },
+    { name: 'R6-1 トークンと 16 進値とメールの 3 者が重なる', input: `${GH_TOKEN}@b.cc@host.${HEX_VALUE}`, secrets: ['abcdef12', '0123456789abcdef'] },
+    { name: 'R6-1 PEM と UUID が隣り合う', input: `${PEM_BLOCK} ${UUID_VALUE}`, expected: '[REDACTED:PRIVATE_KEY] [REDACTED:UUID]', secrets: [...UUID_FRAGMENTS, 'PEMBODYZQ'] },
+    { name: 'R6-1 単独の UUID・16 進値は従来どおり専用のマーカー', input: `id=${UUID_VALUE} h=${HEX_VALUE}.`, expected: 'id=[REDACTED:UUID] h=[REDACTED:HEX].', secrets: UUID_FRAGMENTS },
+  ];
+
+  for (const { name, input, expected, secrets } of cases) {
+    it(`${name}: 値の断片を残さず、伏せ字を分断せず、冪等である`, () => {
+      const out = redactText(input);
+      if (expected !== undefined) assert.equal(out, expected);
+      for (const secret of secrets) assert.ok(!out.includes(secret), `leaked ${JSON.stringify(secret)} in ${JSON.stringify(out)}`);
+      assertMarkersIntact(out, name);
+      assert.equal(redactText(out), out, '冪等');
+      // 前後に文字が付いても、値の断片を残さない
+      for (const wrapped of [`x ${input} y`, `"${input}"`, `\n${input}\n`]) {
+        const w = redactText(wrapped);
+        for (const secret of secrets) assert.ok(!w.includes(secret), `leaked ${JSON.stringify(secret)} in ${JSON.stringify(w)} (${JSON.stringify(wrapped)})`);
+        assertMarkersIntact(w, `${name} (wrapped)`);
+        assert.equal(redactText(w), w, `冪等 (${JSON.stringify(wrapped)})`);
+      }
+    });
+  }
+
+  it('範囲の置換で新しく語境界ができる形（トークン・ホームパスの直後に続く UUID・16 進値）は、1 回分でも 1 回で伏せる（ほかの範囲の端を語境界とみなす）', () => {
+    const akia = 'AKIA' + 'ABCDEFGHIJKLMNOP';
+    for (const input of [`${akia}${UUID_VALUE}`, `${akia}${HEX_VALUE}`, `${GH_TOKEN}${HEX_VALUE}`]) {
+      const once = redactTextPass(input);
+      assert.equal(once, redactText(input), input);
+      assert.ok(!once.includes('abcdef12'), once);
+    }
+  });
+
+  it('語の文字が両側に続くだけの 16 進値は、ほかの範囲に接していなければ伏せない（端のない連続）', () => {
+    assert.equal(redactText(`${HEX_VALUE}g`), `${HEX_VALUE}g`);
+    assert.equal(redactText(`g${HEX_VALUE}`), `g${HEX_VALUE}`);
+  });
+
+  it('UUID・16 進値は 1 回分（redactTextPass）でも、原文で交差する形を 1 回で伏せる', () => {
+    assert.equal(redactTextPass(`a@b.cc@host.${UUID_VALUE}`), '[REDACTED:EMAIL]');
+    assert.equal(redactTextPass(`a@b.cc@host.${HEX_VALUE}`), '[REDACTED:EMAIL]');
+  });
+
+  it('値の規則（引用符付きの値）と UUID が交差しても、値の引用符を保つ', () => {
+    assert.equal(redactText(`password="${UUID_VALUE}"`), 'password="[REDACTED]"');
+    assert.equal(redactText(`token: ${HEX_VALUE}`), 'token: [REDACTED]');
+  });
+
+  it('語境界のない形（前後に英数字が付く UUID・短い 16 進）は、従来どおり伏せない', () => {
+    assert.equal(redactText(`x${UUID_VALUE}`), `x${UUID_VALUE}`);
+    assert.equal(redactText('abcdef12abcdef12abcdef12abcdef1'), 'abcdef12abcdef12abcdef12abcdef1');
+  });
+});
+
+describe('AO-026 R6-2: 大量の JWT・トークン・メール・ホームパスを含む数 MB の入力でも、例外にならず末尾まで伏せる', () => {
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+  const JWT_UNIT = 'eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig ';
+  const LIMIT_MS = 5_000;
+
+  it('R6-2 JWT が 13 万個（約 4.6 MB）: RangeError にならず、すべて伏せる', () => {
+    const text = JWT_UNIT.repeat(130_000);
+    const started = performance.now();
+    const out = redactText(text);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+    assert.ok(!out.includes('eyJ'), '末尾まで伏せる');
+    assert.equal(out.length, `${JWT_MARK} `.length * 130_000);
+    assert.ok(out.endsWith(`${JWT_MARK} `));
+  });
+
+  it('R6-2 短い JWT・トークン・メール・ホームパス・UUID・16 進値の混在（約 3 MB）: 例外にならず、末尾の 1 件まで伏せる', () => {
+    const units = [JWT_UNIT, `${GH_TOKEN} `, 'a@b.cc ', `/${HOME_DIR}/alice `, 'abcdef12-3456-7890-1234-123456789abc ', `${'abcdef12'.repeat(4)} `];
+    const text = units.join('').repeat(25_000);
+    const started = performance.now();
+    const out = redactText(text);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+    for (const fragment of ['eyJ', '0123456789abcdef', 'a@b.cc', 'alice', 'abcdef12']) assert.ok(!out.includes(fragment), `leaked ${fragment}`);
+    assert.ok(out.endsWith('[REDACTED:HEX] '), out.slice(-80));
+    assert.equal(redactText(out), out, '冪等');
+  });
+
+  it('R6-2 redact.ts と dag-runner.ts は、可変長引数の展開（`push(...大きな配列)`）を使わない', () => {
+    for (const file of ['../../src/core/redaction/redact.ts', '../../src/core/orchestrator/dag-runner.ts']) {
+      const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+      assert.equal(/\.(?:push|unshift)\(\s*\.\.\./.test(source), false, file);
+    }
+  });
+});
+
+describe('AO-026 R6-3: 長い通常のファイル名を `sk-proj-` として伏せる誤検出は、安全側として許容する（現状を固定する。AO-004 §4.7 に記録）', () => {
+  it('日付・大文字を含む長い名前は `ta[REDACTED:API_KEY].ts` になる（実在形式を見逃さないため構造では区別しない）', () => {
+    assert.equal(redactText('task-proj-20261219-Integration-Tests-Windows-Release.ts'), `ta${API_KEY}.ts`);
+  });
+
+  it('許容の範囲の外（本体が 40 文字未満・数字または大文字がない）は伏せない', () => {
+    for (const name of ['task-proj-20261219-integration-test.ts', 'task-proj-Integration-Tests-Windows-Release.ts', 'task-proj-20261219-Tests.ts']) {
+      assert.equal(redactText(name), name, name);
+    }
+  });
+
+  it('実在形式（ランダムな本体）は、前に英数字が付いても伏せる', () => {
+    const key = `${OPENAI_PROJECT}A1`;
+    assert.ok(!redactText(`task-${key}`).includes('a1B2c3D4'));
+    assert.ok(!redactText(`build${key}`).includes('a1B2c3D4'));
+  });
+});
+
+describe('AO-026 R6: 性能（64 KiB の敵対的入力が 1000ms 未満で終わる）', () => {
+  const SIZE = 64 * 1024;
+  const repeat = (unit: string): string => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  const LIMIT_MS = 1_000;
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+  const UUID_VALUE = 'abcdef12-3456-7890-1234-123456789abc';
+  const HEX_VALUE = 'abcdef12'.repeat(4);
+  const inputs: Record<string, string> = {
+    '16 進の連続': repeat('a'),
+    '16 進の連続 + 語の文字': repeat('a'.repeat(40) + 'g'),
+    'UUID の連続': repeat(`${UUID_VALUE} `),
+    'UUID が `-` でつながる鎖': repeat(`${UUID_VALUE}-`),
+    '16 進値とメールの交差': repeat(`a@b.cc@host.${HEX_VALUE} `),
+    'UUID とメールの交差': repeat(`a@b.cc@host.${UUID_VALUE} `),
+    'トークンと 16 進値の連続': repeat(`${GH_TOKEN}${HEX_VALUE}`),
+    '16 進値とホームパスの連続': repeat(`${HEX_VALUE}c:/${USERS_DIR}/a `),
+    '端が連続する短い範囲（`@` と 16 進）': repeat(`a@${'b'.repeat(40)}.cc`),
+    'JWT の連続': repeat('eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig '),
   };
 
   for (const [name, text] of Object.entries(inputs)) {

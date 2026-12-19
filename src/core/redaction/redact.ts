@@ -15,7 +15,9 @@
  * - URL 認証情報・メールアドレスも同じ方式（AO-026 R4）: すべての範囲を同じ原文から集めて統合する（順に置換すると、トークンの置換後にメールアドレスが分断される）。
  *   範囲の統合で値の一部が残る形は、`settleRanges`（先に置換される規則が引用符を消費した結果の延長を原文の上で再現する）と、固定点までの繰り返し（`redactText`）で閉じる。
  * - ホームパスも同じ方式（AO-026 R5）: 未置換の原文から範囲として集めて統合する（順に置換すると、トークンの置換後に `<HOME>` がマーカー内の `:` で止まり、マーカーが分断される）。
- *   PEM・UUID・16 進は、置換後の文字列にマーカーを作るだけで値の範囲とは交差しない（マーカーの文字は 16 進の語境界を作らず、PEM は先頭で 1 度だけ置換する）ため、先頭・末尾の別処理のまま。
+ * - UUID・16 進値も同じ方式（AO-026 R6）: 原文から範囲として集めて統合する（以前は範囲の置換のあとに別に置換しており、メールアドレスのドメイン・JWT・トークンの末尾と交差すると、
+ *   先に置換された範囲が値の途中で止まって断片が残った）。例外は PEM だけで、先頭で 1 度だけ原文から置換し、本体を消してから範囲を集める。PEM の本体は任意の文字（引用符・区切り）を含みうるため、
+ *   範囲として集めると、本体の引用符が値の文法を狂わせて範囲が本体の外へ伸びる。置換後のマーカーは原文の伏せ字として扱い、範囲の境界がマーカーの途中に入るときはマーカー全体を飲み込む（`absorbExistingMarkers`）ので分断されない。
  * - 固定点までの繰り返しが上限に達しても収束しないときは、未収束の結果を返さず全文を `[REDACTED]` にする（`redactTextWithPassLimit`）。
  * - 自由文の走査は入力長に対して線形時間で終わらせる（64 KiB 程度の入力で 2 乗時間になる正規表現を使わない）。
  */
@@ -150,9 +152,9 @@ const JWT_HEADER_PROBE = 64;
 
 /**
  * 伏せる範囲の種別。`plain` は `[REDACTED]`（ヘッダー・Cookie・URL 認証情報）、`mask` は引用符を保つ値（`maskValue`）、
- * `home` は `<HOME>`（ユーザーホームのパス）、`jwt` / `api-key` / `email` はそれぞれ `[REDACTED:JWT]` / `[REDACTED:API_KEY]` / `[REDACTED:EMAIL]`。
+ * `home` は `<HOME>`（ユーザーホームのパス）、`jwt` / `api-key` / `email` / `uuid` / `hex` はそれぞれ `[REDACTED:JWT]` / `[REDACTED:API_KEY]` / `[REDACTED:EMAIL]` / `[REDACTED:UUID]` / `[REDACTED:HEX]`。
  */
-type RangeKind = 'plain' | 'mask' | 'home' | 'jwt' | 'api-key' | 'email';
+type RangeKind = 'plain' | 'mask' | 'home' | 'jwt' | 'api-key' | 'email' | 'uuid' | 'hex';
 
 /**
  * 伏せる範囲（未置換の原文上の位置）。URL 認証情報・文脈依存の規則（認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie）・既知のトークン・
@@ -247,15 +249,14 @@ function isJwtHeader(text: string, start: number, end: number): boolean {
 }
 
 /**
- * JWT（`ヘッダー.ペイロード.署名`）の範囲を線形時間で列挙する。ヘッダーは base64url の区画（直前に英数字が付いていてもよい）の
+ * JWT（`ヘッダー.ペイロード.署名`）の範囲を線形時間で `ranges` へ集める（可変長引数の展開は、大量の JWT でスタックを使い切るため使わない。AO-026 R6-2）。ヘッダーは base64url の区画（直前に英数字が付いていてもよい）の
  * 末尾側にある `ey[IJKL]`（`{"` の base64url）から始まる部分で、`isJwtHeader` を満たすものに限る（`keyJsonParser.test.ts` のような名前を JWT とみなさない）。
  * 区画は、先頭として・ペイロードとして・署名として高々 3 回しか読まず、1 区画内の `ey[IJKL]` ごとの判定は先頭の一定長だけを見る。
  * 一致したあとも次の区画から検査を続ける（署名の区画が次の JWT のヘッダーを兼ねる `JWT1.JWT2…` の連なりの断片を残さない）。
  * 重なる候補は、呼び出し側が範囲統合で 1 つにまとめる。
  */
-function findJwtRanges(text: string): TokenRange[] {
+function collectJwtRanges(text: string, ranges: TokenRange[]): void {
   const n = text.length;
-  const ranges: TokenRange[] = [];
   const segmentEnd = (from: number): number => {
     let i = from;
     while (i < n && isBase64UrlCode(text.charCodeAt(i))) i += 1;
@@ -282,7 +283,6 @@ function findJwtRanges(text: string): TokenRange[] {
     }
     i = headEnd;
   }
-  return ranges;
 }
 
 /** 英数字・`_`・`-` が直接付いた `sk-proj-` 等に求める、本体の最小の長さ（実在する形式はランダムな 40 文字以上。`task-proj-<日付>-integration-test.ts` を壊さない）。 */
@@ -340,7 +340,7 @@ function findOpenAiLegacyKeyRanges(text: string, ranges: TokenRange[]): void {
  * （`applySecretRanges`）。形式ごとに順に置換すると、内側の形式（`ghp_`）が先に置換されて外側の形式（`github_pat_…`）の一部が断片として残るため。
  */
 function collectTokenRanges(text: string, ranges: SecretRange[]): void {
-  ranges.push(...findJwtRanges(text));
+  collectJwtRanges(text, ranges);
   for (const pattern of TOKEN_PATTERNS) {
     for (const match of text.matchAll(pattern)) ranges.push({ start: match.index, end: match.index + match[0].length, kind: 'api-key' });
   }
@@ -367,8 +367,68 @@ const LINUX_HOME = /(?<![A-Za-z0-9_.-])\/home\/[^/\s"'`]+/g;
 const ROOT_HOME = /(?<![A-Za-z0-9_.-])\/root(?=\/|\s|$|["'`])/g;
 const HOME_PATTERNS: readonly RegExp[] = [WSL_UNC_HOME, WSL_WINDOWS_HOME, WINDOWS_HOME, MACOS_HOME, LINUX_HOME, ROOT_HOME];
 
-const UUID = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
-const LONG_HEX = /\b[0-9a-fA-F]{32,}\b/g;
+/** UUID の形（8-4-4-4-12 の 16 進）。先読みで全開始位置を列挙する（固定長なので走査量は入力長に比例する）。語境界は `collectIdentifierRanges` が判定する。 */
+const UUID_AT = /(?=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))/g;
+/** 長い 16 進値として伏せる、16 進の連続の最小の長さ。 */
+const LONG_HEX_MIN = 32;
+/** 16 進の連続（長さは `LONG_HEX_MIN` 以上のものだけを検査する）。 */
+const HEX_RUN = /[0-9a-fA-F]{32,}/g;
+
+/**
+ * UUID・長い 16 進値の範囲を、未置換の原文から集める（AO-026 R6-1）。後から別に置換すると、メールアドレスのドメインや JWT・トークンの末尾と交差した値が
+ * 範囲の置換後に断片として残る（`@` が 2 つ続く形の 2 つ目のドメインに UUID が続く入力は、ドメインの英字の末尾までがメールアドレスの範囲になり、UUID の残りが露出する）。
+ *
+ * 語境界は、原文の語境界（直前・直後が語の文字でない）に加えて、ほかの範囲の端も境界とみなす（直前がほかの範囲の終端、または直後がほかの範囲の始端）。
+ * 順に置換する方式では、先に置換された範囲の直後・直前（`]` / `>` 等）が語境界になり、UUID・16 進値として伏せられていた（`AKIA…` の直後の 16 進、UUID の直後の
+ * ドライブ文字を消費するホームパス）ため、それを 1 回の走査で再現する。16 進の連続の途中にほかの範囲の端があるときは、その位置で区切った部分も検査する。
+ */
+function collectIdentifierRanges(text: string, ranges: SecretRange[]): void {
+  const n = text.length;
+  const starts = new Set<number>();
+  const ends = new Set<number>();
+  for (const range of ranges) {
+    starts.add(range.start);
+    ends.add(range.end);
+  }
+  const openBefore = (i: number): boolean => i === 0 || !isWordChar(text.charCodeAt(i - 1)) || ends.has(i);
+  const openAfter = (i: number): boolean => i >= n || !isWordChar(text.charCodeAt(i)) || starts.has(i);
+  for (const match of text.matchAll(UUID_AT)) {
+    const end = match.index + (match[1] ?? '').length;
+    if (openBefore(match.index) && openAfter(end)) ranges.push({ start: match.index, end, kind: 'uuid' });
+  }
+  let edges: number[] | undefined;
+  for (const match of text.matchAll(HEX_RUN)) {
+    const runStart = match.index;
+    const runEnd = runStart + match[0].length;
+    if (openBefore(runStart) && openAfter(runEnd)) ranges.push({ start: runStart, end: runEnd, kind: 'hex' });
+    // ほかの範囲の端（連続の途中）で区切った部分。区切りの位置は、その位置が範囲の終端なら部分の左端、始端なら右端の境界として扱う
+    edges ??= [...new Set([...starts, ...ends])].sort((x, y) => x - y);
+    const cuts: number[] = [runStart];
+    for (let lo = firstAbove(edges, runStart); lo < edges.length && edges[lo]! < runEnd; lo += 1) cuts.push(edges[lo]!);
+    if (cuts.length === 1) continue;
+    cuts.push(runEnd);
+    for (let k = 0; k + 1 < cuts.length; k += 1) {
+      const a = cuts[k]!;
+      const b = cuts[k + 1]!;
+      if (b - a < LONG_HEX_MIN) continue;
+      const leftOk = a === runStart ? openBefore(a) : ends.has(a);
+      const rightOk = b === runEnd ? openAfter(b) : starts.has(b);
+      if (leftOk && rightOk) ranges.push({ start: a, end: b, kind: 'hex' });
+    }
+  }
+}
+
+/** 昇順の `values` のうち、`bound` より大きい最初の要素の位置（二分探索）。 */
+function firstAbove(values: readonly number[], bound: number): number {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (values[mid]! > bound) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
 
 /** 引用符付きの値は引用符を保ったまま `[REDACTED]` に置換する（JSON 風の構造を壊さず、再適用しても不変にする）。 */
 function maskValue(value: string): string {
@@ -604,22 +664,22 @@ function trailingQuoteCloser(text: string, start: number, end: number): QuoteClo
 }
 
 /** 同じ範囲の種別が並ぶときに先に読む順（`jwt` を `api-key` より先に）。 */
-const KIND_ORDER: readonly RangeKind[] = ['plain', 'mask', 'home', 'jwt', 'api-key', 'email'];
+const KIND_ORDER: readonly RangeKind[] = ['plain', 'mask', 'home', 'jwt', 'api-key', 'email', 'uuid', 'hex'];
 
 /** 範囲を統合するときの優先順位。値の規則（`plain` > `mask`）、ホームパスの順で、トークン・メールアドレスの種別に勝つ（ユーザー名にトークン・メールが入る形は `<HOME>`）。 */
 function kindRank(kind: RangeKind): number {
-  return kind === 'plain' ? 4 : kind === 'mask' ? 3 : kind === 'home' ? 2 : 1;
+  return kind === 'plain' ? 4 : kind === 'mask' ? 3 : kind === 'home' ? 2 : kind === 'uuid' || kind === 'hex' ? 0 : 1;
 }
 
 /**
  * 範囲を統合した区間（開始位置の昇順。重なる・隣り合う範囲を 1 つにまとめる）。種別は、値の規則の範囲を含めばその種別
- * （`plain` を含めば `plain`）、トークン・メールアドレスだけなら、最も手前から始まる範囲の種別（同じ位置から始まるなら、メールアドレスよりトークン。
+ * （`plain` を含めば `plain`）、UUID・16 進値は最も弱い種別（ほかの種別と交差すればそちらの種別。単独の値だけなら `uuid` / `hex`）、トークン・メールアドレスだけなら、最も手前から始まる範囲の種別（同じ位置から始まるなら、メールアドレスよりトークン。
  * それも同じなら、より広い範囲）。`aliceghp_…@host` は手前から始まるメールアドレス、`ghp_…@host` はトークンとして伏せる。
  * 統合の結果は範囲の順序・集め方に依存しない。
  */
 function mergeSecretRanges(ranges: SecretRange[]): SecretRange[] {
   if (ranges.length === 0) return [];
-  const leadOrder = (r: SecretRange): number => (r.kind === 'email' ? 1 : 0);
+  const leadOrder = (r: SecretRange): number => (r.kind === 'uuid' || r.kind === 'hex' ? 2 : r.kind === 'email' ? 1 : 0);
   ranges.sort((a, b) => a.start - b.start || leadOrder(a) - leadOrder(b) || b.end - a.end || KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind));
   const merged: SecretRange[] = [];
   let current = { ...ranges[0]! };
@@ -647,6 +707,8 @@ const RANGE_LABELS: Record<Exclude<RangeKind, 'mask'>, string> = {
   jwt: '[REDACTED:JWT]',
   'api-key': '[REDACTED:API_KEY]',
   email: '[REDACTED:EMAIL]',
+  uuid: '[REDACTED:UUID]',
+  hex: '[REDACTED:HEX]',
 };
 
 /** 原文にすでにある伏せ字（先に置換した PEM のマーカー・前の適用の出力・呼び出し元が持ち込んだもの）。 */
@@ -1327,6 +1389,7 @@ function redactSecretRanges(text: string): string {
   const settled = settleRanges(text, ranges, conditional, facts);
   collectEmailRanges(text, settled, userinfoAts);
   collectHomeRanges(text, settled);
+  collectIdentifierRanges(text, settled);
   return applySecretRanges(text, settled);
 }
 
@@ -1339,9 +1402,6 @@ export function redactTextPass(text: string): string {
 
   out = out.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
   out = redactSecretRanges(out);
-
-  out = out.replace(UUID, '[REDACTED:UUID]');
-  out = out.replace(LONG_HEX, '[REDACTED:HEX]');
 
   return out;
 }

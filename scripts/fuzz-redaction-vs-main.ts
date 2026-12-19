@@ -11,6 +11,8 @@
  *   （カナリアの出所の規則を比較元は検出していない）。個別に最小化して確認する
  * - idem: 比較元では冪等なのに、作業ツリーの実装では冪等でない入力
  * - marker: 作業ツリーの実装の出力で、伏せ字（`[REDACTED...]` / `<HOME>`）が後続の規則で分断されて断片が残った入力（比較元との比較ではなく絶対判定。AO-026 R5）
+ * 各判定は独立に行い（1 つの入力が複数の種別に数えられる。最初の 1 件で打ち切らない。R6-4）、断片ごとの漏れも `leakFragments` に集計する。
+ * UUID・16 進値は値として生成し（固有の断片を `CanaryBank.note` で登録する）、メールのドメインと値の先頭が一致する入力、JWT と PEM の交差も生成する（R6-4）。
  * いずれも 0 件であれば、比較元と比べた後退がない。入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
  * 参考値として、固定点まで繰り返さない 1 回分（`redactTextPass`）の冪等性（`idemSinglePass`）と、固定点までに要した回数の最大値（`maxPasses`）も数える。
  *
@@ -54,9 +56,9 @@ class CanaryBank {
     this.tags.push(tag);
     return tag;
   }
-  /** 生成した文字列から出力に残ったら漏れとみなす断片を登録する。 */
+  /** 生成した文字列から出力に残ったら漏れとみなす断片を登録する（UUID・16 進値は、その文字種（0-9a-f）だけで作った固有の断片を登録する）。 */
   note(...fragments: string[]): void {
-    this.extraFragments.push(...fragments);
+    for (const fragment of fragments) this.extraFragments.push(fragment);
   }
 }
 
@@ -232,6 +234,75 @@ const jwtPart: PartFactory = (rng, bank) => {
   return `${pick(rng, ['', '', 'build', 'Bearer ', 'x_'])}${header}.${payload}.${v}`;
 };
 
+/** 16 進の文字（0-9a-f）だけで作る合成値。 */
+function hexOf(rng: Rng, length: number): string {
+  let out = '';
+  for (let k = 0; k < length; k += 1) out += '0123456789abcdef'[Math.floor(rng() * 16)];
+  return out;
+}
+
+/**
+ * UUID または 32 文字以上の 16 進値（大文字の形を含む）。固有の断片（先頭・末尾・内側）を `CanaryBank` に登録する。
+ * `lead` は値の先頭の数文字（メールのドメインと一致させる入力に使う）。
+ */
+function idValue(rng: Rng, bank: CanaryBank): { value: string; lead: string } {
+  const upper = rng() < 0.2;
+  const form = Math.floor(rng() * 4);
+  const shape = (value: string): string => (upper ? value.toUpperCase() : value);
+  if (form === 0) {
+    const [a, b, c, d, e] = [hexOf(rng, 8), hexOf(rng, 4), hexOf(rng, 4), hexOf(rng, 4), hexOf(rng, 12)];
+    bank.note(shape(a), shape(e), shape(`${d}-${e}`), shape(`${b}-${c}`));
+    return { value: shape(`${a}-${b}-${c}-${d}-${e}`), lead: shape(a.slice(0, 1 + Math.floor(rng() * 4))) };
+  }
+  const length = pick(rng, [32, 40, 64]);
+  const hex = hexOf(rng, length);
+  bank.note(shape(hex.slice(0, 10)), shape(hex.slice(-10)), shape(hex.slice(12, 22)));
+  return { value: shape(hex), lead: shape(hex.slice(0, 1 + Math.floor(rng() * 6))) };
+}
+
+/** UUID・16 進値が単独で現れる形（前後の文字と値の規則・引用符との組み合わせを含む）。 */
+const idPart: PartFactory = (rng, bank) => {
+  const { value } = idValue(rng, bank);
+  return pick(rng, [value, `id=${value}`, `"${value}"`, `'${value}'`, `(${value})`, `${value}.`, `${value}\n`, `/${value}/x`, `password=${value}`, `token: ${value}`, `Bearer ${value}`, `--password ${value}`, `Cookie: sid=${value}`]);
+};
+
+/** メールのドメインと UUID・16 進値の先頭数文字が一致する・値がメールのドメインやローカル部になる形（R6-1）。 */
+const emailIdPart: PartFactory = (rng, bank) => {
+  const { value, lead } = idValue(rng, bank);
+  const local = pick(rng, ['a', 'alice', lead]);
+  return pick(rng, [
+    `${local}@b.cc@host.${value}`,
+    `${local}@host.${value}`,
+    `${local}@${lead}.cc@host.${value}`,
+    `${local}@${lead}.${value}`,
+    `${value}@host.example`,
+    `${local}@${value}.example`,
+    `${local}@${lead}.cc@${lead}.cc@${value}`,
+    `${local}@b.cc ${value}`,
+    `${value}@${lead}.cc@${value}`,
+    `https://user:pw@host.${value}`,
+  ]);
+};
+
+/** 既知トークン・ホームパスの直後に UUID・16 進値が続く形（範囲の置換で新しく語境界ができる形）。 */
+const idTokenPart: PartFactory = (rng, bank) => {
+  const { value } = idValue(rng, bank);
+  const token = tokenBody(rng, bank);
+  return pick(rng, [`${token}${value}`, `${token}-${value}`, `${token}.${value}`, `${token} ${value}`, `/${HOME_DIR}/${value}/x`, `C:\\${USERS_DIR}\\${value}`, `${value}${token}`]);
+};
+
+/** JWT と PEM が交差する形（PEM が署名・ヘッダー・ペイロードの位置に入る・隣り合う・本体に引用符を含む）。 */
+const jwtPemPart: PartFactory = (rng, bank) => {
+  const v = canaryOf(bank.next());
+  const body = pick(rng, [v, `${v}\n`, `a"${v}'b`, `${v}=`, `\\"${v}`]);
+  const label = pick(rng, ['', 'RSA ', 'EC ', 'OPENSSH ']);
+  const pem = pick(rng, [`-----BEGIN ${label}PRIVATE KEY-----\n${body}\n-----END ${label}PRIVATE KEY-----`, `-----BEGIN ${label}PRIVATE KEY-----\n${body}`, `-----BEGIN ${label}PRIVATE KEY-----${body}-----END ${label}PRIVATE KEY-----`]);
+  const header = pick(rng, ['eyJhbGciOiJIUzI1NiJ9', 'eyJ0eXAiOiJKV1QifQ']);
+  const payload = pick(rng, ['eyJzdWIiOiJ4In0', 'e30']);
+  const sig = canaryOf(bank.next());
+  return pick(rng, [`${header}.${payload}.${pem}`, `${header}.${pem}`, `${pem}${header}.${payload}.${sig}`, `${header}.${payload}.${sig}${pem}`, `${header}.${payload}.${sig} ${pem}`, `${pem} ${header}.${payload}.${sig}`, `${header}${pem}.${payload}.${sig}`, `${header}.${payload}.${sig}.${header}.${payload}.${pem}`]);
+};
+
 const fillerPart: PartFactory = (rng) =>
   pick(rng, ['alice', 'build', 'the token', 'Error:', 'see', '/ho' + 'me/alice/x', '[REDACTED]', '"', "'", '\\', ':', '=', '\\n', '\\"', 'a b', 'x-token', '--flag', 'foo=bar', '{"a":', '}', '@', 'https://example.org/', '\n', '  ', '123e4567-e89b-12d3-a456-426614174000', '0123456789abcdef0123456789abcdef', 'C:\\Us' + 'ers\\alice\\x', '/Us' + 'ers/alice/x', '-----BEGIN ' + 'PRIVATE KEY-----\nabc\n-----END ' + 'PRIVATE KEY-----']);
 
@@ -248,6 +319,10 @@ const PART_FACTORIES: ReadonlyArray<{ weight: number; make: PartFactory }> = [
   { weight: 2, make: homeTokenPart },
   { weight: 2, make: emailChainPart },
   { weight: 2, make: emailTokenPart },
+  { weight: 3, make: idPart },
+  { weight: 3, make: emailIdPart },
+  { weight: 2, make: idTokenPart },
+  { weight: 2, make: jwtPemPart },
   { weight: 3, make: fillerPart },
 ];
 const TOTAL_WEIGHT = PART_FACTORIES.reduce((sum, f) => sum + f.weight, 0);
@@ -304,24 +379,45 @@ function neutralizeHomeWords(input: string): string {
   return input.replace(/Users|home|\/root/g, (word) => `${word.slice(0, -2)}x${word.slice(-1)}`);
 }
 
-function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments'>, reference: RedactFn, subject: RedactFn): FailureKind | null {
+/**
+ * 入力 1 件について、漏れ・冪等性・マーカー分断を独立に判定する（最初の 1 件で打ち切らない）。
+ * 漏れは、断片ごとに（比較元の偶発・通常の漏れ）を分類し、入力の種別は最も重いもの（`leak` > `leakMainMarker` / `leakMainHome`）。
+ * 返す `leakFragments` は、比較元では消えるのに作業ツリーの実装で残った断片の数。
+ */
+function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments'>, reference: RedactFn, subject: RedactFn): { kinds: FailureKind[]; leakFragments: number } {
   const refOut = reference(input);
   const subOut = subject(input);
+  const kinds: FailureKind[] = [];
+  let leakFragments = 0;
+  let leak = false;
+  let leakMainMarker = false;
+  let leakMainHome = false;
+  const mainBroken = hasBrokenMarker(refOut);
+  let homeNeutral: string | undefined;
   for (const fragment of fragmentsOf(sample.tags, sample.extraFragments)) {
     if (refOut.includes(fragment) || !subOut.includes(fragment)) continue;
-    if (hasBrokenMarker(refOut)) return 'leakMainMarker';
-    return reference(neutralizeHomeWords(input)).includes(fragment) ? 'leakMainHome' : 'leak';
+    leakFragments += 1;
+    if (mainBroken) {
+      leakMainMarker = true;
+      continue;
+    }
+    homeNeutral ??= reference(neutralizeHomeWords(input));
+    if (homeNeutral.includes(fragment)) leakMainHome = true;
+    else leak = true;
   }
-  if (reference(refOut) === refOut && subject(subOut) !== subOut) return 'idem';
-  if (hasBrokenMarker(subOut)) return 'marker';
-  return null;
+  if (leak) kinds.push('leak');
+  if (leakMainMarker) kinds.push('leakMainMarker');
+  if (leakMainHome) kinds.push('leakMainHome');
+  if (reference(refOut) === refOut && subject(subOut) !== subOut) kinds.push('idem');
+  if (hasBrokenMarker(subOut)) kinds.push('marker');
+  return { kinds, leakFragments };
 }
 
 /** 失敗を保つ範囲で入力を縮める（部品の削除 → 文字の削除）。 */
 function shrink(sample: Sample, kind: FailureKind, reference: RedactFn, subject: RedactFn): string {
   let parts = [...sample.parts];
   let joiners = [...sample.joiners];
-  const fails = (text: string): boolean => classify(text, sample, reference, subject) === kind;
+  const fails = (text: string): boolean => classify(text, sample, reference, subject).kinds.includes(kind);
   const wrap = sample.wrap;
   for (let changed = true; changed; ) {
     changed = false;
@@ -379,6 +475,7 @@ async function main(): Promise<void> {
   const rng = makeRng(seed);
   const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, marker: 0 };
   let idemSinglePass = 0;
+  let leakFragments = 0;
   let maxPasses = 0;
   const shown = new Map<string, FailureKind>();
   const started = Date.now();
@@ -386,7 +483,8 @@ async function main(): Promise<void> {
     for (let n = 0; n < count; n += 1) {
       const sample = generate(rng);
       const input = render(sample.parts, sample.joiners, sample.wrap);
-      const kind = classify(input, sample, reference, subject);
+      const { kinds, leakFragments: leaked } = classify(input, sample, reference, subject);
+      leakFragments += leaked;
       let passes = 0;
       for (let current = input, next = redactTextPass(current); ; current = next, next = redactTextPass(current)) {
         if (next === current) break;
@@ -394,15 +492,16 @@ async function main(): Promise<void> {
         if (passes === 1 && redactTextPass(next) !== next && reference(reference(input)) === reference(input)) idemSinglePass += 1;
       }
       maxPasses = Math.max(maxPasses, passes);
-      if (kind === null) continue;
-      counts[kind] += 1;
-      if (process.argv.includes('--raw')) console.log(`raw\t${kind}\t${JSON.stringify(input)}`);
-      if (shown.size < maxShown) shown.set(shrink(sample, kind, reference, subject), kind);
+      for (const kind of kinds) {
+        counts[kind] += 1;
+        if (process.argv.includes('--raw')) console.log(`raw\t${kind}\t${JSON.stringify(input)}`);
+        if (shown.size < maxShown) shown.set(shrink(sample, kind, reference, subject), kind);
+      }
     }
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, marker: counts.marker, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, marker: counts.marker, leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
   process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.marker === 0 ? 0 : 1;
 }

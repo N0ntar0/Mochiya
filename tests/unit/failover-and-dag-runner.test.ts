@@ -2739,3 +2739,48 @@ describe('AO-026 独立レビュー R5: 返却境界に、ホームパスとト�
     }
   });
 });
+
+describe('AO-026 独立レビュー R6: 返却境界に、メールと UUID・16 進値の交差の値を残さず、大量の JWT でも例外にならない', () => {
+  const UUID_VALUE = 'abcdef12-3456-7890-1234-123456789abc';
+  const HEX_VALUE = 'abcdef12'.repeat(4);
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R6-1 メールのドメインと UUID の先頭が重なる', input: `a@b.cc@host.${UUID_VALUE}`, secrets: ['abcdef12', '3456', '7890', '1234', '123456789abc'] },
+    { name: 'R6-1 メールのドメインと 16 進値が重なる', input: `a@b.cc@host.${HEX_VALUE}`, secrets: ['abcdef12'] },
+    { name: 'R6-1 単独のメールと UUID の交差', input: `a@host.${UUID_VALUE}`, secrets: ['abcdef12', '123456789abc'] },
+    { name: 'R6-1 語の途中に UUID が続く形（語単位の検査でも残さない）', input: `x=a@b.cc@host.${UUID_VALUE};`, secrets: ['abcdef12', '123456789abc'] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らず、伏せ字を分断せず、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          const rest = text.replace(/\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g, '');
+          for (const fragment of ['REDACTED', 'API_KEY', 'EMAIL]', 'UUID]', 'HEX]', 'HOME']) assert.ok(!rest.includes(fragment), `伏せ字が分断された: ${JSON.stringify(text)}`);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('R6-2 大量の JWT を含む自由文（約 4.6 MB）の Handoff を返却境界に通しても、RangeError にならず末尾まで伏せる', async () => {
+    const big = 'eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig '.repeat(130_000);
+    const h = dagHarness({ policy: { ...policy, completionPolicy: 'run-to-completion' } });
+    // 検査量を抑えるため、巨大な自由文は 1 つの欄（decisions）だけに置く
+    h.executor.handler = async (step) => ({ status: 'succeeded', handoff: { ...handoffWith(step.stepId, []), decisions: step.stepId === 's1' ? [big] : [] } });
+    h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+    const started = performance.now();
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+    const elapsed = performance.now() - started;
+    assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+    const text = res.completedHandoffs?.[0]?.handoff.decisions[0] ?? '';
+    assert.ok(text.length > 0 && !text.includes('eyJ'), 'JWT が残った');
+    assert.ok(text.trimEnd().endsWith('[REDACTED:JWT]'), text.slice(-40));
+    assert.ok(elapsed < 10_000, `elapsed ${elapsed.toFixed(0)}ms`);
+    h.storage.close();
+  });
+});

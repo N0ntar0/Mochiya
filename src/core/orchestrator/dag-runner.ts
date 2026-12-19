@@ -454,7 +454,7 @@ export function buildPortableHandoffPrompt(handoff: Handoff, options: PortableHa
     out.push('', section.title);
     const lines = kept.get(section.key) ?? [];
     if (lines.length === 0 && omitted[section.key] === 0) out.push('- （なし）');
-    out.push(...lines);
+    for (const line of lines) out.push(line);
     if (omitted[section.key] > 0) out.push(`- …（残り ${omitted[section.key]} 件は上限のため省略）`);
   }
   let prompt = out.join('\n');

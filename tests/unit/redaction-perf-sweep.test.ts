@@ -34,6 +34,15 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     });
   }
 
+  it('H3: 読みの再利用が効いている（読みの費用の上限を使い切って、後ろの行まで伏せない）', () => {
+    // 上限を使い切ると、値を短く切らない安全側として入力の終わりまでを伏せる。再利用が効いていれば上限に届かず、次の行は残る
+    for (const unit of ['Basic\u000b:', 'Bearer\u3000:', 'Token\u3000\\a', 'Bearer\u00a0\\\\a', 'Bearer\u3000"a"x']) {
+      // 末尾が `:` のとき、キーの規則は改行をまたいで次の語を値とする（`key:` + 改行 + 値）ので、空白と語を 1 つ挟んでから次の行を置く
+      const text = `${repeatTo(unit, 65_000)} x\nKEEPLINE tail`;
+      for (const [label, fn] of targets) assert.ok(String(fn(text)).endsWith('\nKEEPLINE tail'), `${label} ${JSON.stringify(unit)}`);
+    }
+  });
+
   it('H3: 値が `:` や `\\` で始まるスキームの連続（64 KiB）が、両方で 1000 ms 未満', () => {
     for (const unit of ['Basic\u000b:', 'Bearer　:', 'Token　\\a', 'Bearer \\\\a']) {
       const text = repeatTo(unit, 65_534);

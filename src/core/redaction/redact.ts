@@ -1469,6 +1469,20 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
     return found !== -1 && pos < spans[found * 2 + 1]!;
   };
 
+  /** 昇順の区画のうち、位置 `pos` で始まるものの添字（なければ -1）。 */
+  const spanIndexAt = (spans: readonly number[], pos: number): number => {
+    let lo = 0;
+    let hi = spans.length / 2 - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const start = spans[mid * 2]!;
+      if (start === pos) return mid;
+      if (start < pos) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return -1;
+  };
+
   /** 昇順の区画のどれかが、位置 `pos` で終わるか。 */
   const spanEndsAt = (spans: readonly number[], pos: number): boolean => {
     let lo = 0;
@@ -1493,19 +1507,29 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
     coreEnd: -1,
     read(from, mode, unclosedLeading) {
       const first = text.charCodeAt(from);
-      // 引用符で始まる読みは使い回さない。バックスラッシュの連なりが引用符に続く読みも使い回さない（その引用符が開きになる）
-      let reusable = first !== 34 && first !== 39;
-      if (reusable && first === 92) {
+      // 使い回せる読み: 引用区画の外から始まる読み、または直前の読みの引用区画の先頭から始まる読み（先頭の引用区画の読みは、途中の区画と同じ）。
+      // 引用符・バックスラッシュの連なり + 引用符から始まるのに、直前の読みの区画の先頭でない読みは、その引用符が開きになるので使い回さない
+      let quoteStart = first === 34 || first === 39;
+      if (!quoteStart && first === 92) {
         const quote = text.charCodeAt(backslashRunEnd(text, from));
-        reusable = quote !== 34 && quote !== 39;
+        quoteStart = quote === 34 || quote === 39;
       }
       const run = runs[mode];
+      let leadingSpanEnd = -1;
+      if (run !== undefined && from >= run.from && from < run.to) {
+        for (const spans of run.spanLists) {
+          const at = spanIndexAt(spans, from);
+          if (at !== -1) {
+            leadingSpanEnd = spans[at * 2 + 1]!;
+            break;
+          }
+        }
+      }
       if (
-        reusable &&
         run !== undefined &&
         from >= run.from &&
         from < run.to &&
-        !run.spanLists.some((spans) => insideSpans(spans, from)) &&
+        (quoteStart ? leadingSpanEnd !== -1 : !run.spanLists.some((spans) => insideSpans(spans, from))) &&
         // 引用区画の直後の `:` から始まる読みは、元の読みの `:` の規則（引用区画の直後）と違う
         !(first === 58 && run.spanLists.some((spans) => spanEndsAt(spans, from)))
       ) {
@@ -1519,8 +1543,8 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
           }
         }
         reader.segments = firstAfter !== -1;
-        reader.leadingEnd = -1;
-        reader.coreEnd = firstAfter === -1 ? run.to : firstAfter;
+        reader.leadingEnd = leadingSpanEnd;
+        reader.coreEnd = leadingSpanEnd !== -1 ? leadingSpanEnd : firstAfter === -1 ? run.to : firstAfter;
         return run.to;
       }
       // 読みの費用の上限を使い切ったら、値を短く切らず、入力の終わりまでを値とする（引用区画の有無を問わない。2 乗時間を避ける）

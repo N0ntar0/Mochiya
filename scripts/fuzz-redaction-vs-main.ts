@@ -1,0 +1,542 @@
+/**
+ * `redactText` の main との差分ファジング（AO-026 独立レビュー R4）。
+ *
+ * 構造化した合成入力（接頭辞・スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie・メール・URL 認証情報・既知トークン・JWT・
+ * 引用符の種類・エスケープの深さ・改行と継続行）を無作為に連結し、各部品の値の位置に固有のカナリアを埋めて、次の 2 種類を数える。
+ * - leak: 比較元（既定は `origin/main`）ではカナリアが消えるのに、作業ツリーの実装では残る入力
+ * - leakMainMarker: leak のうち、比較元の出力自体で伏せ字が分断されている入力（`<HOME>:EMAIL]` 等）。比較元がカナリアを消したのは、分断された伏せ字の連鎖による偶発で、
+ *   意図した検出ではない（作業ツリーの実装は分断を起こさない）。個別に最小化して確認する
+ * - leakMainHome: leak のうち、ホームパスの語（`Users` / `home` / `/root`）を無害な語に置き換えても比較元がカナリアを残す入力。比較元がカナリアを消したのは、
+ *   Windows のユーザー名（空白を含みうる）が、先に置換された値の引用符・バックスラッシュ・コロンの消えた行の残りを飲み込んだ偶発で、意図した検出ではない
+ *   （カナリアの出所の規則を比較元は検出していない）。個別に最小化して確認する
+ * - idem: 比較元では冪等なのに、作業ツリーの実装では冪等でない入力
+ * - marker: 作業ツリーの実装の出力で、伏せ字（`[REDACTED...]` / `<HOME>`）が後続の規則で分断されて断片が残った入力（比較元との比較ではなく絶対判定。AO-026 R5）
+ * 各判定は独立に行い（1 つの入力が複数の種別に数えられる。最初の 1 件で打ち切らない。R6-4）、断片ごとの漏れも `leakFragments` に集計する。
+ * UUID・16 進値は値として生成し（固有の断片を `CanaryBank.note` で登録する）、メールのドメインと値の先頭が一致する入力、JWT と PEM の交差も生成する（R6-4）。
+ * いずれも 0 件であれば、比較元と比べた後退がない。入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
+ * 参考値として、固定点まで繰り返さない 1 回分（`redactTextPass`）の冪等性（`idemSinglePass`）と、固定点までに要した回数の最大値（`maxPasses`）も数える。
+ *
+ * `--boundary` を付けると、`redactText` ではなく返却境界（dag-runner の `redactReturnedText`。AO-026 R7）を比較する。比較元は、`<ref>` の
+ * `redact.ts` と、`<ref>` の dag-runner の `UNBOUNDED_FORMS` から `redactReturnedText` までの部分を一時ディレクトリへ切り出したもの（dag-runner 全体は読み込まない）。
+ * 返却境界は語単位で `[REDACTED]` にするため、`marker`（伏せ字の分断）は出力に残った断片の判定、`idemSinglePass` / `maxPasses` は対象外（0 のまま）。
+ *
+ * 使い方: `node scripts/fuzz-redaction-vs-main.ts [--count 200000] [--seed 1] [--ref origin/main] [--boundary]`
+ * 比較元の実装は `git show <ref>:src/core/redaction/redact.ts` を一時ディレクトリへ置いて読み込む（リポジトリへは書かない）。
+ * 終了コードは、後退が 1 件でもあれば 1。
+ */
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+type Rng = () => number;
+type RedactFn = (text: string) => string;
+type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'marker';
+
+/** mulberry32: 再現できる乱数列。 */
+function makeRng(seed: number): Rng {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pick<T>(rng: Rng, items: readonly T[]): T {
+  return items[Math.floor(rng() * items.length)] as T;
+}
+
+/** 1 つの入力の中で部品ごとに払い出すカナリア。`tag` は 1 文字で、出力に残った断片（`CANARY<tag>` / `<tag>ZQ`）から出所を特定する。 */
+class CanaryBank {
+  readonly tags: string[] = [];
+  /** 部品が実際に生成した文字列に対応する断片（`CANARY<タグ>` / `<タグ>ZQ` の形でないもの。AKIA は大文字だけの形式のため、タグの大文字版を登録する。R5-3）。 */
+  readonly extraFragments: string[] = [];
+  next(): string {
+    const tag = String.fromCharCode(97 + this.tags.length);
+    this.tags.push(tag);
+    return tag;
+  }
+  /** 生成した文字列から出力に残ったら漏れとみなす断片を登録する（UUID・16 進値は、その文字種（0-9a-f）だけで作った固有の断片を登録する）。 */
+  note(...fragments: string[]): void {
+    for (const fragment of fragments) this.extraFragments.push(fragment);
+  }
+}
+
+const canaryOf = (tag: string): string => `CANARY${tag}ZQ`;
+
+/** 値の形（引用符の種類・エスケープの深さ・継続行）。 */
+function valueForm(rng: Rng, tag: string): string {
+  const v = canaryOf(tag);
+  return pick(rng, [
+    v,
+    v,
+    `"${v}"`,
+    `'${v}'`,
+    `"one ${v} two"`,
+    `'one ${v} two'`,
+    `\\"${v}\\"`,
+    `\\"one ${v} two\\"`,
+    `\\\\\\"${v}\\\\\\"`,
+    `\\\\\\"one ${v} two\\\\\\"`,
+    `"${v}`,
+    `\\"${v}`,
+    `DEMO\n  ${v}`,
+    `DEMO\r\n\t${v}`,
+    `"one\n${v}"`,
+    `${v}\\"`,
+    `${v}"`,
+    // 値の位置に、別の引用付きキー（エスケープの深さが違う形を含む）が来る形
+    `\\"password": ${v}`,
+    `"password": ${v}`,
+    `password="password": ${v}`,
+    `\\"password\\": ${v}`,
+    `'secret': ${v}`,
+    `"token"=${v}`,
+    `\\\\\\"api_key\\"=${v}`,
+  ]);
+}
+
+const KEYS: readonly string[] = ['password', 'token', 'secret', 'api_key', 'client_secret', 'Authorization', 'buildtoken', 'x-api-key', 'refresh_token', 'Password', 'apiKey', 'csrf-token'];
+
+/** キーの引用の形。`\"k"` のように開きと閉じでエスケープの深さが違う形を含む。 */
+function quoteKey(rng: Rng, key: string): string {
+  return pick(rng, [
+    key,
+    key,
+    `"${key}"`,
+    `'${key}'`,
+    `\\"${key}\\"`,
+    `\\\\\\"${key}\\\\\\"`,
+    `\\"${key}"`,
+    `"${key}\\"`,
+    `\\\\"${key}\\"`,
+    `"${key}`,
+    `${key}"`,
+    `\\"${key}`,
+  ]);
+}
+
+const SEPARATORS: readonly string[] = ['=', ':', ' = ', ': ', ' :', '\n:\n', '\\n:\\n', ': \\n', '=\\"', ':\n  ', '\t:\t'];
+
+type PartFactory = (rng: Rng, bank: CanaryBank) => string;
+
+const PREFIXES: readonly string[] = ['', '', '', 'build', 'x_', 'x.', '(', '{', '[', ',', ';', '=', ':', '"', "'", '\\', '\\"', '\\\\\\"', '`', '<', '--', '- ', '\n', ' '];
+
+const keyValuePart: PartFactory = (rng, bank) => `${pick(rng, PREFIXES)}${quoteKey(rng, pick(rng, KEYS))}${pick(rng, SEPARATORS)}${valueForm(rng, bank.next())}`;
+
+const schemePart: PartFactory = (rng, bank) =>
+  `${pick(rng, ['', '', 'build', 'x_', '"', '\\"'])}${pick(rng, ['Bearer', 'Basic', 'Token', 'bearer', 'basic', 'token', 'BEARER', 'TOKEN'])}${pick(rng, [' ', ' ', '\t', '  ', ' \n', '\n '])}${valueForm(rng, bank.next())}`;
+
+const cliPart: PartFactory = (rng, bank) =>
+  `${pick(rng, ['', ' ', '"', "'", '\\"', 'sudo ', 'x '])}${pick(rng, ['--', '-'])}${pick(rng, ['password', 'token', 'apiKey', 'Password', 'secret', 'client-secret', 'buildtoken'])}${pick(rng, [' ', ' ', '  ', '\t', '='])}${valueForm(rng, bank.next())}`;
+
+const headerPart: PartFactory = (rng, bank) => {
+  const name = pick(rng, ['Authorization: ', 'Proxy-Authorization: ', 'Cookie: ', 'Set-Cookie: ', 'X-Api-Key: ', 'x-token: ', '"Cookie: ', "'Set-Cookie: ", '"Authorization: ', 'buildCookie: ', 'COOKIE:']);
+  const tag = bank.next();
+  const second = bank.next();
+  const v = canaryOf(tag);
+  const w = canaryOf(second);
+  const value = pick(rng, [v, `a=${v}; b=c`, `a=${v};\n pref=${w}`, `"${v} spaced"`, `a=${v}\r\n\tb=${w}`, `${v}\\"`, `\\"${v}\\"`, `"password": ${v}`, `password="password": ${v}`]);
+  const closing = name.startsWith('"') ? '"' : name.startsWith("'") ? "'" : '';
+  return `${name}${value}${closing}`;
+};
+
+const emailPart: PartFactory = (rng, bank) => {
+  const tag = bank.next();
+  const local = pick(rng, [`alice`, canaryOf(tag), `alice.${canaryOf(tag)}`, `${canaryOf(tag)}+x`]);
+  const lead = pick(rng, ['', 'build', 'x ', '<', '"']);
+  return `${lead}${local}@canary.example`;
+};
+
+const urlPart: PartFactory = (rng, bank) => `${pick(rng, ['https', 'ssh+git', 'http', 'x'])}://${pick(rng, ['user', 'alice', 'a.b'])}:${canaryOf(bank.next())}@host.example${pick(rng, ['', '/path', '/p?q=1'])}`;
+
+/**
+ * 既知トークンの本体。カナリアは本体に埋める（形式の最低長を満たすよう埋め草を足す）。
+ * AKIA は大文字・数字だけの形式のため、生成した文字列（タグの大文字版）を `bank.note` で断片として登録する（以前は小文字のタグの断片を探していて検出できなかった。R5-3）。
+ */
+function tokenBody(rng: Rng, bank: CanaryBank): string {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const choice = Math.floor(rng() * 10);
+  if (choice === 3) {
+    const upper = tag.toUpperCase();
+    bank.note(`CANARY${upper}`, `${upper}ZQ`);
+    return `AKIA${canaryOf(upper)}0000000`.slice(0, 20);
+  }
+  return [
+    `ghp_${v}0123456789`,
+    `ghs_${v}0123456789`,
+    `github_pat_${v}0123456789`,
+    '',
+    `xoxb-${v}-0123456789`,
+    `AIza${v}0123456789abcdef`,
+    `sk-ant-api03-${v}`,
+    // 単独の語として 20 文字以上、英数字が付いた形（40 文字以上・数字と大文字）の両方を満たす本体
+    `sk-proj-${v}A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6`,
+    `sk-aB3${v}xxxxxxxxxxxxxxxxxxxx`,
+    `sk-${v}0123456789`,
+  ][choice] as string;
+}
+
+const tokenPart: PartFactory = (rng, bank) => `${pick(rng, ['', '', 'build', 'x_', 'x-', 'alice', '/', '='])}${tokenBody(rng, bank)}`;
+
+/** 配布衛生テストが実機のパスとみなさないよう、ホームパスのディレクトリ名は連結で組み立てる。 */
+const HOME_DIR = 'ho' + 'me';
+const USERS_DIR = 'Us' + 'ers';
+
+/** ユーザー名の末尾（や内部）にカナリアを置くホームパス（Windows・POSIX・WSL・UNC）。 */
+function homePath(rng: Rng, user: string): string {
+  const tail = pick(rng, ['', '', '\\file', '/x', ' tail', '"', "'", '\\file\\x']);
+  const form = pick(rng, [
+    `C:\\${USERS_DIR}\\${user}`,
+    `c:/${USERS_DIR}/${user}`,
+    `D:\\\\${USERS_DIR}\\\\${user}`,
+    `/${HOME_DIR}/${user}`,
+    `/${USERS_DIR}/${user}`,
+    `/mn` + `t/c/${USERS_DIR}/${user}`,
+    `\\\\wsl$\\Ubuntu\\${HOME_DIR}\\${user}`,
+    `\\\\wsl.localhost\\Ubuntu\\${HOME_DIR}\\${user}`,
+  ]);
+  return form + tail;
+}
+
+const homePart: PartFactory = (rng, bank) => {
+  const v = canaryOf(bank.next());
+  return `${pick(rng, ['', '', 'x ', '"', '='])}${homePath(rng, pick(rng, [`alice${v}`, v, `alice.${v}`, `alice_${v}`, `${v}-x`]))}`;
+};
+
+/** ホームパスのユーザー名に既知トークンが入る・またがる形（トークンの後ろにもカナリアが続く形を含む）。 */
+const homeTokenPart: PartFactory = (rng, bank) => {
+  const token = tokenBody(rng, bank);
+  const tailTag = canaryOf(bank.next());
+  const user = pick(rng, [`alice${token}`, token, `${token}_${tailTag}`, `alice${token}.${tailTag}`, `${token}${tailTag}`]);
+  return homePath(rng, user);
+};
+
+/** `@` が連続する・メールアドレスの末尾が次のメールアドレスの先頭を兼ねる形（後続のメールアドレスのドメインにカナリアを置く）。 */
+const emailChainPart: PartFactory = (rng, bank) => {
+  const domain = `${canaryOf(bank.next())}.org`;
+  const local = pick(rng, ['alice', 'a.bb', `${canaryOf(bank.next())}`]);
+  return pick(rng, [`${local}@a.bb@${domain}`, `${local}@@a.bb@@${domain}`, `@@@${local}@${domain}`, `${local}@a.bb` + `@c.dd@${domain}`, `${local}@a.bb@${domain}@e.ff`, `${local}@${domain}@a.bb`]);
+};
+
+/** メールアドレスと既知トークンが交差する形（トークンがローカル部・ドメインの前にある形と、トークンの直後に別のメールが続く形）。 */
+const emailTokenPart: PartFactory = (rng, bank) => {
+  const token = tokenBody(rng, bank);
+  const domain = `${canaryOf(bank.next())}.org`;
+  return pick(rng, [`${token}@a.bb@${domain}`, `alice${token}@${domain}`, `${token}@${domain}`, `a.bb@${token}.org@${domain}`, `${token}@@a.bb@${domain}`]);
+};
+
+const jwtPart: PartFactory = (rng, bank) => {
+  const v = canaryOf(bank.next());
+  const header = pick(rng, ['eyJhbGciOiJIUzI1NiJ9', 'eyJ0eXAiOiJKV1QifQ', 'eyJraWQiOiJ4In0']);
+  const payload = pick(rng, ['eyJzdWIiOiJ4In0', 'e30', 'eyJhIjoiYiJ9']);
+  return `${pick(rng, ['', '', 'build', 'Bearer ', 'x_'])}${header}.${payload}.${v}`;
+};
+
+/** 16 進の文字（0-9a-f）だけで作る合成値。 */
+function hexOf(rng: Rng, length: number): string {
+  let out = '';
+  for (let k = 0; k < length; k += 1) out += '0123456789abcdef'[Math.floor(rng() * 16)];
+  return out;
+}
+
+/**
+ * UUID または 32 文字以上の 16 進値（大文字の形を含む）。固有の断片（先頭・末尾・内側）を `CanaryBank` に登録する。
+ * `lead` は値の先頭の数文字（メールのドメインと一致させる入力に使う）。
+ */
+function idValue(rng: Rng, bank: CanaryBank): { value: string; lead: string } {
+  const upper = rng() < 0.2;
+  const form = Math.floor(rng() * 4);
+  const shape = (value: string): string => (upper ? value.toUpperCase() : value);
+  if (form === 0) {
+    const [a, b, c, d, e] = [hexOf(rng, 8), hexOf(rng, 4), hexOf(rng, 4), hexOf(rng, 4), hexOf(rng, 12)];
+    bank.note(shape(a), shape(e), shape(`${d}-${e}`), shape(`${b}-${c}`));
+    return { value: shape(`${a}-${b}-${c}-${d}-${e}`), lead: shape(a.slice(0, 1 + Math.floor(rng() * 4))) };
+  }
+  const length = pick(rng, [32, 40, 64]);
+  const hex = hexOf(rng, length);
+  bank.note(shape(hex.slice(0, 10)), shape(hex.slice(-10)), shape(hex.slice(12, 22)));
+  return { value: shape(hex), lead: shape(hex.slice(0, 1 + Math.floor(rng() * 6))) };
+}
+
+/** UUID・16 進値が単独で現れる形（前後の文字と値の規則・引用符との組み合わせを含む）。 */
+const idPart: PartFactory = (rng, bank) => {
+  const { value } = idValue(rng, bank);
+  return pick(rng, [value, `id=${value}`, `"${value}"`, `'${value}'`, `(${value})`, `${value}.`, `${value}\n`, `/${value}/x`, `password=${value}`, `token: ${value}`, `Bearer ${value}`, `--password ${value}`, `Cookie: sid=${value}`]);
+};
+
+/** メールのドメインと UUID・16 進値の先頭数文字が一致する・値がメールのドメインやローカル部になる形（R6-1）。 */
+const emailIdPart: PartFactory = (rng, bank) => {
+  const { value, lead } = idValue(rng, bank);
+  const local = pick(rng, ['a', 'alice', lead]);
+  return pick(rng, [
+    `${local}@b.cc@host.${value}`,
+    `${local}@host.${value}`,
+    `${local}@${lead}.cc@host.${value}`,
+    `${local}@${lead}.${value}`,
+    `${value}@host.example`,
+    `${local}@${value}.example`,
+    `${local}@${lead}.cc@${lead}.cc@${value}`,
+    `${local}@b.cc ${value}`,
+    `${value}@${lead}.cc@${value}`,
+    `https://user:pw@host.${value}`,
+  ]);
+};
+
+/** 既知トークン・ホームパスの直後に UUID・16 進値が続く形（範囲の置換で新しく語境界ができる形）。 */
+const idTokenPart: PartFactory = (rng, bank) => {
+  const { value } = idValue(rng, bank);
+  const token = tokenBody(rng, bank);
+  return pick(rng, [`${token}${value}`, `${token}-${value}`, `${token}.${value}`, `${token} ${value}`, `/${HOME_DIR}/${value}/x`, `C:\\${USERS_DIR}\\${value}`, `${value}${token}`]);
+};
+
+/** JWT と PEM が交差する形（PEM が署名・ヘッダー・ペイロードの位置に入る・隣り合う・本体に引用符を含む）。 */
+const jwtPemPart: PartFactory = (rng, bank) => {
+  const v = canaryOf(bank.next());
+  const body = pick(rng, [v, `${v}\n`, `a"${v}'b`, `${v}=`, `\\"${v}`]);
+  const label = pick(rng, ['', 'RSA ', 'EC ', 'OPENSSH ']);
+  const pem = pick(rng, [`-----BEGIN ${label}PRIVATE KEY-----\n${body}\n-----END ${label}PRIVATE KEY-----`, `-----BEGIN ${label}PRIVATE KEY-----\n${body}`, `-----BEGIN ${label}PRIVATE KEY-----${body}-----END ${label}PRIVATE KEY-----`]);
+  const header = pick(rng, ['eyJhbGciOiJIUzI1NiJ9', 'eyJ0eXAiOiJKV1QifQ']);
+  const payload = pick(rng, ['eyJzdWIiOiJ4In0', 'e30']);
+  const sig = canaryOf(bank.next());
+  return pick(rng, [`${header}.${payload}.${pem}`, `${header}.${pem}`, `${pem}${header}.${payload}.${sig}`, `${header}.${payload}.${sig}${pem}`, `${header}.${payload}.${sig} ${pem}`, `${pem} ${header}.${payload}.${sig}`, `${header}${pem}.${payload}.${sig}`, `${header}.${payload}.${sig}.${header}.${payload}.${pem}`]);
+};
+
+const fillerPart: PartFactory = (rng) =>
+  pick(rng, ['alice', 'build', 'the token', 'Error:', 'see', '/ho' + 'me/alice/x', '[REDACTED]', '"', "'", '\\', ':', '=', '\\n', '\\"', 'a b', 'x-token', '--flag', 'foo=bar', '{"a":', '}', '@', 'https://example.org/', '\n', '  ', '123e4567-e89b-12d3-a456-426614174000', '0123456789abcdef0123456789abcdef', 'C:\\Us' + 'ers\\alice\\x', '/Us' + 'ers/alice/x', '-----BEGIN ' + 'PRIVATE KEY-----\nabc\n-----END ' + 'PRIVATE KEY-----']);
+
+const PART_FACTORIES: ReadonlyArray<{ weight: number; make: PartFactory }> = [
+  { weight: 4, make: keyValuePart },
+  { weight: 3, make: schemePart },
+  { weight: 3, make: cliPart },
+  { weight: 3, make: headerPart },
+  { weight: 2, make: emailPart },
+  { weight: 2, make: urlPart },
+  { weight: 3, make: tokenPart },
+  { weight: 2, make: jwtPart },
+  { weight: 2, make: homePart },
+  { weight: 2, make: homeTokenPart },
+  { weight: 2, make: emailChainPart },
+  { weight: 2, make: emailTokenPart },
+  { weight: 3, make: idPart },
+  { weight: 3, make: emailIdPart },
+  { weight: 2, make: idTokenPart },
+  { weight: 2, make: jwtPemPart },
+  { weight: 3, make: fillerPart },
+];
+const TOTAL_WEIGHT = PART_FACTORIES.reduce((sum, f) => sum + f.weight, 0);
+
+const JOINERS: readonly string[] = ['', '', '', ' ', ' ', '\n', '\r\n', '\t', ', ', '; ', ' & ', '"', "'", '\\', '\n  ', ':', '=', '@'];
+
+type Sample = { parts: string[]; joiners: string[]; wrap: number; tags: string[]; extraFragments: string[] };
+
+function generate(rng: Rng): Sample {
+  const bank = new CanaryBank();
+  const count = 1 + Math.floor(rng() * 5);
+  const parts: string[] = [];
+  const joiners: string[] = [];
+  for (let k = 0; k < count; k += 1) {
+    let r = rng() * TOTAL_WEIGHT;
+    let factory = PART_FACTORIES[0]!;
+    for (const f of PART_FACTORIES) {
+      r -= f.weight;
+      if (r < 0) {
+        factory = f;
+        break;
+      }
+    }
+    parts.push(factory.make(rng, bank));
+    joiners.push(pick(rng, JOINERS));
+  }
+  // JSON 文字列化の段数（0〜2）。`\n` や引用符のエスケープの深さが変わる
+  const wrap = rng() < 0.8 ? 0 : 1 + Math.floor(rng() * 2);
+  return { parts, joiners, wrap, tags: bank.tags, extraFragments: bank.extraFragments };
+}
+
+function render(parts: readonly string[], joiners: readonly string[], wrap: number): string {
+  let text = parts.map((p, k) => (k === 0 ? p : `${joiners[k - 1] ?? ''}${p}`)).join('');
+  for (let k = 0; k < wrap; k += 1) text = JSON.stringify(text).slice(1, -1);
+  return text;
+}
+
+/** 出力に残っていたら漏れとみなす断片。 */
+function fragmentsOf(tags: readonly string[], extra: readonly string[]): string[] {
+  return [...tags.flatMap((tag) => [`CANARY${tag}`, `${tag}ZQ`]), ...extra];
+}
+
+/** 完全な伏せ字。これを除いたあとに伏せ字の断片が残っていれば、後続の規則で分断されたとみなす。 */
+const COMPLETE_MARKER = /\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g;
+const MARKER_FRAGMENTS: readonly string[] = ['REDACTED', 'API_KEY', 'EMAIL]', 'JWT]', 'PRIVATE_KEY', 'UUID]', 'HEX]', 'HOME', '<HOME'];
+
+function hasBrokenMarker(output: string): boolean {
+  const rest = output.replace(COMPLETE_MARKER, '');
+  return MARKER_FRAGMENTS.some((fragment) => rest.includes(fragment));
+}
+
+/** ホームパスの語を無害な語へ置き換える（`leakMainHome` の対照実験）。 */
+function neutralizeHomeWords(input: string): string {
+  return input.replace(/Users|home|\/root/g, (word) => `${word.slice(0, -2)}x${word.slice(-1)}`);
+}
+
+/**
+ * 入力 1 件について、漏れ・冪等性・マーカー分断を独立に判定する（最初の 1 件で打ち切らない）。
+ * 漏れは、断片ごとに（比較元の偶発・通常の漏れ）を分類し、入力の種別は最も重いもの（`leak` > `leakMainMarker` / `leakMainHome`）。
+ * 返す `leakFragments` は、比較元では消えるのに作業ツリーの実装で残った断片の数。
+ */
+function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments'>, reference: RedactFn, subject: RedactFn): { kinds: FailureKind[]; leakFragments: number } {
+  const refOut = reference(input);
+  const subOut = subject(input);
+  const kinds: FailureKind[] = [];
+  let leakFragments = 0;
+  let leak = false;
+  let leakMainMarker = false;
+  let leakMainHome = false;
+  const mainBroken = hasBrokenMarker(refOut);
+  let homeNeutral: string | undefined;
+  for (const fragment of fragmentsOf(sample.tags, sample.extraFragments)) {
+    if (refOut.includes(fragment) || !subOut.includes(fragment)) continue;
+    leakFragments += 1;
+    if (mainBroken) {
+      leakMainMarker = true;
+      continue;
+    }
+    homeNeutral ??= reference(neutralizeHomeWords(input));
+    if (homeNeutral.includes(fragment)) leakMainHome = true;
+    else leak = true;
+  }
+  if (leak) kinds.push('leak');
+  if (leakMainMarker) kinds.push('leakMainMarker');
+  if (leakMainHome) kinds.push('leakMainHome');
+  if (reference(refOut) === refOut && subject(subOut) !== subOut) kinds.push('idem');
+  if (hasBrokenMarker(subOut)) kinds.push('marker');
+  return { kinds, leakFragments };
+}
+
+/** 失敗を保つ範囲で入力を縮める（部品の削除 → 文字の削除）。 */
+function shrink(sample: Sample, kind: FailureKind, reference: RedactFn, subject: RedactFn): string {
+  let parts = [...sample.parts];
+  let joiners = [...sample.joiners];
+  const fails = (text: string): boolean => classify(text, sample, reference, subject).kinds.includes(kind);
+  const wrap = sample.wrap;
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (let k = 0; k < parts.length && parts.length > 1; k += 1) {
+      const nextParts = parts.filter((_, idx) => idx !== k);
+      const nextJoiners = joiners.filter((_, idx) => idx !== k);
+      if (fails(render(nextParts, nextJoiners, wrap))) {
+        parts = nextParts;
+        joiners = nextJoiners;
+        changed = true;
+        k -= 1;
+      }
+    }
+  }
+  let text = render(parts, joiners, wrap);
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (let k = 0; k < text.length; k += 1) {
+      const next = text.slice(0, k) + text.slice(k + 1);
+      if (fails(next)) {
+        text = next;
+        changed = true;
+        k -= 1;
+      }
+    }
+  }
+  return text;
+}
+
+function argValue(name: string, fallback: string): string {
+  const at = process.argv.indexOf(name);
+  return at !== -1 && process.argv[at + 1] !== undefined ? (process.argv[at + 1] as string) : fallback;
+}
+
+/** 比較元の `redact.ts` を一時ディレクトリへ置き、作業ツリーの設定モジュールを絶対 URL で参照するよう書き換えて読み込む。 */
+async function loadReference(ref: string, repoRoot: string): Promise<{ redactText: RedactFn; cleanup: () => void }> {
+  const dir = mkdtempSync(join(tmpdir(), 'mochiya-fuzz-ref-'));
+  mkdirSync(dir, { recursive: true });
+  const source = execFileSync('git', ['show', `${ref}:src/core/redaction/redact.ts`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const configDir = pathToFileURL(join(repoRoot, 'src/core/config/')).href;
+  const file = join(dir, 'redact.ts');
+  writeFileSync(file, source.replaceAll("'../config/", `'${configDir}`));
+  const mod = (await import(pathToFileURL(file).href)) as { redactText: RedactFn };
+  return { redactText: mod.redactText, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+/**
+ * 比較元の返却境界（`redactReturnedText`）を読み込む。`<ref>` の `redact.ts` と、dag-runner の該当部分（`UNBOUNDED_FORMS` から `redactReturnedText` の終わりまで）を
+ * 一時ディレクトリへ置く。該当部分が見つからなければ例外にする（切り出し範囲の取り違えで、比較が空振りしないように）。
+ */
+async function loadReferenceBoundary(ref: string, repoRoot: string): Promise<{ redactText: RedactFn; cleanup: () => void }> {
+  const dir = mkdtempSync(join(tmpdir(), 'mochiya-fuzz-ref-boundary-'));
+  const redactSource = execFileSync('git', ['show', `${ref}:src/core/redaction/redact.ts`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const configDir = pathToFileURL(join(repoRoot, 'src/core/config/')).href;
+  writeFileSync(join(dir, 'redact.ts'), redactSource.replaceAll("'../config/", `'${configDir}`));
+  const dagSource = execFileSync('git', ['show', `${ref}:src/core/orchestrator/dag-runner.ts`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const from = dagSource.indexOf('const UNBOUNDED_FORMS');
+  const to = dagSource.indexOf('/**\n * Handoff の自由文をすべて伏せ字化した複製');
+  if (from === -1 || to === -1 || to < from) throw new Error('dag-runner の返却境界の部分が見つからない');
+  const slice = dagSource.slice(from, to).replace('function redactReturnedText(', 'export function redactReturnedText(');
+  if (!slice.includes('export function redactReturnedText(')) throw new Error('redactReturnedText が見つからない');
+  writeFileSync(join(dir, 'returned.ts'), `import { isSensitiveKey, redactText } from './redact.ts';\n${slice}`);
+  const mod = (await import(pathToFileURL(join(dir, 'returned.ts')).href)) as { redactReturnedText: RedactFn };
+  return {
+    redactText: mod.redactReturnedText,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+async function main(): Promise<void> {
+  const boundary = process.argv.includes('--boundary');
+  const count = Number(argValue('--count', '200000'));
+  const seed = Number(argValue('--seed', '1'));
+  const ref = argValue('--ref', 'origin/main');
+  const maxShown = Number(argValue('--show', '40'));
+  const repoRoot = resolve(import.meta.dirname, '..');
+  const { redactText: reference, cleanup } = boundary ? await loadReferenceBoundary(ref, repoRoot) : await loadReference(ref, repoRoot);
+  const { redactTextPass } = (await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactTextPass: RedactFn };
+  const subject: RedactFn = boundary
+    ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
+    : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
+  const rng = makeRng(seed);
+  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, marker: 0 };
+  let idemSinglePass = 0;
+  let leakFragments = 0;
+  let maxPasses = 0;
+  const shown = new Map<string, FailureKind>();
+  const started = Date.now();
+  try {
+    for (let n = 0; n < count; n += 1) {
+      const sample = generate(rng);
+      const input = render(sample.parts, sample.joiners, sample.wrap);
+      const { kinds, leakFragments: leaked } = classify(input, sample, reference, subject);
+      leakFragments += leaked;
+      let passes = 0;
+      if (!boundary) {
+        for (let current = input, next = redactTextPass(current); ; current = next, next = redactTextPass(current)) {
+          if (next === current) break;
+          passes += 1;
+          if (passes === 1 && redactTextPass(next) !== next && reference(reference(input)) === reference(input)) idemSinglePass += 1;
+        }
+      }
+      maxPasses = Math.max(maxPasses, passes);
+      for (const kind of kinds) {
+        counts[kind] += 1;
+        if (process.argv.includes('--raw')) console.log(`raw\t${kind}\t${JSON.stringify(input)}`);
+        if (shown.size < maxShown) shown.set(shrink(sample, kind, reference, subject), kind);
+      }
+    }
+  } finally {
+    cleanup();
+  }
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, marker: counts.marker, leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
+  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.marker === 0 ? 0 : 1;
+}
+
+await main();

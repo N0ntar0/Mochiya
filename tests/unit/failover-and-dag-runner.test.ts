@@ -30,6 +30,7 @@ import type {
   TaskPacket,
 } from '../../src/core/contracts/schemas.ts';
 import { ControllerCore } from '../../src/core/controller.ts';
+import { redactReturnedText } from '../../src/core/orchestrator/dag-runner.ts';
 import { handleQuotaFailover, unsafeBillingReasons } from '../../src/core/failover/index.ts';
 import type { QuotaFailoverInput } from '../../src/core/failover/index.ts';
 import {
@@ -58,6 +59,8 @@ import type {
   StepHandoff,
   WorktreeEligibility,
 } from '../../src/core/orchestrator/index.ts';
+import { LEAK_FRAGMENTS, MATRIX_VALUE_FORMS, matrixInputs } from './redaction-context-matrix-cases.ts';
+import { redactText } from '../../src/core/redaction/redact.ts';
 import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
 import { classifyFailure, isDeferrableInputWait } from '../../src/core/recovery/failure-classifier.ts';
 import type { FailureSignal } from '../../src/core/recovery/failure-classifier.ts';
@@ -2420,5 +2423,433 @@ describe('AO-025 独立レビュー Round 6', () => {
       assert.deepEqual(res.completedHandoffs?.find((x) => x.stepId === 's1')?.handoff, expected);
       h.storage.close();
     });
+  });
+});
+
+describe('AO-026 独立レビュー R1: 返却境界に、重なり・入れ子・埋め込みの既知形式と値の断片を残さない', () => {
+  // 合成の模擬トークン（実在しない値。ソース上で連結して組み立てる）
+  const GH_A = 'ghp' + '_' + 'ABCDEFGHIJKLMNOP';
+  const GH_B = 'ghp' + '_' + 'QRSTUVWXYZ123456';
+  const LEGACY_A = 'sk' + '-' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV';
+  const LEGACY_B = 'sk' + '-' + 'zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE';
+  const JWT_HEAD = 'eyJhbGciOiJIUzI1NiJ9';
+  const JWT_PAYLOAD = 'eyJhIjoxfQ';
+  const LONG_KEY_JWT = `${Buffer.from('{"https://example.org/key":1,"alg":"HS256"}', 'utf8').toString('base64url')}.${JWT_PAYLOAD}.TAILSIGNATURE`;
+  const SCOPED_KEY = 'sk' + '-proj-' + 'Z'.repeat(65) + '1234567890';
+
+  /** 入力（返却境界を通す文字列）と、出力に残ってはならない値の断片。 */
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'HIGH-1 同形式の重なり（GitHub）', input: `build${GH_A}${GH_B}`, secrets: ['QRSTUVWXYZ123456', 'ABCDEFGHIJKLMNOP'] },
+    { name: 'HIGH-1 同形式の重なり（旧形式 sk-）', input: `build${LEGACY_A}${LEGACY_B}`, secrets: ['zY9xW8vU7tS6rQ5pO4nM3lK2jI1hG0fE', 'tS6rQ5pO4nM3lK2jI1hG0fE'] },
+    { name: 'HIGH-2 埋め込まれたスキーム + 別のスキーム', input: 'buildToken Bearer DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'HIGH-2 複数行の引用値', input: 'buildToken Bearer "oneUniqueX\ntwoUniqueY"', secrets: ['oneUniqueX', 'twoUniqueY'] },
+    { name: 'HIGH-2 エスケープ引用符', input: 'buildToken Bearer \\"oneUniqueX twoUniqueY\\"', secrets: ['oneUniqueX', 'twoUniqueY'] },
+    { name: 'HIGH-2 秘密のコマンドライン引数', input: 'buildToken --password DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'HIGH-2 秘密キー', input: 'buildToken password: DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'HIGH-3 署名が次のヘッダーを兼ねる JWT の連なり', input: `build${JWT_HEAD}.${JWT_PAYLOAD}.${JWT_HEAD}.${JWT_PAYLOAD}.TAILSIGNATURE`, secrets: ['TAILSIGNATURE', JWT_PAYLOAD] },
+    { name: 'HIGH-4 URL 形式の最初のキーを持つ JWT', input: LONG_KEY_JWT, secrets: ['TAILSIGNATURE', JWT_PAYLOAD] },
+    { name: 'MEDIUM-2 数字が先頭 60 文字より後ろにある sk-proj-', input: `build${SCOPED_KEY}`, secrets: ['1234567890', 'ZZZZZZZZZZ'] },
+  ];
+
+  const textsOf = (handoff: Handoff): string[] => [
+    ...handoff.decisions,
+    ...handoff.changedFiles,
+    ...handoff.testResults.flatMap((t) => [t.command, t.evidence ?? '']),
+    ...handoff.unresolved,
+    ...(handoff.report?.scopeDeviation ?? []),
+  ];
+
+  /** 返却する Handoff のすべての自由文欄に同じ入力を入れる（通常の語を 1 つ混ぜ、通常の語が残ることも確かめる）。 */
+  const handoffWith = (tag: string, input: string): Handoff => ({
+    decisions: [`decision-${tag}`, input],
+    changedFiles: [`src/${tag}.ts`, input],
+    testResults: [{ command: `npm test ${input}`, result: 'pass', evidence: `log ${input}` }],
+    unresolved: [input],
+    report: { status: 'succeeded', scopeDeviation: [input], delegationAttempted: false },
+  });
+
+  const assertClean = (handoff: Handoff | undefined, secrets: readonly string[], label: string): void => {
+    assert.ok(handoff !== undefined, label);
+    const texts = textsOf(handoff);
+    assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+    for (const text of texts) {
+      for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+      assert.ok(!/\[REDACTED(?::[A-Z_]+)?\][A-Za-z0-9_]/.test(text), `${label}: 伏せ字の直後に断片が残る ${JSON.stringify(text)}`);
+    }
+  };
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: run-to-completion の品質ゲート不合格で返す completedHandoffs と、priorHandoffs 経由の返却値に残らない`, async () => {
+      const h = dagHarness({ policy: { ...policy, completionPolicy: 'run-to-completion' } });
+      h.executor.handler = async (step) => ({ status: 'succeeded', handoff: handoffWith(step.stepId, input) });
+      h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+      assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+      assert.equal(res.completedHandoffs?.length, 2);
+      assertClean(res.completedHandoffs?.[0]?.handoff, secrets, 'completedHandoffs');
+      assert.ok(!JSON.stringify(res).includes(secrets[0] ?? '\u0000'), 'JSON 全体にも残らない');
+      h.storage.close();
+
+      const g = dagHarness();
+      const [a, b] = independentSteps(g, 2);
+      const resumed = await g.dag.run({
+        runId: g.runId,
+        mode: 'C',
+        steps: [a, { ...b, dependsOn: ['s1'] }] as DagStep[],
+        completedStepIds: ['s1'],
+        priorHandoffs: [{ stepId: 's1', handoff: handoffWith('s1', input) }],
+        approvalGates: ['G-OPERATE'],
+      });
+      assert.equal(resumed.reason, 'APPROVAL_REQUIRED', JSON.stringify(resumed));
+      assertClean(resumed.completedHandoffs?.find((x) => x.stepId === 's1')?.handoff, secrets, 'priorHandoffs');
+      g.storage.close();
+    });
+  }
+
+  it('hasEmbeddedSecret: 空白を含まない R1 の入力を検出し、通常の語は検出しない', () => {
+    for (const { name, input } of cases.filter((c) => !/\s/.test(c.input))) assert.equal(hasEmbeddedSecret(input), true, name);
+    for (const word of ['decision-s1', 'src/core/orchestrator/dag-runner.ts', 'step-1.a:b_c', 'npm']) {
+      assert.equal(hasEmbeddedSecret(word), false, word);
+    }
+  });
+});
+
+// AO-026 R2 / R3 の返却境界テストが共有する（`completedHandoffs` と `priorHandoffs` 経由の返却値を取り出す）
+/** 返却する Handoff のすべての自由文欄から、自由文を取り出す。 */
+const textsOf = (handoff: Handoff): string[] => [
+  ...handoff.decisions,
+  ...handoff.changedFiles,
+  ...handoff.testResults.flatMap((t) => [t.command, t.evidence ?? '']),
+  ...handoff.unresolved,
+  ...(handoff.report?.scopeDeviation ?? []),
+];
+
+const handoffWith = (tag: string, inputs: readonly string[]): Handoff => ({
+  decisions: [`decision-${tag}`, ...inputs],
+  changedFiles: [`src/${tag}.ts`, ...inputs],
+  testResults: inputs.map((input) => ({ command: `npm test ${input}`, result: 'pass' as const, evidence: `log ${input}` })),
+  unresolved: [...inputs],
+  report: { status: 'succeeded', scopeDeviation: [...inputs], delegationAttempted: false },
+});
+
+/** 品質ゲート不合格の `completedHandoffs` と、再開時の `priorHandoffs` 経由の返却値（どちらも置換後）を返す。 */
+const returnedHandoffs = async (inputs: readonly string[]): Promise<{ completed: Handoff | undefined; prior: Handoff | undefined }> => {
+  const h = dagHarness({ policy: { ...policy, completionPolicy: 'run-to-completion' } });
+  h.executor.handler = async (step) => ({ status: 'succeeded', handoff: handoffWith(step.stepId, inputs) });
+  h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+  const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+  assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+  const completed = res.completedHandoffs?.[0]?.handoff;
+  h.storage.close();
+
+  const g = dagHarness();
+  const [a, b] = independentSteps(g, 2);
+  const resumed = await g.dag.run({
+    runId: g.runId,
+    mode: 'C',
+    steps: [a, { ...b, dependsOn: ['s1'] }] as DagStep[],
+    completedStepIds: ['s1'],
+    priorHandoffs: [{ stepId: 's1', handoff: handoffWith('s1', inputs) }],
+    approvalGates: ['G-OPERATE'],
+  });
+  assert.equal(resumed.reason, 'APPROVAL_REQUIRED', JSON.stringify(resumed));
+  const prior = resumed.completedHandoffs?.find((x) => x.stepId === 's1')?.handoff;
+  g.storage.close();
+  return { completed, prior };
+};
+
+describe('AO-026 独立レビュー R2: 返却境界に、文脈依存の規則（スキーム・キー・オプション・継続行・JWT）の値を残さない', () => {
+  const JWT_PAYLOAD = 'eyJhIjoxfQ';
+  const NON_ASCII_JWT = `build${Buffer.from('{"a名":1,"alg":"HS256"}', 'utf8').toString('base64url')}.${JWT_PAYLOAD}.TAILSIGNATURE`;
+
+  /** 入力（返却境界を通す文字列）と、出力に残ってはならない値の断片。 */
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R2-1 埋め込まれたスキームの連鎖', input: 'buildToken buildBearer DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'R2-1 埋め込まれたスキームの連鎖 + 引用符付きの値', input: 'buildToken Bearer DEMOToken "oneUniqueX twoUniqueY"', secrets: ['oneUniqueX', 'twoUniqueY'] },
+    { name: 'R2-2 キャメルケースのコマンドライン引数', input: 'buildToken --apiKey DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'R2-2 先頭が大文字のコマンドライン引数', input: 'buildToken --Password DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'R2-3 コマンドライン引数の値のエスケープ引用符', input: 'buildToken Bearer --password \\"oneUniqueX twoUniqueY\\"', secrets: ['oneUniqueX', 'twoUniqueY'] },
+    { name: 'R2-4 継続行', input: 'buildToken token: DEMOVALUE\n  TAILVALUE', secrets: ['DEMOVALUE', 'TAILVALUE'] },
+    { name: 'R2-5 非 ASCII のキーを持つ JWT ヘッダー', input: NON_ASCII_JWT, secrets: ['TAILSIGNATURE', JWT_PAYLOAD] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らない`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assert.ok(!/\[REDACTED(?::[A-Z_]+)?\][A-Za-z0-9_]/.test(text), `${label}: 伏せ字の直後に断片が残る ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('組み合わせ網羅（決定的に間引いた入力）: カナリアが返却境界の置換後の値に残らない', async () => {
+    // 全組み合わせ（約 12 万件）は redactText 単体のテストで検査する。ここは 1 / 40 に間引く（同じ入力集合を毎回検査する）
+    const sampledCases = [...matrixInputs(40, 7)];
+    const sampled = sampledCases.map((c) => c.input);
+    assert.ok(sampled.length > 2_500, `sampled: ${sampled.length}`);
+    // 間引きで値の形が 1 種類に偏らない（R3-7）。全形式が含まれ、形式ごとの件数が等しい
+    const perForm = new Map<string, number>();
+    for (const c of sampledCases) perForm.set(c.label.slice(c.label.lastIndexOf('/') + 1), (perForm.get(c.label.slice(c.label.lastIndexOf('/') + 1)) ?? 0) + 1);
+    assert.deepEqual([...perForm.keys()].sort(), MATRIX_VALUE_FORMS.map((f) => f.name).sort());
+    assert.equal(new Set(perForm.values()).size, 1, JSON.stringify([...perForm]));
+    const { completed, prior } = await returnedHandoffs(sampled);
+    for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+      assert.ok(handoff !== undefined, label);
+      // 入力 1 件ずつの返却値は同じ位置の `decisions`（先頭は通常の語）に並ぶ
+      assert.equal(handoff.decisions.length, sampled.length + 1, label);
+      const failures: string[] = [];
+      handoff.decisions.slice(1).forEach((text, index) => {
+        const leak = LEAK_FRAGMENTS.filter((fragment) => text.includes(fragment));
+        if (leak.length > 0) failures.push(`${label}: leak ${leak.join(',')}: ${JSON.stringify(sampled[index])} -> ${JSON.stringify(text)}`);
+      });
+      assert.equal(failures.length, 0, `${failures.length} 件が失敗:\n${failures.slice(0, 8).join('\n')}`);
+    }
+  });
+
+  it('hasEmbeddedSecret: 空白を含まない R2 の入力を検出する', () => {
+    for (const { name, input } of cases.filter((c) => !/\s/.test(c.input))) assert.equal(hasEmbeddedSecret(input), true, name);
+  });
+});
+
+describe('AO-026 独立レビュー R3: 返却境界に、非 ASCII 始まりの JWT・短いペイロードの JWT・エスケープ引用値の継続行の値を残さない', () => {
+  const HEADER = Buffer.from('{"alg":"HS256"}', 'utf8').toString('base64url');
+  const KANJI_HEADER = Buffer.from('{"名":1,"alg":"HS256"}', 'utf8').toString('base64url');
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R3-1 非 ASCII のキーで始まる JWT ヘッダー（eyL）', input: `build${KANJI_HEADER}.eyJhIjoxfQ.TAILSIGNATURE`, secrets: ['TAILSIGNATURE', 'eyJhIjoxfQ', 'eyLlkI0'] },
+    { name: 'R3-1 非 ASCII のキーで始まる JWT ヘッダー（接頭辞なし）', input: `${KANJI_HEADER}.eyJhIjoxfQ.TAILSIGNATURE`, secrets: ['TAILSIGNATURE', 'eyJhIjoxfQ'] },
+    { name: 'R3-2 ペイロードが e30（{}）の JWT', input: `build${HEADER}.e30.TAILSIGNATURE`, secrets: ['TAILSIGNATURE', 'e30.'] },
+    // 共通の厳密なヘッダー判定は伏せない形でも、返却境界は緩い形（ey[IJKL] + 区画 2 つ）で語ごと伏せる
+    { name: 'R3-1 返却境界の緩い検査: eyL で始まる区画（ヘッダーが JSON でない）', input: 'buildeyLzzzzzzzz.eyJhIjoxfQ.TAILSIGNATURE', secrets: ['TAILSIGNATURE', 'eyJhIjoxfQ'] },
+    { name: 'R3-2 返却境界の緩い検査: ペイロードが 3 文字（e30）', input: 'buildeyJzzzzzzzz.e30.TAILSIGNATURE', secrets: ['TAILSIGNATURE', 'e30.'] },
+    { name: 'R3-6 --password のエスケープ引用値 + CRLF・タブの継続行', input: '--password \\"abc\\"\r\n\tCANARY', secrets: ['abc', 'CANARY'] },
+    { name: 'R3-6 Bearer のエスケープ引用値 + 継続行', input: 'Bearer \\"abc\\"\r\n\tCANARY', secrets: ['abc', 'CANARY'] },
+    { name: 'R3-6 password= のエスケープ引用値 + 継続行', input: 'password=\\"abc\\"\r\n\tCANARY', secrets: ['abc', 'CANARY'] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らず、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assert.ok(!/\[REDACTED(?::[A-Z_]+)?\][A-Za-z0-9_]/.test(text), `${label}: 伏せ字の直後に断片が残る ${JSON.stringify(text)}`);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('hasEmbeddedSecret: 空白を含まない R3-1 / R3-2 の入力を検出する', () => {
+    for (const { name, input } of cases.filter((c) => !/\s/.test(c.input))) assert.equal(hasEmbeddedSecret(input), true, name);
+  });
+
+  it('間引いた組み合わせ網羅は、値の形の全形式を含む（R3-7）', () => {
+    const sampled = [...matrixInputs(40, 7)];
+    const forms = new Set(sampled.map((c) => c.label.slice(c.label.lastIndexOf('/') + 1)));
+    assert.deepEqual([...forms].sort(), MATRIX_VALUE_FORMS.map((f) => f.name).sort());
+  });
+});
+
+describe('AO-026 独立レビュー R4: 返却境界に、main と比べて後退した値（メール・エスケープ深さの違うキー・統合で崩れる引用符）を残さない', () => {
+  const LOCAL_TOKEN = 'ghp' + '_' + '0123456789012345';
+  const AWS_TAIL = 'AKIA' + 'ABCDEFGHIJKL1234';
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R4-1 ローカル部の途中にトークン（包含）', input: `alice${LOCAL_TOKEN}@canary.example`, secrets: ['alice', '0123456789012345', 'canary.example'] },
+    { name: 'R4-1 トークンがドメインへはみ出す（交差）', input: `bob@x.example${AWS_TAIL}`, secrets: ['bob', 'ABCDEFGHIJKL', '1234'] },
+    { name: 'R4-2 エスケープ引用符の直前だけバックスラッシュ 1 個', input: '--password \\"password": CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4-2 開きより閉じが浅い・深い', input: '--token \\\\\\"secret": CANARYZQ \\"apiKey\\\\": TAILZQ', secrets: ['CANARYZQ', 'TAILZQ'] },
+    { name: 'R4-3 Bearer + 引用付きキー', input: 'Bearer password="password": CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4-3 Basic + 引用付きキー', input: 'Basic password="password": CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4-4 引用符で囲まれた Cookie + 引用付きキー', input: '"Cookie: "password": CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4 引用符の消費: スキームの値が Cookie の開き引用符を覆う', input: 'Basic \\"\\"Cookie:\\"CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4 引用符の消費: Cookie の閉じ引用符を内側の Authorization が覆う', input: 'Cookie:"Authorization:"\n"\n"CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4 引用符の消費: キーの閉じ引用符を内側のスキームが覆う', input: 'apikey=\\"token\t\\"\\" CANARYZQ\\"', secrets: ['CANARYZQ'] },
+    { name: 'R4 引用符の消費: キーの引用値が閉じなくなる', input: 'Password="Authorization:Q"\nCANARYZQ', secrets: ['CANARYZQ'] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らず、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+});
+
+describe('AO-026 独立レビュー R5: 返却境界に、ホームパスとトークンの交差・連続する `@` のメールアドレスの値を残さず、伏せ字を分断しない', () => {
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+  // 配布衛生テストが実機のパスとみなさないよう、ホームパスのディレクトリ名は連結で組み立てる
+  const HOME_DIR = 'ho' + 'me';
+  const USERS_DIR = 'Us' + 'ers';
+  const PEM = '-----BEGIN ' + 'PRIVATE KEY-----\nPEMBODYZQ\n-----END ' + 'PRIVATE KEY-----';
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R5-1 Windows のユーザー名にトークン + 後続の文字', input: `C:\\${USERS_DIR}\\alice${GH_TOKEN}_CANARY\\file`, secrets: ['CANARY', '0123456789abcdef'] },
+    { name: 'R5-1 POSIX のユーザー名にトークン + 後続の文字', input: `/${HOME_DIR}/alice${GH_TOKEN}_CANARY/file`, secrets: ['CANARY', '0123456789abcdef'] },
+    { name: 'R5-1 WSL のユーザー名にトークン + 後続の文字', input: `/mn` + `t/c/${USERS_DIR}/alice${GH_TOKEN}_CANARY/file`, secrets: ['CANARY', '0123456789abcdef'] },
+    { name: 'R5-1 ホームパスの直後に PEM', input: `C:\\${USERS_DIR}\\${PEM}`, secrets: ['PEMBODYZQ'] },
+    { name: 'R5-1 空白を含むユーザー名が次のドライブのパスを飲み込む', input: `C:\\${USERS_DIR}\\alice D:\\${USERS_DIR}\\CANARYZQ tail`, secrets: ['CANARYZQ'] },
+    { name: 'R5-2 トークン + `@` + 短いドメイン + `@` + 別のドメイン', input: `${GH_TOKEN}@a.bb@CANARY.org`, secrets: ['CANARY', '0123456789abcdef'] },
+    { name: 'R5-2 メールアドレスの末尾が次の先頭を兼ねる鎖', input: 'alice@a.bb@c.dd@CANARY.org', secrets: ['CANARY', 'alice'] },
+  ];
+
+  const assertIntact = (text: string): void => {
+    const rest = text.replace(/\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g, '');
+    for (const fragment of ['REDACTED', 'API_KEY', 'EMAIL]', 'PRIVATE_KEY', 'HOME']) assert.ok(!rest.includes(fragment), `伏せ字が分断された: ${JSON.stringify(text)}`);
+  };
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らず、伏せ字を分断せず、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assertIntact(text);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('R5-5 `task-proj-<日付>-integration-test.ts` は、`ta[REDACTED:API_KEY].ts` のような断片を残さない（返却境界は main と同じく語ごと伏せるか、そのまま残す）', async () => {
+    const name = 'task-proj-20261219-integration-test.ts';
+    assert.equal(redactText(name), name, '共通の redactText は変えない');
+    const { completed, prior } = await returnedHandoffs([name]);
+    for (const handoff of [completed, prior]) {
+      assert.ok(handoff !== undefined);
+      for (const text of textsOf(handoff).filter((t) => t.includes('task-proj') || t.includes('REDACTED'))) {
+        assert.ok(!/ta\[REDACTED/.test(text), `断片: ${JSON.stringify(text)}`);
+      }
+    }
+  });
+});
+
+describe('AO-026 独立レビュー R6: 返却境界に、メールと UUID・16 進値の交差の値を残さず、大量の JWT でも例外にならない', () => {
+  const UUID_VALUE = 'abcdef12-3456-7890-1234-123456789abc';
+  const HEX_VALUE = 'abcdef12'.repeat(4);
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R6-1 メールのドメインと UUID の先頭が重なる', input: `a@b.cc@host.${UUID_VALUE}`, secrets: ['abcdef12', '3456', '7890', '1234', '123456789abc'] },
+    { name: 'R6-1 メールのドメインと 16 進値が重なる', input: `a@b.cc@host.${HEX_VALUE}`, secrets: ['abcdef12'] },
+    { name: 'R6-1 単独のメールと UUID の交差', input: `a@host.${UUID_VALUE}`, secrets: ['abcdef12', '123456789abc'] },
+    { name: 'R6-1 語の途中に UUID が続く形（語単位の検査でも残さない）', input: `x=a@b.cc@host.${UUID_VALUE};`, secrets: ['abcdef12', '123456789abc'] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らず、伏せ字を分断せず、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          const rest = text.replace(/\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g, '');
+          for (const fragment of ['REDACTED', 'API_KEY', 'EMAIL]', 'UUID]', 'HEX]', 'HOME']) assert.ok(!rest.includes(fragment), `伏せ字が分断された: ${JSON.stringify(text)}`);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('R6-2 大量の JWT を含む自由文（約 4.6 MB）の Handoff を返却境界に通しても、RangeError にならず末尾まで伏せる', async () => {
+    const big = 'eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig '.repeat(130_000);
+    const h = dagHarness({ policy: { ...policy, completionPolicy: 'run-to-completion' } });
+    // 検査量を抑えるため、巨大な自由文は 1 つの欄（decisions）だけに置く
+    h.executor.handler = async (step) => ({ status: 'succeeded', handoff: { ...handoffWith(step.stepId, []), decisions: step.stepId === 's1' ? [big] : [] } });
+    h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+    const started = performance.now();
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+    const elapsed = performance.now() - started;
+    assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+    const text = res.completedHandoffs?.[0]?.handoff.decisions[0] ?? '';
+    assert.ok(text.length > 0 && !text.includes('eyJ'), 'JWT が残った');
+    assert.ok(text.trimEnd().endsWith('[REDACTED:JWT]'), text.slice(-40));
+    assert.ok(elapsed < 10_000, `elapsed ${elapsed.toFixed(0)}ms`);
+    h.storage.close();
+  });
+});
+
+describe('AO-026 独立レビュー R7: 返却境界は、埋め込まれたトークンの置換で語全体を伏せる判定を失わない（main が伏せていた断片を残さない）', () => {
+  const UUID_VALUE = 'abcdef12-3456-7890-1234-123456789abc';
+  const GH_ATTACHED_UUID = `buildghp_${'Z'.repeat(16)}${UUID_VALUE}`;
+  const AKIA_ATTACHED_HEX = `buildAKIA${'Z'.repeat(8)}ABCDEF12${'abcdef12'.repeat(3)}G`;
+  const SK_OUTER_GH = `buildsk-SECRETghp_${'A'.repeat(27)}`;
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R7-1 GitHub トークンに UUID が続く', input: GH_ATTACHED_UUID, secrets: ['3456', '7890', '1234', '123456789abc'] },
+    { name: 'R7-1 AKIA に 16 進値が続く', input: AKIA_ATTACHED_HEX, secrets: ['abcdef12', 'ABCDEF12', 'ZZZZ'] },
+    { name: 'R7-1 外側の sk- の中に GitHub トークン', input: SK_OUTER_GH, secrets: ['SECRET', 'AAAA'] },
+    { name: 'R7-1 接頭辞のない GitHub トークン + UUID（#61 の形も返却境界では残さない）', input: `ghp_${'Z'.repeat(16)}${UUID_VALUE}`, secrets: ['3456', '7890', '1234', '123456789abc'] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値は語全体が [REDACTED] になり、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        // 語全体が 1 つの伏せ字になる（断片が残らない）。種別の表示は、統合した範囲の種別に従う
+        assert.match(handoff.decisions[1] ?? '', /^\[REDACTED(?::[A-Z_]+)?\]$/, `${label}: 語全体を伏せる`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('redactReturnedText: 語の置換は共通の規則の範囲と統合する（先に語を置換して値の文法を変えない）', () => {
+    // `token:` を先に [REDACTED] にすると後続の `one two` が残る（R7-1 の修正方針）。原文の語として範囲を集め、キーの値の規則と統合する
+    for (const input of ['buildtoken="one two"', 'x=buildtoken: "one two" tail', 'buildtoken: \\"one two\\"', 'password="one two" ghp_' + 'Q'.repeat(20)]) {
+      const out = redactReturnedText(input);
+      assert.ok(!/\b(?:one|two)\b/.test(out), `${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+      assert.equal(redactReturnedText(out), out, `冪等 ${JSON.stringify(out)}`);
+    }
+  });
+
+  it('R8-3 範囲の内側の空白で語をつなぐ: 引用値の空白の後ろの断片を、両返却経路で残さない', async () => {
+    for (const input of ["token=' 'tail", "password=' 'tail"]) {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        const out = handoff.decisions[1] ?? '';
+        assert.match(out, /^\[REDACTED(?::[A-Z_]+)?\]$/, `${label}: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+        assert.equal(redactReturnedText(out), out, `${label}: 冪等 ${JSON.stringify(out)}`);
+      }
+    }
+  });
+
+  it('redactReturnedText: 通常の語・ファイル名・識別子は残す', () => {
+    const plain = 'Add redactReturnedText to src/core/orchestrator/dag-runner.ts and run npm test';
+    assert.equal(redactReturnedText(plain), plain);
+  });
+
+  it('R7-2 数 MB の正常な入力（JWT 13 万個・約 4.6MB と混在入力）が、絶対時間の緩い上限内で伏せ終わる', () => {
+    const jwts = 'eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig '.repeat(130_000);
+    const mixed = ('status ok: build passed in src/core/redaction/redact.ts, see docs/specs/AO-004.md and key=value ' + 'x'.repeat(24) + '\n').repeat(30_000);
+    for (const [label, input, limitMs] of [['jwt', jwts, 6_000], ['mixed', mixed, 6_000]] as const) {
+      const started = performance.now();
+      const out = redactReturnedText(input);
+      const elapsed = performance.now() - started;
+      assert.ok(out.length > 0 && !out.includes('eyJ'), label);
+      assert.ok(elapsed < limitMs, `${label}: elapsed ${elapsed.toFixed(0)}ms (${(input.length / 1e6).toFixed(1)}MB)`);
+    }
   });
 });

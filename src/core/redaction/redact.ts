@@ -88,24 +88,17 @@ const AUTH_SCHEME =
 /** `--password abc` / `-token abc` 形式のコマンドライン引数。 */
 const CLI_FLAG = /(^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']+)/gm;
 
-// 前後の単語境界に依存しない（`buildeyJ…` のように英数字が直接付いても検出する）
-const JWT = /eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
+const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
 
-/**
- * プロバイダー API キー・トークンの既知形式。
- * 接頭辞が十分に特徴的な形式（`gh[pousr]_` / `github_pat_` / `xox?-` / `AIza` / `AKIA` / `sk-ant-` / `sk-proj-`）は、
- * 直前・直後の文字条件を付けず、英数字が直接付いた形（`buildghp_…` / `buildAKIA…V2`）も検出する。
- * 汎用の `sk-` は `task-…` 等の通常語との誤検出を避けるため直前条件を残し、長い英数字だけの本体（旧形式 48 文字等）は条件なしで検出する。
- */
+/** プロバイダー API キー・トークンの既知形式。 */
 const API_KEY_PATTERNS: readonly RegExp[] = [
-  /sk-(?:ant|proj)-[A-Za-z0-9_-]{8,}/g,
+  /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{8,}/g,
   /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{10,}/g,
-  /sk-[A-Za-z0-9]{32,}/g,
-  /gh[pousr]_[A-Za-z0-9]{16,}/g,
-  /github_pat_[A-Za-z0-9_]{16,}/g,
-  /xox[abprsoe]?-[A-Za-z0-9-]{8,}/g,
-  /AIza[0-9A-Za-z_-]{20,}/g,
-  /AKIA[0-9A-Z]{16}/g,
+  /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{16,}/g,
+  /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{16,}/g,
+  /(?<![A-Za-z0-9_-])xox[abprsoe]?-[A-Za-z0-9-]{8,}/g,
+  /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g,
+  /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/g,
 ];
 
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;

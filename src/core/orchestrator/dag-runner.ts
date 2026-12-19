@@ -172,18 +172,36 @@ function clip(text: string, max: number): string {
   return line.length <= max ? line : `${line.slice(0, Math.max(0, max - 1))}…`;
 }
 
-/** Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。 */
+const TEST_RESULTS: ReadonlySet<string> = new Set(['pass', 'fail', 'not-run']);
+const REPORT_STATUSES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'blocked', 'needs-input']);
+type HandoffReport = NonNullable<Handoff['report']>;
+
+/**
+ * Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。
+ * executor や `priorHandoffs` の値は実行時に契約検証されないため、既知のフィールドだけを明示的に組み立て直す
+ * （未知フィールドは複製しない。列挙値が契約外なら安全側の値 `not-run` / `failed` に置き換える）。
+ */
 function redactHandoff(handoff: Handoff): Handoff {
+  const texts = (values: unknown): string[] => (Array.isArray(values) ? values.map((v) => redactText(String(v))) : []);
+  const report = handoff.report;
   return {
-    decisions: handoff.decisions.map(redactText),
-    changedFiles: handoff.changedFiles.map(redactText),
-    testResults: handoff.testResults.map((t) => ({
-      command: redactText(t.command),
-      result: t.result,
-      ...(t.evidence === undefined ? {} : { evidence: redactText(t.evidence) }),
+    decisions: texts(handoff.decisions),
+    changedFiles: texts(handoff.changedFiles),
+    testResults: (Array.isArray(handoff.testResults) ? handoff.testResults : []).map((t) => ({
+      command: redactText(String(t.command)),
+      result: TEST_RESULTS.has(t.result) ? t.result : 'not-run',
+      ...(t.evidence === undefined ? {} : { evidence: redactText(String(t.evidence)) }),
     })),
-    unresolved: handoff.unresolved.map(redactText),
-    ...(handoff.report === undefined ? {} : { report: { ...handoff.report, scopeDeviation: handoff.report.scopeDeviation.map(redactText) } }),
+    unresolved: texts(handoff.unresolved),
+    ...(report === undefined || report === null
+      ? {}
+      : {
+          report: {
+            status: (REPORT_STATUSES.has(report.status) ? report.status : 'failed') as HandoffReport['status'],
+            scopeDeviation: texts(report.scopeDeviation),
+            delegationAttempted: report.delegationAttempted === true,
+          },
+        }),
   };
 }
 

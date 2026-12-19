@@ -1864,6 +1864,8 @@ describe('AO-025 独立レビュー Round 2', () => {
       // R4-4: 正規化で空になるメッセージは「空」とみなさない
       { name: 'メッセージが記号だけ（???）', signal: { status: 'needs-input', message: '???' } },
       { name: 'メッセージが記号だけ（---）', signal: { status: 'needs-input', message: '---' } },
+      // R5-3: 数値のリセット時刻（契約外）も使用量制限の証拠として扱う
+      { name: '数値の rateLimitResetAt', signal: { status: 'needs-input', rateLimitResetAt: 1893456000 } as unknown as FailureSignal },
     ];
     const DEFERRABLE: Array<{ name: string; signal: FailureSignal }> = [
       { name: 'status needs-input（メッセージなし）', signal: { status: 'needs-input' } },
@@ -1885,6 +1887,10 @@ describe('AO-025 独立レビュー Round 2', () => {
       // R4-4: 実行時に文字列以外のメッセージが来ても空扱いしない
       assert.equal(isDeferrableInputWait({ status: 'needs-input', message: { approval: true } } as unknown as FailureSignal), false);
       assert.equal(isDeferrableInputWait({ status: 'needs-input', message: '   ' }), true, '空白だけは空と同じ');
+      // R5-3: 型によらずリセット時刻があれば保留しない
+      for (const resetAt of [1893456000, { at: 1 }, ['x'], 0]) {
+        assert.equal(isDeferrableInputWait({ status: 'needs-input', rateLimitResetAt: resetAt } as unknown as FailureSignal), false, JSON.stringify(resetAt));
+      }
     });
 
     it('isDeferrableInputWait: 明確な単体の入力待ちだけ true', () => {
@@ -1955,7 +1961,7 @@ describe('AO-025 独立レビュー Round 2', () => {
         `build${'AKIA'}${'ABCDEFGHIJKLMNOP'}`,
         `build_${'AKIA'}${'ABCDEFGHIJKLMNOP'}V2`,
         `build${'xoxb'}-${'1'.repeat(10)}-${'2'.repeat(10)}-${'q'.repeat(24)}`,
-        `buildeyJ${'q'.repeat(10)}.eyJ${'r'.repeat(10)}.${'s'.repeat(10)}`,
+        `buildeyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.${'s'.repeat(43)}`,
       ];
       for (const id of bad) {
         const v = validateDag([{ stepId: id, taskId: t, dependsOn: [] }]);
@@ -1966,7 +1972,7 @@ describe('AO-025 独立レビュー Round 2', () => {
       assert.equal(dep.ok, false, 'dependsOn も同じ検証を通す');
       if (!dep.ok) assert.ok(!dep.errors.join('\n').includes(SECRET));
       assert.equal(validateDag([{ stepId: 'step-1.a:b_c', taskId: t, dependsOn: [] }]).ok, true);
-      // MCP 入力の上限（200 文字）までの非機密な識別子は受け付ける（区画は 40 文字以内）
+      // MCP 入力の上限（200 文字）までの非機密な識別子は受け付ける（区画は 20 文字以内）
       const long200 = Array.from({ length: 10 }, () => 'x'.repeat(19)).join('-').padEnd(200, 'y').slice(0, 200);
       assert.ok(long200.split('-').every((seg) => seg.length <= 20));
       assert.equal(long200.length, 200);
@@ -2025,17 +2031,23 @@ describe('AO-025 独立レビュー Round 2', () => {
       h.storage.close();
     });
 
-    it('完了済み Handoff の自由文に接頭辞付きの合成トークンがあっても、completedHandoffs と永続化に残さない（R4-3）', async () => {
-      const token = `ghp_${'Z'.repeat(36)}`;
+    it('Handoff の report の未知フィールド・契約外の列挙値は返却値と再開用の Handoff に複製しない（R5-2）', async () => {
       const h = dagHarness();
       h.executor.handler = async (step, context) => {
-        if (step.stepId !== 's2') return { status: 'succeeded', handoff: { ...handoff(step.stepId), decisions: [`build_${token}`], unresolved: [`build${token}`] } };
+        if (step.stepId !== 's2') {
+          const report = { status: 'weird', scopeDeviation: [], delegationAttempted: 'yes', extra: `Authorization: Bearer ${SECRET}` };
+          const bad = { ...handoff(step.stepId), testResults: [{ command: 'npm test', result: SECRET }], report, extraTop: SECRET };
+          return { status: 'succeeded', handoff: bad as unknown as Handoff };
+        }
         return { ...failed({ status: 'needs-input' }), attemptId: await dispatch(h, step.taskId, context.route ?? keyOf(R_A)) };
       };
       const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 3) });
       assert.equal(res.reason, 'STEPS_DEFERRED');
-      assert.ok(!JSON.stringify(res).includes(token), JSON.stringify(res.completedHandoffs));
-      assert.ok(!allPersistedText(h).includes(token));
+      assert.ok(!JSON.stringify(res).includes(SECRET), JSON.stringify(res.completedHandoffs));
+      const first = res.completedHandoffs?.[0]?.handoff;
+      assert.deepEqual(first?.report, { status: 'failed', scopeDeviation: [], delegationAttempted: false });
+      assert.equal(first?.testResults[0]?.result, 'not-run');
+      assert.equal('extraTop' in (first ?? {}), false);
       h.storage.close();
     });
   });

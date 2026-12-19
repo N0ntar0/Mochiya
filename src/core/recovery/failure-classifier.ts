@@ -250,7 +250,8 @@ export function isDeferrableInputWait(signal: FailureSignal): boolean {
   const message = normalizePhrase(rawMessage);
   if (rawMessage !== '' && message === '') return false;
 
-  if (typeof signal.rateLimitResetAt === 'string' && signal.rateLimitResetAt !== '') return false;
+  // 型によらず、何らかのリセット時刻が指定されていれば使用量制限の証拠として保留しない（数値の Unix 時刻なども含む）
+  if (signal.rateLimitResetAt !== undefined && signal.rateLimitResetAt !== null && signal.rateLimitResetAt !== '') return false;
   if (status !== '' && !PURE_INPUT_STATUSES.has(status)) return false;
   if (code !== '' && !PURE_INPUT_CODES.has(code)) return false;
   if (status === '' && code === '') return false;

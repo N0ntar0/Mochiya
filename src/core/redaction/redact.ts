@@ -8,6 +8,9 @@
  * - 呼び出し元の識別子（冪等キー等）は不可逆ハッシュにして一意性だけを残す。
  * - 永続化するレコードはホワイトリスト方式で整形し、生 stderr や未許可のエラーオブジェクトを通さない。
  * - 伏せ字化は冪等（二重に適用しても結果が変わらない）。過剰な伏せ字化は許容し、取りこぼしを許容しない。
+ * - 既知のトークン形式は直前・直後の文字を条件にせず（`build_ghp_…` も伏せる）、全形式の一致範囲を集めて統合してから一括で置換する
+ *   （順に置換すると入れ子の形式で断片が残る）。誤検出は、形式ごとの接頭辞・長さ・JWT ヘッダーのデコードで抑える（AO-026）。
+ * - 自由文の走査は入力長に対して線形時間で終わらせる（64 KiB 程度の入力で 2 乗時間になる正規表現を使わない）。
  */
 import { createHash } from 'node:crypto';
 import { formatSafeConfigIssues, safeConfigIssuesOf } from '../config/config-error.ts';
@@ -48,6 +51,18 @@ export function isSensitiveKey(key: string): boolean {
   return SENSITIVE_KEY_TOKENS.some((token) => normalized.includes(token));
 }
 
+/**
+ * 自由文中の `key=value` / `key: value` 用のキー判定。`isSensitiveKey` に加えて、`token` / `bearer` / `pwd` で終わるキー
+ * （`buildtoken` / `csrf-token` / `githubBearer`）も秘密キーとみなす。構造化データのキー（`maxToken` 等の数値項目を含む）には使わない。
+ * 過剰な伏せ字化（`max_token: 10` 等）は許容し、取りこぼしを許容しない。
+ */
+function isSensitiveTextKey(key: string): boolean {
+  if (isSensitiveKey(key)) return true;
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+  for (const exact of SENSITIVE_EXACT_KEYS) if (normalized.endsWith(exact)) return true;
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // 自由文の伏せ字化
 // ---------------------------------------------------------------------------
@@ -55,8 +70,8 @@ export function isSensitiveKey(key: string): boolean {
 const PEM_BLOCK =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g;
 
-/** `scheme://user:pass@host` の認証情報部分。 */
-const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)([^\s/:@]+):([^\s/@]+)@/gi;
+/** `://` の直後に続く `user:pass@`（`scheme://user:pass@host` の認証情報部分）。スキームの側は `redactUrlUserinfo` が線形時間で探す。 */
+const URL_USERINFO_AT = /[^\s/:@]+:[^\s/@]+@/y;
 
 /** 行頭のヘッダー風 `Name:` 接頭辞。名前が秘密キーのときだけ値を読む（非秘密行の未閉引用符で後続行を飛ばさない）。 */
 const HEADER_PREFIX = /^([ \t]*)([A-Za-z][A-Za-z0-9_-]*)([ \t]*:[ \t]*)/gm;
@@ -81,27 +96,132 @@ const INLINE_COOKIE =
 /**
  * `Bearer` / `Basic` / `Token` スキーム。引用符付き（複数行・多重エスケープ・小文字スキーム含む）・単独の値・
  * 改行で折り返された継続トークンを伏せる。未引用の `basic` / `token` 小文字は英文との衝突を避け、ヘッダー規則が担う。
+ * 直前に英数字が付いた形（`buildBearer demo`）も対象にするため語境界は要求しない（過剰な伏せ字化は許容する）。
  */
 const AUTH_SCHEME =
-  /\b(?:([Bb][Ee][Aa][Rr][Ee][Rr]|Basic|BASIC|Token|TOKEN)([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;()<>]{3,}(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*)|([Bb][Aa][Ss][Ii][Cc]|[Tt][Oo][Kk][Ee][Nn])([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))/g;
+  /(?:([Bb][Ee][Aa][Rr][Ee][Rr]|Basic|BASIC|Token|TOKEN)([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s"'`,;()<>]{3,}(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*)|([Bb][Aa][Ss][Ii][Cc]|[Tt][Oo][Kk][Ee][Nn])([ \t]+)(\\+["'][\s\S]*?\\+["']|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'))/g;
 
 /** `--password abc` / `-token abc` 形式のコマンドライン引数。 */
 const CLI_FLAG = /(^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']+)/gm;
 
-const JWT = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g;
-
-/** プロバイダー API キー・トークンの既知形式。 */
-const API_KEY_PATTERNS: readonly RegExp[] = [
-  /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{8,}/g,
+/**
+ * 既知のトークン形式。いずれも直前の文字を条件にしない（`build_ghp_…` のように英数字が直接付いた形も伏せる）。
+ * 一致範囲は未置換の原文に対してすべて集め、重なる範囲を統合してから一括で置換する（`redactKnownTokens`）。
+ * 形式を足すときは、実在する形式の接頭辞と長さに基づき、通常の識別子・ファイル名と衝突しない範囲に絞る。
+ */
+const TOKEN_PATTERNS: readonly RegExp[] = [
+  // Anthropic: `sk-ant-api03-…`。接頭辞が固有なので前後を問わない
+  /sk-ant-[A-Za-z0-9_-]{8,}/g,
+  // OpenAI のプロジェクト・サービスアカウント・管理キー。`risk-admin-panel` 等との衝突を避け、先頭 60 文字以内に数字を含み 20 文字以上のものに限る
+  /sk-(?:proj|svcacct|admin)-(?=[A-Za-z0-9_-]{0,60}[0-9])[A-Za-z0-9_-]{20,}/g,
+  // 汎用 `sk-`: 単独の語として現れるときは 10 文字以上（従来どおり）。
   /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{10,}/g,
-  /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{16,}/g,
-  /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{16,}/g,
-  /(?<![A-Za-z0-9_-])xox[abprsoe]?-[A-Za-z0-9-]{8,}/g,
-  /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g,
-  /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/g,
+  // 英数字が直接付いた旧形式（`sk-` + 48 文字程度のランダムな英数字）。`task-implementation-plan` や `task-<16 進の ID>` 等を壊さないよう、
+  // 区切りを含まず、先頭 60 文字以内に数字・大文字・小文字をすべて含む 32 文字以上に限る
+  /sk-(?=[A-Za-z0-9]{0,60}[0-9])(?=[A-Za-z0-9]{0,60}[A-Z])(?=[A-Za-z0-9]{0,60}[a-z])[A-Za-z0-9]{32,}/g,
+  /gh[pousr]_[A-Za-z0-9]{16,}/g,
+  /github_pat_[A-Za-z0-9_]{16,}/g,
+  /xox[abprsoe]?-[A-Za-z0-9-]{8,}/g,
+  /AIza[0-9A-Za-z_-]{20,}/g,
 ];
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+/** AKIA は固定長のため、先頭が重なる形（`AKIAAKIA…`）の取りこぼしを避けるよう先読みで全開始位置を列挙する。 */
+const AKIA_AT = /(?=(AKIA[0-9A-Z]{16}))/g;
+
+/** デコードした JWT ヘッダーの先頭（`{"alg":` / `{"typ":` / `{"kid":` 等。最初のキーまでを見る）。 */
+const JWT_HEADER_DECODED = /^\{"[A-Za-z0-9_$.-]{1,24}"\s*:/;
+/** ヘッダーの判定に使う先頭の文字数（デコードして最初のキーまで読めれば足りる。長いヘッダーでも検査量を一定にする）。 */
+const JWT_HEADER_PROBE = 48;
+
+type TokenRange = { start: number; end: number; jwt: boolean };
+
+function isBase64UrlCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 45;
+}
+
+/** `text[start..end)` が JWT ヘッダー（`eyJ` + base64url で、デコードすると `{"<キー>":` で始まる）か。 */
+function isJwtHeader(text: string, start: number, end: number): boolean {
+  if (end - start < 3 + 4) return false;
+  const probe = text.slice(start, Math.min(end, start + JWT_HEADER_PROBE));
+  return JWT_HEADER_DECODED.test(Buffer.from(probe, 'base64url').toString('latin1'));
+}
+
+/**
+ * JWT（`ヘッダー.ペイロード.署名`）の範囲を線形時間で列挙する。ヘッダーは base64url の区画（直前に英数字が付いていてもよい）の
+ * 末尾側にある `eyJ` から始まる部分で、`isJwtHeader` を満たすものに限る（`keyJsonParser.test.ts` のような名前を JWT とみなさない）。
+ * 区画は高々 3 回しか読まず、1 区画内の `eyJ` ごとの判定は先頭の一定長だけを見る。
+ */
+function findJwtRanges(text: string): TokenRange[] {
+  const n = text.length;
+  const ranges: TokenRange[] = [];
+  const segmentEnd = (from: number): number => {
+    let i = from;
+    while (i < n && isBase64UrlCode(text.charCodeAt(i))) i += 1;
+    return i;
+  };
+  let i = 0;
+  while (i < n) {
+    if (!isBase64UrlCode(text.charCodeAt(i))) {
+      i += 1;
+      continue;
+    }
+    const headEnd = segmentEnd(i);
+    const payloadStart = headEnd + 1;
+    const payloadEnd = text.charCodeAt(headEnd) === 46 ? segmentEnd(payloadStart) : -1;
+    if (payloadEnd - payloadStart >= 4 && text.charCodeAt(payloadEnd) === 46) {
+      const signatureEnd = segmentEnd(payloadEnd + 1);
+      let found = -1;
+      for (let p = i; p + 2 < headEnd && found === -1; p += 1) {
+        if (text.charCodeAt(p) === 101 /* e */ && text.charCodeAt(p + 1) === 121 /* y */ && text.charCodeAt(p + 2) === 74 /* J */ && isJwtHeader(text, p, headEnd)) found = p;
+      }
+      if (found !== -1) {
+        ranges.push({ start: found, end: signatureEnd, jwt: true });
+        i = signatureEnd;
+        continue;
+      }
+    }
+    i = headEnd;
+  }
+  return ranges;
+}
+
+/**
+ * 既知のトークン形式を伏せる。全形式の一致範囲を未置換の原文に対して集め、重なる（または隣り合う）範囲を統合してから
+ * 一括で置換する。形式ごとに順に置換すると、内側の形式（`ghp_`）が先に置換されて外側の形式（`github_pat_…`）の一部が断片として残るため。
+ */
+function redactKnownTokens(text: string): string {
+  const ranges: TokenRange[] = findJwtRanges(text);
+  for (const pattern of TOKEN_PATTERNS) {
+    for (const match of text.matchAll(pattern)) ranges.push({ start: match.index, end: match.index + match[0].length, jwt: false });
+  }
+  for (const match of text.matchAll(AKIA_AT)) ranges.push({ start: match.index, end: match.index + (match[1] ?? '').length, jwt: false });
+  if (ranges.length === 0) return text;
+
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+  let out = '';
+  let cursor = 0;
+  let current: TokenRange | undefined;
+  const flush = (): void => {
+    if (current === undefined) return;
+    out += text.slice(cursor, current.start) + (current.jwt ? '[REDACTED:JWT]' : '[REDACTED:API_KEY]');
+    cursor = current.end;
+  };
+  for (const range of ranges) {
+    if (current !== undefined && range.start <= current.end) {
+      // 統合後の種別（`[REDACTED:JWT]` / `[REDACTED:API_KEY]`）は、より広く覆う側に合わせる
+      const wider = range.end - range.start > current.end - current.start;
+      current = { start: current.start, end: Math.max(current.end, range.end), jwt: wider ? range.jwt : current.jwt };
+      continue;
+    }
+    flush();
+    current = { ...range };
+  }
+  flush();
+  return out + text.slice(cursor);
+}
+
+/** メールアドレスの `@` の直後（ドメイン部分）。ローカル部は `redactEmails` が線形時間で探す。 */
+const EMAIL_DOMAIN_AT = /[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/y;
 
 /** ユーザーホーム配下のパス（ユーザー名を含む接頭辞を `<HOME>` に置換する）。 */
 const WSL_WINDOWS_HOME = /(?<![A-Za-z0-9_.-])\/mnt\/[A-Za-z]\/Users\/[^/\s"'`]+/gi;
@@ -137,6 +257,70 @@ function isIdentChar(code: number): boolean {
 
 function isWordChar(code: number): boolean {
   return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+function isLetterCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isSchemeChar(code: number): boolean {
+  return isLetterCode(code) || (code >= 48 && code <= 57) || code === 43 || code === 45 || code === 46;
+}
+
+function isEmailLocalChar(code: number): boolean {
+  return isWordChar(code) || code === 46 || code === 37 || code === 43 || code === 45;
+}
+
+/**
+ * `scheme://user:pass@host` の認証情報を `[REDACTED]` にする。`://` を起点に左右を読むため、長い英数字の連続でも線形時間で終わる
+ * （スキームの先頭を各位置から試す正規表現は、区切りの多い長い入力で 2 乗時間になる）。
+ */
+function redactUrlUserinfo(text: string): string {
+  let out = '';
+  let cursor = 0;
+  let sep = text.indexOf('://');
+  while (sep !== -1) {
+    let runStart = sep;
+    while (runStart > cursor && isSchemeChar(text.charCodeAt(runStart - 1))) runStart -= 1;
+    // スキームは英字で始まり、直前が語の文字でない位置（`\b`）から数える。最も左の候補を採る
+    let schemeStart = runStart;
+    while (schemeStart < sep && !(isLetterCode(text.charCodeAt(schemeStart)) && (schemeStart === 0 || !isWordChar(text.charCodeAt(schemeStart - 1))))) schemeStart += 1;
+    if (schemeStart < sep) {
+      URL_USERINFO_AT.lastIndex = sep + 3;
+      const userinfo = URL_USERINFO_AT.exec(text)?.[0];
+      if (userinfo !== undefined) {
+        out += `${text.slice(cursor, sep + 3)}${REDACTED}@`;
+        cursor = sep + 3 + userinfo.length;
+        sep = text.indexOf('://', cursor);
+        continue;
+      }
+    }
+    sep = text.indexOf('://', sep + 3);
+  }
+  return out + text.slice(cursor);
+}
+
+/** メールアドレスを `[REDACTED:EMAIL]` にする。`@` を起点に左右を読むため、長い英数字の連続でも線形時間で終わる。 */
+function redactEmails(text: string): string {
+  let out = '';
+  let cursor = 0;
+  let at = text.indexOf('@');
+  while (at !== -1) {
+    let start = at;
+    while (start > cursor && isEmailLocalChar(text.charCodeAt(start - 1))) start -= 1;
+    if (start < at) {
+      EMAIL_DOMAIN_AT.lastIndex = at + 1;
+      const domain = EMAIL_DOMAIN_AT.exec(text)?.[0];
+      if (domain !== undefined) {
+        out += `${text.slice(cursor, start)}[REDACTED:EMAIL]`;
+        cursor = at + 1 + domain.length;
+        at = text.indexOf('@', cursor);
+        continue;
+      }
+    }
+    at = text.indexOf('@', at + 1);
+  }
+  return out + text.slice(cursor);
 }
 
 /** 位置 `pos` が JSON エスケープ空白（`\n`, `\r`, `\t`, `\u0009`/`000a`/`000d`/`0020`、多重 `\` 含む）なら終端位置を、違えば -1 を返す。 */
@@ -267,7 +451,7 @@ function redactKeyValues(text: string): string {
           let keyEnd = bs + 1;
           while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
           const maybeKey = text.slice(bs, keyEnd);
-          if (isSensitiveKey(maybeKey)) {
+          if (isSensitiveTextKey(maybeKey)) {
             const sepPos = skipSpaceOrEscapedSpace(text, keyEnd);
             if (sepPos < n && (text[sepPos] === ':' || text[sepPos] === '=')) {
               const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
@@ -315,7 +499,7 @@ function redactKeyValues(text: string): string {
         continue;
       }
       const key = text.slice(keyStart, keyEnd);
-      if (!isSensitiveKey(key)) {
+      if (!isSensitiveTextKey(key)) {
         i = afterClose;
         continue;
       }
@@ -355,7 +539,7 @@ function redactKeyValues(text: string): string {
       }
       const afterClose = keyEnd + 1;
       const key = text.slice(keyStart, keyEnd);
-      if (!isSensitiveKey(key)) {
+      if (!isSensitiveTextKey(key)) {
         i = afterClose;
         continue;
       }
@@ -389,7 +573,7 @@ function redactKeyValues(text: string): string {
         continue;
       }
       const key = text.slice(i, keyEnd);
-      if (!isSensitiveKey(key)) {
+      if (!isSensitiveTextKey(key)) {
         i = keyEnd;
         continue;
       }
@@ -426,7 +610,7 @@ function redactHeaderLines(text: string): string {
   for (const match of text.matchAll(HEADER_PREFIX)) {
     const [whole, , name = ''] = match;
     const valueStart = match.index + whole.length;
-    if (match.index < cursor || !isSensitiveKey(name)) continue;
+    if (match.index < cursor || !isSensitiveTextKey(name)) continue;
     HEADER_VALUE_AT.lastIndex = valueStart;
     const value = HEADER_VALUE_AT.exec(text)?.[0];
     if (value === undefined || value.trim() === '' || isFullyRedactedValue(value)) continue;
@@ -441,7 +625,7 @@ export function redactText(text: string): string {
   let out = text;
 
   out = out.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
-  out = out.replace(URL_USERINFO, `$1${REDACTED}@`);
+  out = redactUrlUserinfo(out);
 
   // 引用符付き複数行 Bearer/Basic/Token（小文字スキーム含む）および Authorization ヘッダーを先に処理する（H1）
   out = out.replace(AUTH_HEADER, (match, name: string, sep: string, value: string) => {
@@ -468,16 +652,15 @@ export function redactText(text: string): string {
   });
 
   out = out.replace(CLI_FLAG, (match, pre: string, flag: string, space: string, value: string) => {
-    if (!isSensitiveKey(flag)) return match;
+    if (!isSensitiveTextKey(flag)) return match;
     return `${pre}${flag}${space}${maskValue(value)}`;
   });
 
   out = redactKeyValues(out);
 
-  out = out.replace(JWT, '[REDACTED:JWT]');
-  for (const pattern of API_KEY_PATTERNS) out = out.replace(pattern, '[REDACTED:API_KEY]');
+  out = redactKnownTokens(out);
 
-  out = out.replace(EMAIL, '[REDACTED:EMAIL]');
+  out = redactEmails(out);
 
   out = out.replace(WSL_UNC_HOME, '<HOME>');
   out = out.replace(WSL_WINDOWS_HOME, '<HOME>');

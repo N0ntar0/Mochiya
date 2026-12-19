@@ -1,7 +1,7 @@
 # Mochiya | GitHub Issue 索引・ロードマップ
 
 > **仕様正本は [GitHub Issues](https://github.com/N0ntar0/Mochiya/issues) です。**
-> 本ファイルは、論理 ID（`AO-001`〜`AO-025`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
+> 本ファイルは、論理 ID（`AO-001`〜`AO-026`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
 
 ## ドキュメントの役割分担
 
@@ -15,7 +15,7 @@
 
 ---
 
-## Issue 一覧（AO-001〜AO-024）
+## Issue 一覧（AO-001〜AO-026）
 
 | 論理 ID | GitHub Issue | Milestone | 状態 | 依存 | 主な関連文書 |
 |---|---|---|---|---|---|
@@ -44,6 +44,7 @@
 | **AO-023** | [#38 CLI に report / status コマンドを追加（完了の確定を CLI から行う）](https://github.com/N0ntar0/Mochiya/issues/38) | Phase 3 - Autonomous Execution（Closed） | Closed | #27（関連） | — |
 | **AO-024** | [#41 Antigravity を委譲可能にする（login --status による認証方式確認・モデルと quotaGroup の対応付け）](https://github.com/N0ntar0/Mochiya/issues/41) | Phase 3 - Autonomous Execution（Closed） | Closed | #22, #26（関連） | — |
 | **AO-025** | [#57 完遂ポリシー：最初の範囲承認 1 回で最後までやり切る（run-to-completion 既定・保留と継続）](https://github.com/N0ntar0/Mochiya/issues/57) | Phase 3 - Autonomous Execution | Open | #10（関連）, #4（関連）, #59（関連） | [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md), [AO-001 SHOULD-5](docs/specs/AO-001-design-principles.md), [phase1-skill-guide.md](docs/manual/phase1-skill-guide.md) |
+| **AO-026** | [#59 redactText：英数字が直接付いた既知トークンの検出と、置換順序による部分漏洩の防止](https://github.com/N0ntar0/Mochiya/issues/59) | Phase 3 - Autonomous Execution | Open | #57（関連・PR #58 の独立レビュー R4-3 / R5-1 / R5-5 / R9 由来） | [redact.ts](src/core/redaction/redact.ts), [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md) |
 
 ---
 
@@ -63,7 +64,7 @@ Phase 1 (Closed): #4 [AO-004] / #5 [AO-005] → #6 [AO-006] (Skill MVP 実用開
 Phase 2A (Closed): #7 [AO-007] (Controller Core・永続化・状態管理 + CI / AGENTS.md)
 Phase 2B (Closed): #8 [AO-008] (Quota Manager・Model Router・原子予約)
 Phase 2C (Closed): #9 [AO-009] (MCP・CLI・T3 Adapter)
-Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正・Closed) / #35 [AO-021] (Closed) / #37 [AO-022] (Closed) / #38 [AO-023] (Closed) / #41 [AO-024] (Closed) / #57 [AO-025] (完遂ポリシー) / #11 [AO-011] (任意 Workflows)
+Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正・Closed) / #35 [AO-021] (Closed) / #37 [AO-022] (Closed) / #38 [AO-023] (Closed) / #41 [AO-024] (Closed) / #57 [AO-025] (完遂ポリシー) / #59 [AO-026] (redactText の埋め込みトークン検出) / #11 [AO-011] (任意 Workflows)
 Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用・Closed) → #13 [AO-013] (任意自動最適化・仕様のみ Closed)
 Phase 5:          #14 [AO-014] (インストール・汎用化・Closed) → #15 [AO-015]（Public化準備・Closed）
 ```

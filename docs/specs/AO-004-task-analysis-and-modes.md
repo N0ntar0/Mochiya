@@ -177,7 +177,8 @@
 5. complexity ≥ 4（2〜4 を満たさず単体が最善）     → Mode B
 6. それ以外                                         → Mode A
    ※ 見積り所要時間 > maxRunMinutes の場合は、単一の連続実行にせずチェックポイント分割
-     （順次の Mode C）または明示的な長期設定を要求する。
+     （順次の Mode C）または明示的な長期設定を要求する。分割は**状態の保存と理由の記録だけ**で、
+     ユーザー確認のための停止を伴わない（`completionPolicy: run-to-completion`、§4.7。Mode E の分割は承認付き）。
 ```
 
 - `economy` / `quality` 修飾子は 5・6 の境界と 4 の純利益閾値のみを動かす（§6）。1 の Mode E と §4.4 の抑止は動かせない。
@@ -249,11 +250,43 @@ planDemandUpper(pool) =
 | 並列を超える単位数 | 上限に収まるよう波（wave）に分けて順次起動する |
 | パケットの内容 | 目的・仕様参照・決定事項・対象ファイル・禁止事項・完了条件のみ。**親の全履歴を渡さない**（§7.3） |
 
+### 4.7 完遂ポリシー（`completionPolicy`、AO-025）
+
+着手後に作業が細かく区切れ、そのたびにユーザー確認で止まって完遂率が下がることを避けるため、既定の進め方を「**最初に 1 回だけ範囲の承認を取り、その範囲内は最後までやり切る**」にする。値は `policies.yaml` の `completionPolicy`（`PolicyConfig`）と `ExecutionModeDecision.completionPolicy` に置く。
+
+| 値 | 意味 |
+|---|---|
+| `run-to-completion`（**既定**） | 本節の規則で最後まで進める |
+| `stepwise` | 従来の挙動。最初の停止（確認・保留可能な停止を含む）で全体を止める。チェックポイントごとの確認も従来どおり |
+
+`run-to-completion` の規則:
+
+1. **最初の範囲承認は 1 回だけ**。Mode B / C / D は着手時に計画を 1 回だけ示す。計画には**作業範囲・PR（変更）の単位の分け方・自律的に進めること・停止条件（本節 5）**を含める。承認後、その範囲内では途中で確認を取らない。Mode A は承認なしで実行する。**Mode E は従来どおり `G-PLAN` / `G-OPERATE` / `G-RESULT` を維持**し、本ポリシーで増減しない（`approvalGates` は `completionPolicy` と独立。I9 はそのまま成立する）。
+2. **チェックポイントは保存のみ**。`maxRunMinutes` 超過による分割（§4.2）・モード遷移（§5）で取るチェックポイントは、状態の保存と理由の記録だけを行い、ユーザー確認のための停止を伴わない。ただし §5 の「昇格（リスク）」「範囲拡大（`excludedPaths`）」は停止条件（本節 5）であり、Mode E のフェーズ分割は従来どおり承認付き。
+3. **まとめて実行**。同一 Issue・受入条件にかかる関連作業は、1 回の実行・同じ承認範囲で扱い、細切れの単位ごとに停止しない。
+4. **保留と継続**（Phase 2 の dag-runner。Phase 1 は助言）。保留可能な停止を起こしたステップは、**そのステップとその推移的な依存先だけ**を保留し、依存しないステップは最後まで進める。最後に、保留一覧（ステップ ID と固定の理由コード。伏せ字化済み）を付けて Run を `PAUSED` にする。
+   - **保留可能な停止は `INPUT_REQUIRED`（そのステップだけの入力・権限待ち）のみ**。理由コードは `INPUT_REQUIRED`（原因のステップ）と `BLOCKED_BY_DEFERRED`（保留ステップの推移的依存先）。範囲は保守的に保ち、追加するときは本節と実装の JSDoc に理由を記録する。
+   - 保留ステップが 1 つでもあれば、**`G-RESULT` も品質ゲートも評価しない**（全ステップ完了時だけ従来どおり評価する）。再開は `PAUSED → REPLAN` を経由し、完了済みステップを `completedStepIds` として渡して保留ステップだけを再実行する。
+   - 保留一覧を永続化する記録（チェックポイントの reason / summary）には、固定ラベルと件数だけを入れ、`redactText` を通す。
+5. **固定の停止条件**。次の場合**だけ**、`run-to-completion` でも即座に全体を停止して報告・確認する（保留ではない）。
+   - 使用量・課金が不明または不足（`NO_SAFE_SUBSCRIPTION_POOL` / `FAILOVER_UNAVAILABLE`）
+   - グローバル設定の変更
+   - 秘密情報への接触
+   - 承認範囲外・破壊的・外部への操作（`G-OPERATE`、`excludedPaths`、`push` / `deploy`）
+   - ユーザーが判断すべき仕様の決定
+   - 高リスク要素の判明（Mode E への昇格）
+   - attempt 上限の超過（`RETRY_LIMIT_EXCEEDED` / `MODE_TRANSITION_REJECTED`）
+   - 承認ゲート（`APPROVAL_REQUIRED` / `APPROVAL_REJECTED`）
+   - 実装側の安全系の停止: `DELEGATION_AUDIT_VIOLATION` / `QUALITY_GATE_FAILED` / `STEP_OUTCOME_UNKNOWN` / `AWAITING_TERMINATION` / `STEP_CANCELLED` / `FAILURE_INSPECT` / `STEP_FAILED`
+6. **最後にまとめて報告**。保留項目と停止理由は途中で都度尋ねず、最後に 1 回まとめて報告する（SKILL.md §9 の `次:` 行）。
+
+**緩めないもの**: 承認ゲート、課金（`allowPaidApi: false`・`unknown` 除外）、品質下限・独立レビュー、Mode D 抑止（§4.4）、並列・再委譲・attempt の上限は、`completionPolicy` のどちらの値でも変わらない。`stepwise` へ戻す（より厳しくする）方向は常に許可され、`completionPolicy` を書き換えても他の制約は緩まない。
+
 ---
 
 ## 5. モード遷移（途中変更）
 
-遷移は常に**チェックポイント**（変更中の作業の保存・理由の記録）を伴い、作業を破棄しない（AO-001 MUST-3）。親の実行中ターンのモデル変更は前提にせず、遷移は「次の作業単位の開始」または「アイドル化後の再開」で行う（[entrypoint.md](../research/entrypoint.md)）。遷移も 1 回の再計画（attempt）として数え、初期上限（総 attempt 4、モデル変更 2、同一失敗の再試行 1）に服する（`REQUIREMENTS.md` §8）。
+遷移は常に**チェックポイント**（変更中の作業の保存・理由の記録）を伴い、作業を破棄しない（AO-001 MUST-3）。`completionPolicy: run-to-completion`（§4.7）では、チェックポイントは**保存と理由の記録のみ**で、ユーザー確認のための停止を伴わない（停止するのは下表で承認が「必須」の遷移と §4.7 の固定停止条件だけ。Mode E のフェーズ分割は従来どおり承認付き）。親の実行中ターンのモデル変更は前提にせず、遷移は「次の作業単位の開始」または「アイドル化後の再開」で行う（[entrypoint.md](../research/entrypoint.md)）。遷移も 1 回の再計画（attempt）として数え、初期上限（総 attempt 4、モデル変更 2、同一失敗の再試行 1）に服する（`REQUIREMENTS.md` §8）。
 
 | 種別 | トリガー | 遷移 | 承認 |
 |---|---|---|---|
@@ -452,6 +485,7 @@ interface ExecutionModeDecision {
   concurrency: { maxChildren: 2 | 3; plannedPeak: number; reviewerCounted: true };
   requiredReview: 'none' | 'self' | 'independent';
   approvalGates: ApprovalGateId[];
+  completionPolicy: 'run-to-completion' | 'stepwise';   // §4.7。approvalGates を増減しない
   environment: ExecutionEnvironment;
   enforcement: { level: 'advisory' | 'enforced'; unenforced: string[] };
   transitions: { from: ExecutionMode; to: ExecutionMode; reason: string; at: string }[];
@@ -519,6 +553,7 @@ interface Handoff {
 | I8 | `modifier === 'plan'` または `'review'` ならば編集を伴う単位を含まない |
 | I9 | `risk.level ∈ {high, critical}` ならば `requiredReview === 'independent'` かつ `approvalGates` に `G-RESULT` を含む。`critical` は加えて `G-PLAN` を含む |
 | I10 | 秘密情報・環境変数の値・認証情報を、いずれのフィールドにも含めない（AO-001 MUST-5） |
+| I11 | `completionPolicy` は `run-to-completion` / `stepwise` のみ。値によって `approvalGates`・`requiredReview` を変えない（I9 を緩めない。Mode A は承認なし・Mode E は従来ゲートを維持する。値の検証はスキーマ、ゲート不変は Mode Planner の回帰テストで担保） |
 
 ### 7.3 ハンドオフ契約
 
@@ -604,6 +639,8 @@ modePolicy:
   minEffortByComplexity: { 1: low, 2: low, 3: medium, 4: high, 5: high }
 ```
 
+完遂ポリシーは `modePolicy` ではなく `policies.yaml` の最上位に置く: `completionPolicy: run-to-completion  # run-to-completion | stepwise（既定 run-to-completion。§4.7）`。不正値は設定検証で拒否する。`stepwise` は従来の挙動に戻す（より厳しい）方向なので、上書きは常に許可する。
+
 ---
 
 ## 8. 非目標と強制境界（Phase 1 と Phase 2）
@@ -634,6 +671,7 @@ modePolicy:
 | スキーマ検証 | **助言**: Skill の自己検証（§7.2 の I1–I10） | **強制**: Zod 検証、不正入力の拒否 | — |
 | モード遷移（§5） | **手動**: チェックポイントと再分析 | **強制**: `REPLAN` 状態、attempt 上限の永続カウント | 初期上限は §5 |
 | 決定ログ | 会話内の要約（候補・除外理由・抑止コード・根拠） | SQLite の決定ログ（秘密値の非保存を検証） | — |
+| 完遂ポリシー（§4.7） | **助言**: 親が最初の範囲承認 1 回の後は固定停止条件まで確認を取らず、保留項目を最後にまとめて報告する | **強制**: dag-runner が保留可能な停止（`INPUT_REQUIRED`）のステップと依存先だけを保留し、安全系の停止は即座に全体停止。保留があれば品質ゲート・`G-RESULT` へ進まず `PAUSED` | 安全制約・承認ゲートは緩めない |
 | 親モデルの切替 | 自ターン内で行わない。委譲またはチェックポイントで終了 | アイドル確認 → `configure` → `send` | デッドロック回避手順は AO-006 |
 
 ---

@@ -58,7 +58,8 @@ import type {
   StepHandoff,
   WorktreeEligibility,
 } from '../../src/core/orchestrator/index.ts';
-import { LEAK_FRAGMENTS, matrixInputs } from './redaction-context-matrix-cases.ts';
+import { LEAK_FRAGMENTS, MATRIX_VALUE_FORMS, matrixInputs } from './redaction-context-matrix-cases.ts';
+import { redactText } from '../../src/core/redaction/redact.ts';
 import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
 import { classifyFailure, isDeferrableInputWait } from '../../src/core/recovery/failure-classifier.ts';
 import type { FailureSignal } from '../../src/core/recovery/failure-classifier.ts';
@@ -2512,6 +2513,50 @@ describe('AO-026 独立レビュー R1: 返却境界に、重なり・入れ子�
   });
 });
 
+// AO-026 R2 / R3 の返却境界テストが共有する（`completedHandoffs` と `priorHandoffs` 経由の返却値を取り出す）
+/** 返却する Handoff のすべての自由文欄から、自由文を取り出す。 */
+const textsOf = (handoff: Handoff): string[] => [
+  ...handoff.decisions,
+  ...handoff.changedFiles,
+  ...handoff.testResults.flatMap((t) => [t.command, t.evidence ?? '']),
+  ...handoff.unresolved,
+  ...(handoff.report?.scopeDeviation ?? []),
+];
+
+const handoffWith = (tag: string, inputs: readonly string[]): Handoff => ({
+  decisions: [`decision-${tag}`, ...inputs],
+  changedFiles: [`src/${tag}.ts`, ...inputs],
+  testResults: inputs.map((input) => ({ command: `npm test ${input}`, result: 'pass' as const, evidence: `log ${input}` })),
+  unresolved: [...inputs],
+  report: { status: 'succeeded', scopeDeviation: [...inputs], delegationAttempted: false },
+});
+
+/** 品質ゲート不合格の `completedHandoffs` と、再開時の `priorHandoffs` 経由の返却値（どちらも置換後）を返す。 */
+const returnedHandoffs = async (inputs: readonly string[]): Promise<{ completed: Handoff | undefined; prior: Handoff | undefined }> => {
+  const h = dagHarness({ policy: { ...policy, completionPolicy: 'run-to-completion' } });
+  h.executor.handler = async (step) => ({ status: 'succeeded', handoff: handoffWith(step.stepId, inputs) });
+  h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+  const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+  assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+  const completed = res.completedHandoffs?.[0]?.handoff;
+  h.storage.close();
+
+  const g = dagHarness();
+  const [a, b] = independentSteps(g, 2);
+  const resumed = await g.dag.run({
+    runId: g.runId,
+    mode: 'C',
+    steps: [a, { ...b, dependsOn: ['s1'] }] as DagStep[],
+    completedStepIds: ['s1'],
+    priorHandoffs: [{ stepId: 's1', handoff: handoffWith('s1', inputs) }],
+    approvalGates: ['G-OPERATE'],
+  });
+  assert.equal(resumed.reason, 'APPROVAL_REQUIRED', JSON.stringify(resumed));
+  const prior = resumed.completedHandoffs?.find((x) => x.stepId === 's1')?.handoff;
+  g.storage.close();
+  return { completed, prior };
+};
+
 describe('AO-026 独立レビュー R2: 返却境界に、文脈依存の規則（スキーム・キー・オプション・継続行・JWT）の値を残さない', () => {
   const JWT_PAYLOAD = 'eyJhIjoxfQ';
   const NON_ASCII_JWT = `build${Buffer.from('{"a名":1,"alg":"HS256"}', 'utf8').toString('base64url')}.${JWT_PAYLOAD}.TAILSIGNATURE`;
@@ -2526,49 +2571,6 @@ describe('AO-026 独立レビュー R2: 返却境界に、文脈依存の規則�
     { name: 'R2-4 継続行', input: 'buildToken token: DEMOVALUE\n  TAILVALUE', secrets: ['DEMOVALUE', 'TAILVALUE'] },
     { name: 'R2-5 非 ASCII のキーを持つ JWT ヘッダー', input: NON_ASCII_JWT, secrets: ['TAILSIGNATURE', JWT_PAYLOAD] },
   ];
-
-  /** 返却する Handoff のすべての自由文欄から、自由文を取り出す。 */
-  const textsOf = (handoff: Handoff): string[] => [
-    ...handoff.decisions,
-    ...handoff.changedFiles,
-    ...handoff.testResults.flatMap((t) => [t.command, t.evidence ?? '']),
-    ...handoff.unresolved,
-    ...(handoff.report?.scopeDeviation ?? []),
-  ];
-
-  const handoffWith = (tag: string, inputs: readonly string[]): Handoff => ({
-    decisions: [`decision-${tag}`, ...inputs],
-    changedFiles: [`src/${tag}.ts`, ...inputs],
-    testResults: inputs.map((input) => ({ command: `npm test ${input}`, result: 'pass' as const, evidence: `log ${input}` })),
-    unresolved: [...inputs],
-    report: { status: 'succeeded', scopeDeviation: [...inputs], delegationAttempted: false },
-  });
-
-  /** 品質ゲート不合格の `completedHandoffs` と、再開時の `priorHandoffs` 経由の返却値（どちらも置換後）を返す。 */
-  const returnedHandoffs = async (inputs: readonly string[]): Promise<{ completed: Handoff | undefined; prior: Handoff | undefined }> => {
-    const h = dagHarness({ policy: { ...policy, completionPolicy: 'run-to-completion' } });
-    h.executor.handler = async (step) => ({ status: 'succeeded', handoff: handoffWith(step.stepId, inputs) });
-    h.gate.verdict = { passed: false, reasons: ['review-needed'] };
-    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
-    assert.equal(res.reason, 'QUALITY_GATE_FAILED');
-    const completed = res.completedHandoffs?.[0]?.handoff;
-    h.storage.close();
-
-    const g = dagHarness();
-    const [a, b] = independentSteps(g, 2);
-    const resumed = await g.dag.run({
-      runId: g.runId,
-      mode: 'C',
-      steps: [a, { ...b, dependsOn: ['s1'] }] as DagStep[],
-      completedStepIds: ['s1'],
-      priorHandoffs: [{ stepId: 's1', handoff: handoffWith('s1', inputs) }],
-      approvalGates: ['G-OPERATE'],
-    });
-    assert.equal(resumed.reason, 'APPROVAL_REQUIRED', JSON.stringify(resumed));
-    const prior = resumed.completedHandoffs?.find((x) => x.stepId === 's1')?.handoff;
-    g.storage.close();
-    return { completed, prior };
-  };
 
   for (const { name, input, secrets } of cases) {
     it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らない`, async () => {
@@ -2586,8 +2588,14 @@ describe('AO-026 独立レビュー R2: 返却境界に、文脈依存の規則�
 
   it('組み合わせ網羅（決定的に間引いた入力）: カナリアが返却境界の置換後の値に残らない', async () => {
     // 全組み合わせ（約 12 万件）は redactText 単体のテストで検査する。ここは 1 / 40 に間引く（同じ入力集合を毎回検査する）
-    const sampled = [...matrixInputs(40, 7)].map((c) => c.input);
+    const sampledCases = [...matrixInputs(40, 7)];
+    const sampled = sampledCases.map((c) => c.input);
     assert.ok(sampled.length > 2_500, `sampled: ${sampled.length}`);
+    // 間引きで値の形が 1 種類に偏らない（R3-7）。全形式が含まれ、形式ごとの件数が等しい
+    const perForm = new Map<string, number>();
+    for (const c of sampledCases) perForm.set(c.label.slice(c.label.lastIndexOf('/') + 1), (perForm.get(c.label.slice(c.label.lastIndexOf('/') + 1)) ?? 0) + 1);
+    assert.deepEqual([...perForm.keys()].sort(), MATRIX_VALUE_FORMS.map((f) => f.name).sort());
+    assert.equal(new Set(perForm.values()).size, 1, JSON.stringify([...perForm]));
     const { completed, prior } = await returnedHandoffs(sampled);
     for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
       assert.ok(handoff !== undefined, label);
@@ -2604,5 +2612,47 @@ describe('AO-026 独立レビュー R2: 返却境界に、文脈依存の規則�
 
   it('hasEmbeddedSecret: 空白を含まない R2 の入力を検出する', () => {
     for (const { name, input } of cases.filter((c) => !/\s/.test(c.input))) assert.equal(hasEmbeddedSecret(input), true, name);
+  });
+});
+
+describe('AO-026 独立レビュー R3: 返却境界に、非 ASCII 始まりの JWT・短いペイロードの JWT・エスケープ引用値の継続行の値を残さない', () => {
+  const HEADER = Buffer.from('{"alg":"HS256"}', 'utf8').toString('base64url');
+  const KANJI_HEADER = Buffer.from('{"名":1,"alg":"HS256"}', 'utf8').toString('base64url');
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R3-1 非 ASCII のキーで始まる JWT ヘッダー（eyL）', input: `build${KANJI_HEADER}.eyJhIjoxfQ.TAILSIGNATURE`, secrets: ['TAILSIGNATURE', 'eyJhIjoxfQ', 'eyLlkI0'] },
+    { name: 'R3-1 非 ASCII のキーで始まる JWT ヘッダー（接頭辞なし）', input: `${KANJI_HEADER}.eyJhIjoxfQ.TAILSIGNATURE`, secrets: ['TAILSIGNATURE', 'eyJhIjoxfQ'] },
+    { name: 'R3-2 ペイロードが e30（{}）の JWT', input: `build${HEADER}.e30.TAILSIGNATURE`, secrets: ['TAILSIGNATURE', 'e30.'] },
+    // 共通の厳密なヘッダー判定は伏せない形でも、返却境界は緩い形（ey[IJKL] + 区画 2 つ）で語ごと伏せる
+    { name: 'R3-1 返却境界の緩い検査: eyL で始まる区画（ヘッダーが JSON でない）', input: 'buildeyLzzzzzzzz.eyJhIjoxfQ.TAILSIGNATURE', secrets: ['TAILSIGNATURE', 'eyJhIjoxfQ'] },
+    { name: 'R3-2 返却境界の緩い検査: ペイロードが 3 文字（e30）', input: 'buildeyJzzzzzzzz.e30.TAILSIGNATURE', secrets: ['TAILSIGNATURE', 'e30.'] },
+    { name: 'R3-6 --password のエスケープ引用値 + CRLF・タブの継続行', input: '--password \\"abc\\"\r\n\tCANARY', secrets: ['abc', 'CANARY'] },
+    { name: 'R3-6 Bearer のエスケープ引用値 + 継続行', input: 'Bearer \\"abc\\"\r\n\tCANARY', secrets: ['abc', 'CANARY'] },
+    { name: 'R3-6 password= のエスケープ引用値 + 継続行', input: 'password=\\"abc\\"\r\n\tCANARY', secrets: ['abc', 'CANARY'] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らず、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assert.ok(!/\[REDACTED(?::[A-Z_]+)?\][A-Za-z0-9_]/.test(text), `${label}: 伏せ字の直後に断片が残る ${JSON.stringify(text)}`);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('hasEmbeddedSecret: 空白を含まない R3-1 / R3-2 の入力を検出する', () => {
+    for (const { name, input } of cases.filter((c) => !/\s/.test(c.input))) assert.equal(hasEmbeddedSecret(input), true, name);
+  });
+
+  it('間引いた組み合わせ網羅は、値の形の全形式を含む（R3-7）', () => {
+    const sampled = [...matrixInputs(40, 7)];
+    const forms = new Set(sampled.map((c) => c.label.slice(c.label.lastIndexOf('/') + 1)));
+    assert.deepEqual([...forms].sort(), MATRIX_VALUE_FORMS.map((f) => f.name).sort());
   });
 });

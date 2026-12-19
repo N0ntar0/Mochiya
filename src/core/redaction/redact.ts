@@ -201,7 +201,15 @@ function isJwtHeaderPrefix(bytes: Uint8Array, truncated: boolean): boolean {
   return bytes[i] === 58 /* : */;
 }
 
-/** `text[start..end)` が JWT ヘッダー（`eyJ` + base64url で、デコードすると JSON オブジェクトの最初の文字列キーで始まる）か。 */
+/**
+ * `{"` の base64url は `ey` + 3 文字目で、3 文字目は次の 1 バイトの上位 2 ビットで決まる
+ * （`I`: 制御文字 / `J`: ASCII / `K`・`L`: UTF-8 の多バイト文字の先頭。キーが非 ASCII 文字で始まるヘッダーは `eyL` / `eyK`）。
+ */
+function isJwtHeaderThirdChar(code: number): boolean {
+  return code === 73 /* I */ || code === 74 /* J */ || code === 75 /* K */ || code === 76 /* L */;
+}
+
+/** `text[start..end)` が JWT ヘッダー（`ey[IJKL]` + base64url で、デコードすると JSON オブジェクトの最初の文字列キーで始まる）か。 */
 function isJwtHeader(text: string, start: number, end: number): boolean {
   if (end - start < 3 + 4) return false;
   const truncated = end - start > JWT_HEADER_PROBE;
@@ -211,8 +219,8 @@ function isJwtHeader(text: string, start: number, end: number): boolean {
 
 /**
  * JWT（`ヘッダー.ペイロード.署名`）の範囲を線形時間で列挙する。ヘッダーは base64url の区画（直前に英数字が付いていてもよい）の
- * 末尾側にある `eyJ` から始まる部分で、`isJwtHeader` を満たすものに限る（`keyJsonParser.test.ts` のような名前を JWT とみなさない）。
- * 区画は、先頭として・ペイロードとして・署名として高々 3 回しか読まず、1 区画内の `eyJ` ごとの判定は先頭の一定長だけを見る。
+ * 末尾側にある `ey[IJKL]`（`{"` の base64url）から始まる部分で、`isJwtHeader` を満たすものに限る（`keyJsonParser.test.ts` のような名前を JWT とみなさない）。
+ * 区画は、先頭として・ペイロードとして・署名として高々 3 回しか読まず、1 区画内の `ey[IJKL]` ごとの判定は先頭の一定長だけを見る。
  * 一致したあとも次の区画から検査を続ける（署名の区画が次の JWT のヘッダーを兼ねる `JWT1.JWT2…` の連なりの断片を残さない）。
  * 重なる候補は、呼び出し側が範囲統合で 1 つにまとめる。
  */
@@ -234,10 +242,11 @@ function findJwtRanges(text: string): TokenRange[] {
     if (text.charCodeAt(headEnd) === 46) {
       const payloadStart = headEnd + 1;
       const payloadEnd = segmentEnd(payloadStart);
-      if (payloadEnd - payloadStart >= 4 && text.charCodeAt(payloadEnd) === 46) {
+      // ペイロードは 3 文字（`e30` = `{}`）から。ヘッダーを検証できたものだけを範囲にするので、短さで誤検出は増えない
+      if (payloadEnd - payloadStart >= 3 && text.charCodeAt(payloadEnd) === 46) {
         let found = -1;
         for (let p = i; p + 2 < headEnd && found === -1; p += 1) {
-          if (text.charCodeAt(p) === 101 /* e */ && text.charCodeAt(p + 1) === 121 /* y */ && text.charCodeAt(p + 2) === 74 /* J */ && isJwtHeader(text, p, headEnd)) found = p;
+          if (text.charCodeAt(p) === 101 /* e */ && text.charCodeAt(p + 1) === 121 /* y */ && isJwtHeaderThirdChar(text.charCodeAt(p + 2)) && isJwtHeader(text, p, headEnd)) found = p;
         }
         if (found !== -1) ranges.push({ start: found, end: segmentEnd(payloadEnd + 1), jwt: true });
       }
@@ -604,7 +613,7 @@ type ValueExtender = (start: number, end: number) => number;
 /**
  * 値の終端を広げる関数を作る（1 つの入力に対して 1 つ。直前に読んだ継続行の連なりを覚える）。
  * - 引用符（`"` / `'`）で始まる値: そのまま（引用符を保って伏せる）
- * - エスケープされた引用符（`\"…\"`）で始まる値: 引用符ごと伏せるため、直後に空白なしで付いた文字（`\"a b\"c` の `c`）も含める
+ * - エスケープされた引用符（`\"…\"`）で始まる値: 引用符ごと伏せるため、直後に空白なしで付いた文字（`\"a b\"c` の `c`）も含める。その終端の後ろの継続行も含める
  * - 未引用の値: 折り返された継続行まで含める。継続行の連なりの途中の行末から読んでも終端は同じなので、同じ連なりを何度も読まない
  *   （継続行が長く続く入力で、キーごとに連なりの終わりまで読み直して 2 乗時間になるのを避ける）
  */
@@ -614,12 +623,14 @@ function createValueExtender(text: string): ValueExtender {
   return (start, end) => {
     const first = text.charCodeAt(start);
     if (first === 34 || first === 39) return end;
-    if (startsQuotedValue(text, start)) return attachedRunEnd(text, end);
-    const next = text.charCodeAt(end);
-    if ((next === 10 || next === 13) && end >= chainFrom && end <= chainTo) return chainTo;
-    const to = extendWithContinuation(text, end);
-    if (to > end) {
-      chainFrom = end;
+    // エスケープ引用符の値は、直後に付いた文字まで終端を広げたあとにも継続行を検査する（広げた終端の直後が行末のとき、
+    // 継続行を残すと初回に値が残り、再適用で伏せ字になって冪等でなくなる）
+    const base = startsQuotedValue(text, start) ? attachedRunEnd(text, end) : end;
+    const next = text.charCodeAt(base);
+    if ((next === 10 || next === 13) && base >= chainFrom && base <= chainTo) return chainTo;
+    const to = extendWithContinuation(text, base);
+    if (to > base) {
+      chainFrom = base;
       chainTo = to;
     }
     return to;

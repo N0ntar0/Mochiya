@@ -418,7 +418,7 @@ describe('AO-026 R1 HIGH-4: 長い・URL 形式の最初のキーを持つ正当
   });
 
   it('JSON の最初のキーにならないデコード結果は JWT とみなさない（ファイル名・識別子・不完全な JSON）', () => {
-    for (const header of ['{"abc"}', '{"abcdef', '{abc:1}', '["a"]', '{"a\u0001b":1}', '{"é":1}']) {
+    for (const header of ['{"abc"}', '{"abcdef', '{abc:1}', '["a"]', '{"a\u0001b":1}']) {
       const text = jwtWithHeader(header);
       assert.equal(redactText(text), text, header);
     }
@@ -733,4 +733,151 @@ describe('AO-026 R2: 線形時間（256 KiB の入力でも 1000ms 未満。値�
       assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// 独立レビュー R3（PR #60）の指摘 R3-1 / R3-2 / R3-6 / R3-7 / R3-8 の回帰テスト
+// （R3-3 / R3-4 / R3-5 と CLI・Unicode 空白は main にもある値の文法の問題のため #61（AO-027）で扱う）
+// ---------------------------------------------------------------------------
+
+describe('AO-026 R3-1: 最初のキーが非 ASCII 文字で始まる JWT ヘッダー（ey[IJKL]）も伏せる', () => {
+  it('先頭のキーが多バイト文字（`eyL` で始まる）の JWT を、直前に英数字が付いても伏せる', () => {
+    // `{"名":1,"alg":"HS256"}` は `eyLlkI0iOjEs…` で始まる（`eyJ` ではない）
+    const input = jwtWithHeader('{"名":1,"alg":"HS256"}', 'build');
+    assert.ok(input.startsWith('buildeyL'), input);
+    assertRedacted(input, `build${JWT_MARK}`, ['TAILSIGNATURE', 'eyJhIjoxfQ', 'eyLlkI0']);
+  });
+
+  for (const [name, header] of [
+    ['2 バイト文字', '{"é":1,"alg":"HS256"}'],
+    ['3 バイト文字', '{"名前":1,"typ":"JWT"}'],
+    ['4 バイト文字', '{"😀":1,"alg":"HS256"}'],
+    ['非 ASCII 文字が続くキー', '{"キー名":"x","alg":"HS256"}'],
+    ['エスケープで始まるキー', '{"\\u540d":1,"alg":"HS256"}'],
+  ] as const) {
+    it(`${name}: 接頭辞なしでも、接頭辞付きでも伏せる`, () => {
+      assertRedacted(jwtWithHeader(header), JWT_MARK, ['TAILSIGNATURE']);
+      assertRedacted(jwtWithHeader(header, 'build'), `build${JWT_MARK}`, ['TAILSIGNATURE']);
+    });
+  }
+
+  it('JWT の連なり（署名が次の JWT のヘッダーを兼ねる）でも、非 ASCII 始まりのヘッダーの断片を残さない', () => {
+    const first = jwtWithHeader('{"名":1,"alg":"HS256"}', 'build');
+    const second = `${Buffer.from('{"名":2}', 'utf8').toString('base64url')}.eyJhIjoxfQ.SECONDTAILSIG`;
+    const out = redactText(`${first.replace('TAILSIGNATURE', '')}${second}`);
+    assert.ok(!out.includes('SECONDTAILSIG') && !out.includes('eyJhIjoxfQ'), out);
+    assert.equal(redactText(out), out);
+  });
+
+  it('誤検出しない: `eyL` / `eyK` / `eyI` で始まるが、ヘッダーが JSON オブジェクトでない区画は伏せる対象にしない', () => {
+    for (const text of [
+      'buildeyLzzzzzzzz.eyJhIjoxfQ.TAILSIGNATURE', // デコードしても `{"…":` にならない
+      'eyKaaaaaaaa.eyJhIjoxfQ.TAILSIGNATURE',
+      'eyIaaaaaaaa.eyJhIjoxfQ.TAILSIGNATURE',
+      'keyLoggerParser.eyJhIjoxfQ.helperTest', // 識別子
+    ]) {
+      assert.equal(redactText(text), text, text);
+    }
+  });
+});
+
+describe('AO-026 R3-2: ペイロードが 3 文字（`e30` = `{}`）の JWT も伏せる', () => {
+  const HEADER = Buffer.from('{"alg":"HS256"}', 'utf8').toString('base64url');
+
+  it('ヘッダーを検証できる JWT は、ペイロードが `e30` でも伏せる（接頭辞あり・なし）', () => {
+    assertRedacted(`${HEADER}.e30.TAILSIGNATURE`, JWT_MARK, ['TAILSIGNATURE']);
+    assertRedacted(`build${HEADER}.e30.TAILSIGNATURE`, `build${JWT_MARK}`, ['TAILSIGNATURE']);
+    assertRedacted(jwtWithHeader('{"名":1}', 'build').replace('eyJhIjoxfQ', 'e30'), `build${JWT_MARK}`, ['TAILSIGNATURE']);
+  });
+
+  it('ヘッダーが JWT でない区画は、ペイロードが短くても伏せない（誤検出しない）', () => {
+    for (const text of ['keyJsonParser.e30.helper', 'foo.e30.bar', 'configuration.e30.value']) assert.equal(redactText(text), text, text);
+  });
+});
+
+describe('AO-026 R3-6: エスケープした引用値の後ろの継続行（CRLF・タブ）も、初回で伏せて冪等にする', () => {
+  it('`--password \\"abc\\"` + CRLF + タブ + 継続行', () => {
+    assertRedacted('--password \\"abc\\"\r\n\tCANARY', '--password [REDACTED]', ['abc', 'CANARY']);
+  });
+
+  it('`Bearer \\"abc\\"` と `password=\\"abc\\"` の後ろの継続行（CRLF・LF・タブ・空白）', () => {
+    assertRedacted('Bearer \\"abc\\"\r\n\tCANARY', 'Bearer [REDACTED]', ['abc', 'CANARY']);
+    assertRedacted('password=\\"abc\\"\r\n\tCANARY', 'password=[REDACTED]', ['abc', 'CANARY']);
+    assertRedacted('password=\\"abc\\"\n  CANARY', 'password=[REDACTED]', ['abc', 'CANARY']);
+    assertRedacted('Bearer \\"abc\\"\n CANARY', 'Bearer [REDACTED]', ['abc', 'CANARY']);
+  });
+
+  it('継続行が複数行続いても、後続のキーの値を含めて伏せる', () => {
+    assertRedacted('token: \\"abc\\"\r\n\tONE\r\n\tTWO', 'token: [REDACTED]', ['abc', 'ONE', 'TWO']);
+  });
+
+  it('直後に文字が付いた形（`\\"a b\\"c`）の後ろの継続行も伏せる', () => {
+    assertRedacted('password=\\"a b\\"c\r\n\tCANARY', 'password=[REDACTED]', ['CANARY']);
+  });
+
+  it('継続行でない次の行（インデントなし）は残す', () => {
+    assertRedacted('password=\\"abc\\"\nNEXTLINE', 'password=[REDACTED]\nNEXTLINE', ['abc']);
+  });
+
+  it('既知の限界 (i) の原因は継続行ではない: 引用符が直前に付いた Cookie の中の引用符付きキー（値は残らない）', () => {
+    // 引用符で始まる `"Cookie: ` の値が、次の引用符までで一度切れる別の原因。今回の PR では直さない（返却境界は値を残さない）
+    const out = redactText('"Cookie: "password": CANARYZQ');
+    assert.ok(!out.includes('CANARYZQ'), out);
+  });
+});
+
+describe('AO-026 R3-8: 安全側に倒した過剰な伏せ字化（現状を固定する。AO-004 §4.7 に記録）', () => {
+  it('`token` で終わる識別子は、自由文では秘密のキー・スキームとして扱い、後続の語を伏せる', () => {
+    assert.equal(redactText('const maxToken = 123;'), 'const maxToken = [REDACTED];');
+    assert.equal(redactText('Use buildToken for parsing'), 'Use buildToken [REDACTED] parsing');
+  });
+
+  it('構造化データのキー判定は変えない（数値項目を伏せない）', () => {
+    assert.deepEqual(redactValue({ maxToken: 123 }), { maxToken: 123 });
+  });
+});
+
+describe('AO-026 R3: 性能（64 KiB の敵対的入力が 1000ms 未満で終わる）', () => {
+  const SIZE = 64 * 1024;
+  const repeat = (unit: string): string => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  const LIMIT_MS = 1_000;
+  const KANJI_HEADER = Buffer.from('{"名":1,"alg":"HS256"}', 'utf8').toString('base64url');
+
+  const inputs: Record<string, string> = {
+    'eyL. の連続': repeat('eyL.'),
+    'eyJ. の連続': repeat('eyJ.'),
+    'eyK. eyI. eyL. eyJ. の連続': repeat('eyK.eyI.eyL.eyJ.'),
+    'eyL の連続（区切りなし）': repeat('eyL'),
+    '多バイトのヘッダー風の eyL 区画の連続': repeat(`eyL${'5ZCN'.repeat(30)}.e30.`),
+    '正当な非 ASCII ヘッダーの JWT の連続': repeat(`${KANJI_HEADER}.e30.`),
+    'e30 ペイロードの連続（短いペイロード）': repeat('eyJhbGciOiJIUzI1NiJ9.e30.'),
+    '継続行の連鎖（エスケープ引用値 + CRLF・タブ）': repeat('--password \\"a\\"\r\n\tb\r\n\t'),
+    '継続行の連鎖（Bearer のエスケープ引用値）': repeat('Bearer \\"a\\"\r\n\t'),
+    '継続行の連鎖（password= のエスケープ引用値）': repeat('password=\\"a\\"\n '),
+    '継続行だけが続く入力': `password=\\"a\\"${repeat('\r\n\tx')}`,
+  };
+
+  for (const [name, text] of Object.entries(inputs)) {
+    it(name, () => {
+      const started = performance.now();
+      const once = redactText(text);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+      const again = performance.now();
+      assert.equal(redactText(once), once, '冪等');
+      assert.ok(performance.now() - again < LIMIT_MS);
+    });
+  }
+});
+
+describe('AO-026 R3-7: 間引いた組み合わせ網羅にも、値の形の全形式が含まれる', () => {
+  it('matrixInputs(40, 7) は値の形 5 種類をすべて含み、各形式が同数ある', () => {
+    const counts = new Map<string, number>();
+    for (const { label } of matrixInputs(40, 7)) {
+      const form = label.slice(label.lastIndexOf('/') + 1);
+      counts.set(form, (counts.get(form) ?? 0) + 1);
+    }
+    assert.deepEqual([...counts.keys()].sort(), MATRIX_VALUE_FORMS.map((f) => f.name).sort());
+    assert.equal(new Set(counts.values()).size, 1, JSON.stringify([...counts]));
+  });
 });

@@ -69,17 +69,23 @@ export function buildMatrixInput(prefix: string, mode: 'first' | 'all', chain: r
   return `${words.join(' ')} ${value}`;
 }
 
-/** 全入力（接頭辞 × 付け方 × 連鎖 × 値の形）。`stride` を指定すると、決定的に間引く（`index % stride === offset`）。 */
+/**
+ * 全入力（接頭辞 × 付け方 × 連鎖 × 値の形）。`stride` を指定すると、連鎖の単位（接頭辞 × 付け方 × 連鎖）で決定的に間引き
+ * （`unit % stride === offset`）、採った単位では値の形を全件展開する。値の形は連鎖の内側に並ぶため、値の形の数の倍数で間引くと
+ * 1 種類の値の形しか残らない（R3-7）。
+ */
 export function* matrixInputs(stride = 1, offset = 0, prefixes: readonly string[] = MATRIX_PREFIXES): Generator<{ label: string; input: string }> {
   const chains = matrixChains();
-  let index = 0;
+  let unit = 0;
   for (const prefix of prefixes) {
     for (const mode of prefix === '' ? (['first'] as const) : (['first', 'all'] as const)) {
       for (const chain of chains) {
-        for (const form of MATRIX_VALUE_FORMS) {
-          if (index % stride === offset) yield { label: `${JSON.stringify(prefix)}/${mode}/${chain.join(' ')}/${form.name}`, input: buildMatrixInput(prefix, mode, chain, form.value) };
-          index += 1;
+        if (unit % stride === offset) {
+          for (const form of MATRIX_VALUE_FORMS) {
+            yield { label: `${JSON.stringify(prefix)}/${mode}/${chain.join(' ')}/${form.name}`, input: buildMatrixInput(prefix, mode, chain, form.value) };
+          }
         }
+        unit += 1;
       }
     }
   }

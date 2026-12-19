@@ -284,6 +284,12 @@ planDemandUpper(pool) =
 
 **緩めないもの**: 承認ゲート、課金（`allowPaidApi: false`・`unknown` 除外）、品質下限・独立レビュー、Mode D 抑止（§4.4）、並列・再委譲・attempt の上限は、`completionPolicy` のどちらの値でも変わらない。`stepwise` へ戻す（より厳しくする）方向は常に許可され、`completionPolicy` を書き換えても他の制約は緩まない。
 
+
+**`redactText` の判定と、許容する過剰な伏せ字化（AO-026）**:
+
+- JWT は、`{"` の base64url の接頭辞（`ey` + `I` / `J` / `K` / `L`。3 文字目は次の 1 バイトの上位 2 ビットで決まり、ASCII のキーは `eyJ`、非 ASCII 文字で始まるキーは `eyL`）で始まる区画をデコードし、ヘッダーが JSON オブジェクトの最初の文字列キー + `:` で始まるものだけを JWT とみなす。ペイロードは 3 文字（`e30` = `{}`）から受け入れる（ヘッダーを検証済みのため誤検出は増えない）。dag-runner の返却境界は、ヘッダーのデコードを見ない緩い形（`ey[IJKL]` + 区画 2 つ）で語ごと伏せる。
+- **許容する過剰な伏せ字化（安全側に倒した誤検出）**: 自由文では、`token` / `bearer` / `pwd` で終わる語をキー・スキームとみなして後続の語を伏せる（取りこぼしを許容しないため）。代表例は `const maxToken = 123;` → `const maxToken = [REDACTED];` と `Use buildToken for parsing` → `Use buildToken [REDACTED] parsing`。構造化データの `isSensitiveKey` / `redactValue`（数値項目 `maxToken: 5` を伏せない）は変えない。現状は `redaction-embedded-tokens.test.ts` の「R3-8」で固定している。
+- 引用部分の連結・シェルのエスケープ空白・多重 JSON・CLI と Unicode 空白といった値の文法の取りこぼしは Issue #61（AO-027）で扱う。
 ---
 
 ## 5. モード遷移（途中変更）

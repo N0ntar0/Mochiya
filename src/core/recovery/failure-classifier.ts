@@ -244,7 +244,11 @@ export function isDeferrableInputWait(signal: FailureSignal): boolean {
   }
   const status = typeof signal.status === 'string' ? normalizeToken(signal.status) : '';
   const code = typeof signal.errorCode === 'string' ? normalizeToken(signal.errorCode) : '';
-  const message = typeof signal.message === 'string' ? normalizePhrase(signal.message) : '';
+  // 指定済みのメッセージは文字列に限り、正規化で空になる値（`???` 等）を「空」とみなさない
+  if (signal.message !== undefined && signal.message !== null && typeof signal.message !== 'string') return false;
+  const rawMessage = typeof signal.message === 'string' ? signal.message.trim() : '';
+  const message = normalizePhrase(rawMessage);
+  if (rawMessage !== '' && message === '') return false;
 
   if (typeof signal.rateLimitResetAt === 'string' && signal.rateLimitResetAt !== '') return false;
   if (status !== '' && !PURE_INPUT_STATUSES.has(status)) return false;

@@ -228,6 +228,29 @@ describe('redactText: トークン形式・鍵・識別子', () => {
     }
   });
 
+  it('英数字が直接付いた既知形式のトークンも伏せ、通常語は誤検出しない（AO-025 レビュー R4-2 / R4-3）', () => {
+    const embedded = [
+      ['buildghp_', 'Z'.repeat(36)],
+      ['build_ghp_', 'A'.repeat(36)],
+      ['xgithub_pat_', 'B'.repeat(30)],
+      ['build', 'AKIA' + 'ABCDEFGHIJKLMNOP'],
+      ['build_', 'AKIA' + 'ABCDEFGHIJKLMNOP' + 'V2'],
+      ['build', 'xoxb-' + '1'.repeat(10) + '-' + 'q'.repeat(24)],
+      ['build', 'eyJ' + 'q'.repeat(10) + '.eyJ' + 'r'.repeat(10) + '.' + 's'.repeat(10)],
+      ['x', 'AIza' + 'C'.repeat(35)],
+      ['build', 'sk-ant-' + 'D'.repeat(20)],
+      ['build', 'sk-' + 'E'.repeat(48)],
+    ] as const;
+    for (const [prefix, token] of embedded) {
+      const out = redactText(`id ${prefix}${token} end`);
+      assertNoLeak(out, token);
+      assert.match(out, /^id .* end$/);
+    }
+    for (const word of ['task-implementation', 'laughs_and_more', 'heyJude', 'throughput_check', 'ask-the-user']) {
+      assert.equal(redactText(word), word, word);
+    }
+  });
+
   it('PEM 秘密鍵ブロック（途中で切れたものを含む）を伏せる', () => {
     const pem = ['-----BEGIN RSA PRIVATE KEY-----', 'MIIEpAIBAAKCAQEAxxxxSECRETBODYxxxx', 'yyyyMORESECRETLINEyyyy', '-----END RSA PRIVATE KEY-----'].join('\n');
     const out = redactText(`before\n${pem}\nafter`);

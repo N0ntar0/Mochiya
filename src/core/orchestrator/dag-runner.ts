@@ -492,11 +492,14 @@ export type DagValidation = { ok: true; order: string[] } | { ok: false; reason:
 
 /** ステップ ID の許可パターン（英数字で始まり、英数字と `. _ : -` のみ・200 文字以内。MCP 入力の上限に揃える）。 */
 const STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
-/** 区切り（`. _ : -`）で分けた 1 区画の上限。長い不透明な区画（未知形式のトークン等）を識別子として受け付けない。 */
-const STEP_ID_MAX_SEGMENT = 40;
+/**
+ * 区切り（`. _ : -`）で分けた 1 区画の上限。既知のトークン形式（GitHub 36 文字・AKIA 20 文字・Slack の 24 文字区画・JWT・
+ * AIza 39 文字など）は、前後に英数字が直接付くと 20 文字を超えるため、検出パターンの前後条件に依存せず拒否できる。
+ */
+const STEP_ID_MAX_SEGMENT = 20;
 
 /**
- * ステップ ID が識別子として妥当か。パターンに合い、区画が長すぎず、全体と区切り直後からの各接尾辞が `redactText` で変化しない
+ * ステップ ID が識別子として妥当か。パターンに合い、区画が 20 文字以内で、全体と区切り直後からの各接尾辞が `redactText` で変化しない
  * （秘密値らしい形でない）こと。秘密値の残留防止のため `completionPolicy` によらず適用する（`stepwise` でも同じ）。
  * ステップ ID は `completedStepIds` / `completedHandoffs` / 保留一覧へ生のまま返すため、返却値の伏せ字化（ID の衝突・照合失敗を起こす）
  * ではなく、入力の境界で拒否する。
@@ -1088,6 +1091,8 @@ export class AutonomousDagRunner {
         if (this.#completionPolicy === 'run-to-completion') {
           // 外部実行の終了が未確認なら保留せず全体停止する（実行が生きたまま独立ステップを起動しない・予約を強制解放しない）
           if (!failure.finalized) return this.#awaitTermination(state, step);
+          // 累積 attempt 上限を超えていれば保留せず全体停止する（固定停止条件。保留しても再開で次の attempt を起こせない）
+          if (!failure.budget.allowed) return halt('RETRY_LIMIT_EXCEEDED', [failure.budget.reason]);
           // 保留可能な停止: このステップと依存先だけ止め、独立ステップは進める
           if (this.#isDeferrableFailure(failure, outcome.signal)) return { kind: 'defer', reason: 'INPUT_REQUIRED' };
         }
@@ -1126,6 +1131,7 @@ export class AutonomousDagRunner {
       this.#completionPolicy === 'run-to-completion' &&
       failure.finalized &&
       failure.nextAction === 'pause_for_user' &&
+      failure.budget.allowed &&
       isDeferrableInputWait(signal)
     );
   }

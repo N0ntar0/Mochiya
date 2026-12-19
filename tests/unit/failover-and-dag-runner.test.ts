@@ -1322,15 +1322,29 @@ describe('AutonomousDagRunner: 完遂ポリシー（AO-025）', () => {
     h.storage.close();
   });
 
-  it('再開しても入力待ちが続くなら、再び保留つきで PAUSED（無限ループせず、attempt 上限も緩めない）', async () => {
+  it('再開しても同じ入力待ちが続き、次の再試行が上限を超えるなら保留せず RETRY_LIMIT_EXCEEDED で停止する（無限ループせず、attempt 上限も緩めない）', async () => {
     const h = dagHarness();
     const steps = diamond(h);
     h.executor.handler = failingHandler(h, (id) => (id === 's2' ? inputRequired() : null));
     const first = await h.dag.run({ runId: h.runId, mode: 'C', steps });
+    assert.equal(first.reason, 'STEPS_DEFERRED');
     h.controller.transitionRun(h.runId, 'REPLAN');
     const second = await h.dag.run({ runId: h.runId, mode: 'C', steps, completedStepIds: first.completedStepIds });
-    assert.equal(second.reason, 'STEPS_DEFERRED');
-    assert.deepEqual(second.deferred?.map((d) => d.stepId), ['s2', 's3', 's4']);
+    assert.equal(second.reason, 'RETRY_LIMIT_EXCEEDED', JSON.stringify({ ...second, checkpoint: undefined }));
+    assert.equal(second.deferred, undefined, '上限超過のステップは保留一覧に載せない');
+    assert.ok(!h.executor.calls.slice(first.completedStepIds.length + 1).some((c) => c.stepId === 's3' || c.stepId === 's4'), '依存先を起動しない');
+    h.storage.close();
+  });
+
+  it('入力待ちの時点で累積 attempt 上限を超えていれば、保留せず RETRY_LIMIT_EXCEEDED で全体停止し、独立ステップを起動しない（R4-1）', async () => {
+    const h = dagHarness();
+    const steps = independentSteps(h, 3);
+    h.executor.handler = failingHandler(h, (id) => (id === 's2' ? { ...inputRequired(), internalRetryCount: 10 } : null));
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps });
+    assert.equal(res.reason, 'RETRY_LIMIT_EXCEEDED', JSON.stringify({ ...res, checkpoint: undefined }));
+    assert.equal(res.deferred, undefined);
+    assert.deepEqual(h.executor.calls.map((c) => c.stepId), ['s1', 's2'], 's3 を起動しない');
+    assert.equal(h.storage.runs.get(h.runId)?.status, 'PAUSED');
     h.storage.close();
   });
 
@@ -1681,6 +1695,21 @@ describe('AO-025 独立レビュー Round 1: 保留の前提条件（終了確�
       assert.equal('deferred' in res, false);
       h.storage.close();
     });
+
+    it('停止後に終わった入力待ちでも、累積 attempt 上限を超えていれば保留一覧に載せない（R4-1）', async () => {
+      const h = dagHarness();
+      const [a, b, c] = independentSteps(h, 3);
+      const steps = [a, b, { ...c, dependsOn: ['s2'] }] as DagStep[];
+      h.executor.handler = handler(
+        h,
+        (id) => (id === 's1' ? failed({ status: 'cancelled' }, true) : id === 's2' ? failed(PURE_INPUT, true, { internalRetryCount: 10 }) : null),
+        { delayMs: (id) => (id === 's1' ? 15 : 60) },
+      );
+      const res = await h.dag.run({ runId: h.runId, mode: 'D', steps });
+      assert.equal(res.reason, 'STEP_CANCELLED', JSON.stringify(res));
+      assert.equal(res.deferred, undefined);
+      h.storage.close();
+    });
   });
 
   describe('R1-4: 保留から再開しても完了済みステップの Handoff が最終品質ゲートへ渡る', () => {
@@ -1832,6 +1861,9 @@ describe('AO-025 独立レビュー Round 2', () => {
       { name: '全角の errorCode（ＡＰＰＲＯＶＡＬ＿ＲＥＱＵＩＲＥＤ）', signal: { status: 'needs-input', errorCode: 'ＡＰＰＲＯＶＡＬ＿ＲＥＱＵＩＲＥＤ' } },
       { name: 'status に改行と日本語（needs-input\\n承認が必要です）', signal: { status: 'needs-input\n承認が必要です' } },
       { name: 'status に日本語接尾辞（needs-input承認）', signal: { status: 'needs-input承認', errorCode: 'needs_input' } },
+      // R4-4: 正規化で空になるメッセージは「空」とみなさない
+      { name: 'メッセージが記号だけ（???）', signal: { status: 'needs-input', message: '???' } },
+      { name: 'メッセージが記号だけ（---）', signal: { status: 'needs-input', message: '---' } },
     ];
     const DEFERRABLE: Array<{ name: string; signal: FailureSignal }> = [
       { name: 'status needs-input（メッセージなし）', signal: { status: 'needs-input' } },
@@ -1850,6 +1882,9 @@ describe('AO-025 独立レビュー Round 2', () => {
     it('isDeferrableInputWait: 全角の status は保留しない（分類も unknown になり DAG は FAILURE_INSPECT で全体停止する）', () => {
       assert.equal(isDeferrableInputWait({ status: 'ｎｅｅｄｓ－ｉｎｐｕｔ' }), false);
       assert.equal(isDeferrableInputWait({ status: 'needs-input', errorCode: '' }), false, '空文字の errorCode も拒否');
+      // R4-4: 実行時に文字列以外のメッセージが来ても空扱いしない
+      assert.equal(isDeferrableInputWait({ status: 'needs-input', message: { approval: true } } as unknown as FailureSignal), false);
+      assert.equal(isDeferrableInputWait({ status: 'needs-input', message: '   ' }), true, '空白だけは空と同じ');
     });
 
     it('isDeferrableInputWait: 明確な単体の入力待ちだけ true', () => {
@@ -1914,7 +1949,13 @@ describe('AO-025 独立レビュー Round 2', () => {
         // R3-2: 接頭辞付きの既知トークン（直前の文字で既存の検出から外れる形）と、長い不透明な区画
         `build_ghp_${'A'.repeat(36)}`,
         `x.github_pat_${'B'.repeat(30)}`,
-        `step-${'x'.repeat(41)}`,
+        `step-${'x'.repeat(21)}`,
+        // R4-2: 区切りなしで英数字が直接付いた既知トークン（合成値）
+        `buildghp_${'Z'.repeat(36)}`,
+        `build${'AKIA'}${'ABCDEFGHIJKLMNOP'}`,
+        `build_${'AKIA'}${'ABCDEFGHIJKLMNOP'}V2`,
+        `build${'xoxb'}-${'1'.repeat(10)}-${'2'.repeat(10)}-${'q'.repeat(24)}`,
+        `buildeyJ${'q'.repeat(10)}.eyJ${'r'.repeat(10)}.${'s'.repeat(10)}`,
       ];
       for (const id of bad) {
         const v = validateDag([{ stepId: id, taskId: t, dependsOn: [] }]);
@@ -1927,9 +1968,10 @@ describe('AO-025 独立レビュー Round 2', () => {
       assert.equal(validateDag([{ stepId: 'step-1.a:b_c', taskId: t, dependsOn: [] }]).ok, true);
       // MCP 入力の上限（200 文字）までの非機密な識別子は受け付ける（区画は 40 文字以内）
       const long200 = Array.from({ length: 10 }, () => 'x'.repeat(19)).join('-').padEnd(200, 'y').slice(0, 200);
+      assert.ok(long200.split('-').every((seg) => seg.length <= 20));
       assert.equal(long200.length, 200);
       assert.equal(validateDag([{ stepId: long200, taskId: t, dependsOn: [] }]).ok, true, '200 文字の識別子は受理');
-      assert.equal(validateDag([{ stepId: `step-${'x'.repeat(40)}`, taskId: t, dependsOn: [] }]).ok, true, '40 文字の区画は受理');
+      assert.equal(validateDag([{ stepId: `step-${'x'.repeat(20)}`, taskId: t, dependsOn: [] }]).ok, true, '20 文字の区画は受理');
     });
 
     it('正常完了するステップの ID に秘密値があっても、実行せず INVALID_DAG で拒否する', async () => {
@@ -1980,6 +2022,20 @@ describe('AO-025 独立レビュー Round 2', () => {
       assert.deepEqual(res.completedHandoffs?.map((x) => x.stepId).sort(), ['s1', 's3']);
       assert.ok(!JSON.stringify(res).includes(SECRET), JSON.stringify(res));
       assert.ok(!allPersistedText(h).includes(SECRET));
+      h.storage.close();
+    });
+
+    it('完了済み Handoff の自由文に接頭辞付きの合成トークンがあっても、completedHandoffs と永続化に残さない（R4-3）', async () => {
+      const token = `ghp_${'Z'.repeat(36)}`;
+      const h = dagHarness();
+      h.executor.handler = async (step, context) => {
+        if (step.stepId !== 's2') return { status: 'succeeded', handoff: { ...handoff(step.stepId), decisions: [`build_${token}`], unresolved: [`build${token}`] } };
+        return { ...failed({ status: 'needs-input' }), attemptId: await dispatch(h, step.taskId, context.route ?? keyOf(R_A)) };
+      };
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 3) });
+      assert.equal(res.reason, 'STEPS_DEFERRED');
+      assert.ok(!JSON.stringify(res).includes(token), JSON.stringify(res.completedHandoffs));
+      assert.ok(!allPersistedText(h).includes(token));
       h.storage.close();
     });
   });

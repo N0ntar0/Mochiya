@@ -17,6 +17,7 @@
  *   エラーは固定の理由コードだけを返し、入力値を一切含めない。
  */
 import { z } from 'zod';
+import { isoDatetimeWithOffset } from '../../core/contracts/iso-datetime.ts';
 import type { BillingEvidence, PolicyConfig } from '../../core/contracts/schemas.ts';
 import { billingRejectReason } from '../../core/quota/reservation.ts';
 import { LiveCatalogSchema } from './catalog.ts';
@@ -101,7 +102,7 @@ function classifyOption(id: string, values: readonly unknown[]): OptionDefinitio
 
 function parseCapturedAt(capturedAt: string | Date | undefined, now: Date): { ok: true; at: Date } | { ok: false; reason: CapabilitiesSnapshotReason } {
   if (capturedAt === undefined) return { ok: true, at: now };
-  const at = capturedAt instanceof Date ? capturedAt : z.string().datetime({ offset: true }).safeParse(capturedAt).success ? new Date(capturedAt) : null;
+  const at = capturedAt instanceof Date ? capturedAt : isoDatetimeWithOffset().safeParse(capturedAt).success ? new Date(capturedAt) : null;
   if (at === null || !Number.isFinite(at.getTime())) return { ok: false, reason: 'captured-at-invalid' };
   if (at.getTime() > now.getTime()) return { ok: false, reason: 'captured-at-in-future' };
   return { ok: true, at };

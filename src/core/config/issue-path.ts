@@ -15,7 +15,10 @@
  * - `union`（discriminatedUnion を含む）/ `intersection` / `pipe`: 全ての選択肢を候補として辿る。
  *   候補のうち 1 つでも「利用者のキー」として扱うものがあれば `<key>` にする
  * - optional / nullable / nonoptional / default / prefault / catch / readonly / lazy は包みを外して辿る
- * - 辿れなくなった（スキーマ不明・想定外の形）以降の文字列要素は `<key>`（取りこぼしは「出さない」側へ倒れる）
+ * - 辿れない候補（`map`・`custom`・不明な種別・スキーマ定義の欠落・探索上限での打ち切り）が 1 つでもある位置は、
+ *   その位置以降を全て `<key>` にする（fail closed。固定名や数値の添字も出さない）。
+ *   `string` / `number` / `literal` など子を持たない葉の種別と `any` / `unknown` は候補に影響しない
+ * - 数値の添字は、全ての候補が array / tuple（範囲内）/ set の添字だと確認できたときだけ残す。それ以外（`record` / `object` / `map` 等）は `<key>`
  * ルートスキーマが無いとき（任意の `ZodError` の要約など）は、数値の添字以外の全要素を `<key>` にする。
  */
 
@@ -33,14 +36,41 @@ function defOf(schema: unknown): Def | null {
 }
 
 /**
+ * 子のパス要素を持ち得ない種別（葉）。候補に含まれていても、パスの可視性の判断には影響しない。
+ * `any` / `unknown` は値を検証せず子の issue を出さない。`transform` は `pipe` の出力側に現れる。
+ */
+const INERT_TYPES: ReadonlySet<string> = new Set([
+  'string',
+  'number',
+  'int',
+  'boolean',
+  'bigint',
+  'symbol',
+  'date',
+  'null',
+  'undefined',
+  'void',
+  'never',
+  'nan',
+  'literal',
+  'enum',
+  'template_literal',
+  'file',
+  'transform',
+  'any',
+  'unknown',
+]);
+
+/**
  * 包み・合成を展開して、具体的な形（object / record / array / tuple / set）の定義だけにする。
  * union / intersection / pipeline は全ての選択肢を返す。
- * 上限（`MAX_CANDIDATES` / `MAX_UNWRAP`）で探索を打ち切った場合は `truncated: true`。未探索の選択肢が
- * 利用者キーを受け入れる可能性があるため、呼出元はその位置以降を `<key>` に倒す。
+ * 辿れない候補（`map` / `custom` / 不明な種別 / 定義の欠落）や、上限（`MAX_CANDIDATES` / `MAX_UNWRAP`）での
+ * 打ち切りがあれば `unsupported: true`。その候補が利用者のキー・値を受け入れる可能性があるため、
+ * 呼出元はその位置以降を `<key>` に倒す。
  */
-function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; truncated: boolean } {
+function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; unsupported: boolean } {
   const out: Def[] = [];
-  let truncated = false;
+  let unsupported = false;
   const queue: Array<{ schema: unknown; depth: number }> = schemas.map((schema) => ({ schema, depth: 0 }));
   let visited = 0;
   while (queue.length > 0 && visited < MAX_CANDIDATES) {
@@ -48,15 +78,19 @@ function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; truncated: bo
     const item = queue.shift();
     if (item === undefined) continue;
     if (item.depth > MAX_UNWRAP) {
-      truncated = true;
+      unsupported = true;
       continue;
     }
     const def = defOf(item.schema);
-    if (def === null) continue;
+    if (def === null) {
+      unsupported = true;
+      continue;
+    }
     const push = (schema: unknown): void => {
       queue.push({ schema, depth: item.depth + 1 });
     };
-    switch (def['type']) {
+    const type = def['type'];
+    switch (type) {
       case 'optional':
       case 'nullable':
       case 'nonoptional':
@@ -68,6 +102,7 @@ function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; truncated: bo
         break;
       case 'lazy':
         if (typeof def['getter'] === 'function') push((def['getter'] as () => unknown)());
+        else unsupported = true;
         break;
       case 'pipe':
         push(def['in']);
@@ -76,6 +111,7 @@ function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; truncated: bo
       case 'union': {
         const options = def['options'];
         if (Array.isArray(options)) for (const option of options) push(option);
+        else unsupported = true;
         break;
       }
       case 'intersection':
@@ -90,11 +126,12 @@ function concreteDefs(schemas: readonly unknown[]): { defs: Def[]; truncated: bo
         out.push(def);
         break;
       default:
+        if (typeof type !== 'string' || !INERT_TYPES.has(type)) unsupported = true;
         break;
     }
   }
-  if (queue.length > 0) truncated = true;
-  return { defs: out, truncated };
+  if (queue.length > 0) unsupported = true;
+  return { defs: out, unsupported };
 }
 
 function shapeOf(def: Def): Record<string, unknown> {
@@ -114,12 +151,12 @@ function catchallOf(def: Def): unknown {
 }
 
 /** 候補スキーマ群に対して、文字列の要素 1 つ分を進める。 */
-function stepString(candidates: readonly unknown[], segment: string): { text: string; next: unknown[]; truncated: boolean } {
+function stepString(candidates: readonly unknown[], segment: string): { text: string; next: unknown[]; redactRest: boolean } {
   let fixedField = false;
   let dynamicKey = false;
   const next: unknown[] = [];
-  const { defs, truncated } = concreteDefs(candidates);
-  if (truncated) return { text: DYNAMIC_KEY_PLACEHOLDER, next: [], truncated };
+  const { defs, unsupported } = concreteDefs(candidates);
+  if (unsupported) return { text: DYNAMIC_KEY_PLACEHOLDER, next: [], redactRest: true };
   for (const def of defs) {
     switch (def['type']) {
       case 'object': {
@@ -148,15 +185,20 @@ function stepString(candidates: readonly unknown[], segment: string): { text: st
         break;
     }
   }
-  return { text: fixedField && !dynamicKey ? segment : DYNAMIC_KEY_PLACEHOLDER, next, truncated: false };
+  return { text: fixedField && !dynamicKey ? segment : DYNAMIC_KEY_PLACEHOLDER, next, redactRest: false };
 }
 
-/** 候補スキーマ群に対して、数値の添字 1 つ分を進める。 */
-function stepIndex(candidates: readonly unknown[], index: number): unknown[] {
+/**
+ * 候補スキーマ群に対して、数値の添字 1 つ分を進める。
+ * 全ての候補が array / tuple（範囲内）/ set の添字だと確認できたときだけ `confirmed: true`。
+ * `record` / `object` / `map` など添字を持たない候補、辿れない候補が 1 つでもあれば `confirmed: false`
+ * （数値に見えるキー名や Map のキーを添字として出さない）。
+ */
+function stepIndex(candidates: readonly unknown[], index: number): { next: unknown[]; confirmed: boolean } {
   const next: unknown[] = [];
-  const { defs, truncated } = concreteDefs(candidates);
-  // 打ち切った場合は候補を捨てる（以降の文字列は全て `<key>` になる）
-  if (truncated) return [];
+  const { defs, unsupported } = concreteDefs(candidates);
+  if (unsupported || defs.length === 0) return { next: [], confirmed: false };
+  let confirmed = true;
   for (const def of defs) {
     switch (def['type']) {
       case 'array':
@@ -169,13 +211,15 @@ function stepIndex(candidates: readonly unknown[], index: number): unknown[] {
         const items = def['items'];
         if (Array.isArray(items) && index < items.length) next.push(items[index]);
         else if (def['rest'] !== null && def['rest'] !== undefined) next.push(def['rest']);
+        else confirmed = false;
         break;
       }
       default:
+        confirmed = false;
         break;
     }
   }
-  return next;
+  return confirmed ? { next, confirmed } : { next: [], confirmed };
 }
 
 /**
@@ -185,19 +229,31 @@ function stepIndex(candidates: readonly unknown[], index: number): unknown[] {
  */
 export function safeIssuePath(path: ReadonlyArray<PropertyKey>, rootSchema?: object | ReadonlyArray<object>): string {
   if (path.length === 0) return '(root)';
+  const withSchema = rootSchema !== undefined;
   let candidates: unknown[] = rootSchema === undefined ? [] : Array.isArray(rootSchema) ? [...rootSchema] : [rootSchema];
+  // 辿れない位置が出たら、以降は（数値の添字も含めて）全て伏せる
+  let redactRest = false;
   return path
     .map((segment) => {
+      if (redactRest) return DYNAMIC_KEY_PLACEHOLDER;
       if (typeof segment === 'number') {
-        candidates = stepIndex(candidates, segment);
+        // スキーマ無しの要約（任意の ZodError）は、添字としてそのまま出す
+        if (!withSchema) return String(segment);
+        const stepped = stepIndex(candidates, segment);
+        candidates = stepped.next;
+        if (!stepped.confirmed) {
+          redactRest = true;
+          return DYNAMIC_KEY_PLACEHOLDER;
+        }
         return String(segment);
       }
       if (typeof segment !== 'string') {
-        candidates = [];
+        redactRest = true;
         return DYNAMIC_KEY_PLACEHOLDER;
       }
       const stepped = stepString(candidates, segment);
       candidates = stepped.next;
+      if (stepped.redactRest) redactRest = true;
       return stepped.text;
     })
     .join('.');

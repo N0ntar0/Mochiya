@@ -8,6 +8,7 @@
  */
 import { posix } from 'node:path';
 import { z } from 'zod';
+import { isoDatetimeWithOffset } from './iso-datetime.ts';
 
 // ---------------------------------------------------------------------------
 // 共通部品
@@ -16,7 +17,25 @@ import { z } from 'zod';
 const NonEmptyString = z.string().min(1);
 
 /** UTC ISO 8601 文字列。 */
-const IsoTimestamp = z.string().datetime({ offset: true });
+const IsoTimestamp = isoDatetimeWithOffset();
+
+/**
+ * 自身のプロパティとして `__proto__` を持つオブジェクトを拒否するための検査（`safeRecord` が使う）。
+ * Zod 4 の `z.record` は `__proto__` キーを検証せず結果から黙って落とす（Zod 3 は値を検証して失敗させた）。
+ * 設定・上書き層の未知キー拒否（AO-022）が緩まないよう、キー名ごと拒否する。
+ * JSON.parse / YAML 由来の入力は `__proto__` を自身のプロパティとして持てる。
+ */
+function rejectOwnProtoKey(value: unknown, ctx: z.RefinementCtx): void {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return;
+  if (Object.prototype.hasOwnProperty.call(value, '__proto__')) {
+    ctx.addIssue({ code: 'custom', path: ['__proto__'], message: 'record key "__proto__" is not allowed' });
+  }
+}
+
+/** `z.record` に、自身の `__proto__` キーの拒否を加えたもの。`z.record` と同じ型（出力）を返す。 */
+function safeRecord<K extends z.core.$ZodRecordKey, V extends z.core.$ZodType>(keyType: K, valueType: V) {
+  return z.unknown().superRefine(rejectOwnProtoKey).pipe(z.record(keyType, valueType));
+}
 
 /** 有限の非負数。NaN / Infinity / 負値を拒否する。 */
 const FiniteNonNegative = z.number().finite().min(0);
@@ -151,7 +170,7 @@ export const EstimatedDemandSchema = z
   .object({
     entries: z.array(DemandEntrySchema),
     /** 親の分析・レビュー・統合を含めた合計の上側見積り（プール別、不明は null） */
-    totalUpperByPool: z.record(z.string(), z.number().finite().min(0).nullable()),
+    totalUpperByPool: safeRecord(z.string(), z.number().finite().min(0).nullable()),
     estimatedWallClockMinutes: z
       .object({ low: FiniteNonNegative, high: FiniteNonNegative })
       .strict()
@@ -293,7 +312,7 @@ export const ModeCandidateSchema = z
     eligible: z.boolean(),
     /** 理由コード（例: RISK_GATE, NO_NET_BENEFIT, 抑止コード） */
     rejectedBy: z.array(z.string()),
-    planDemandUpper: z.record(z.string(), z.number().finite().min(0).nullable()).optional(),
+    planDemandUpper: safeRecord(z.string(), z.number().finite().min(0).nullable()).optional(),
     wallClockMinutes: FiniteNonNegative.optional(),
   })
   .strict();
@@ -770,7 +789,7 @@ export const DecisionRecordSchema = z
     catalogVersion: z.string(),
     weightPreset: NonEmptyString,
     snapshotIds: z.array(z.string()),
-    planEpochs: z.record(z.string(), z.number().int().min(0)),
+    planEpochs: safeRecord(z.string(), z.number().int().min(0)),
     requested: z.object({ routeId: z.string().nullable(), source: z.enum(['user', 'router']) }).strict(),
     selected: z
       .object({ planId: NonEmptyString, routeIds: z.array(NonEmptyString), score: z.number().finite() })
@@ -793,7 +812,7 @@ export const DecisionRecordSchema = z
         .object({
           planId: NonEmptyString,
           score: z.number().finite().nullable(),
-          components: z.record(z.string(), z.number().finite()).optional(),
+          components: safeRecord(z.string(), z.number().finite()).optional(),
         })
         .strict(),
     ),
@@ -955,7 +974,7 @@ export const PolicyConfigBaseSchema = z
     routing: z
       .object({
         weightPreset: NonEmptyString,
-        weightPresets: z.record(z.string(), WeightSetSchema),
+        weightPresets: safeRecord(z.string(), WeightSetSchema),
         directPreferenceMargin: z.number().finite().min(0),
         preferenceBonus: z.number().finite().min(0),
         tieEpsilon: z.number().finite().min(0),
@@ -1035,7 +1054,7 @@ export type PolicyConfig = z.infer<typeof PolicyConfigSchema>;
  * 適性が全経路で既定の 50 になる設定ミスを招くため、`check:config` / `doctor` / 設定読込のすべてで拒否する。
  * エラーにはキー名のみ含め、値は含めない。
  */
-export const SuitabilityPriorsSchema = z.record(z.string(), Percent).superRefine((priors, ctx) => {
+export const SuitabilityPriorsSchema = safeRecord(z.string(), Percent).superRefine((priors, ctx) => {
   for (const key of Object.keys(priors)) {
     if (!TaskKindSchema.safeParse(key).success) {
       ctx.addIssue({
@@ -1127,7 +1146,7 @@ export const ModelsConfigSchema = z
     ),
     estimatePriors: z
       .object({
-        byImplementationLoad: z.record(
+        byImplementationLoad: safeRecord(
           z.string().regex(/^[1-5]$/, 'implementationLoad key must be 1..5'),
           z.object({ session: EstimateTriple, weekly: EstimateTriple }).strict(),
         ),
@@ -1407,7 +1426,7 @@ export type UsagePoolBinding = z.infer<typeof UsagePoolBindingSchema>;
 /** 候補ルート（AO-005 §2.2）。`routeId` は `<providerInstanceId>::<modelId>::<reasoningEffort>`。 */
 export const RouteCandidateSchema = RouteKeySchema.extend({
   routeId: NonEmptyString,
-  providerOptions: z.record(z.string(), z.union([z.string(), z.boolean()])),
+  providerOptions: safeRecord(z.string(), z.union([z.string(), z.boolean()])),
   usagePool: UsagePoolBindingSchema,
   billing: BillingEvidenceSchema,
   allowedInvocations: z.array(InvocationKindSchema),
@@ -1553,7 +1572,7 @@ export const QuotaReservationRecordSchema = z
     routeId: NonEmptyString,
     status: ReservationStatusSchema,
     poolIds: z.array(NonEmptyString).min(1),
-    planEpochs: z.record(z.string(), z.number().int().min(0)),
+    planEpochs: safeRecord(z.string(), z.number().int().min(0)),
     snapshotIds: z.array(z.string()),
     windows: z.array(ReservationWindowSchema).min(1),
     createdAt: IsoTimestamp,
@@ -1826,7 +1845,7 @@ export const PolicyHistoryEntrySchema = z
       .regex(/^[0-9a-f]{16,64}$/)
       .nullable(),
     /** トップレベルのセクション名 → 短いハッシュ。直前の版との比較で変更セクションを示す。 */
-    sections: z.record(z.string(), z.string().regex(/^[0-9a-f]{16}$/)),
+    sections: safeRecord(z.string(), z.string().regex(/^[0-9a-f]{16}$/)),
     recordedAt: IsoTimestamp,
   })
   .strict();

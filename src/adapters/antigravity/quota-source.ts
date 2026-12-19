@@ -14,6 +14,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ProcessRunner, QuotaSource } from '../../core/contracts/ports.ts';
+import { isoDatetimeWithOffset } from '../../core/contracts/iso-datetime.ts';
 import { PoolSnapshotSchema } from '../../core/contracts/schemas.ts';
 import type { BillingEvidence, PoolSnapshot, QuotaWindow } from '../../core/contracts/schemas.ts';
 import { safeIssuePath } from '../../core/config/issue-path.ts';
@@ -139,7 +140,7 @@ const BucketSchema = z
   .object({
     window: z.string(),
     remaining_fraction: z.number().finite().min(0).max(1),
-    reset_time: z.string().datetime({ offset: true }).nullable().optional(),
+    reset_time: isoDatetimeWithOffset().nullable().optional(),
   })
   .passthrough();
 

@@ -38,7 +38,7 @@ import { pathToFileURL } from 'node:url';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact';
+type FailureKind = 'leak' | 'leakEnclosed' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -383,7 +383,9 @@ const grammarValuePart: GrammarFactory = (rng, bank) => {
   const tag = bank.next();
   const v = canaryOf(tag);
   const { head } = grammarHead(rng);
-  const text = `${head}${grammarValue(rng, v)}`;
+  // 引用符で始まる語（`"--password …`）は、引用区画が先に閉じる値（`abc"one V"`）と組み合わせない（区画の閉じ引用符で値が終わる。独立レビュー R3 の方針）
+  const value = head.startsWith('"') ? pick(rng, [v, `-${v}`, `abc\\ ${v}`, `--${v}`]) : grammarValue(rng, v);
+  const text = `${head}${value}`;
   return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: !needsEscapeInJson(text) };
 };
 
@@ -488,23 +490,50 @@ const cliEqualsPart: GrammarFactory = (rng, bank) => {
 const embeddedPart: GrammarFactory = (rng, bank) => {
   const tag = bank.next();
   const v = canaryOf(tag);
-  const keep = `KEEP${tag}`;
+  // 目印は位置ごとに一意にする（同じ目印が別の位置に残って、消失を見逃さないため。独立レビュー R3 の M3）
+  const keeps: string[] = [];
+  const mark = (): string => {
+    const keep = `KEEP${tag}${String.fromCharCode(97 + keeps.length)}`;
+    keeps.push(keep);
+    return keep;
+  };
   const cred = pick(rng, [`--password=${v}`, `--token=${v}`, `--api_key ${v}`, `--secret=${v}`, `password=${v}`, `token: ${v}`, `password="${v}"`, `Bearer ${v}`]);
-  const q = pick(rng, ['"', "'"]);
+  // 外側の引用符は、値の中の引用符と違う種類にする（同じ種類の引用符は、外側の区画を閉じてしまう）
+  const q = cred.includes('"') ? "'" : pick(rng, ['"', "'"]);
+  const gap = pick(rng, ['', ' ', ' ', '\n', ' \n']);
+  const other = pick(rng, [`--quote '"'`, `--quote "'"`, '--flag', `-v`]);
+  const esc = (text: string): string => text.replaceAll('"', '\\"');
   const text = pick(rng, [
-    `const args = [${q}${cred}${q}, ${q}--${keep}${q}];\nconsole.log(${q}${keep}${q});`,
-    `{"msg":"x ${cred.replaceAll('"', '\\"')}","user":"${keep}"}`,
-    `{"cmd":"run ${cred.replaceAll('"', '\\"')}","user":"${keep}"}`,
-    `foo(${q}${cred}${q}, ${q}${keep}${q})`,
-    `log(${q}${cred}${q}, ${q}${keep}${q});\nnext(${q}${keep}${q})`,
-    `[${q}${cred}${q}, ${q}${keep}${q}, ${q}${keep}2${q}]`,
-    `${q}${cred}${q}\n${keep} line`,
-  ]);
-  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, keeps: [keep] };
+    () => `const args = [${q}${cred}${q}${gap}, ${q}--${mark()}${q}];\nconsole.log(${q}${mark()}${q});`,
+    () => `{"msg":"x ${esc(cred)}"${gap},"user":"${mark()}"}`,
+    () => `{"cmd":"run ${esc(cred)}"${gap}, "user":"${mark()}"}`,
+    () => `foo(${q}${cred}${q}${gap}, ${q}${mark()}${q})`,
+    () => `log(${q}${cred}${q}, ${q}${mark()}${q});\nnext(${q}${mark()}${q})`,
+    () => `[${q}${cred}${q}${gap}, ${q}${mark()}${q}, ${q}${mark()}${q}]`,
+    () => `${q}${cred}${q}\n${mark()} line`,
+    // 外側の引用符の閉じのあとの改行 + 引用文字列（`args="--password=abc"` の次の行）
+    () => `args=${q}${cred}${q}\nname=${q}${mark()}${q}\nother=${q}${mark()}${q}`,
+    // 別の引数に入った異種の引用符（`--quote '"'`）の後ろの値と、その後ろの引数
+    () => `cmd ${other} ${cred} ${other} ${mark()}`,
+    () => `cmd ${other} ${q}${cred}${q} ${q}${mark()}${q}`,
+    () => `{"a":"${esc(other)} ${esc(cred)}","b":"${mark()}"}\n{"c":"${mark()}"}`,
+  ])();
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, keeps };
+};
+
+/** 別の引数の異種の引用符（`--quote '"'`）の後ろの、コマンドライン引数・キー・スキームの引用連結の値（独立レビュー R3 の H1）。値の位置のカナリアを絶対判定する。 */
+const heteroQuotePart: GrammarFactory = (rng, bank) => {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const other = pick(rng, [`--quote '"'`, `--quote "'"`, `-q '"'`, `--q="'"`]);
+  const cred = pick(rng, [`--password abc"${pick(rng, [',', ';', ' ', ' x '])}${v}"`, `password=abc"${pick(rng, [',', ';'])} ${v}"`, `Bearer abc"${pick(rng, [',', ' '])}${v}"`, `--token=abc,"one ${v}"`]);
+  const text = `cmd ${other} ${cred} ${other}`;
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false };
 };
 
 const GRAMMAR_FACTORIES: ReadonlyArray<{ name: string; make: GrammarFactory }> = [
   { name: 'embedded', make: embeddedPart },
+  { name: 'heteroQuote', make: heteroQuotePart },
   { name: 'budgetPrefix', make: budgetPrefixPart },
   { name: 'nestedTrailing', make: nestedTrailingPart },
   { name: 'cliEquals', make: cliEqualsPart },
@@ -639,6 +668,7 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   let improvedFragments = 0;
   let leak = false;
   let leakMainMarker = false;
+  let leakEnclosed = false;
   let leakMainHome = false;
   const mainBroken = hasBrokenMarker(refOut);
   let homeNeutral: string | undefined;
@@ -652,9 +682,11 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
     }
     homeNeutral ??= reference(neutralizeHomeWords(input));
     if (homeNeutral.includes(fragment)) leakMainHome = true;
+    else if (afterEnclosingClose(input, fragment)) leakEnclosed = true;
     else leak = true;
   }
   if (leak) kinds.push('leak');
+  if (leakEnclosed) kinds.push('leakEnclosed');
   if (leakMainMarker) kinds.push('leakMainMarker');
   if (leakMainHome) kinds.push('leakMainHome');
   if (reference(refOut) === refOut && subject(subOut) !== subOut) kinds.push('idem');
@@ -665,6 +697,53 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   // 伏せすぎ: 秘密値ではない目印（コード・JSON の文字列のあとの次の引数・兄弟のキー・次の行）が、比較元では残るのに、この実装で消えた入力
   if (sample.keeps.some((fragment) => refOut.includes(fragment) && !subOut.includes(fragment))) kinds.push('overRedact');
   return { kinds, leakFragments, improvedFragments };
+}
+
+/**
+ * 残った断片が、値を囲む引用区画（同じ行で閉じる区画。行の先頭から、開いている区画の種類と開きのバックスラッシュの個数を追う）の閉じ引用符より**後ろ**にあり、
+ * かつ、その区画の中に秘密の語（パスワード・トークン・秘密・API キー・認証）があるか。値は区画の閉じ引用符で終わる（独立レビュー R3 の方針。直後が何であっても）ので、
+ * このときの断片は、引数・値ではない（比較元が連結として伏せていた形）。
+ */
+function afterEnclosingClose(input: string, fragment: string): boolean {
+  const at = input.indexOf(fragment);
+  if (at === -1) return false;
+  const lineStart = input.lastIndexOf('\n', at) + 1;
+  let open = -1;
+  let kind = 0;
+  let openRun = 0;
+  let i = lineStart;
+  while (i < at) {
+    const code = input.charCodeAt(i);
+    let quoteAt = -1;
+    let run = 0;
+    if (code === 92) {
+      let bs = i;
+      while (input.charCodeAt(bs) === 92) bs += 1;
+      if (input.charCodeAt(bs) === 34 || input.charCodeAt(bs) === 39) {
+        quoteAt = bs;
+        run = bs - i;
+      } else {
+        i = bs;
+        continue;
+      }
+    } else if (code === 34 || code === 39) {
+      quoteAt = i;
+    } else {
+      i += 1;
+      continue;
+    }
+    const quote = input.charCodeAt(quoteAt);
+    if (open === -1) {
+      open = quoteAt;
+      kind = quote;
+      openRun = run;
+    } else if (quote === kind && run >= openRun && (run - openRun) % (2 * openRun + 2) === 0) {
+      if (/password|passwd|token|secret|api[_-]?key|bearer|authorization|cookie/i.test(input.slice(open, quoteAt))) return true;
+      open = -1;
+    }
+    i = quoteAt + 1;
+  }
+  return false;
 }
 
 /** 失敗を保つ範囲で入力を縮める（部品の削除 → 文字の削除）。 */
@@ -762,7 +841,7 @@ async function main(): Promise<void> {
     ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0 };
+  const counts: Record<FailureKind, number> = { leak: 0, leakEnclosed: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0 };
   let improved = 0;
   const improvedByPart = new Map<string, number>();
   let absChecked = 0;
@@ -805,7 +884,7 @@ async function main(): Promise<void> {
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakEnclosed: counts.leakEnclosed, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
   process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact === 0 ? 0 : 1;
 }

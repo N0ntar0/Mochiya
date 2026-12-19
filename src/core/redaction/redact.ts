@@ -1350,7 +1350,8 @@ function quoteEnclosures(text: string): Int32Array {
       openRun = run;
       openAt = quoteAt;
     } else if (quote === openKind && isMatchingCloserRun(run, openRun)) {
-      for (let k = openAt + 1; k < quoteAt; k += 1) closers[k] = quoteAt;
+      // 閉じ引用符の直前のバックスラッシュの列は、区画の外（その位置から始まる値は、区画の閉じから始まる値）
+      for (let k = openAt + 1; k < quoteAt - run; k += 1) closers[k] = quoteAt;
       openAt = -1;
     }
     i = quoteAt + 1;

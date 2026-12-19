@@ -19,9 +19,10 @@ import { ZodError } from 'zod';
 import { entryState, readManifest } from '../../scripts/lib/install-manifest.ts';
 import { PlatformBinaryResolver } from '../adapters/platform/binary-resolver.ts';
 import type { BinaryResolver } from '../core/contracts/ports.ts';
-import { BillingEvidenceSchema, ModelsConfigSchema, PolicyConfigSchema, TaskPacketTemplateSchema } from '../core/contracts/schemas.ts';
+import { BillingEvidenceSchema } from '../core/contracts/schemas.ts';
 import type { ModelsConfig, PolicyConfig } from '../core/contracts/schemas.ts';
 import { loadModelsConfig, loadPolicyConfig, loadTaskPacketTemplate } from '../core/config/loader.ts';
+import { formatSafeConfigIssues, safeConfigIssuesOf } from '../core/config/config-error.ts';
 import { safeIssuePath } from '../core/config/issue-path.ts';
 import { migrateConfigText } from '../core/config/migrate.ts';
 import type { MigratableConfigKind } from '../core/config/migrate.ts';
@@ -148,10 +149,13 @@ function displayPath(repoRoot: string, target: string): string {
   return rel.split(sep).join('/');
 }
 
-function describeError(error: unknown, schema?: object): string {
+function describeError(error: unknown): string {
+  // 設定ローダーの検証エラーは、ルートスキーマで安全化済みの `パス:コード`（固定のフィールド名は残り、利用者のキーは `<key>`）を持つ
+  const safeIssues = safeConfigIssuesOf(error);
+  if (safeIssues !== undefined) return `schema: ${formatSafeConfigIssues(safeIssues)}`;
   if (error instanceof ZodError) {
-    // issue のパスには、利用者が決めるキー名（`z.record` のキー）が入りうるので、固定のフィールド名以外は `<key>` にする
-    return `schema: ${error.issues.slice(0, 8).map((i) => `${safeIssuePath(i.path, schema)}:${i.code}`).join(', ')}`;
+    // ルートスキーマの分からない ZodError は、利用者のキー名を含みうるので数値の添字以外を全て `<key>` にする
+    return `schema: ${error.issues.slice(0, 8).map((i) => `${safeIssuePath(i.path)}:${i.code}`).join(', ')}`;
   }
   if (error instanceof Error) {
     const code = (error as { code?: unknown }).code;
@@ -267,20 +271,20 @@ function checkConfig(paths: ConfigPaths, repoRoot: string): { check: DoctorCheck
   const { policyPath, modelsPath, templatePath } = paths;
   const details: string[] = [];
   let failed = false;
-  const attempt = <T>(label: string, path: string, load: (p: string) => T, schema: object): T | null => {
+  const attempt = <T>(label: string, path: string, load: (p: string) => T): T | null => {
     try {
       const value = load(path);
       details.push(`${label}: ok (${displayPath(repoRoot, path)})`);
       return value;
     } catch (error) {
       failed = true;
-      details.push(`${label}: invalid (${displayPath(repoRoot, path)}) ${describeError(error, schema)}`);
+      details.push(`${label}: invalid (${displayPath(repoRoot, path)}) ${describeError(error)}`);
       return null;
     }
   };
-  const policy = attempt('policies', policyPath, loadPolicyConfig, PolicyConfigSchema);
-  const models = attempt('models', modelsPath, loadModelsConfig, ModelsConfigSchema);
-  attempt('task-packet template', templatePath, loadTaskPacketTemplate, TaskPacketTemplateSchema);
+  const policy = attempt('policies', policyPath, loadPolicyConfig);
+  const models = attempt('models', modelsPath, loadModelsConfig);
+  attempt('task-packet template', templatePath, loadTaskPacketTemplate);
   return {
     check: check('config', failed ? 'fail' : 'ok', failed ? 'configuration has errors' : 'policies / models / task-packet template are valid', details),
     loaded: { policy, models },

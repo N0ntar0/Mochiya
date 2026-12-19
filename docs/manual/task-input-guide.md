@@ -80,6 +80,7 @@ Git を読めなかった項目は**問題なしにしません**: `git status` 
 | `task file is invalid: estimatedDemand.N.poolId:unknown-pool` | 見積りのプール ID が `--models` の設定にない |
 | `estimatedDemand is omitted but the models config defines no usage pools` | 見積りを省略したが、設定にプールが無い |
 | `the policy or models config could not be loaded (check --policy / --models)` | `--policy` / `--models` が読めない |
+| `the policy or models config could not be loaded (check --policy / --models): policies: <path>:<code>, …`（`models:` のこともある） | 読めたがスキーマ違反。項目名（固定フィールド）は表示し、利用者が決めるキー名は `<key>`、設定値は表示しない |
 | `--task and --input are mutually exclusive` | `--task` と `--input` の併用 |
 
 `plan_task` / `dispatch_task` 側の拒否や安全停止（承認待ち・課金不明・使用量不明など）は、従来の `run` と同じく終了コード 3 です。

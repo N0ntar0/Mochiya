@@ -1365,6 +1365,29 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
 
   /** 閉じ引用符の探し方 `tier` で 1 回読む。 */
   const scan = (from: number, mode: WordMode, unclosedLeading: 'end' | 'none', tier: QuoteTier): Scan => {
+    // 語の先頭より前に、同じ種類・同じ深さの引用符の開きが奇数個あるか（語が、行の中の文字列に囲まれているか）。語の中で最初に現れる同じ種類の引用符の、直前までの個数の偶奇。クラスごとに 1 回だけ求める
+    const startOdd = new Map<number, boolean>();
+    const enclosedAtStart = (quoteAt: number): boolean => {
+      let run = 0;
+      while (quoteAt - 1 - run >= 0 && text.charCodeAt(quoteAt - 1 - run) === 92) run += 1;
+      const cls = Math.min(run, 31) * 2 + (text.charCodeAt(quoteAt) === 39 ? 1 : 0);
+      let known = startOdd.get(cls);
+      if (known === undefined) {
+        known = false;
+        for (let k = from; k <= quoteAt; k += 1) {
+          const c = text.charCodeAt(k);
+          if (c !== 34 && c !== 39) continue;
+          let r = 0;
+          while (k - 1 - r >= 0 && text.charCodeAt(k - 1 - r) === 92) r += 1;
+          if (Math.min(r, 31) * 2 + (c === 39 ? 1 : 0) === cls) {
+            known = parity![k] === 1;
+            break;
+          }
+        }
+        startOdd.set(cls, known);
+      }
+      return known;
+    };
     // コマンドライン引数の値（`--key value` の `cli`、`--key=value` の `cliEq`）は、空白だけで終わるシェルの語。閉じない先頭の引用符は、`cli` ではただの文字、`cliEq` では入力の終わりまで（キーの値と同じ）
     const cliLike = mode === 'cli' || mode === 'cliEq';
     const result: Scan = { end: from, segments: false, leadingEnd: -1, coreEnd: -1, sawEscaped: false, special: false, spans: [] };
@@ -1424,9 +1447,9 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       }
       if (quotedEnd !== -1) {
         // 行の中の文字列を閉じる引用符（引数全体を囲む外側の引用符）は、コマンドライン引数の語でも新しい引用区画の開きにしない（`["--password=abc", "--verbose"]`）
-        if (!leading && (!cliLike || followsUnquotedChar(i))) {
+        if (!leading) {
           parity ??= quoteParityOf(text);
-          if (parity[quoteAt] === 1 && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1))) {
+          if (parity[quoteAt] === 1 && isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && (!cliLike || (followsUnquotedChar(i) && enclosedAtStart(quoteAt)))) {
             i = quoteAt;
             break;
           }
@@ -1448,7 +1471,7 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       }
       // 値の途中で閉じない引用符。行の中の文字列を閉じる引用符（直後が区切り・空白・行末）なら、キー・スキームの値は引用符の手前（直前のバックスラッシュは値に含める。旧実装と同じで、閉じ引用符を消費したことを `settleRanges` が判定する）で終える。
       // そうでなければ（`abc"def` / `abc\"def`）ただの文字として続ける（コマンドライン引数は、位置を問わずただの文字）
-      if (isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && (!cliLike || (followsUnquotedChar(i) && (parity ??= quoteParityOf(text))[quoteAt] === 1))) {
+      if (isAfterClosingQuoteCode(text.charCodeAt(quoteAt + 1)) && (!cliLike || (followsUnquotedChar(i) && (parity ??= quoteParityOf(text))[quoteAt] === 1 && enclosedAtStart(quoteAt)))) {
         i = quoteAt;
         break;
       }

@@ -1771,11 +1771,15 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
   }
   const added: SecretRange[] = [];
   let addedEnd = -1;
+  // 直前に加えた範囲に含まれる位置も、読み直す（引用符が行をまたいで対になるため、始点が違うと同じ行末まででも読み終わりが変わる）。
+  // 読み直しの費用に上限を置き、超えたら、直前に加えた範囲に含まれる位置は同じ行の続きとして読み直さない（行ごとに 2 乗時間になる入力を避ける）
+  let conditionalBudget = CLOSER_SCAN_BUDGET_FACTOR * text.length;
   for (const { coverPos, make } of conditional) {
-    // 直前に加えた範囲（行末までの読み）に含まれる位置は、同じ行の続きなので読み直さない（行ごとに 2 乗時間になる入力を避ける）
-    if (coverPos < addedEnd || !isCovered(coverPos)) continue;
+    if (!isCovered(coverPos)) continue;
+    if (coverPos < addedEnd && conditionalBudget <= 0) continue;
     const range = make();
     if (range === null) continue;
+    conditionalBudget -= range.end - range.start + 1;
     added.push(range);
     addedEnd = Math.max(addedEnd, range.end);
   }

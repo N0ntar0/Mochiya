@@ -1690,14 +1690,7 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
     const tablesOf = (): NonNullable<typeof tables> =>
       (tables ??= {
         maxCoreIn: buildTable(Int32Array.from(sorted, (range) => range.core ?? range.end)),
-        maxReachIn: buildTable(
-          Int32Array.from(sorted, (range) => {
-            if (range.closer?.paired === true && !range.closer.header) return range.closer.start;
-            // 終端が引用符・バックスラッシュで終わり、すぐ後ろに閉じ引用符が続く範囲（閉じ引用符の直前のバックスラッシュ・引用符だけを覆う形）も、閉じを決められなくするので、重なるものとして扱う
-            const last = text.charCodeAt(range.end - 1);
-            return range.end + (last === 34 || last === 39 || last === 92 ? 1 : 0);
-          }),
-        ),
+        maxReachIn: buildTable(Int32Array.from(sorted, (range) => (range.closer?.paired === true && !range.closer.header ? range.closer.start : range.end))),
       });
     let budget = CLOSER_SCAN_BUDGET_FACTOR * text.length;
     // 閉じ引用符の後ろの語の読みは、同じ語の途中から読んでも終端が同じとみなして使い回す（長い語で範囲ごとに読み直して 2 乗時間になるのを避ける。引用区画の内側の空白で、終端がより長くなるだけ）

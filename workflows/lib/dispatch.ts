@@ -397,7 +397,8 @@ export function bindAttemptFromStatus(result: ControllerOutcome, taskId: string)
   if (TERMINAL_ATTEMPT_STATUSES.has(attemptStatus)) {
     if (intentStatuses.some((s) => UNRESOLVED_INTENT_STATUSES.has(s))) return { kind: 'ambiguous' };
     const slots = Array.isArray(detail.activeSlots) ? detail.activeSlots : null;
-    const slotHeld = slots === null ? true : slots.some((slot) => isRecord(slot) && slot.taskId === taskId);
+    // 形の読めない要素（taskId が識別子でない）が 1 つでもあれば、対象のスロットが無いとは言えないので保持とみなす（fail-closed）
+    const slotHeld = slots === null ? true : slots.some((slot) => !isRecord(slot) || !isIdentifier(slot.taskId) || slot.taskId === taskId);
     return { kind: 'terminal', attemptId, attemptStatus, slotHeld };
   }
   return { kind: 'ambiguous' };

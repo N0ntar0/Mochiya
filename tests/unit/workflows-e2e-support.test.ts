@@ -301,6 +301,8 @@ describe('AO-011 E2E スクリプト（偽の t3）: 環境の隔離・後始末
       T3CODE_WORKFLOWS: '1',
       T3Code_Home: '/live/home-mixed',
       t3code_thread_id: 'polluted-lower',
+      // 大文字版と重複しない混在表記（Windows で大文字版へ統合されず、それ自体が子へ渡らないことを確かめる。独立レビュー R1-2）
+      T3Code_MixedProbe: 'polluted-mixed-only',
     };
     // 前提: 大小文字混在・小文字の名前が親の環境に実在する（POSIX では大小文字を区別するので別の変数として残る。Windows では統合されるが、いずれも T3CODE_* と判定される）
     assert.ok(Object.keys(parent).some((k) => k !== 'T3CODE_HOME' && k.toUpperCase() === 'T3CODE_HOME'), '大小文字違いの T3CODE_HOME を親が持つ');

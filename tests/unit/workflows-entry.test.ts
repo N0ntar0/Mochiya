@@ -392,6 +392,22 @@ describe('AO-011 Workflow 本体（偽 T3 + 偽 Controller）', () => {
     }
   });
 
+  it('settle（独立レビュー R1-3）: settled にした後 step の完了記録前に中断して再実行しても、同じ slot-released を返す', async () => {
+    const { env, id, replay } = await resolveAfter('interrupted', (current, runIdValue) => {
+      const run = current.runs[runIdValue];
+      if (run === undefined) throw new Error('run missing');
+      run.attempt.status = 'SUCCEEDED';
+      current.held = current.held.filter((h) => h !== runIdValue);
+    });
+    assert.equal(lease(id, 0).state, 'settled');
+    const journal = new Map(replay.journal);
+    journal.delete('resolve-0');
+    const again = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'interrupted')], [evidenceFile(env)]), { id, answers: { 'approve-dispatch': 'approve', 'confirm-0': 'completed' }, journal });
+    assert.equal(again.error, null);
+    assert.deepEqual(again.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'slot-released' }] });
+    assert.deepEqual([lease(id, 0).state, lease(id, 0).endedWith], ['settled', 'slot-released']);
+  });
+
   it('settle: attempt が終端でもスロットが残っている（activeSlots に載っている）なら settled にせず held のまま（run 終了時に orphaned）。report も送らない', async () => {
     const { env, id, controllerRunId, replay } = await resolveAfter('slot-held', (current, runIdValue) => {
       const run = current.runs[runIdValue];

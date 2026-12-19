@@ -423,6 +423,11 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
       const unreadable = outcome('ok', { status: 'found', attempts: [{ ...one, status: 'CANCELLED' }], result: { dispatchIntents: [intent('attempt-1', 'task-1', 'CANCELLED')], activeSlots } }, 0);
       assert.deepEqual(bindAttemptFromStatus(unreadable, 'task-1'), { kind: 'terminal', attemptId: 'attempt-1', attemptStatus: 'CANCELLED', slotHeld: true }, String(activeSlots));
     }
+    // 独立レビュー R1-1: 配列でも、形の読めない要素（null・taskId なし・識別子でない taskId）があれば保持とみなす
+    for (const bad of [null, {}, { taskId: 3 }, { taskId: '' }, 'task-other']) {
+      const unreadable = outcome('ok', { status: 'found', attempts: [{ ...one, status: 'CANCELLED' }], result: { dispatchIntents: [intent('attempt-1', 'task-1', 'CANCELLED')], activeSlots: [{ ...slot, taskId: 'task-other' }, bad] } }, 0);
+      assert.equal((bindAttemptFromStatus(unreadable, 'task-1') as { slotHeld?: boolean }).slotHeld, true, JSON.stringify(bad));
+    }
     // 終端の attempt に未解決の意図が残るなら読み切れない
     assert.deepEqual(bindAttemptFromStatus(await status([cancelled], [intent('attempt-1', 'task-1', 'INTENT_RECORDED')]), 'task-1'), { kind: 'ambiguous' });
     // 計画段階・結果不明・未知の状態

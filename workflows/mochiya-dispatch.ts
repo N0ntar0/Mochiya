@@ -209,6 +209,8 @@ workflow(
             const stored = yield* store.entry(leaseKey(run.id, i), LeaseEntry).get;
             if (Option.isNone(stored)) return data(false, 'lease-missing', null);
             const lease = leaseOf(stored.value);
+            // 前回の実行がスロット解放を確認して settled にした後、step の完了記録前に中断していたら、同じ結果を返す（再実行時の表示を安定させる）
+            if (lease.state === 'settled' && lease.endedWith === SLOT_RELEASED_CODE) return data(false, SLOT_RELEASED_CODE, null);
             // 起動済み（RUNNING + DISPATCHED）であることを、lease に attempt が記録済みでも毎回 status で確かめる（取消済み・不明な attempt を確認させない）。
             const binding = yield* io(() => resolveAttempt(nodeExec, config, lease));
             // 対象の attempt がすでに終端で、Controller のスロットも解放済みなら、report を送らず lease を settled にする（held → orphaned で残さない）。

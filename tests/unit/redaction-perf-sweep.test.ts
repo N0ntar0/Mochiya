@@ -9,12 +9,27 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { redactReturnedText } from '../../src/core/orchestrator/dag-runner.ts';
 import { redactText } from '../../src/core/redaction/redact.ts';
-import { repeatTo, SWEEP_REPRESENTATIVE, SWEEP_SHAPES_REPRESENTATIVE, timeOf } from './redaction-perf-sweep-units.ts';
+import { bestOf, repeatTo, SWEEP_REPRESENTATIVE, SWEEP_SHAPES_REPRESENTATIVE, timeOf } from './redaction-perf-sweep-units.ts';
 
 const LIMIT_MS = 1_000;
 /** 32 → 64 KiB の伸びの上限（線形なら 2 倍。2 乗なら 4 倍）。小さい時間は揺れが大きいので、64 KiB が `NOISE_MS` を超えるときだけ見る。 */
 const GROWTH_LIMIT = 3;
 const NOISE_MS = 100;
+
+/**
+ * 1 つの形を 32 → 64 → 128 KiB で測り、基準を超えたら 3 回の最小で測り直して判定する（CI の揺れで 1 回だけ遅い計測を、2 乗傾向としない）。
+ * `strict` なら 128 KiB の上限（4000 ms）も見る。
+ */
+function shapeFailure(name: string, fn: (text: string) => unknown, build: (size: number) => string, strict: boolean): string | undefined {
+  const judge = (measure: (run: () => unknown) => number): string | undefined => {
+    const [t32, t64, t128] = [32, 64, 128].map((kib) => measure(() => fn(build(kib * 1024)))) as [number, number, number];
+    if (strict && t128 >= 4 * LIMIT_MS) return `${name}: 128 KiB が ${t128.toFixed(0)} ms`;
+    if (t64 >= LIMIT_MS) return `${name}: 64 KiB が ${t64.toFixed(0)} ms`;
+    if (t128 > NOISE_MS && t128 / Math.max(t64, 1) > GROWTH_LIMIT && t64 / Math.max(t32, 1) > GROWTH_LIMIT) return `${name}: ${t32.toFixed(0)} → ${t64.toFixed(0)} → ${t128.toFixed(0)} ms（2 乗傾向）`;
+    return undefined;
+  };
+  return judge(timeOf) !== undefined ? judge(bestOf) : undefined;
+}
 
 describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 値の先頭 × 断片）', () => {
   const targets: ReadonlyArray<[string, (text: string) => unknown]> = [
@@ -25,10 +40,16 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     it(`${label}: 96 単位を 64 KiB に繰り返しても 1000 ms 未満で、2 乗傾向がない`, () => {
       const failures: string[] = [];
       for (const { name, unit } of SWEEP_REPRESENTATIVE) {
-        const t32 = timeOf(() => fn(repeatTo(unit, 32 * 1024)));
-        const t64 = timeOf(() => fn(repeatTo(unit, 64 * 1024)));
-        if (t64 >= LIMIT_MS) failures.push(`${name}: 64 KiB が ${t64.toFixed(0)} ms`);
-        else if (t64 > NOISE_MS && t64 / Math.max(t32, 1) > GROWTH_LIMIT) failures.push(`${name}: 32 → 64 KiB が ${t32.toFixed(0)} → ${t64.toFixed(0)} ms（2 乗傾向）`);
+        // 1 回目の計測で基準を超えたら、3 回の最小で測り直す（CI の揺れで 1 回だけ遅い計測を、2 乗傾向としない）
+        const judge = (measure: (run: () => unknown) => number): string | undefined => {
+          const t32 = measure(() => fn(repeatTo(unit, 32 * 1024)));
+          const t64 = measure(() => fn(repeatTo(unit, 64 * 1024)));
+          if (t64 >= LIMIT_MS) return `${name}: 64 KiB が ${t64.toFixed(0)} ms`;
+          if (t64 > NOISE_MS && t64 / Math.max(t32, 1) > GROWTH_LIMIT) return `${name}: 32 → 64 KiB が ${t32.toFixed(0)} → ${t64.toFixed(0)} ms（2 乗傾向）`;
+          return undefined;
+        };
+        const failure = judge(timeOf) !== undefined ? judge(bestOf) : undefined;
+        if (failure !== undefined) failures.push(failure);
       }
       assert.equal(failures.length, 0, failures.slice(0, 8).join('\n'));
     });
@@ -56,10 +77,8 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     for (const [label, fn] of targets) {
       const failures: string[] = [];
       for (const [name, build] of shapes) {
-        const [t32, t64, t128] = [32, 64, 128].map((kib) => timeOf(() => fn(build(kib * 1024)))) as [number, number, number];
-        if (t128 >= 4 * LIMIT_MS) failures.push(`${name}: 128 KiB が ${t128.toFixed(0)} ms`);
-        else if (t64 >= LIMIT_MS) failures.push(`${name}: 64 KiB が ${t64.toFixed(0)} ms`);
-        else if (t128 > NOISE_MS && t128 / Math.max(t64, 1) > GROWTH_LIMIT && t64 / Math.max(t32, 1) > GROWTH_LIMIT) failures.push(`${name}: ${t32.toFixed(0)} → ${t64.toFixed(0)} → ${t128.toFixed(0)} ms（2 乗傾向）`);
+        const failure = shapeFailure(name, fn, build, true);
+        if (failure !== undefined) failures.push(failure);
       }
       assert.equal(failures.length, 0, `${label}: ${failures.slice(0, 8).join('\n')}`);
     }
@@ -69,9 +88,8 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     for (const [label, fn] of targets) {
       const failures: string[] = [];
       for (const { name, build } of SWEEP_SHAPES_REPRESENTATIVE) {
-        const [t32, t64, t128] = [32, 64, 128].map((kib) => timeOf(() => fn(build(kib * 1024)))) as [number, number, number];
-        if (t64 >= LIMIT_MS) failures.push(`${name}: 64 KiB が ${t64.toFixed(0)} ms`);
-        else if (t128 > NOISE_MS && t128 / Math.max(t64, 1) > GROWTH_LIMIT && t64 / Math.max(t32, 1) > GROWTH_LIMIT) failures.push(`${name}: ${t32.toFixed(0)} → ${t64.toFixed(0)} → ${t128.toFixed(0)} ms（2 乗傾向）`);
+        const failure = shapeFailure(name, fn, build, false);
+        if (failure !== undefined) failures.push(failure);
       }
       assert.equal(failures.length, 0, `${label}: ${failures.slice(0, 8).join('\n')}`);
     }

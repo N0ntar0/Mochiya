@@ -82,3 +82,10 @@ export const SWEEP_SHAPES_REPRESENTATIVE: readonly SweepShape[] = [
   ),
   ...SWEEP_EMPTY_SEGMENTS,
 ];
+
+/** 3 回計測した最小の時間（ミリ秒）。CI の実行環境の揺れ（GC・他のジョブ）で 1 回だけ遅い計測を、2 乗傾向の誤検出にしない。 */
+export function bestOf(fn: () => unknown, runs = 3): number {
+  let best = Number.POSITIVE_INFINITY;
+  for (let k = 0; k < runs; k += 1) best = Math.min(best, timeOf(fn));
+  return best;
+}

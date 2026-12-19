@@ -38,6 +38,8 @@ import {
   PARENT_MODEL_SWITCH_REASON,
   PARENT_SWITCH_ROUTE_MISMATCH_REASON,
   buildPortableHandoffPrompt,
+  hasEmbeddedSecret,
+  isValidStepId,
   switchParentModel,
   validateDag,
 } from '../../src/core/orchestrator/index.ts';
@@ -53,6 +55,7 @@ import type {
   StepExecutionContext,
   StepExecutionOutcome,
   StepExecutorPort,
+  StepHandoff,
   WorktreeEligibility,
 } from '../../src/core/orchestrator/index.ts';
 import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
@@ -2147,6 +2150,176 @@ describe('AO-025 独立レビュー Round 2', () => {
       assert.equal('completedHandoffs' in gated, false);
       h.storage.close();
       g.storage.close();
+    });
+  });
+});
+
+describe('AO-025 独立レビュー Round 6', () => {
+  // 合成の模擬トークン（実在しない値。ソース上で連結して組み立てる）
+  const GOOGLE_KEY = 'AIza' + 'a'.repeat(10) + '-' + 'b'.repeat(12) + '_' + 'c'.repeat(11);
+  const GITHUB_TOKEN = 'ghp' + '_' + 'Q'.repeat(36);
+  const OPENAI_KEY = 'sk' + '-' + 'R'.repeat(40);
+  const AWS_KEY = 'AKIA' + 'ABCDEFGHIJKLMNOP';
+  const BODIES = [GOOGLE_KEY, GITHUB_TOKEN, OPENAI_KEY, AWS_KEY];
+  /** 既知トークンの前後に英数字・区切りを直接付けた形（既存の検出の前後条件を外れる）。 */
+  const glued = BODIES.flatMap((t) => [`build${t}`, `build-${t}`, `${t}V2`, `(x=build${t}V2)`]);
+  const leaked = (text: string): string[] => BODIES.filter((t) => text.includes(t) || text.includes(t.slice(4, 24)));
+
+  const handoff = (tag: string): Handoff => ({
+    decisions: [`decision-${tag}`],
+    changedFiles: [`src/${tag}.ts`],
+    testResults: [{ command: `npm test ${tag}`, result: 'pass' }],
+    unresolved: [`open-${tag}`],
+  });
+  const secretHandoff = (tag: string): Handoff => ({
+    decisions: [`decision-${tag}`, ...glued],
+    changedFiles: [`src/${tag}.ts`, `build${GITHUB_TOKEN}`],
+    testResults: [{ command: `npm test build${OPENAI_KEY}`, result: 'pass', evidence: `log build${GOOGLE_KEY}` }],
+    unresolved: [`${AWS_KEY}V2 remains`],
+    report: { status: 'succeeded', scopeDeviation: [`build${GOOGLE_KEY}`], delegationAttempted: false },
+  });
+
+  describe('R6-1: 返却する completedHandoffs に、前後に英数字が付いた既知トークンを残さない', () => {
+    it('hasEmbeddedSecret: 接頭辞・接尾辞付きの既知トークンを検出し、通常の語は検出しない', () => {
+      for (const word of glued) assert.equal(hasEmbeddedSecret(word), true, word);
+      assert.equal(hasEmbeddedSecret(`build${'0123456789abcdef'.repeat(2)}x`), true, '英数字が後ろに付いた 32 桁の 16 進');
+      assert.equal(hasEmbeddedSecret('x'.repeat(257)), true, '検査上限を超える語は安全側に倒す');
+      for (const word of ['decision-s1', 'src/core/orchestrator/dag-runner.ts', 'npm', 'test:unit', '[REDACTED]', 'step-1.a:b_c']) {
+        assert.equal(hasEmbeddedSecret(word), false, word);
+      }
+    });
+
+    it('run-to-completion の品質ゲート不合格: 返却値に模擬トークンが残らない（stepwise は従来どおり付けない）', async () => {
+      for (const completionPolicy of ['run-to-completion', 'stepwise'] as const) {
+        const h = dagHarness({ policy: { ...policy, completionPolicy } });
+        h.executor.handler = async (step) => ({ status: 'succeeded', handoff: secretHandoff(step.stepId) });
+        h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+        const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+        assert.equal(res.reason, 'QUALITY_GATE_FAILED', completionPolicy);
+        assert.deepEqual(leaked(JSON.stringify(res)), [], completionPolicy);
+        if (completionPolicy === 'run-to-completion') {
+          assert.equal(res.completedHandoffs?.length, 2);
+          assert.equal(res.completedHandoffs?.[0]?.handoff.decisions[0], 'decision-s1', '通常の語は残す');
+        }
+        h.storage.close();
+      }
+    });
+
+    it('priorHandoffs 経由の再開（G-OPERATE 承認待ち）でも、返却値に模擬トークンが残らない', async () => {
+      const h = dagHarness();
+      const [a, b] = independentSteps(h, 2);
+      const res = await h.dag.run({
+        runId: h.runId,
+        mode: 'C',
+        steps: [a, { ...b, dependsOn: ['s1'] }] as DagStep[],
+        completedStepIds: ['s1'],
+        priorHandoffs: [{ stepId: 's1', handoff: secretHandoff('s1') }],
+        approvalGates: ['G-OPERATE'],
+      });
+      assert.equal(res.reason, 'APPROVAL_REQUIRED', JSON.stringify(res));
+      assert.equal(res.completedHandoffs?.length, 1);
+      assert.deepEqual(leaked(JSON.stringify(res)), []);
+      h.storage.close();
+    });
+  });
+
+  describe('R6-2: 区画 20 文字以内でも、接頭辞・内部区切り付きの既知トークンをステップ ID として受け付けない', () => {
+    it('isValidStepId: 実長相当の模擬トークンを含む ID を拒否する（区画はすべて 20 文字以内）', () => {
+      assert.equal(GOOGLE_KEY.length, 39);
+      const ids = [`build${GOOGLE_KEY}`, `build-${GOOGLE_KEY}`, `${GOOGLE_KEY}V2`, `s1.${GOOGLE_KEY}`];
+      for (const id of ids) {
+        assert.ok(id.split(/[._:-]/).every((seg) => seg.length <= 20), id);
+        assert.equal(isValidStepId(id), false, id);
+      }
+      for (const id of ['s1', 'implement', 's-rev-final', 'step-1.a:b_c', 'review']) assert.equal(isValidStepId(id), true, id);
+    });
+
+    it('stepId・dependsOn・completedStepIds のいずれでも、両ポリシーで INVALID_DAG として拒否し値を返さない', async () => {
+      const id = `build${GOOGLE_KEY}`;
+      for (const completionPolicy of ['run-to-completion', 'stepwise'] as const) {
+        const cases = (h: DagHarness): Array<Parameters<DagHarness['dag']['run']>[0]> => {
+          const [a, b] = independentSteps(h, 2);
+          return [
+            { runId: h.runId, mode: 'C', steps: [a, { ...b, stepId: id }] as DagStep[] },
+            { runId: h.runId, mode: 'C', steps: [a, { ...b, dependsOn: [id] }] as DagStep[] },
+            { runId: h.runId, mode: 'C', steps: [a, b] as DagStep[], completedStepIds: [id] },
+          ];
+        };
+        for (let i = 0; i < 3; i += 1) {
+          const h = dagHarness({ policy: { ...policy, completionPolicy } });
+          const res = await h.dag.run(cases(h)[i]!);
+          assert.equal(res.reason, 'INVALID_DAG', `${completionPolicy} case=${i}`);
+          assert.equal(h.executor.calls.length, 0);
+          assert.deepEqual(leaked(JSON.stringify(res)), [], `${completionPolicy} case=${i}`);
+          h.storage.close();
+        }
+      }
+    });
+  });
+
+  describe('R6-3: 契約外の Handoff でも停止結果を返し、品質証拠は安全側に倒す', () => {
+    const resumeWith = async (priorHandoffs: unknown) => {
+      const h = dagHarness();
+      const [a, b] = independentSteps(h, 2);
+      const res = await h.dag.run({
+        runId: h.runId,
+        mode: 'C',
+        steps: [a, { ...b, dependsOn: ['s1'] }] as DagStep[],
+        completedStepIds: ['s1'],
+        priorHandoffs: priorHandoffs as StepHandoff[],
+        approvalGates: ['G-OPERATE'],
+      });
+      h.storage.close();
+      return res;
+    };
+
+    it('null・null 要素・toString を持たない値・配列でない priorHandoffs でも例外にならない', async () => {
+      const inputs: unknown[] = [
+        [{ stepId: 's1', handoff: null }],
+        [{ stepId: 's1', handoff: { ...handoff('s1'), testResults: [null] } }],
+        [{ stepId: 's1', handoff: { ...handoff('s1'), decisions: [{ toString: null }] } }],
+        [{ stepId: 's1', handoff: { ...handoff('s1'), report: null } }],
+        [null, { stepId: 's1', handoff: handoff('s1') }],
+        [{ stepId: 1, handoff: handoff('s1') }],
+        { stepId: 's1', handoff: handoff('s1') },
+      ];
+      for (const input of inputs) {
+        const res = await resumeWith(input);
+        assert.equal(res.reason, 'APPROVAL_REQUIRED', JSON.stringify(input));
+      }
+    });
+
+    it('契約外の値は [INVALID] / not-run / failed に置き換えて返す', async () => {
+      const res = await resumeWith([
+        { stepId: 's1', handoff: { decisions: [{ toString: null }, 'ok'], changedFiles: 'x', testResults: [null, { command: 1, result: 'pass' }], unresolved: [], report: 'yes' } },
+      ]);
+      const got = res.completedHandoffs?.[0]?.handoff;
+      assert.deepEqual(got, {
+        decisions: ['[INVALID]', 'ok'],
+        changedFiles: [],
+        testResults: [
+          { command: '[INVALID]', result: 'not-run' },
+          { command: '[INVALID]', result: 'pass' },
+        ],
+        unresolved: [],
+        report: { status: 'failed', scopeDeviation: ['[INVALID]'], delegationAttempted: false },
+      });
+      const empty = await resumeWith([{ stepId: 's1', handoff: null }]);
+      assert.equal(empty.completedHandoffs?.[0]?.handoff.report?.status, 'failed');
+    });
+
+    it('executor が契約外の Handoff を返しても、品質ゲートには組み立て直した値が渡る', async () => {
+      const h = dagHarness();
+      h.executor.handler = async (step) => ({
+        status: 'succeeded',
+        handoff: (step.stepId === 's1' ? null : { ...handoff(step.stepId), testResults: [null] }) as unknown as Handoff,
+      });
+      const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+      assert.equal(res.status, 'succeeded', JSON.stringify(res));
+      const handoffs = h.gate.lastContext?.handoffs ?? [];
+      assert.deepEqual(handoffs.map((x) => x.report?.status ?? null), ['failed', null]);
+      assert.deepEqual(handoffs[1]?.testResults, [{ command: '[INVALID]', result: 'not-run' }]);
+      h.storage.close();
     });
   });
 });

@@ -175,33 +175,100 @@ function clip(text: string, max: number): string {
 const TEST_RESULTS: ReadonlySet<string> = new Set(['pass', 'fail', 'not-run']);
 const REPORT_STATUSES: ReadonlySet<string> = new Set(['succeeded', 'failed', 'blocked', 'needs-input']);
 type HandoffReport = NonNullable<Handoff['report']>;
+/** 契約外の値（文字列でない自由文・オブジェクトでない要素）の置換値。値そのものは複製しない。 */
+const INVALID_VALUE = '[INVALID]';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * executor や `priorHandoffs` から受け取った値を Handoff の契約どおりに組み立て直す（伏せ字化はしない。入力は変更しない）。
+ * これらは実行時に契約検証されないため、既知のフィールドだけを複製し、未知フィールドは捨てる。
+ * 自由文は文字列だけを受理し（任意オブジェクトを `String()` で変換しない）、契約外の要素は `[INVALID]`、
+ * 列挙値が契約外なら安全側の `not-run` / `failed` に置き換える。Handoff 自体がオブジェクトでなければ `failed` の報告として扱い、
+ * 品質ゲートを安全側に倒す。
+ */
+function normalizeHandoff(value: unknown): Handoff {
+  if (!isRecord(value)) {
+    return { decisions: [], changedFiles: [], testResults: [], unresolved: [], report: { status: 'failed', scopeDeviation: [INVALID_VALUE], delegationAttempted: false } };
+  }
+  const texts = (values: unknown): string[] => (Array.isArray(values) ? values.map((v: unknown) => (typeof v === 'string' ? v : INVALID_VALUE)) : []);
+  const report = value.report;
+  return {
+    decisions: texts(value.decisions),
+    changedFiles: texts(value.changedFiles),
+    testResults: (Array.isArray(value.testResults) ? value.testResults : []).map((t: unknown): Handoff['testResults'][number] => {
+      if (!isRecord(t)) return { command: INVALID_VALUE, result: 'not-run' };
+      return {
+        command: typeof t.command === 'string' && t.command !== '' ? t.command : INVALID_VALUE,
+        result: typeof t.result === 'string' && TEST_RESULTS.has(t.result) ? (t.result as Handoff['testResults'][number]['result']) : 'not-run',
+        ...(t.evidence === undefined ? {} : { evidence: typeof t.evidence === 'string' ? t.evidence : INVALID_VALUE }),
+      };
+    }),
+    unresolved: texts(value.unresolved),
+    ...(report === undefined
+      ? {}
+      : isRecord(report)
+        ? {
+            report: {
+              status: (typeof report.status === 'string' && REPORT_STATUSES.has(report.status) ? report.status : 'failed') as HandoffReport['status'],
+              scopeDeviation: texts(report.scopeDeviation),
+              delegationAttempted: report.delegationAttempted === true,
+            },
+          }
+        : { report: { status: 'failed', scopeDeviation: [INVALID_VALUE], delegationAttempted: false } }),
+  };
+}
+
+/**
+ * 末尾側に境界条件を持つ既知形式の長さ（AKIA 20・長い 16 進 32・UUID 36）。後ろに英数字が直接付くと検出を逃すため、
+ * この長さの窓でも検査する（他の既知形式は末尾条件を持たず、各位置からの接尾辞の検査で足りる）。
+ */
+const TRAILING_BOUNDED_WINDOWS = [20, 32, 36] as const;
+/** これより長い空白なしの語は検査せず秘密値とみなす（検査量の上限。不透明な長い値は安全側に倒す）。 */
+const MAX_SCANNED_WORD = 256;
+
+/**
+ * 空白を含まない語に、既知のトークン形式が埋め込まれているか。`redactText` の既知形式は直前の文字で除外されることがある
+ * （`buildghp_…`・`buildAIza…` 等）ため、すべての位置から始まる接尾辞と、末尾条件を持つ形式の長さの窓を検査する。
+ * 過剰な検出（`task-implementation` が `sk-…` に見える等）は許容し、取りこぼしを許容しない。
+ */
+export function hasEmbeddedSecret(word: string): boolean {
+  if (word.length > MAX_SCANNED_WORD) return true;
+  for (let i = 0; i < word.length; i += 1) {
+    const suffix = word.slice(i);
+    if (redactText(suffix) !== suffix) return true;
+    for (const size of TRAILING_BOUNDED_WINDOWS) {
+      if (i + size > word.length) break;
+      const window = word.slice(i, i + size);
+      if (redactText(window) !== window) return true;
+    }
+  }
+  return false;
+}
+
+/** 自由文の伏せ字化。`redactText` の後、既知形式が埋め込まれた語を語ごと伏せる（返却境界用。共通の `redactText` は変えない）。 */
+function redactReturnedText(text: string): string {
+  return redactText(text).replace(/\S+/g, (word) => (hasEmbeddedSecret(word) ? '[REDACTED]' : word));
+}
 
 /**
  * Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。
- * executor や `priorHandoffs` の値は実行時に契約検証されないため、既知のフィールドだけを明示的に組み立て直す
- * （未知フィールドは複製しない。列挙値が契約外なら安全側の値 `not-run` / `failed` に置き換える）。
+ * 契約どおりに組み立て直した値（`normalizeHandoff`）を受け取る。
  */
 function redactHandoff(handoff: Handoff): Handoff {
-  const texts = (values: unknown): string[] => (Array.isArray(values) ? values.map((v) => redactText(String(v))) : []);
-  const report = handoff.report;
+  const texts = (values: readonly string[]): string[] => values.map(redactReturnedText);
   return {
     decisions: texts(handoff.decisions),
     changedFiles: texts(handoff.changedFiles),
-    testResults: (Array.isArray(handoff.testResults) ? handoff.testResults : []).map((t) => ({
-      command: redactText(String(t.command)),
-      result: TEST_RESULTS.has(t.result) ? t.result : 'not-run',
-      ...(t.evidence === undefined ? {} : { evidence: redactText(String(t.evidence)) }),
+    testResults: handoff.testResults.map((t) => ({
+      command: redactReturnedText(t.command),
+      result: t.result,
+      ...(t.evidence === undefined ? {} : { evidence: redactReturnedText(t.evidence) }),
     })),
     unresolved: texts(handoff.unresolved),
-    ...(report === undefined || report === null
-      ? {}
-      : {
-          report: {
-            status: (REPORT_STATUSES.has(report.status) ? report.status : 'failed') as HandoffReport['status'],
-            scopeDeviation: texts(report.scopeDeviation),
-            delegationAttempted: report.delegationAttempted === true,
-          },
-        }),
+    ...(handoff.report === undefined ? {} : { report: { ...handoff.report, scopeDeviation: texts(handoff.report.scopeDeviation) } }),
   };
 }
 
@@ -510,29 +577,19 @@ export type DagValidation = { ok: true; order: string[] } | { ok: false; reason:
 
 /** ステップ ID の許可パターン（英数字で始まり、英数字と `. _ : -` のみ・200 文字以内。MCP 入力の上限に揃える）。 */
 const STEP_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
-/**
- * 区切り（`. _ : -`）で分けた 1 区画の上限。既知のトークン形式（GitHub 36 文字・AKIA 20 文字・Slack の 24 文字区画・JWT・
- * AIza 39 文字など）は、前後に英数字が直接付くと 20 文字を超えるため、検出パターンの前後条件に依存せず拒否できる。
- */
+/** 区切り（`. _ : -`）で分けた 1 区画の上限（識別子らしさの目安。秘密値の検出は `hasEmbeddedSecret` が担う）。 */
 const STEP_ID_MAX_SEGMENT = 20;
 
 /**
- * ステップ ID が識別子として妥当か。パターンに合い、区画が 20 文字以内で、全体と区切り直後からの各接尾辞が `redactText` で変化しない
- * （秘密値らしい形でない）こと。秘密値の残留防止のため `completionPolicy` によらず適用する（`stepwise` でも同じ）。
- * ステップ ID は `completedStepIds` / `completedHandoffs` / 保留一覧へ生のまま返すため、返却値の伏せ字化（ID の衝突・照合失敗を起こす）
- * ではなく、入力の境界で拒否する。
+ * ステップ ID が識別子として妥当か。パターンに合い、区画が 20 文字以内で、既知のトークン形式を含まない
+ * （前後に英数字や区切りが直接付いた形も含め `hasEmbeddedSecret` で検査する）こと。秘密値の残留防止のため
+ * `completionPolicy` によらず適用する（`stepwise` でも同じ）。ステップ ID は `completedStepIds` / `completedHandoffs` / 保留一覧へ
+ * 生のまま返すため、返却値の伏せ字化（ID の衝突・照合失敗を起こす）ではなく、入力の境界で拒否する。
  */
 export function isValidStepId(id: string): boolean {
-  if (typeof id !== 'string' || !STEP_ID_PATTERN.test(id) || redactText(id) !== id) return false;
+  if (typeof id !== 'string' || !STEP_ID_PATTERN.test(id)) return false;
   if (id.split(/[._:-]/).some((segment) => segment.length > STEP_ID_MAX_SEGMENT)) return false;
-  // 既知のトークン検出は直前の文字で除外されることがある（`build_ghp_…` 等）。区切りの直後から始まる各接尾辞も検査する
-  for (let i = 0; i < id.length; i += 1) {
-    if (/[._:-]/.test(id[i] ?? '')) {
-      const suffix = id.slice(i + 1);
-      if (suffix !== '' && redactText(suffix) !== suffix) return false;
-    }
-  }
-  return true;
+  return !hasEmbeddedSecret(id);
 }
 
 /**
@@ -815,8 +872,10 @@ export class AutonomousDagRunner {
       runId,
       mode: input.mode,
       completed,
-      // 再開時の引き継ぎ。完了済みでないステップの Handoff は取り込まない
-      handoffs: (input.priorHandoffs ?? []).filter((h) => completed.has(h.stepId)).map((h) => ({ stepId: h.stepId, handoff: h.handoff })),
+      // 再開時の引き継ぎ。完了済みでないステップの Handoff は取り込まず、呼出元の値は契約検証されないため要素の形を確かめて組み立て直す
+      handoffs: (Array.isArray(input.priorHandoffs) ? (input.priorHandoffs as readonly unknown[]) : [])
+        .filter((h): h is StepHandoff => isRecord(h) && typeof h.stepId === 'string' && completed.has(h.stepId))
+        .map((h) => ({ stepId: h.stepId, handoff: normalizeHandoff(h.handoff) })),
       routeOverride: new Map(),
       executions: new Map(),
       deferred: new Map(),
@@ -1026,7 +1085,8 @@ export class AutonomousDagRunner {
       return { kind: 'halt', result: this.#halt(state, 'STEP_OUTCOME_UNKNOWN', [`step=${step.stepId}`, `error=${settled.error.name}`], { stepId: step.stepId }) };
     }
     const outcome = settled.outcome;
-    if (outcome.handoff !== undefined) state.handoffs.push({ stepId: step.stepId, handoff: outcome.handoff });
+    // executor の値も契約外になり得るため、品質ゲートへ渡す前に組み立て直す
+    if (outcome.handoff !== undefined) state.handoffs.push({ stepId: step.stepId, handoff: normalizeHandoff(outcome.handoff) });
 
     // 子の終了ごとの再委譲事後監査（検査不能は違反扱い）
     let audit: { violated: boolean; violations: string[] };

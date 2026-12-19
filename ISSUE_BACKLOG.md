@@ -66,7 +66,7 @@ Phase 1 (Closed): #4 [AO-004] / #5 [AO-005] → #6 [AO-006] (Skill MVP 実用開
 Phase 2A (Closed): #7 [AO-007] (Controller Core・永続化・状態管理 + CI / AGENTS.md)
 Phase 2B (Closed): #8 [AO-008] (Quota Manager・Model Router・原子予約)
 Phase 2C (Closed): #9 [AO-009] (MCP・CLI・T3 Adapter)
-Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正・Closed) / #35 [AO-021] (Closed) / #37 [AO-022] (Closed) / #38 [AO-023] (Closed) / #41 [AO-024] (Closed) / #57 [AO-025] (完遂ポリシー) / #59 [AO-026] (redactText の埋め込みトークン検出) → #61 [AO-027] (redactText の値の文法) / #11 [AO-011] (任意 Workflows)
+Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正・Closed) / #35 [AO-021] (Closed) / #37 [AO-022] (Closed) / #38 [AO-023] (Closed) / #41 [AO-024] (Closed) / #57 [AO-025] (完遂ポリシー) / #59 [AO-026] (redactText の埋め込みトークン検出) → #61 [AO-027] (redactText の値の文法) / #62 [AO-028] (伏せ字処理の性能) / #11 [AO-011] (任意 Workflows)
 Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用・Closed) → #13 [AO-013] (任意自動最適化・仕様のみ Closed)
 Phase 5:          #14 [AO-014] (インストール・汎用化・Closed) → #15 [AO-015]（Public化準備・Closed）
 ```

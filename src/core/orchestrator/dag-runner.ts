@@ -41,7 +41,7 @@ import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
-import { isSensitiveKey, redactText, summarizeError } from '../redaction/redact.ts';
+import { isSensitiveKey, redactText, redactTextWithExtraRanges, summarizeError } from '../redaction/redact.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -309,20 +309,50 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
 }
 
 /**
- * 自由文の伏せ字化。`redactText` の後、既知形式が埋め込まれた語を語ごと伏せる（返却境界用。共通の `redactText` は変えない）。
- * 同じ語の判定は 1 回の呼出しの中で使い回す（同一パスの繰返し等で接尾辞の全検査を重ねない。判定結果は呼出しの外に残さない）。
+ * 自由文の伏せ字化（返却境界用。共通の `redactText` は変えない）。既知形式が埋め込まれた語（`hasEmbeddedSecret`）は、語ごと伏せる。
+ * 語の判定は**共通の規則の置換より前の原文**に対して行い、共通の規則の範囲と統合してから一括で置換する（`redactTextWithExtraRanges`。AO-026 R7-1）。
+ * 共通の規則で先に置換すると、埋め込まれたトークンがマーカーになって交差していた UUID・16 進値・外側の `sk-` が失われ、語全体を伏せる判定が成立しない
+ * （`buildghp_…<UUID>` が `build[REDACTED:API_KEY]-…` のように断片を残す）。固定点の繰り返しと上限での全文伏せも共通の処理のままで、
+ * 最後の回でも判定を行うため、結果に語として伏せるべき語は残らない。
+ * 語は、共通の規則が伏せる範囲の内側の空白を区切りとみなさずにつなぐ（置換で空白が消えると前後が 1 つの語になるため。`key=' 'tail` の `tail`）。
+ * 同じ語の判定は 1 回の呼出しの中（各回の入力をまたいで）で使い回す。判定結果は呼出しの外に残さない。
  */
-function redactReturnedText(text: string): string {
+export function redactReturnedText(text: string): string {
   const verdicts = new Map<string, boolean>();
-  return redactText(text).replace(/\S+/g, (word) => {
-    let secret = verdicts.get(word);
-    if (secret === undefined) {
-      secret = hasEmbeddedSecret(word);
-      verdicts.set(word, secret);
+  return redactTextWithExtraRanges(text, (current, covered) => {
+    const ranges: number[] = [];
+    let wordStart = -1;
+    let wordEnd = -1;
+    let cover = 0;
+    const flush = (): void => {
+      if (wordStart === -1) return;
+      const word = current.slice(wordStart, wordEnd);
+      let secret = verdicts.get(word);
+      if (secret === undefined) {
+        secret = hasEmbeddedSecret(word);
+        verdicts.set(word, secret);
+      }
+      if (secret) ranges.push(wordStart, wordEnd);
+    };
+    for (const match of current.matchAll(NON_SPACE_WORD)) {
+      const start = match.index;
+      if (wordStart !== -1) {
+        // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
+        while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
+        if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
+          wordEnd = start + match[0].length;
+          continue;
+        }
+        flush();
+      }
+      wordStart = start;
+      wordEnd = start + match[0].length;
     }
-    return secret ? '[REDACTED]' : word;
+    flush();
+    return ranges;
   });
 }
+const NON_SPACE_WORD = /\S+/g;
 
 /**
  * Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。

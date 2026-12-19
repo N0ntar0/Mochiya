@@ -30,6 +30,7 @@ import type {
   TaskPacket,
 } from '../../src/core/contracts/schemas.ts';
 import { ControllerCore } from '../../src/core/controller.ts';
+import { redactReturnedText } from '../../src/core/orchestrator/dag-runner.ts';
 import { handleQuotaFailover, unsafeBillingReasons } from '../../src/core/failover/index.ts';
 import type { QuotaFailoverInput } from '../../src/core/failover/index.ts';
 import {
@@ -2782,5 +2783,61 @@ describe('AO-026 独立レビュー R6: 返却境界に、メールと UUID・16
     assert.ok(text.trimEnd().endsWith('[REDACTED:JWT]'), text.slice(-40));
     assert.ok(elapsed < 10_000, `elapsed ${elapsed.toFixed(0)}ms`);
     h.storage.close();
+  });
+});
+
+describe('AO-026 独立レビュー R7: 返却境界は、埋め込まれたトークンの置換で語全体を伏せる判定を失わない（main が伏せていた断片を残さない）', () => {
+  const UUID_VALUE = 'abcdef12-3456-7890-1234-123456789abc';
+  const GH_ATTACHED_UUID = `buildghp_${'Z'.repeat(16)}${UUID_VALUE}`;
+  const AKIA_ATTACHED_HEX = `buildAKIA${'Z'.repeat(8)}ABCDEF12${'abcdef12'.repeat(3)}G`;
+  const SK_OUTER_GH = `buildsk-SECRETghp_${'A'.repeat(27)}`;
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R7-1 GitHub トークンに UUID が続く', input: GH_ATTACHED_UUID, secrets: ['3456', '7890', '1234', '123456789abc'] },
+    { name: 'R7-1 AKIA に 16 進値が続く', input: AKIA_ATTACHED_HEX, secrets: ['abcdef12', 'ABCDEF12', 'ZZZZ'] },
+    { name: 'R7-1 外側の sk- の中に GitHub トークン', input: SK_OUTER_GH, secrets: ['SECRET', 'AAAA'] },
+    { name: 'R7-1 接頭辞のない GitHub トークン + UUID（#61 の形も返却境界では残さない）', input: `ghp_${'Z'.repeat(16)}${UUID_VALUE}`, secrets: ['3456', '7890', '1234', '123456789abc'] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値は語全体が [REDACTED] になり、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        // 語全体が 1 つの伏せ字になる（断片が残らない）。種別の表示は、統合した範囲の種別に従う
+        assert.match(handoff.decisions[1] ?? '', /^\[REDACTED(?::[A-Z_]+)?\]$/, `${label}: 語全体を伏せる`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('redactReturnedText: 語の置換は共通の規則の範囲と統合する（先に語を置換して値の文法を変えない）', () => {
+    // `token:` を先に [REDACTED] にすると後続の `one two` が残る（R7-1 の修正方針）。原文の語として範囲を集め、キーの値の規則と統合する
+    for (const input of ['buildtoken="one two"', 'x=buildtoken: "one two" tail', 'buildtoken: \\"one two\\"', 'password="one two" ghp_' + 'Q'.repeat(20)]) {
+      const out = redactReturnedText(input);
+      assert.ok(!/\b(?:one|two)\b/.test(out), `${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+      assert.equal(redactReturnedText(out), out, `冪等 ${JSON.stringify(out)}`);
+    }
+  });
+
+  it('redactReturnedText: 通常の語・ファイル名・識別子は残す', () => {
+    const plain = 'Add redactReturnedText to src/core/orchestrator/dag-runner.ts and run npm test';
+    assert.equal(redactReturnedText(plain), plain);
+  });
+
+  it('R7-2 数 MB の正常な入力（JWT 13 万個・約 4.6MB と混在入力）が、絶対時間の緩い上限内で伏せ終わる', () => {
+    const jwts = 'eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig '.repeat(130_000);
+    const mixed = ('status ok: build passed in src/core/redaction/redact.ts, see docs/specs/AO-004.md and key=value ' + 'x'.repeat(24) + '\n').repeat(30_000);
+    for (const [label, input, limitMs] of [['jwt', jwts, 6_000], ['mixed', mixed, 6_000]] as const) {
+      const started = performance.now();
+      const out = redactReturnedText(input);
+      const elapsed = performance.now() - started;
+      assert.ok(out.length > 0 && !out.includes('eyJ'), label);
+      assert.ok(elapsed < limitMs, `${label}: elapsed ${elapsed.toFixed(0)}ms (${(input.length / 1e6).toFixed(1)}MB)`);
+    }
   });
 });

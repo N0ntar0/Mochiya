@@ -16,7 +16,11 @@
  * いずれも 0 件であれば、比較元と比べた後退がない。入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
  * 参考値として、固定点まで繰り返さない 1 回分（`redactTextPass`）の冪等性（`idemSinglePass`）と、固定点までに要した回数の最大値（`maxPasses`）も数える。
  *
- * 使い方: `node scripts/fuzz-redaction-vs-main.ts [--count 200000] [--seed 1] [--ref origin/main]`
+ * `--boundary` を付けると、`redactText` ではなく返却境界（dag-runner の `redactReturnedText`。AO-026 R7）を比較する。比較元は、`<ref>` の
+ * `redact.ts` と、`<ref>` の dag-runner の `UNBOUNDED_FORMS` から `redactReturnedText` までの部分を一時ディレクトリへ切り出したもの（dag-runner 全体は読み込まない）。
+ * 返却境界は語単位で `[REDACTED]` にするため、`marker`（伏せ字の分断）は出力に残った断片の判定、`idemSinglePass` / `maxPasses` は対象外（0 のまま）。
+ *
+ * 使い方: `node scripts/fuzz-redaction-vs-main.ts [--count 200000] [--seed 1] [--ref origin/main] [--boundary]`
  * 比較元の実装は `git show <ref>:src/core/redaction/redact.ts` を一時ディレクトリへ置いて読み込む（リポジトリへは書かない）。
  * 終了コードは、後退が 1 件でもあれば 1。
  */
@@ -464,14 +468,41 @@ async function loadReference(ref: string, repoRoot: string): Promise<{ redactTex
   return { redactText: mod.redactText, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
+/**
+ * 比較元の返却境界（`redactReturnedText`）を読み込む。`<ref>` の `redact.ts` と、dag-runner の該当部分（`UNBOUNDED_FORMS` から `redactReturnedText` の終わりまで）を
+ * 一時ディレクトリへ置く。該当部分が見つからなければ例外にする（切り出し範囲の取り違えで、比較が空振りしないように）。
+ */
+async function loadReferenceBoundary(ref: string, repoRoot: string): Promise<{ redactText: RedactFn; cleanup: () => void }> {
+  const dir = mkdtempSync(join(tmpdir(), 'mochiya-fuzz-ref-boundary-'));
+  const redactSource = execFileSync('git', ['show', `${ref}:src/core/redaction/redact.ts`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const configDir = pathToFileURL(join(repoRoot, 'src/core/config/')).href;
+  writeFileSync(join(dir, 'redact.ts'), redactSource.replaceAll("'../config/", `'${configDir}`));
+  const dagSource = execFileSync('git', ['show', `${ref}:src/core/orchestrator/dag-runner.ts`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const from = dagSource.indexOf('const UNBOUNDED_FORMS');
+  const to = dagSource.indexOf('/**\n * Handoff の自由文をすべて伏せ字化した複製');
+  if (from === -1 || to === -1 || to < from) throw new Error('dag-runner の返却境界の部分が見つからない');
+  const slice = dagSource.slice(from, to).replace('function redactReturnedText(', 'export function redactReturnedText(');
+  if (!slice.includes('export function redactReturnedText(')) throw new Error('redactReturnedText が見つからない');
+  writeFileSync(join(dir, 'returned.ts'), `import { isSensitiveKey, redactText } from './redact.ts';\n${slice}`);
+  const mod = (await import(pathToFileURL(join(dir, 'returned.ts')).href)) as { redactReturnedText: RedactFn };
+  return {
+    redactText: mod.redactReturnedText,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
 async function main(): Promise<void> {
+  const boundary = process.argv.includes('--boundary');
   const count = Number(argValue('--count', '200000'));
   const seed = Number(argValue('--seed', '1'));
   const ref = argValue('--ref', 'origin/main');
   const maxShown = Number(argValue('--show', '40'));
   const repoRoot = resolve(import.meta.dirname, '..');
-  const { redactText: reference, cleanup } = await loadReference(ref, repoRoot);
-  const { redactText: subject, redactTextPass } = (await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn; redactTextPass: RedactFn };
+  const { redactText: reference, cleanup } = boundary ? await loadReferenceBoundary(ref, repoRoot) : await loadReference(ref, repoRoot);
+  const { redactTextPass } = (await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactTextPass: RedactFn };
+  const subject: RedactFn = boundary
+    ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
+    : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   const rng = makeRng(seed);
   const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, marker: 0 };
   let idemSinglePass = 0;
@@ -486,10 +517,12 @@ async function main(): Promise<void> {
       const { kinds, leakFragments: leaked } = classify(input, sample, reference, subject);
       leakFragments += leaked;
       let passes = 0;
-      for (let current = input, next = redactTextPass(current); ; current = next, next = redactTextPass(current)) {
-        if (next === current) break;
-        passes += 1;
-        if (passes === 1 && redactTextPass(next) !== next && reference(reference(input)) === reference(input)) idemSinglePass += 1;
+      if (!boundary) {
+        for (let current = input, next = redactTextPass(current); ; current = next, next = redactTextPass(current)) {
+          if (next === current) break;
+          passes += 1;
+          if (passes === 1 && redactTextPass(next) !== next && reference(reference(input)) === reference(input)) idemSinglePass += 1;
+        }
       }
       maxPasses = Math.max(maxPasses, passes);
       for (const kind of kinds) {
@@ -501,7 +534,7 @@ async function main(): Promise<void> {
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, marker: counts.marker, leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, marker: counts.marker, leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
   process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.marker === 0 ? 0 : 1;
 }

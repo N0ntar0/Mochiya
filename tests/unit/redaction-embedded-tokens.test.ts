@@ -1565,3 +1565,36 @@ describe('AO-026 R6: 性能（64 KiB の敵対的入力が 1000ms 未満で終�
     });
   }
 });
+
+describe('AO-026 R7-2: 数 MB の正常な入力（JWT・秘密値の混在・通常の文章）が、絶対時間の緩い上限内で伏せ終わる', () => {
+  // 手元（Linux）の実測: JWT 4.55MB で約 0.2 秒、混在 3.3MB で約 0.25 秒（main は約 0.13 秒）。CI の揺れを考えて上限は 10 倍以上に緩くする。
+  // 性能の差は AO-004 §4.7 に記録している（構造上の上乗せ。範囲の統合と固定点の確認）。
+  const LIMIT_MS = 4_000;
+  const GH_TOKEN = 'ghp' + '_' + 'abcdefghijklmnop0123';
+  const mixedLine = (i: number): string =>
+    `step s${i}: edited src/core/redaction/redact.ts, ran npm test (pass 1726); id=${(i * 7919).toString(16).padStart(8, '0')}-1234-5678-9abc-def012345678 token=${GH_TOKEN}${i % 7} note: user@host${i % 5}.example saw Bearer abcdef${i % 13}123456 ok\n`;
+  const mixed = (): string => {
+    let text = '';
+    for (let i = 0; text.length < 3_300_000; i += 1) text += mixedLine(i);
+    return text;
+  };
+  const inputs: ReadonlyArray<readonly [name: string, build: () => string, secret: string | undefined]> = [
+    ['JWT 13 万個（4.55MB）', () => 'eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig '.repeat(130_000), 'eyJ'],
+    ['秘密値の混在（3.3MB）', mixed, 'abcdefghijklmnop0123'],
+    ['通常の文章（4.2MB）', () => 'Implemented the orchestrator change; updated docs/specs/AO-004.md and ran the unit tests, all green.\n'.repeat(42_000), undefined],
+  ];
+
+  for (const [name, build, secret] of inputs) {
+    it(`${name}: ${LIMIT_MS}ms 未満で伏せ終わり、冪等である`, () => {
+      const text = build();
+      const started = performance.now();
+      const once = redactText(text);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(0)}ms (${(text.length / 1e6).toFixed(1)}MB)`);
+      // 秘密値のない文章は変えない
+      if (secret === undefined) assert.equal(once, text, name);
+      else assert.ok(!once.includes(secret), name);
+      assert.equal(redactText(once), once, '冪等');
+    });
+  }
+});

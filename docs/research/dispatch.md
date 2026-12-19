@@ -1285,7 +1285,7 @@ R3 の表の 9 件を、統合の導入後に測り直した（PR の出力に�
 
 #### R6 後の検証
 
-- `npm test` 全件 PASS（単体 2253 / 統合 597 / PoC ゲート 55）。`git diff --check origin/main` も通る。
+- `npm test` 全件 PASS（単体 2254 / 統合 597 / PoC ゲート 55）。`git diff --check origin/main` も通る。
 - 次の行の網羅テスト（`redaction-next-line.test.ts`）: 頭 6（`--password ` / `--password=` / `password=` / `password:` / `Bearer ` / `Cookie:`）× 値 10（空の引用・`abc"z"`・`"a"b`・エスケープ引用・`abc`・`"abc"`・エスケープ空白・エスケープ引用を含む値・短い値）× 次の行 5 × 改行 2 = **600 入力**。base が目印を残す 464 入力（単体・返却境界とも）のうち、base より多く消えるのは上の 26 入力のみ（記録した数を超えたら失敗）。修正前（R6 途中の指摘）は 56 件。
 - 差分ファジング（比較先 `0478823`）:
 

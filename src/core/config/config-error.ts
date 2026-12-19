@@ -12,7 +12,7 @@
  */
 import { ZodRealError } from 'zod';
 import type { ZodError, ZodType, output } from 'zod';
-import { safeIssuePath } from './issue-path.ts';
+import { isKnownZodIssueCode, safeIssuePath } from './issue-path.ts';
 
 /** 安全化済みの issue。`path` は `safeIssuePath` の結果（固定のフィールド名・数値の添字・`<key>` のみ）。 */
 export interface SafeConfigIssue {
@@ -25,6 +25,8 @@ export const SAFE_ISSUE_DISPLAY_LIMIT = 8;
 
 /** `ConfigValidationError` として作った（= 安全化済みの一覧を持つ）インスタンスの目印。名前や形を真似た偽物を通さない。 */
 const issued = new WeakMap<object, readonly SafeConfigIssue[]>();
+/** そのインスタンスを `new` したクラス（サブクラスを含む）。`instanceof` の判定に使う。 */
+const createdWith = new WeakMap<object, abstract new (...args: never[]) => unknown>();
 
 /** `パス:コード` を `, ` で並べた文字列。上限を超えた分は件数だけ示す。 */
 export function formatSafeConfigIssues(issues: readonly SafeConfigIssue[], limit: number = SAFE_ISSUE_DISPLAY_LIMIT): string {
@@ -43,7 +45,11 @@ export class ConfigValidationError extends ZodRealError {
    * そのままだと全ての `Error` が `ConfigValidationError` に見えるので、このクラスで作ったインスタンスだけを真にする。
    */
   static override [Symbol.hasInstance](value: unknown): boolean {
-    return typeof value === 'object' && value !== null && issued.has(value);
+    if (typeof value !== 'object' || value === null) return false;
+    // Zod のコンストラクタは自前のオブジェクトを返すため、プロトタイプ連鎖では判定できない。作ったクラス（new.target）を記録して照合し、
+    // サブクラスで判定したときに基底クラスのインスタンスを真にしない（独立レビュー R1-1）
+    const createdBy = createdWith.get(value);
+    return createdBy !== undefined && (createdBy === this || Object.prototype.isPrototypeOf.call(this.prototype, createdBy.prototype));
   }
 
   readonly safeIssues: readonly SafeConfigIssue[];
@@ -51,11 +57,12 @@ export class ConfigValidationError extends ZodRealError {
   constructor(error: ZodError, rootSchema: object) {
     super(error.issues);
     const safeIssues: readonly SafeConfigIssue[] = Object.freeze(
-      error.issues.map((i) => Object.freeze({ path: safeIssuePath(i.path, rootSchema), code: i.code })),
+      error.issues.map((i) => Object.freeze({ path: safeIssuePath(i.path, rootSchema), code: isKnownZodIssueCode(i.code) ? i.code : 'unknown' })),
     );
     this.name = 'ConfigValidationError';
     this.safeIssues = safeIssues;
     issued.set(this, safeIssues);
+    createdWith.set(this, new.target);
     // Zod 標準の `message` は issue 一覧の JSON（record のキー・設定値を含む）。`String(error)` やスタック表示でも漏れないよう差し替える
     Object.defineProperty(this, 'message', {
       value: `schema validation failed (${formatSafeConfigIssues(safeIssues)})`,

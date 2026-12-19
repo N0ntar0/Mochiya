@@ -485,3 +485,17 @@
 | R2-2 (MEDIUM) | T3 の `providerOptions` が `__proto__` を黙って捨てた | **採用・親が修正**。`safeRecord` を適用し、拒否の回帰テスト。変異確認済み |
 | R2-3 (LOW) | スキーマなしの要約で数値の Map キーが表示される | **許容**。移行前からの挙動で、スキーマなしの経路では配列の添字との区別ができず、診断の手掛かりを失うため。`src/` に `z.map` の利用はない |
 | 互換性変更 | `.int()` が安全な整数範囲（±(2^53−1)）だけを受理する。エラーコード名が Zod 4 のもの（`invalid_value` / `invalid_format` 等）になる | **許容**。2^53 を超え得る整数項目はない |
+
+## 設定エラーで固定フィールド名を示す（ConfigValidationError） 委譲・検証・独立レビュー記録（2026-12-19）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（範囲確定・R1 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | R1-1 / R1-2 を修正し変異確認、全テスト再実行 | Claude Max | **PASS** |
+| 実装 | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。各経路に変異確認 | Claude Max | **PASS**（`67ec741`） |
+| 独立レビュー Round 1（`67ec741`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 秘密値の目印で stringify / stack / JSON / inspect を独自確認（`reviewIndependence: independent`） | ChatGPT Plus | **Go**（LOW 2） |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (LOW) | 継承した `Symbol.hasInstance` により、基底クラスのインスタンスがサブクラスの `instanceof` で真になった | **採用・親が修正**。Zod のコンストラクタは自前のオブジェクトを返しプロトタイプ連鎖で判定できないため、`new.target` を記録して照合。回帰テスト・変異確認 |
+| R1-2 (LOW) | 公開コンストラクタが `issue.code` を信用し、プログラムで作った ZodError の任意のコードが要約に出た | **採用・親が修正**。Zod 4 の issue コード表を `issue-path.ts` に移して共有し、未知のコードは `unknown`。回帰テスト・変異確認 |
+| 残る注意 | 生の `issues`（ZodError 互換のため保持）は利用者のキー・値を含む | **許容**（レビュアー確認）。本番の直列化経路はなく、表示・保存は `safeIssues` だけを使う |

@@ -476,3 +476,26 @@ describe('CLI（plan / run / mcp 起動）の設定読込エラー', () => {
     assert.ok(!(r.out + r.err).includes(MARKER), r.err);
   });
 });
+
+describe('ConfigValidationError の独立レビュー R1-1 / R1-2', () => {
+  it('R1-1: サブクラスで instanceof を判定しても、基底クラスのインスタンスは真にならない', () => {
+    class DerivedConfigValidationError extends ConfigValidationError {}
+    const error = z.object({ a: z.string() }).safeParse({ a: 1 }).error;
+    assert.ok(error);
+    const base = new ConfigValidationError(error, z.object({ a: z.string() }));
+    const derived = new DerivedConfigValidationError(error, z.object({ a: z.string() }));
+    assert.equal(base instanceof DerivedConfigValidationError, false);
+    assert.equal(derived instanceof DerivedConfigValidationError, true);
+    assert.equal(derived instanceof ConfigValidationError, true);
+    assert.equal(base instanceof ConfigValidationError, true);
+  });
+
+  it('R1-2: プログラムで作った ZodError の未知の code は表示せず unknown にする', () => {
+    const marker = 'MARKER-CODE-7f3a';
+    const forged = new z.ZodError([{ code: marker, path: ['a'], message: 'x', input: undefined } as unknown as z.core.$ZodIssue]);
+    const error = new ConfigValidationError(forged, z.object({ a: z.string() }));
+    assert.deepEqual(error.safeIssues, [{ path: 'a', code: 'unknown' }]);
+    assert.ok(!JSON.stringify(summarizeError(error)).includes(marker));
+    assert.ok(!String(error).includes(marker));
+  });
+});

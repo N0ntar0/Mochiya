@@ -21,6 +21,7 @@
  * - 数値の添字は、全ての候補が array / tuple（範囲内）/ set の添字だと確認できたときだけ残す。それ以外（`record` / `object` / `map` 等）は `<key>`
  * ルートスキーマが無いとき（任意の `ZodError` の要約など）は、数値の添字以外の全要素を `<key>` にする。
  */
+import type { core } from 'zod';
 
 export const DYNAMIC_KEY_PLACEHOLDER = '<key>';
 
@@ -257,4 +258,30 @@ export function safeIssuePath(path: ReadonlyArray<PropertyKey>, rootSchema?: obj
       return stepped.text;
     })
     .join('.');
+}
+
+/**
+ * Zod 4 が定義する issue コード（`z.core.$ZodIssue['code']`）。`Record` にして型で過不足を検査するため、
+ * Zod の更新でコードが増減するとここで型エラーになる。
+ */
+const ZOD_ISSUE_CODES: Record<core.$ZodIssue['code'], true> = {
+  invalid_type: true,
+  too_big: true,
+  too_small: true,
+  invalid_format: true,
+  not_multiple_of: true,
+  unrecognized_keys: true,
+  invalid_union: true,
+  invalid_key: true,
+  invalid_element: true,
+  invalid_value: true,
+  custom: true,
+};
+
+/** これ以外の `code` を名乗る issue は偽の ZodError として固定文言に倒す。 */
+const KNOWN_ZOD_ISSUE_CODES: ReadonlySet<string> = new Set(Object.keys(ZOD_ISSUE_CODES));
+
+/** Zod 4 が定義する issue コードか。これ以外を名乗る issue は偽物として扱い、コードを表示しない。 */
+export function isKnownZodIssueCode(code: unknown): code is core.$ZodIssue['code'] {
+  return typeof code === 'string' && KNOWN_ZOD_ISSUE_CODES.has(code);
 }

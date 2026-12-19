@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { isSensitiveKey, redactText, redactTextPass, redactValue } from '../../src/core/redaction/redact.ts';
+import { isSensitiveKey, redactText, redactTextPass, redactTextWithPassLimit, redactValue } from '../../src/core/redaction/redact.ts';
 import { LEAK_FRAGMENTS, MATRIX_EXTRA_PREFIXES, MATRIX_VALUE_FORMS, matrixInputs } from './redaction-context-matrix-cases.ts';
 
 const API_KEY = '[REDACTED:API_KEY]';
@@ -1070,6 +1070,322 @@ describe('AO-026 R4: 性能（64 KiB の敵対的入力が 1000ms 未満で終�
     'Bearer + 引用付きキーの連続': repeat('Bearer password="password": X '),
     '引用付き Cookie の連続（開き引用符がスキームに覆われる）': repeat('Basic \\"\\"Cookie:\\"X '),
     '固定点まで複数回かかる入力（Bearer + 引用付きキー、改行区切り）': repeat('"Cookie: "password": CANARYZQ\nBearer password="password": CANARYZQ\n'),
+  };
+
+  for (const [name, text] of Object.entries(inputs)) {
+    it(name, () => {
+      const started = performance.now();
+      const once = redactText(text);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+      assert.equal(redactText(once), once, '冪等');
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 独立レビュー R5（PR #60）の指摘 R5-1 / R5-2 / R5-4 / R5-5 の回帰テスト（すべて合成値）
+// ---------------------------------------------------------------------------
+
+/** 配布衛生テストが実機のパスとみなさないよう、ホームパスのディレクトリ名は連結で組み立てる。 */
+const HOME_DIR = 'ho' + 'me';
+const USERS_DIR = 'Us' + 'ers';
+const HOME_MARK = '<HOME>';
+
+/** ユーザー名 `user` を持つホームパス（Windows の 3 形式・POSIX 2 形式・WSL 2 形式。ユーザー名のあとは `tail` が続く）。 */
+function homePathForms(user: string, tail = ''): Array<[string, string]> {
+  return [
+    ['Windows（バックスラッシュ）', `C:\\${USERS_DIR}\\${user}${tail}`],
+    ['Windows（スラッシュ）', `c:/${USERS_DIR}/${user}${tail}`],
+    ['Windows（二重バックスラッシュ）', `D:\\\\${USERS_DIR}\\\\${user}${tail}`],
+    ['Linux', `/${HOME_DIR}/${user}${tail}`],
+    ['macOS', `/${USERS_DIR}/${user}${tail}`],
+    ['WSL（マウント）', `/mn` + `t/c/${USERS_DIR}/${user}${tail}`],
+    ['WSL（UNC）', `\\\\wsl$\\Ubuntu\\${HOME_DIR}\\${user}${tail}`],
+  ];
+}
+
+/** 完全な伏せ字を除いたあとに、伏せ字の断片（`:API_KEY]` 等）が残っていないこと。 */
+function assertMarkersIntact(output: string, context: string): void {
+  const rest = output.replace(/\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g, '');
+  for (const fragment of ['REDACTED', 'API_KEY', 'EMAIL]', 'JWT]', 'PRIVATE_KEY', 'UUID]', 'HEX]', 'HOME']) {
+    assert.ok(!rest.includes(fragment), `伏せ字が分断された (${fragment}): ${context} -> ${JSON.stringify(output)}`);
+  }
+}
+
+describe('AO-026 R5-1: ホームパスも、トークン・メールアドレス等と同じ原文から範囲を集めて統合する（伏せ字を分断しない）', () => {
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+  const JWT_IN_PATH = 'eyJ' + 'hbGciOiJIUzI1NiJ9' + '.' + 'eyJhIjoxfQ' + '.' + 'SigPartAbc';
+
+  it('ユーザー名にトークンが入り、その後ろに文字が続く（R5-1 の入力）: 全体を `<HOME>` にし、断片を残さない', () => {
+    for (const [name, home] of homePathForms(`alice${GH_TOKEN}_CANARY`, '\\file')) {
+      const out = redactText(`${home}`);
+      assert.ok(!out.includes('CANARY') && !out.includes('0123456789abcdef'), `${name}: ${out}`);
+      assertMarkersIntact(out, name);
+      assert.equal(redactText(out), out, `冪等: ${name}`);
+    }
+    assert.equal(redactText(`C:\\${USERS_DIR}\\alice${GH_TOKEN}_CANARY\\file`), `${HOME_MARK}\\file`);
+    assert.equal(redactText(`/${HOME_DIR}/alice${GH_TOKEN}_CANARY/file`), `${HOME_MARK}/file`);
+    assert.equal(redactText(`/mn` + `t/c/${USERS_DIR}/alice${GH_TOKEN}_CANARY/file`), `${HOME_MARK}/file`);
+  });
+
+  it('ユーザー名が既知トークン・JWT・メールアドレスと交差する形でも `<HOME>` に統合する', () => {
+    for (const user of [`alice${AWS}CANARY`, `${GITHUB}.CANARY`, `${SLACK}-CANARY`, `${GOOGLE}CANARY`, `alice${JWT_IN_PATH}`, `bob@canary.example`, `x${GH_TOKEN}@canary.example`]) {
+      for (const [name, home] of homePathForms(user, '/rest')) {
+        const out = redactText(`see ${home} end`);
+        assert.ok(!out.includes('CANARY') && !out.includes('canary.example') && !out.includes('SigPart'), `${name} ${user}: ${out}`);
+        assertMarkersIntact(out, `${name} ${user}`);
+        assert.equal(redactText(out), out, `冪等: ${name} ${user}`);
+        assert.ok(out.startsWith('see ') && out.endsWith(' end'), out);
+      }
+    }
+  });
+
+  it('ホームパスの直後に PEM の秘密キーが続く形（マーカー内の `:` でユーザー名が止まらない）', () => {
+    const pem = '-----BEGIN ' + 'PRIVATE KEY-----\nabc\n-----END ' + 'PRIVATE KEY-----';
+    for (const [name, home] of homePathForms(pem)) {
+      const out = redactText(home);
+      assert.ok(!out.includes('abc'), name);
+      assertMarkersIntact(out, name);
+      assert.equal(redactText(out), out, `冪等: ${name}`);
+    }
+    assert.equal(redactText(`C:\\${USERS_DIR}\\${'-----BEGIN ' + 'PRIVATE KEY-----'}`), HOME_MARK);
+  });
+
+  it('すでに伏せ字になった原文（前の適用の出力）の上でも、ホームパスが伏せ字を分断しない', () => {
+    assert.equal(redactText(`C:\\${USERS_DIR}\\alice${API_KEY}\\file`), `${HOME_MARK}\\file`);
+    assert.equal(redactText(`/${HOME_DIR}/alice${API_KEY}_x/file`), `${HOME_MARK}/file`);
+    assert.equal(redactText(`${API_KEY}/${HOME_DIR}/x`), `${API_KEY}${HOME_MARK}`);
+  });
+
+  it('ユーザー名に空白を含む Windows のパスが、次のドライブのパスの先頭を飲み込んでも、後ろのユーザー名を残さない', () => {
+    const out = redactText(`C:\\${USERS_DIR}\\alice D:\\${USERS_DIR}\\CANARYZQ tail`);
+    assert.ok(!out.includes('CANARYZQ'), out);
+    assertMarkersIntact(out, out);
+    assert.equal(redactText(out), out);
+  });
+
+  it('ホームパスは従来どおり `<HOME>` にし、周辺の文は変えない（回帰）', () => {
+    assert.equal(redactText(`open C:\\${USERS_DIR}\\alice\\file.txt now`), `open ${HOME_MARK}\\file.txt now`);
+    assert.equal(redactText(`open /${HOME_DIR}/alice/src/x.ts now`), `open ${HOME_MARK}/src/x.ts now`);
+    assert.equal(redactText(`open /${USERS_DIR}/alice/src/x.ts now`), `open ${HOME_MARK}/src/x.ts now`);
+    assert.equal(redactText('open /root/src/x.ts now'), `open ${HOME_MARK}/src/x.ts now`);
+    assert.equal(redactText(`\\\\wsl$\\Ubuntu\\${HOME_DIR}\\alice\\x`), `${HOME_MARK}\\x`);
+  });
+
+  it('PEM・UUID・16 進は、トークン・メールアドレス・ホームパスと隣り合っても伏せ字を分断しない', () => {
+    const pem = '-----BEGIN ' + 'PRIVATE KEY-----\nabc\n-----END ' + 'PRIVATE KEY-----';
+    const uuid = '123e4567-e89b-12d3-a456-426614174000';
+    const hex = '0123456789abcdef0123456789abcdef';
+    const neighbors = ['', 'x', ':', '=', '@', '/', '\\', '[', ']', '-', '_', '.', ' ', '"', GH_TOKEN, 'alice@canary.example', `C:\\${USERS_DIR}\\`, `/${HOME_DIR}/`, 'Bearer ', 'password='];
+    for (const piece of [pem, uuid, hex]) {
+      for (const before of neighbors) {
+        for (const after of neighbors) {
+          const input = `${before}${piece}${after}`;
+          const out = redactText(input);
+          assertMarkersIntact(out, JSON.stringify(input));
+          assert.equal(redactText(out), out, `冪等: ${JSON.stringify(input)}`);
+        }
+      }
+    }
+  });
+});
+
+describe('AO-026 R5-2: メールアドレスは `@` ごとに独立した候補として左右を検査する（先頭の 1 件の後ろの `@` も見る）', () => {
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+
+  it('トークン + `@` + 短いドメイン + `@` + 別のドメイン（R5-2 の入力）: 後続のドメインを残さない', () => {
+    const out = redactText(`${GH_TOKEN}@a.bb@CANARY.org`);
+    assert.ok(!out.includes('CANARY') && !out.includes('a.bb'), out);
+    assertMarkersIntact(out, out);
+    assert.equal(redactText(out), out);
+  });
+
+  it('`@` が連続する・メールアドレスの末尾が次のメールアドレスの先頭を兼ねる形で、どの区画のカナリアも残さない', () => {
+    for (const input of [
+      'alice@a.bb@CANARY.org',
+      '@@@alice@CANARY.org',
+      'alice@a.bb@c.dd@CANARY.org',
+      'CANARY@a.bb@c.dd',
+      'a.bb@CANARY.org@e.ff',
+      `alice${GH_TOKEN}@CANARY.org`,
+      `${GH_TOKEN}@@a.bb@CANARY.org`,
+      `x@${GH_TOKEN}.org@CANARY.org`,
+    ]) {
+      const out = redactText(input);
+      assert.ok(!out.includes('CANARY'), `${input} -> ${out}`);
+      assertMarkersIntact(out, input);
+      assert.equal(redactText(out), out, `冪等: ${input}`);
+    }
+  });
+
+  it('メールアドレス 1 件の出力は従来どおり、URL 認証情報の `@` はメールアドレスとして重ねない', () => {
+    assert.equal(redactText('write to alice@canary.example today'), 'write to [REDACTED:EMAIL] today');
+    assert.equal(redactText('https://user:pass@host.example/path'), 'https://[REDACTED]@host.example/path');
+    assert.equal(redactText('https://user:pass@host.example/path mail alice@canary.example'), 'https://[REDACTED]@host.example/path mail [REDACTED:EMAIL]');
+  });
+});
+
+describe('AO-026 R5-5: 前に英数字が付く sk-proj- 等は、実在する形式の構造（本体 40 文字以上・数字と大文字）を求める', () => {
+  it('日付や名前を含む通常のファイル名・識別子を変えない（R5-5 の入力）', () => {
+    for (const text of [
+      'task-proj-20261219-integration-test.ts',
+      'task-proj-20261219-integration-test-for-the-redaction-module-and-the-adapter-v2.ts',
+      'risk-admin-20261219-dashboard-configuration-for-the-operations-console.tsx',
+      'mask-svcacct-20261219-migration-plan-for-the-service-accounts-review.md',
+      'src/core/task-proj-20261219-integration-test.ts',
+    ]) {
+      assert.equal(redactText(text), text, text);
+    }
+  });
+
+  it('実在する形式（本体 40 文字以上・数字と大文字を含む）は、英数字が付いていても伏せる', () => {
+    for (const kind of ['proj', 'svcacct', 'admin']) {
+      const body = 'T3BlbkFJ' + 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2';
+      assert.ok(body.length >= 40);
+      assertRedacted(`build${'sk-' + kind + '-'}${body}`, `build${API_KEY}`, [body.slice(8, 28)]);
+      assertRedacted(`x_${'sk-' + kind + '-'}${body} y`, `x_${API_KEY} y`, [body.slice(8, 28)]);
+    }
+  });
+
+  it('本体が 40 文字未満・数字がない・大文字がない形は、英数字が付いていれば伏せない', () => {
+    const shortBody = 'aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV1wX2'.slice(0, 39);
+    const noUpper = 'g1h2i3j4k5'.repeat(5);
+    const noDigit = 'aBcDeFgHiJ'.repeat(5);
+    for (const body of [shortBody, noUpper, noDigit]) {
+      const text = `build${'sk-proj-'}${body}`;
+      assert.equal(redactText(text), text, body);
+    }
+  });
+
+  it('単独の語として現れる形は従来どおり（20 文字以上で数字を含めば）伏せる。検出率を落とさない', () => {
+    for (const kind of ['proj', 'svcacct', 'admin']) {
+      const key = `sk-${kind}-` + 'abcdefghij' + '1234567890';
+      assertRedacted(`key ${key} end`, `key ${API_KEY} end`, ['abcdefghij1234']);
+      assertRedacted(`${key}`, API_KEY, ['abcdefghij1234']);
+    }
+    const lower = 'sk-proj-' + 'g1h2i3j4k5'.repeat(3);
+    assertRedacted(`using ${lower}`, `using ${API_KEY}`, ['g1h2i3j4k5']);
+  });
+});
+
+describe('AO-026 R5-4: 固定点の上限に達しても、未収束の結果を返さない', () => {
+  /** 結果が変わる適用の回数（固定点に達するまで）。 */
+  function changingPasses(text: string): number {
+    let current = text;
+    let count = 0;
+    for (;;) {
+      const next = redactTextPass(current);
+      if (next === current) return count;
+      current = next;
+      count += 1;
+    }
+  }
+
+  const MULTI_PASS = 'Bearer password="password": CANARYZQ';
+
+  it('上限以内で収束する入力は、redactText と同じ結果を返す', () => {
+    const needed = changingPasses(MULTI_PASS);
+    assert.ok(needed >= 2, `複数回の適用が必要な入力であること (${needed})`);
+    assert.equal(redactTextWithPassLimit(MULTI_PASS, needed), redactText(MULTI_PASS));
+    assert.equal(redactTextWithPassLimit(MULTI_PASS, needed + 5), redactText(MULTI_PASS));
+    assert.equal(redactTextWithPassLimit('plain text only', 0), 'plain text only');
+  });
+
+  it('上限までに収束しない入力は、未収束の結果ではなく全文を固定の伏せ字にする', () => {
+    const needed = changingPasses(MULTI_PASS);
+    for (const limit of [0, needed - 1]) {
+      const out = redactTextWithPassLimit(MULTI_PASS, limit);
+      assert.equal(out, '[REDACTED]', `limit ${limit}`);
+      assert.ok(!out.includes('CANARYZQ'));
+      assert.equal(redactText(out), out, '固定の伏せ字自体は固定点');
+      assert.equal(redactTextPass(out), out);
+    }
+    // 未収束の途中結果（1 回だけ適用した結果）は、まだ値を含む形のまま変わりうる。そのまま返さないことを確かめる
+    assert.notEqual(redactTextWithPassLimit(MULTI_PASS, needed - 1), redactTextPass(MULTI_PASS));
+  });
+
+  it('redactText の結果は常に固定点である（上限を超える入力を作れる限り、固定の伏せ字か収束した結果）', () => {
+    const pieces = ['Bearer ', 'password=', '"', '\\"', '"password": ', 'Cookie: ', 'CANARYZQ', '\n', ' ', '--token ', `C:\\${USERS_DIR}\\`, 'a@', 'b.cc'];
+    let seed = 777;
+    const next = (): number => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed / 4294967296;
+    };
+    for (let n = 0; n < 3000; n += 1) {
+      let text = '';
+      for (let k = 0, count = 2 + Math.floor(next() * 7); k < count; k += 1) text += pieces[Math.floor(next() * pieces.length)] as string;
+      const out = redactText(text);
+      assert.equal(redactTextPass(out), out, `固定点ではない: ${JSON.stringify(text)} -> ${JSON.stringify(out)}`);
+    }
+  });
+});
+
+describe('AO-026 R5: マーカー（`[REDACTED...]` と `<HOME>`）が後続の規則で分断されない', () => {
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+  const pieces: ReadonlyArray<[string, string]> = [
+    ['トークン', GH_TOKEN],
+    ['AKIA', AWS],
+    ['JWT', JWT],
+    ['メール', 'alice@canary.example'],
+    ['URL 認証情報', 'https://user:pass@host.example/p'],
+    ['Windows ホーム', `C:\\${USERS_DIR}\\alice`],
+    ['POSIX ホーム', `/${HOME_DIR}/alice`],
+    ['PEM', '-----BEGIN ' + 'PRIVATE KEY-----\nabc\n-----END ' + 'PRIVATE KEY-----'],
+    ['UUID', '123e4567-e89b-12d3-a456-426614174000'],
+    ['16 進', '0123456789abcdef0123456789abcdef'],
+    ['Bearer の値', 'Bearer abc123xyz'],
+    ['キーの値', 'password=abc123xyz'],
+  ];
+  const contexts = ['', 'x', ':', '=', '@', '/', '\\', '[', ']', '-', '_', '.', ' ', '"', `C:\\${USERS_DIR}\\`, `/${HOME_DIR}/`, '@a.bb', 'password=', 'Bearer '];
+
+  it('各伏せ字を作る入力を、前後のあらゆる文脈と組み合わせても、断片が残らず冪等である', () => {
+    for (const [name, piece] of pieces) {
+      for (const before of contexts) {
+        for (const after of contexts) {
+          const input = `${before}${piece}${after}`;
+          const out = redactText(input);
+          assertMarkersIntact(out, `${name}: ${JSON.stringify(input)}`);
+          assert.equal(redactText(out), out, `冪等 ${name}: ${JSON.stringify(input)}`);
+        }
+      }
+    }
+  });
+
+  it('すでにある伏せ字（前の適用の出力）の内側に範囲の境界が入る形は、伏せ字の全体を含めて伏せる', () => {
+    for (const mark of ['[REDACTED]', API_KEY, JWT_MARK, '[REDACTED:EMAIL]', '[REDACTED:PRIVATE_KEY]', HOME_MARK]) {
+      for (const before of [`C:\\${USERS_DIR}\\alice`, `/${HOME_DIR}/alice`, 'alice', 'password=x', 'Bearer ']) {
+        for (const after of ['', '\\file', '@canary.example', '_tail', 'x']) {
+          const input = `${before}${mark}${after}`;
+          const out = redactText(input);
+          assertMarkersIntact(out, JSON.stringify(input));
+          assert.equal(redactText(out), out, `冪等: ${JSON.stringify(input)}`);
+        }
+      }
+    }
+  });
+});
+
+describe('AO-026 R5: 性能（64 KiB の敵対的入力が 1000ms 未満で終わる）', () => {
+  const SIZE = 64 * 1024;
+  const repeat = (unit: string): string => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  const LIMIT_MS = 1_000;
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+  const inputs: Record<string, string> = {
+    '`@` の連続': repeat('@'),
+    '`a@` の連続': repeat('a@'),
+    'ドメインが連なるメールアドレスの鎖': repeat('a@b.cc'),
+    '短いドメインの鎖（TLD なし）': repeat('a@b.'),
+    'Windows のホームパスの連続': repeat(`C:\\${USERS_DIR}\\a `),
+    'Windows のホームパスの連続（ユーザー名に空白）': repeat(`C:\\${USERS_DIR}\\a b c d `),
+    '空白を含むユーザー名が次のドライブを飲み込む連続': repeat(`C:\\${USERS_DIR}\\a D:\\${USERS_DIR}\\b `),
+    'POSIX のホームパスの連続': repeat(`/${HOME_DIR}/a `),
+    'WSL のホームパスの連続': repeat(`/mn` + `t/c/${USERS_DIR}/a `),
+    'ホームパスとトークンの交差の連続': repeat(`C:\\${USERS_DIR}\\alice${GH_TOKEN}_x\\f `),
+    'ホームパスとメールアドレスの交差の連続': repeat(`/${HOME_DIR}/a@b.cc@d.ee `),
+    'トークンとメールアドレスの鎖': repeat(`${GH_TOKEN}@a.bb`),
+    '伏せ字とホームパスの連続': repeat(`C:\\${USERS_DIR}\\a[REDACTED:API_KEY] `),
+    '伏せ字の連続': repeat('[REDACTED:API_KEY]'),
   };
 
   for (const [name, text] of Object.entries(inputs)) {

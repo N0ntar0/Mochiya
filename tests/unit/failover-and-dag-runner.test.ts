@@ -2689,3 +2689,53 @@ describe('AO-026 独立レビュー R4: 返却境界に、main と比べて後�
     });
   }
 });
+
+describe('AO-026 独立レビュー R5: 返却境界に、ホームパスとトークンの交差・連続する `@` のメールアドレスの値を残さず、伏せ字を分断しない', () => {
+  const GH_TOKEN = 'ghp' + '_' + '0123456789abcdef';
+  // 配布衛生テストが実機のパスとみなさないよう、ホームパスのディレクトリ名は連結で組み立てる
+  const HOME_DIR = 'ho' + 'me';
+  const USERS_DIR = 'Us' + 'ers';
+  const PEM = '-----BEGIN ' + 'PRIVATE KEY-----\nPEMBODYZQ\n-----END ' + 'PRIVATE KEY-----';
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R5-1 Windows のユーザー名にトークン + 後続の文字', input: `C:\\${USERS_DIR}\\alice${GH_TOKEN}_CANARY\\file`, secrets: ['CANARY', '0123456789abcdef'] },
+    { name: 'R5-1 POSIX のユーザー名にトークン + 後続の文字', input: `/${HOME_DIR}/alice${GH_TOKEN}_CANARY/file`, secrets: ['CANARY', '0123456789abcdef'] },
+    { name: 'R5-1 WSL のユーザー名にトークン + 後続の文字', input: `/mn` + `t/c/${USERS_DIR}/alice${GH_TOKEN}_CANARY/file`, secrets: ['CANARY', '0123456789abcdef'] },
+    { name: 'R5-1 ホームパスの直後に PEM', input: `C:\\${USERS_DIR}\\${PEM}`, secrets: ['PEMBODYZQ'] },
+    { name: 'R5-1 空白を含むユーザー名が次のドライブのパスを飲み込む', input: `C:\\${USERS_DIR}\\alice D:\\${USERS_DIR}\\CANARYZQ tail`, secrets: ['CANARYZQ'] },
+    { name: 'R5-2 トークン + `@` + 短いドメイン + `@` + 別のドメイン', input: `${GH_TOKEN}@a.bb@CANARY.org`, secrets: ['CANARY', '0123456789abcdef'] },
+    { name: 'R5-2 メールアドレスの末尾が次の先頭を兼ねる鎖', input: 'alice@a.bb@c.dd@CANARY.org', secrets: ['CANARY', 'alice'] },
+  ];
+
+  const assertIntact = (text: string): void => {
+    const rest = text.replace(/\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g, '');
+    for (const fragment of ['REDACTED', 'API_KEY', 'EMAIL]', 'PRIVATE_KEY', 'HOME']) assert.ok(!rest.includes(fragment), `伏せ字が分断された: ${JSON.stringify(text)}`);
+  };
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らず、伏せ字を分断せず、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assertIntact(text);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('R5-5 `task-proj-<日付>-integration-test.ts` は、`ta[REDACTED:API_KEY].ts` のような断片を残さない（返却境界は main と同じく語ごと伏せるか、そのまま残す）', async () => {
+    const name = 'task-proj-20261219-integration-test.ts';
+    assert.equal(redactText(name), name, '共通の redactText は変えない');
+    const { completed, prior } = await returnedHandoffs([name]);
+    for (const handoff of [completed, prior]) {
+      assert.ok(handoff !== undefined);
+      for (const text of textsOf(handoff).filter((t) => t.includes('task-proj') || t.includes('REDACTED'))) {
+        assert.ok(!/ta\[REDACTED/.test(text), `断片: ${JSON.stringify(text)}`);
+      }
+    }
+  });
+});

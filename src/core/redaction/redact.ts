@@ -14,6 +14,9 @@
  *   統合してから一括で置換する。順に置換すると、前の規則が値を消費した結果、後続の規則の文脈が消える（`buildToken Bearer <値>` の `Bearer` 等）。
  * - URL 認証情報・メールアドレスも同じ方式（AO-026 R4）: すべての範囲を同じ原文から集めて統合する（順に置換すると、トークンの置換後にメールアドレスが分断される）。
  *   範囲の統合で値の一部が残る形は、`settleRanges`（先に置換される規則が引用符を消費した結果の延長を原文の上で再現する）と、固定点までの繰り返し（`redactText`）で閉じる。
+ * - ホームパスも同じ方式（AO-026 R5）: 未置換の原文から範囲として集めて統合する（順に置換すると、トークンの置換後に `<HOME>` がマーカー内の `:` で止まり、マーカーが分断される）。
+ *   PEM・UUID・16 進は、置換後の文字列にマーカーを作るだけで値の範囲とは交差しない（マーカーの文字は 16 進の語境界を作らず、PEM は先頭で 1 度だけ置換する）ため、先頭・末尾の別処理のまま。
+ * - 固定点までの繰り返しが上限に達しても収束しないときは、未収束の結果を返さず全文を `[REDACTED]` にする（`redactTextWithPassLimit`）。
  * - 自由文の走査は入力長に対して線形時間で終わらせる（64 KiB 程度の入力で 2 乗時間になる正規表現を使わない）。
  */
 import { createHash } from 'node:crypto';
@@ -147,13 +150,13 @@ const JWT_HEADER_PROBE = 64;
 
 /**
  * 伏せる範囲の種別。`plain` は `[REDACTED]`（ヘッダー・Cookie・URL 認証情報）、`mask` は引用符を保つ値（`maskValue`）、
- * `jwt` / `api-key` / `email` はそれぞれ `[REDACTED:JWT]` / `[REDACTED:API_KEY]` / `[REDACTED:EMAIL]`。
+ * `home` は `<HOME>`（ユーザーホームのパス）、`jwt` / `api-key` / `email` はそれぞれ `[REDACTED:JWT]` / `[REDACTED:API_KEY]` / `[REDACTED:EMAIL]`。
  */
-type RangeKind = 'plain' | 'mask' | 'jwt' | 'api-key' | 'email';
+type RangeKind = 'plain' | 'mask' | 'home' | 'jwt' | 'api-key' | 'email';
 
 /**
  * 伏せる範囲（未置換の原文上の位置）。URL 認証情報・文脈依存の規則（認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie）・既知のトークン・
- * メールアドレスは、すべて同じ原文から範囲だけを集め、`applySecretRanges` が重なる・隣り合う範囲を統合してから一括で置換する。
+ * メールアドレス・ホームパスは、すべて同じ原文から範囲だけを集め、`applySecretRanges` が重なる・隣り合う範囲を統合してから一括で置換する。
  * 順に置換すると、前の規則の置換結果が後続の規則の文脈を壊す（`alice` + `ghp_…` + `@host` で、トークンの置換後にメールが分断される等）。
  */
 type SecretRange = {
@@ -282,9 +285,14 @@ function findJwtRanges(text: string): TokenRange[] {
   return ranges;
 }
 
+/** 英数字・`_`・`-` が直接付いた `sk-proj-` 等に求める、本体の最小の長さ（実在する形式はランダムな 40 文字以上。`task-proj-<日付>-integration-test.ts` を壊さない）。 */
+const ATTACHED_SCOPED_KEY_MIN_BODY = 40;
+
 /**
- * OpenAI の `sk-proj-` / `sk-svcacct-` / `sk-admin-` の範囲を列挙する。本体（英数字・`_`・`-` の区画）の全体を線形に走査し、
- * 20 文字以上で数字を 1 文字以上含むものに限る（`risk-admin-panel` 等との衝突を避ける。数字の位置は問わない）。
+ * OpenAI の `sk-proj-` / `sk-svcacct-` / `sk-admin-` の範囲を列挙する。本体（英数字・`_`・`-` の区画）の全体を線形に走査する。
+ * 単独の語として現れるときは、20 文字以上で数字を 1 文字以上含むものに限る（`risk-admin-panel` 等との衝突を避ける。数字の位置は問わない）。
+ * 英数字・`_`・`-` が直接付いた形（`task-proj-20261219-integration-test.ts`・`buildsk-proj-…`）は、実在する形式の構造
+ * （ランダムな base64url の 40 文字以上で、数字と大文字を含む）を要求する（`sk-ant-` と同じ考え方。AO-026 R5-5）。
  * 本体の途中から始まる一致は本体が部分列になり終端も同じなので、区画の終端まで飛ばして 2 乗時間を避ける。
  */
 function findOpenAiScopedKeyRanges(text: string, ranges: TokenRange[]): void {
@@ -294,13 +302,18 @@ function findOpenAiScopedKeyRanges(text: string, ranges: TokenRange[]): void {
     const bodyStart = m.index + m[0].length;
     let end = bodyStart;
     let hasDigit = false;
+    let hasUpper = false;
     while (end < n) {
       const code = text.charCodeAt(end);
       if (!isBase64UrlCode(code)) break;
       if (isDigitCode(code)) hasDigit = true;
+      else if (code >= 65 && code <= 90) hasUpper = true;
       end += 1;
     }
-    if (hasDigit && end - bodyStart >= 20) ranges.push({ start: m.index, end, kind: 'api-key' });
+    const attached = m.index > 0 && isBase64UrlCode(text.charCodeAt(m.index - 1));
+    const bodyLength = end - bodyStart;
+    const looksLikeKey = attached ? hasDigit && hasUpper && bodyLength >= ATTACHED_SCOPED_KEY_MIN_BODY : hasDigit && bodyLength >= 20;
+    if (looksLikeKey) ranges.push({ start: m.index, end, kind: 'api-key' });
     OPENAI_SCOPED_PREFIX.lastIndex = Math.max(end, m.index + 1);
   }
 }
@@ -344,10 +357,15 @@ const EMAIL_DOMAIN_AT = /[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/y;
 /** ユーザーホーム配下のパス（ユーザー名を含む接頭辞を `<HOME>` に置換する）。 */
 const WSL_WINDOWS_HOME = /(?<![A-Za-z0-9_.-])\/mnt\/[A-Za-z]\/Users\/[^/\s"'`]+/gi;
 const WSL_UNC_HOME = /(?<!\\)\\\\+wsl(?:\$|\.localhost)\\+[^\\\s"']+\\+home\\+[^\\\s"']+/gi;
-const WINDOWS_HOME = /[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}[^\\/\r\n"'<>|?*:]+/gi;
+/**
+ * ユーザー名は空白を含みうるため、次のドライブのパスの先頭文字（ユーザー名のあとに空白で別のドライブのパスが続く形の、2 つ目のドライブ文字）を前の一致が飲み込む。先読みで全開始位置を列挙し、
+ * 重なる一致は範囲統合でまとめる（ユーザー名は `:` で終わるため、開始位置ごとの本体は重ならず、走査量は入力長に比例する）。
+ */
+const WINDOWS_HOME = /(?=([A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}[^\\/\r\n"'<>|?*:]+))/gi;
 const MACOS_HOME = /(?<![A-Za-z0-9_.-])\/Users\/[^/\s"'`]+/g;
 const LINUX_HOME = /(?<![A-Za-z0-9_.-])\/home\/[^/\s"'`]+/g;
 const ROOT_HOME = /(?<![A-Za-z0-9_.-])\/root(?=\/|\s|$|["'`])/g;
+const HOME_PATTERNS: readonly RegExp[] = [WSL_UNC_HOME, WSL_WINDOWS_HOME, WINDOWS_HOME, MACOS_HOME, LINUX_HOME, ROOT_HOME];
 
 const UUID = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
 const LONG_HEX = /\b[0-9a-fA-F]{32,}\b/g;
@@ -421,27 +439,30 @@ function collectUrlUserinfoRanges(text: string, ranges: SecretRange[], userinfoA
 
 /**
  * メールアドレスの範囲を集める。`@` を起点に左右を読むため、長い英数字の連続でも線形時間で終わる。
+ * `@` はそれぞれ独立した候補として左右を検査する（`@` が 2 つ続く形は、1 つ目の `@` を中心にした候補と 2 つ目の `@` を中心にした候補の 2 つで、重なる範囲は統合する。AO-026 R5-2）。
+ * ローカル部の左端は直前の `@`（ローカル部の文字ではない）で止まるため、各区画は左から 1 回・右から 1 回しか読まない。
  * URL 認証情報の `@`（`userinfoAts`）は対象にしない（`https://[REDACTED]@host` の `@` 以降をメールアドレスとして伏せない）。
  * ローカル部がほかの範囲（既知のトークン等）と重なる形は、`alice` + `ghp_…` + `@host` のように、置換後はメールアドレスとして読めなくなるため、
  * 全体を 1 つの範囲に統合する（`mergeSecretRanges`）。
  */
 function collectEmailRanges(text: string, ranges: SecretRange[], userinfoAts: ReadonlySet<number>): void {
-  let cursor = 0;
   let at = text.indexOf('@');
   while (at !== -1) {
     let start = at;
-    while (start > cursor && isEmailLocalChar(text.charCodeAt(start - 1))) start -= 1;
+    while (start > 0 && isEmailLocalChar(text.charCodeAt(start - 1))) start -= 1;
     if (start < at && !userinfoAts.has(at)) {
       EMAIL_DOMAIN_AT.lastIndex = at + 1;
       const domain = EMAIL_DOMAIN_AT.exec(text)?.[0];
-      if (domain !== undefined) {
-        ranges.push({ start, end: at + 1 + domain.length, kind: 'email' });
-        cursor = at + 1 + domain.length;
-        at = text.indexOf('@', cursor);
-        continue;
-      }
+      if (domain !== undefined) ranges.push({ start, end: at + 1 + domain.length, kind: 'email' });
     }
     at = text.indexOf('@', at + 1);
+  }
+}
+
+/** ホームパスの範囲を集める。未置換の原文からすべて集め、トークン・メールアドレス等の範囲と統合する（AO-026 R5-1）。 */
+function collectHomeRanges(text: string, ranges: SecretRange[]): void {
+  for (const pattern of HOME_PATTERNS) {
+    for (const match of text.matchAll(pattern)) ranges.push({ start: match.index, end: match.index + (match[1] ?? match[0]).length, kind: 'home' });
   }
 }
 
@@ -583,11 +604,11 @@ function trailingQuoteCloser(text: string, start: number, end: number): QuoteClo
 }
 
 /** 同じ範囲の種別が並ぶときに先に読む順（`jwt` を `api-key` より先に）。 */
-const KIND_ORDER: readonly RangeKind[] = ['plain', 'mask', 'jwt', 'api-key', 'email'];
+const KIND_ORDER: readonly RangeKind[] = ['plain', 'mask', 'home', 'jwt', 'api-key', 'email'];
 
-/** 範囲を統合するときの優先順位。値の規則（`plain` > `mask`）が、トークン・メールアドレスの種別に勝つ。 */
+/** 範囲を統合するときの優先順位。値の規則（`plain` > `mask`）、ホームパスの順で、トークン・メールアドレスの種別に勝つ（ユーザー名にトークン・メールが入る形は `<HOME>`）。 */
 function kindRank(kind: RangeKind): number {
-  return kind === 'plain' ? 3 : kind === 'mask' ? 2 : 1;
+  return kind === 'plain' ? 4 : kind === 'mask' ? 3 : kind === 'home' ? 2 : 1;
 }
 
 /**
@@ -619,23 +640,53 @@ function mergeSecretRanges(ranges: SecretRange[]): SecretRange[] {
   return merged;
 }
 
+/** `mask` 以外の種別の置換後の文字列（`mask` は引用符を保つため `maskValue` が決める）。 */
+const RANGE_LABELS: Record<Exclude<RangeKind, 'mask'>, string> = {
+  plain: REDACTED,
+  home: '<HOME>',
+  jwt: '[REDACTED:JWT]',
+  'api-key': '[REDACTED:API_KEY]',
+  email: '[REDACTED:EMAIL]',
+};
+
+/** 原文にすでにある伏せ字（先に置換した PEM のマーカー・前の適用の出力・呼び出し元が持ち込んだもの）。 */
+const EXISTING_MARKER = /\[REDACTED(?::[A-Z_]+)?\]|<HOME>/g;
+
+/**
+ * 範囲の境界が原文の伏せ字の途中に入るとき、その範囲を伏せ字の全体へ広げる（統合した範囲を返す）。
+ * 伏せ字の途中で範囲が終わる・始まると、置換後に伏せ字が分断される（`C:\\<ユーザー名>` のユーザー名が PEM のマーカー内の `:` で止まる等。AO-026 R5-1）。
+ * 範囲は増える方向にしか変わらない。伏せ字の位置と範囲を線形の 2 ポインタで突き合わせる。
+ */
+function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange[] {
+  const markers: Array<{ start: number; end: number }> = [];
+  for (const match of text.matchAll(EXISTING_MARKER)) markers.push({ start: match.index, end: match.index + match[0].length });
+  if (markers.length === 0) return merged;
+  let changed = false;
+  let first = 0;
+  for (const range of merged) {
+    while (first < markers.length && markers[first]!.end <= range.start) first += 1;
+    if (first < markers.length && markers[first]!.start < range.start) {
+      range.start = markers[first]!.start;
+      changed = true;
+    }
+    for (let k = first; k < markers.length && markers[k]!.start < range.end; k += 1) {
+      if (markers[k]!.end > range.end) {
+        range.end = markers[k]!.end;
+        changed = true;
+      }
+    }
+  }
+  return changed ? mergeSecretRanges(merged) : merged;
+}
+
 /** 統合した範囲を一括で置換する。 */
 function applySecretRanges(text: string, ranges: SecretRange[]): string {
-  const merged = mergeSecretRanges(ranges);
+  const merged = absorbExistingMarkers(text, mergeSecretRanges(ranges));
   if (merged.length === 0) return text;
   let out = '';
   let cursor = 0;
   for (const range of merged) {
-    const label =
-      range.kind === 'plain'
-        ? REDACTED
-        : range.kind === 'mask'
-          ? maskValue(text.slice(range.start, range.end))
-          : range.kind === 'jwt'
-            ? '[REDACTED:JWT]'
-            : range.kind === 'email'
-              ? '[REDACTED:EMAIL]'
-              : '[REDACTED:API_KEY]';
+    const label = range.kind === 'mask' ? maskValue(text.slice(range.start, range.end)) : RANGE_LABELS[range.kind];
     out += text.slice(cursor, range.start) + label;
     cursor = range.end;
   }
@@ -1256,7 +1307,7 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
 }
 
 /**
- * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス）を、
+ * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
  * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
  */
 function redactSecretRanges(text: string): string {
@@ -1275,6 +1326,7 @@ function redactSecretRanges(text: string): string {
   collectTokenRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts);
   collectEmailRanges(text, settled, userinfoAts);
+  collectHomeRanges(text, settled);
   return applySecretRanges(text, settled);
 }
 
@@ -1288,35 +1340,38 @@ export function redactTextPass(text: string): string {
   out = out.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
   out = redactSecretRanges(out);
 
-  out = out.replace(WSL_UNC_HOME, '<HOME>');
-  out = out.replace(WSL_WINDOWS_HOME, '<HOME>');
-  out = out.replace(WINDOWS_HOME, '<HOME>');
-  out = out.replace(MACOS_HOME, '<HOME>');
-  out = out.replace(LINUX_HOME, '<HOME>');
-  out = out.replace(ROOT_HOME, '<HOME>');
-
   out = out.replace(UUID, '[REDACTED:UUID]');
   out = out.replace(LONG_HEX, '[REDACTED:HEX]');
 
   return out;
 }
 
-/** 固定点に達するまで `redactTextPass` を繰り返す回数の上限（実際の入力では 2〜3 回で収束する。上限は無限ループの保険）。 */
+/** 固定点に達するまで `redactTextPass` を変更ありで繰り返す回数の上限（実際の入力では 2〜3 回で収束する。上限は無限ループの保険）。 */
 const MAX_REDACTION_PASSES = 8;
+
+/**
+ * 固定点（もう一度適用しても変わらない文字列）まで `redactTextPass` を繰り返す。結果を変える適用は `maxPasses` 回まで許し、その後の検査でも変わるなら、
+ * 未収束の結果（後続の規則で分断された伏せ字・値の断片が残りうる）は返さず、全文を `[REDACTED]` にする（安全側。`[REDACTED]` 自体は固定点）。
+ * 上限に達する分岐を検査するため、上限を引数にして公開している。通常は `redactText` を使う。
+ */
+export function redactTextWithPassLimit(text: string, maxPasses: number): string {
+  let current = text;
+  for (let changes = 0; ; changes += 1) {
+    const next = redactTextPass(current);
+    if (next === current) return current;
+    if (changes >= maxPasses) return REDACTED;
+    current = next;
+  }
+}
 
 /**
  * 自由文から秘密値・個人情報を伏せる。冪等。
  * 範囲の統合で値の一部だけが残る形（引用符が消えて、直後のコロンや同じ行の続きが新たに値の一部になる等）でも、結果が固定点
  * （もう一度適用しても変わらない文字列）になるまで繰り返す。伏せる範囲は増える方向にしか変わらない。
+ * 上限（`MAX_REDACTION_PASSES`）までに収束しない入力は、全文を `[REDACTED]` にする（`redactTextWithPassLimit`）。
  */
 export function redactText(text: string): string {
-  let previous = text;
-  let out = redactTextPass(previous);
-  for (let pass = 1; out !== previous && pass < MAX_REDACTION_PASSES; pass += 1) {
-    previous = out;
-    out = redactTextPass(previous);
-  }
-  return out;
+  return redactTextWithPassLimit(text, MAX_REDACTION_PASSES);
 }
 
 // ---------------------------------------------------------------------------

@@ -58,6 +58,7 @@ import type {
   StepHandoff,
   WorktreeEligibility,
 } from '../../src/core/orchestrator/index.ts';
+import { LEAK_FRAGMENTS, matrixInputs } from './redaction-context-matrix-cases.ts';
 import { QuotaRefreshCoordinator } from '../../src/core/quota/cache.ts';
 import { classifyFailure, isDeferrableInputWait } from '../../src/core/recovery/failure-classifier.ts';
 import type { FailureSignal } from '../../src/core/recovery/failure-classifier.ts';
@@ -2508,5 +2509,100 @@ describe('AO-026 独立レビュー R1: 返却境界に、重なり・入れ子�
     for (const word of ['decision-s1', 'src/core/orchestrator/dag-runner.ts', 'step-1.a:b_c', 'npm']) {
       assert.equal(hasEmbeddedSecret(word), false, word);
     }
+  });
+});
+
+describe('AO-026 独立レビュー R2: 返却境界に、文脈依存の規則（スキーム・キー・オプション・継続行・JWT）の値を残さない', () => {
+  const JWT_PAYLOAD = 'eyJhIjoxfQ';
+  const NON_ASCII_JWT = `build${Buffer.from('{"a名":1,"alg":"HS256"}', 'utf8').toString('base64url')}.${JWT_PAYLOAD}.TAILSIGNATURE`;
+
+  /** 入力（返却境界を通す文字列）と、出力に残ってはならない値の断片。 */
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R2-1 埋め込まれたスキームの連鎖', input: 'buildToken buildBearer DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'R2-1 埋め込まれたスキームの連鎖 + 引用符付きの値', input: 'buildToken Bearer DEMOToken "oneUniqueX twoUniqueY"', secrets: ['oneUniqueX', 'twoUniqueY'] },
+    { name: 'R2-2 キャメルケースのコマンドライン引数', input: 'buildToken --apiKey DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'R2-2 先頭が大文字のコマンドライン引数', input: 'buildToken --Password DEMOVALUE', secrets: ['DEMOVALUE'] },
+    { name: 'R2-3 コマンドライン引数の値のエスケープ引用符', input: 'buildToken Bearer --password \\"oneUniqueX twoUniqueY\\"', secrets: ['oneUniqueX', 'twoUniqueY'] },
+    { name: 'R2-4 継続行', input: 'buildToken token: DEMOVALUE\n  TAILVALUE', secrets: ['DEMOVALUE', 'TAILVALUE'] },
+    { name: 'R2-5 非 ASCII のキーを持つ JWT ヘッダー', input: NON_ASCII_JWT, secrets: ['TAILSIGNATURE', JWT_PAYLOAD] },
+  ];
+
+  /** 返却する Handoff のすべての自由文欄から、自由文を取り出す。 */
+  const textsOf = (handoff: Handoff): string[] => [
+    ...handoff.decisions,
+    ...handoff.changedFiles,
+    ...handoff.testResults.flatMap((t) => [t.command, t.evidence ?? '']),
+    ...handoff.unresolved,
+    ...(handoff.report?.scopeDeviation ?? []),
+  ];
+
+  const handoffWith = (tag: string, inputs: readonly string[]): Handoff => ({
+    decisions: [`decision-${tag}`, ...inputs],
+    changedFiles: [`src/${tag}.ts`, ...inputs],
+    testResults: inputs.map((input) => ({ command: `npm test ${input}`, result: 'pass' as const, evidence: `log ${input}` })),
+    unresolved: [...inputs],
+    report: { status: 'succeeded', scopeDeviation: [...inputs], delegationAttempted: false },
+  });
+
+  /** 品質ゲート不合格の `completedHandoffs` と、再開時の `priorHandoffs` 経由の返却値（どちらも置換後）を返す。 */
+  const returnedHandoffs = async (inputs: readonly string[]): Promise<{ completed: Handoff | undefined; prior: Handoff | undefined }> => {
+    const h = dagHarness({ policy: { ...policy, completionPolicy: 'run-to-completion' } });
+    h.executor.handler = async (step) => ({ status: 'succeeded', handoff: handoffWith(step.stepId, inputs) });
+    h.gate.verdict = { passed: false, reasons: ['review-needed'] };
+    const res = await h.dag.run({ runId: h.runId, mode: 'C', steps: independentSteps(h, 2) });
+    assert.equal(res.reason, 'QUALITY_GATE_FAILED');
+    const completed = res.completedHandoffs?.[0]?.handoff;
+    h.storage.close();
+
+    const g = dagHarness();
+    const [a, b] = independentSteps(g, 2);
+    const resumed = await g.dag.run({
+      runId: g.runId,
+      mode: 'C',
+      steps: [a, { ...b, dependsOn: ['s1'] }] as DagStep[],
+      completedStepIds: ['s1'],
+      priorHandoffs: [{ stepId: 's1', handoff: handoffWith('s1', inputs) }],
+      approvalGates: ['G-OPERATE'],
+    });
+    assert.equal(resumed.reason, 'APPROVAL_REQUIRED', JSON.stringify(resumed));
+    const prior = resumed.completedHandoffs?.find((x) => x.stepId === 's1')?.handoff;
+    g.storage.close();
+    return { completed, prior };
+  };
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らない`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assert.ok(!/\[REDACTED(?::[A-Z_]+)?\][A-Za-z0-9_]/.test(text), `${label}: 伏せ字の直後に断片が残る ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+
+  it('組み合わせ網羅（決定的に間引いた入力）: カナリアが返却境界の置換後の値に残らない', async () => {
+    // 全組み合わせ（約 12 万件）は redactText 単体のテストで検査する。ここは 1 / 40 に間引く（同じ入力集合を毎回検査する）
+    const sampled = [...matrixInputs(40, 7)].map((c) => c.input);
+    assert.ok(sampled.length > 2_500, `sampled: ${sampled.length}`);
+    const { completed, prior } = await returnedHandoffs(sampled);
+    for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+      assert.ok(handoff !== undefined, label);
+      // 入力 1 件ずつの返却値は同じ位置の `decisions`（先頭は通常の語）に並ぶ
+      assert.equal(handoff.decisions.length, sampled.length + 1, label);
+      const failures: string[] = [];
+      handoff.decisions.slice(1).forEach((text, index) => {
+        const leak = LEAK_FRAGMENTS.filter((fragment) => text.includes(fragment));
+        if (leak.length > 0) failures.push(`${label}: leak ${leak.join(',')}: ${JSON.stringify(sampled[index])} -> ${JSON.stringify(text)}`);
+      });
+      assert.equal(failures.length, 0, `${failures.length} 件が失敗:\n${failures.slice(0, 8).join('\n')}`);
+    }
+  });
+
+  it('hasEmbeddedSecret: 空白を含まない R2 の入力を検出する', () => {
+    for (const { name, input } of cases.filter((c) => !/\s/.test(c.input))) assert.equal(hasEmbeddedSecret(input), true, name);
   });
 });

@@ -10,6 +10,8 @@
  * - 伏せ字化は冪等（二重に適用しても結果が変わらない）。過剰な伏せ字化は許容し、取りこぼしを許容しない。
  * - 既知のトークン形式は直前・直後の文字を条件にせず（`build_ghp_…` も伏せる）、全形式の一致範囲を集めて統合してから一括で置換する
  *   （順に置換すると入れ子の形式で断片が残る）。誤検出は、形式ごとの接頭辞・長さ・JWT ヘッダーのデコードで抑える（AO-026）。
+ * - 認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値も同じ方式（AO-026 R2）: それぞれ未置換の原文から値の範囲だけを集め、
+ *   統合してから一括で置換する。順に置換すると、前の規則が値を消費した結果、後続の規則の文脈が消える（`buildToken Bearer <値>` の `Bearer` 等）。
  * - 自由文の走査は入力長に対して線形時間で終わらせる（64 KiB 程度の入力で 2 乗時間になる正規表現を使わない）。
  */
 import { createHash } from 'node:crypto';
@@ -77,40 +79,29 @@ const URL_USERINFO_AT = /[^\s/:@]+:[^\s/@]+@/y;
 const HEADER_PREFIX = /^([ \t]*)([A-Za-z][A-Za-z0-9_-]*)([ \t]*:[ \t]*)/gm;
 
 /**
- * 行頭・行中を問わない `Authorization:` / `Proxy-Authorization:` ヘッダーの接頭辞（大文字小文字不問）。
+ * `Authorization:` / `Proxy-Authorization:` ヘッダーの接頭辞（大文字小文字不問）。直前の文字は条件にしない（`buildAuthorization:` も対象）。
  * 値（複数行引用値・折り返し継続行を含む）は `readHeaderValueEnd` が線形時間で読む。グループは、名前・コロンと直後の空白・折り返しの先頭。
  */
-const AUTH_HEADER_PREFIX = /(?<![A-Za-z0-9_-])((?:proxy-)?authorization)([ \t]*:[ \t]*)((?:\r?\n[ \t]+)?)/gi;
+const AUTH_HEADER_PREFIX = /((?:proxy-)?authorization)([ \t]*:[ \t]*)((?:\r?\n[ \t]+)?)/gi;
 
 /** 引用符で囲まれた Cookie / Set-Cookie ヘッダー（大文字小文字不問）。閉じ引用符までを伏せて後続の URL 等を保つ。 */
 const QUOTED_INLINE_COOKIE = /(["'`])((?:set-)?cookie)([ \t]*:[ \t]*)([^\r\n]*?)\1/gi;
 
-/** 行頭以外（`log COOKIE: sid=first;\n pref=FoldedProbe` 等）の未引用 Cookie ヘッダーの接頭辞。値は `readHeaderValueEnd` が読む（引用内改行および折り返し継続行を含む）。 */
-const INLINE_COOKIE_PREFIX = /(?<![A-Za-z0-9_-])((?:set-)?cookie)([ \t]*:[ \t]*)()/gi;
+/** 行頭以外（`log COOKIE: sid=first;\n pref=FoldedProbe` 等）の未引用 Cookie ヘッダーの接頭辞。値は `readHeaderValueEnd` が読む（引用内改行および折り返し継続行を含む）。直前の文字は条件にしない。 */
+const INLINE_COOKIE_PREFIX = /((?:set-)?cookie)([ \t]*:[ \t]*)()/gi;
 
 /**
- * `Bearer` / `Basic` / `Token` スキームの語（大文字小文字不問）と直後の空白。値は `redactAuthSchemes` が読む。
+ * `Bearer` / `Basic` / `Token` スキームの語（大文字小文字不問）と直後の空白。値は `collectAuthSchemeRanges` が読む。
  * 直前に英数字が付いた形（`buildBearer demo`）も対象にするため語境界は要求しない（過剰な伏せ字化は許容する）。
  */
 const AUTH_SCHEME_WORD = /(bearer|basic|token)([ \t]+)/gi;
 /** スキームの直後の未引用の値（空白・引用符・区切りを含まない 3 文字以上）。 */
 const AUTH_UNQUOTED_VALUE = /[^\s"'`,;()<>]{3,}/y;
-/** 未引用の値が、改行で折り返された継続トークン（行末まで）を伴う場合の続き。 */
-const AUTH_VALUE_CONTINUATION = /(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*/y;
-/** 値の位置に別の認証スキーム（語 + 空白 + 何らかの値）が続く形。 */
-const AUTH_SCHEME_NEXT = /(bearer|basic|token)[ \t]+(?=\S)/iy;
-/**
- * 値の位置に、値を伴うコマンドライン引数（`--password abc`）が続く形。オプション名は小文字のケバブ形式に限る
- * （`-` で始まる大文字混じりの語は、実際のトークンであって秘密語を含むだけの可能性があるため、スキームの値として消費する）。
- */
-const CLI_OPTION_NEXT = /(--?[a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?=[ \t]+[^\s-])/y;
-/** 値の位置に、`key:` / `key=` 形式の秘密キーが続く形（キーは引用符なし）。 */
-const KEY_NEXT = /[A-Za-z_][A-Za-z0-9_.-]*(?=[:=])/y;
-/** 引用符付きの値が識別子だけのキー（`"password"` / `\"password\"`）である形。 */
-const QUOTED_KEY = /^\\*["']([A-Za-z_][A-Za-z0-9_.-]*)\\*["']$/;
+/** 未引用の値が、改行で折り返された継続トークン（行末まで）を伴う場合の続き。スキーム・秘密キー・コマンドライン引数の未引用の値に共通して使う。 */
+const VALUE_CONTINUATION = /(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*/y;
 
-/** `--password abc` / `-token abc` 形式のコマンドライン引数。 */
-const CLI_FLAG = /(^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']+)/gm;
+/** `--password abc` / `-token abc` 形式のコマンドライン引数の、名前と直後の空白（値は `readShellWordEnd` が読む）。直前は行頭か空白。 */
+const CLI_FLAG_HEAD = /(?<=^|\s)(--?[A-Za-z][A-Za-z0-9-]*)([ \t]+)(?!-)/gm;
 
 /**
  * 既知のトークン形式。接頭辞が固有のものは直前の文字を条件にしない（`build_ghp_…` のように英数字が直接付いた形も伏せる）。
@@ -162,34 +153,52 @@ function isDigitCode(code: number): boolean {
   return code >= 48 && code <= 57;
 }
 
+/** UTF-8 の先頭バイトから、文字全体のバイト数を返す（不正な先頭バイトは 0）。 */
+function utf8SequenceLength(lead: number): number {
+  if (lead >= 0xc2 && lead <= 0xdf) return 2;
+  if (lead >= 0xe0 && lead <= 0xef) return 3;
+  if (lead >= 0xf0 && lead <= 0xf4) return 4;
+  return 0;
+}
+
 /**
- * デコードした JWT ヘッダーの先頭が、JSON オブジェクトの最初の文字列キー（`{"<キー>"` + 空白 + `:`）か。
- * キーは印字可能な ASCII（`"` と `\` を除く）とエスケープ列で、長さは問わない（`{"https://example.org/key":1,…}` も JWT）。
- * 読んだ範囲でキーも `:` も確定しないとき、`truncated`（検査の上限で打ち切った）なら判定できないものとして JWT とみなし、
- * ヘッダー全体を読み切っていたなら不完全な JSON として JWT とみなさない。
+ * デコードした JWT ヘッダー（UTF-8 のバイト列）の先頭が、JSON オブジェクトの最初の文字列キー（`{"<キー>"` + 空白 + `:`）か。
+ * キーは JSON の文字列として読む: `"` と `\` 以外の制御文字でない文字（ASCII・UTF-8 の多バイト文字）とエスケープ列で、長さは問わない
+ * （`{"https://example.org/key":1,…}` も `{"a名":1,…}` も JWT）。
+ * 読んだ範囲でキーも `:` も確定しないとき、または多バイト文字が検査の上限で途中で切れたとき、`truncated`（検査の上限で打ち切った）なら
+ * 判定できないものとして JWT とみなし、ヘッダー全体を読み切っていたなら不完全な JSON として JWT とみなさない。
  */
-function isJwtHeaderPrefix(decoded: string, truncated: boolean): boolean {
-  const n = decoded.length;
-  if (n < 2 || decoded.charCodeAt(0) !== 123 /* { */ || decoded.charCodeAt(1) !== 34 /* " */) return false;
+function isJwtHeaderPrefix(bytes: Uint8Array, truncated: boolean): boolean {
+  const n = bytes.length;
+  if (n < 2 || bytes[0] !== 123 /* { */ || bytes[1] !== 34 /* " */) return false;
   let i = 2;
   for (;;) {
     if (i >= n) return truncated;
-    const code = decoded.charCodeAt(i);
-    if (code === 34) break;
-    if (code === 92 /* \ */) {
+    const byte = bytes[i] ?? 0;
+    if (byte === 34) break;
+    if (byte === 92 /* \ */) {
       if (i + 1 >= n) return truncated;
-      const next = decoded[i + 1] ?? '';
-      if (!'"\\/bfnrtu'.includes(next)) return false;
+      if (!'"\\/bfnrtu'.includes(String.fromCharCode(bytes[i + 1] ?? 0))) return false;
       i += 2;
       continue;
     }
-    if (code < 0x20 || code > 0x7e) return false;
-    i += 1;
+    if (byte < 0x20) return false;
+    if (byte < 0x80) {
+      i += 1;
+      continue;
+    }
+    const length = utf8SequenceLength(byte);
+    if (length === 0) return false;
+    for (let k = 1; k < length; k += 1) {
+      if (i + k >= n) return truncated;
+      if (((bytes[i + k] ?? 0) & 0xc0) !== 0x80) return false;
+    }
+    i += length;
   }
   i += 1;
-  while (i < n && ' \t\r\n'.includes(decoded[i] ?? '')) i += 1;
+  while (i < n && (bytes[i] === 32 || bytes[i] === 9 || bytes[i] === 13 || bytes[i] === 10)) i += 1;
   if (i >= n) return truncated;
-  return decoded.charCodeAt(i) === 58 /* : */;
+  return bytes[i] === 58 /* : */;
 }
 
 /** `text[start..end)` が JWT ヘッダー（`eyJ` + base64url で、デコードすると JSON オブジェクトの最初の文字列キーで始まる）か。 */
@@ -197,7 +206,7 @@ function isJwtHeader(text: string, start: number, end: number): boolean {
   if (end - start < 3 + 4) return false;
   const truncated = end - start > JWT_HEADER_PROBE;
   const probe = text.slice(start, truncated ? start + JWT_HEADER_PROBE : end);
-  return isJwtHeaderPrefix(Buffer.from(probe, 'base64url').toString('latin1'), truncated);
+  return isJwtHeaderPrefix(Buffer.from(probe, 'base64url'), truncated);
 }
 
 /**
@@ -522,17 +531,138 @@ function readValueEnd(text: string, pos: number): number {
 }
 
 /**
- * 線形時間 O(N) のキー・値スキャナ（R5-HIGH-1 / R5-LOW-1 / R5-LOW-2）。
- * - `key=value` / `key: value` / `"key"\n:\n"value"` / 多重 JSON 文字列化（`\"` / `\\\"` / `\n` / `\t` / `\u000a`）をすべて検出し、
- *   秘密キーのときだけ値を伏せる。
- * - `\n`・`\t`・`\` の大量連続入力でもバックトラックせず線形時間で完了する。
+ * 値の範囲（未置換の原文上の位置）。文脈依存の規則（認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie）は、
+ * それぞれ原文から範囲だけを集め、`applyValueRanges` が重なる・隣り合う範囲を統合してから一括で置換する。
+ * 順に置換すると、前の規則が値を消費した結果、後続の規則の文脈（`buildToken` の直後の `Bearer` が後ろの値のスキームであること等）が消える。
+ * `plain` は、引用符を残さず `[REDACTED]` にする範囲（ヘッダー・Cookie）。そうでなければ、引用符付きの値は引用符を保つ（`maskValue`）。
  */
-function redactKeyValues(text: string): string {
-  const n = text.length;
+type ValueRange = { start: number; end: number; plain: boolean };
+
+/** 範囲を追加する。値全体がすでに `[REDACTED]` なら（置換しても変わらないため）追加しない。 */
+function pushRange(ranges: ValueRange[], text: string, start: number, end: number, plain: boolean): void {
+  if (end < start || isFullyRedactedValue(text.slice(start, end))) return;
+  ranges.push({ start, end, plain });
+}
+
+/**
+ * 範囲を統合して一括で置換する。重なる・隣り合う範囲は 1 つにまとめる（まとめた範囲は、`plain` の範囲を含めば `[REDACTED]`、
+ * そうでなければ引用符を保つ）。統合の結果は範囲の順序・集め方に依存しない。
+ */
+function applyValueRanges(text: string, ranges: ValueRange[]): string {
+  if (ranges.length === 0) return text;
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
   let out = '';
   let cursor = 0;
+  let current = { ...ranges[0]! };
+  const flush = (): void => {
+    out += text.slice(cursor, current.start) + (current.plain ? REDACTED : maskValue(text.slice(current.start, current.end)));
+    cursor = current.end;
+  };
+  for (let k = 1; k < ranges.length; k += 1) {
+    const range = ranges[k]!;
+    if (range.start <= current.end) {
+      current.end = Math.max(current.end, range.end);
+      current.plain = current.plain || range.plain;
+      continue;
+    }
+    flush();
+    current = { ...range };
+  }
+  flush();
+  return out + text.slice(cursor);
+}
+
+/** 未引用の値の終端 `end` の後ろに、折り返された継続トークンの行が続くなら、その終端まで広げる。 */
+function extendWithContinuation(text: string, end: number): number {
+  VALUE_CONTINUATION.lastIndex = end;
+  return end + (VALUE_CONTINUATION.exec(text)?.[0].length ?? 0);
+}
+
+/** `from` から、空白・引用符・区切り・バックスラッシュのいずれかまで（値の直後に空白なしで付いた文字）の終端。 */
+function attachedRunEnd(text: string, from: number): number {
+  let i = from;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (isSpaceCode(code) || code === 34 || code === 39 || code === 96 || code === 44 || code === 59 || code === 38 || code === 125 || code === 92) break;
+    i += 1;
+  }
+  return i;
+}
+
+/** 値が引用符（`"` / `'`）、またはバックスラッシュの列に続く引用符（`\\"`）で始まるか。 */
+function startsQuotedValue(text: string, start: number): boolean {
+  const first = text.charCodeAt(start);
+  if (first === 34 || first === 39) return true;
+  if (first !== 92) return false;
+  const quote = text.charCodeAt(backslashRunEnd(text, start));
+  return quote === 34 || quote === 39;
+}
+
+/** 値 `[start, end)` を、伏せたあとに残る断片が出ない終端まで広げる関数（`createValueExtender`）。 */
+type ValueExtender = (start: number, end: number) => number;
+
+/**
+ * 値の終端を広げる関数を作る（1 つの入力に対して 1 つ。直前に読んだ継続行の連なりを覚える）。
+ * - 引用符（`"` / `'`）で始まる値: そのまま（引用符を保って伏せる）
+ * - エスケープされた引用符（`\"…\"`）で始まる値: 引用符ごと伏せるため、直後に空白なしで付いた文字（`\"a b\"c` の `c`）も含める
+ * - 未引用の値: 折り返された継続行まで含める。継続行の連なりの途中の行末から読んでも終端は同じなので、同じ連なりを何度も読まない
+ *   （継続行が長く続く入力で、キーごとに連なりの終わりまで読み直して 2 乗時間になるのを避ける）
+ */
+function createValueExtender(text: string): ValueExtender {
+  let chainFrom = -1;
+  let chainTo = -1;
+  return (start, end) => {
+    const first = text.charCodeAt(start);
+    if (first === 34 || first === 39) return end;
+    if (startsQuotedValue(text, start)) return attachedRunEnd(text, end);
+    const next = text.charCodeAt(end);
+    if ((next === 10 || next === 13) && end >= chainFrom && end <= chainTo) return chainTo;
+    const to = extendWithContinuation(text, end);
+    if (to > end) {
+      chainFrom = end;
+      chainTo = to;
+    }
+    return to;
+  };
+}
+
+/**
+ * 線形時間 O(N) のキー・値スキャナ（R5-HIGH-1 / R5-LOW-1 / R5-LOW-2）。伏せる値の範囲を原文から集める。
+ * - `key=value` / `key: value` / `"key"\n:\n"value"` / 多重 JSON 文字列化（`\"` / `\\\"` / `\n` / `\t` / `\u000a`）をすべて検出し、
+ *   秘密キーのときだけ値の範囲を返す。未引用の値は、折り返された継続行まで含める。
+ * - `\n`・`\t`・`\` の大量連続入力でもバックトラックせず線形時間で完了する。
+ * - `nested` が偽なら、値を読んだあとは値の終端から走査を続ける。真なら値の先頭から続け、値の位置にある語が別の秘密キー
+ *   （`token: token: abc` の 2 つ目）なら、その値も範囲にする（値が次のキーを消費しない）。引用符の対応づけは開始位置で変わるため、
+ *   `collectKeyValueRanges` は両方の走査の範囲を集める（どちらかが見つければ伏せる）。
+ */
+function scanKeyValueRanges(text: string, ranges: ValueRange[], extend: ValueExtender, nested: boolean): void {
+  const n = text.length;
   let i = 0;
   let escapedBoundary = -1;
+
+  /** 値 `[valueStart, valueEnd)` を範囲に追加し、走査を再開する位置を返す。 */
+  const take = (valueStart: number, valueEnd: number): number => {
+    const end = extend(valueStart, valueEnd);
+    pushRange(ranges, text, valueStart, end, false);
+    if (!nested) return end;
+    // 値の直前は区切り（`:` `=` 空白・エスケープ空白）なので、値の位置のキーは語の境界にある（`\\n` の直後の `Set-Cookie:` 等）
+    escapedBoundary = valueStart;
+    return valueStart;
+  };
+
+  // 未引用の値は、同じ語の途中から読んでも終端が同じ（`token=token=token=…` や `Cookie:\\Cookie:\\…` で 2 乗時間にならない）ため、直前の読みを使い回す
+  let runStart = -1;
+  let runEnd = -1;
+  const readValue = (valueStart: number): number => {
+    const quoted = startsQuotedValue(text, valueStart);
+    if (!quoted && valueStart >= runStart && valueStart < runEnd) return runEnd;
+    const end = readValueEnd(text, valueStart);
+    if (!quoted && end > valueStart) {
+      runStart = valueStart;
+      runEnd = end;
+    }
+    return end;
+  };
 
   while (i < n) {
     const ch = text[i] ?? '';
@@ -552,14 +682,9 @@ function redactKeyValues(text: string): string {
             const sepPos = skipSpaceOrEscapedSpace(text, keyEnd);
             if (sepPos < n && (text[sepPos] === ':' || text[sepPos] === '=')) {
               const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
-              const valueEnd = readValueEnd(text, valueStart);
+              const valueEnd = readValue(valueStart);
               if (valueEnd > valueStart) {
-                const value = text.slice(valueStart, valueEnd);
-                if (!isFullyRedactedValue(value)) {
-                  out += text.slice(cursor, valueStart) + maskValue(value);
-                  cursor = valueEnd;
-                }
-                i = valueEnd;
+                i = take(valueStart, valueEnd);
                 continue;
               }
             }
@@ -592,31 +717,24 @@ function redactKeyValues(text: string): string {
         if (cbs > keyEnd && cbs < n && text[cbs] === quoteChar) afterClose = cbs + 1;
       }
       if (afterClose === -1) {
-        i = keyEnd;
+        // 閉じ引用符のない `\"token=…` は引用符付きのキーではない。引用符の次から、引用符なしのキーとして検査し直す
+        i = keyStart;
         continue;
       }
       const key = text.slice(keyStart, keyEnd);
       if (!isSensitiveTextKey(key)) {
-        i = afterClose;
+        // 閉じ引用符は、次の引用符付きのキーの開き引用符かもしれない（`"a"password":` の `"`）ため、そこから続ける
+        i = keyEnd;
         continue;
       }
       const sepPos = skipSpaceOrEscapedSpace(text, afterClose);
       if (sepPos >= n || (text[sepPos] !== ':' && text[sepPos] !== '=')) {
-        i = afterClose;
+        i = keyEnd;
         continue;
       }
       const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
-      const valueEnd = readValueEnd(text, valueStart);
-      if (valueEnd <= valueStart) {
-        i = valueStart;
-        continue;
-      }
-      const value = text.slice(valueStart, valueEnd);
-      if (!isFullyRedactedValue(value)) {
-        out += text.slice(cursor, valueStart) + maskValue(value);
-        cursor = valueEnd;
-      }
-      i = valueEnd;
+      const valueEnd = readValue(valueStart);
+      i = valueEnd <= valueStart ? valueStart : take(valueStart, valueEnd);
       continue;
     }
 
@@ -637,26 +755,18 @@ function redactKeyValues(text: string): string {
       const afterClose = keyEnd + 1;
       const key = text.slice(keyStart, keyEnd);
       if (!isSensitiveTextKey(key)) {
-        i = afterClose;
+        // 閉じ引用符は、次の引用符付きのキーの開き引用符かもしれない（`"a"password":` の `"`）ため、そこから続ける
+        i = keyEnd;
         continue;
       }
       const sepPos = skipSpaceOrEscapedSpace(text, afterClose);
       if (sepPos >= n || (text[sepPos] !== ':' && text[sepPos] !== '=')) {
-        i = afterClose;
+        i = keyEnd;
         continue;
       }
       const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
-      const valueEnd = readValueEnd(text, valueStart);
-      if (valueEnd <= valueStart) {
-        i = valueStart;
-        continue;
-      }
-      const value = text.slice(valueStart, valueEnd);
-      if (!isFullyRedactedValue(value)) {
-        out += text.slice(cursor, valueStart) + maskValue(value);
-        cursor = valueEnd;
-      }
-      i = valueEnd;
+      const valueEnd = readValue(valueStart);
+      i = valueEnd <= valueStart ? valueStart : take(valueStart, valueEnd);
       continue;
     }
 
@@ -680,24 +790,13 @@ function redactKeyValues(text: string): string {
         continue;
       }
       const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
-      const valueEnd = readValueEnd(text, valueStart);
-      if (valueEnd <= valueStart) {
-        i = valueStart;
-        continue;
-      }
-      const value = text.slice(valueStart, valueEnd);
-      if (!isFullyRedactedValue(value)) {
-        out += text.slice(cursor, valueStart) + maskValue(value);
-        cursor = valueEnd;
-      }
-      i = valueEnd;
+      const valueEnd = readValue(valueStart);
+      i = valueEnd <= valueStart ? valueStart : take(valueStart, valueEnd);
       continue;
     }
 
     i += 1;
   }
-
-  return out + text.slice(cursor);
 }
 
 /** 引用符の位置に関する事実。引用符付きの値の探索を、閉じる引用符がないときに 1 回も走査せず失敗させるために使う。 */
@@ -829,11 +928,14 @@ function headerValueRange(text: string, nameStart: number, name: string, colonPa
   return retry === -1 ? null : { valueStart: retry, valueEnd: readHeaderValueEnd(text, retry, facts) };
 }
 
-/** `Authorization:` / `Proxy-Authorization:` ヘッダーの値を伏せる（部分的に伏せ済みの値は再度伏せる。全体が伏せ済みなら変えない）。 */
-function redactAuthHeaders(text: string): string {
-  const facts = quoteFactsOf(text);
-  let out = '';
-  let cursor = 0;
+/** 秘密キーの値の範囲を集める（値の終端から続ける走査と、値の先頭から続ける走査の両方）。 */
+function collectKeyValueRanges(text: string, ranges: ValueRange[], extend: ValueExtender): void {
+  scanKeyValueRanges(text, ranges, extend, false);
+  scanKeyValueRanges(text, ranges, extend, true);
+}
+
+/** `Authorization:` / `Proxy-Authorization:` ヘッダーの値の範囲を集める（部分的に伏せ済みの値は再度伏せる。全体が伏せ済みなら対象外）。 */
+function collectAuthHeaderRanges(text: string, facts: QuoteFacts, ranges: ValueRange[]): void {
   AUTH_HEADER_PREFIX.lastIndex = 0;
   for (let m = AUTH_HEADER_PREFIX.exec(text); m !== null; m = AUTH_HEADER_PREFIX.exec(text)) {
     const [, name = '', colonPart = '', foldPart = ''] = m;
@@ -843,35 +945,8 @@ function redactAuthHeaders(text: string): string {
       continue;
     }
     AUTH_HEADER_PREFIX.lastIndex = range.valueEnd;
-    if (isFullyRedactedValue(text.slice(range.valueStart, range.valueEnd))) continue;
-    out += text.slice(cursor, range.valueStart) + REDACTED;
-    cursor = range.valueEnd;
+    pushRange(ranges, text, range.valueStart, range.valueEnd, true);
   }
-  return out + text.slice(cursor);
-}
-
-/** 行頭以外の未引用 `Cookie:` / `Set-Cookie:` ヘッダーの値を伏せる。引用符で囲まれた Cookie（`"Cookie: …"`）の伏せ字化済みの値は変えない。 */
-function redactInlineCookies(text: string): string {
-  const facts = quoteFactsOf(text);
-  let out = '';
-  let cursor = 0;
-  INLINE_COOKIE_PREFIX.lastIndex = 0;
-  for (let m = INLINE_COOKIE_PREFIX.exec(text); m !== null; m = INLINE_COOKIE_PREFIX.exec(text)) {
-    const [, name = '', colonPart = ''] = m;
-    const range = headerValueRange(text, m.index, name, colonPart, '', facts);
-    if (range === null) {
-      INLINE_COOKIE_PREFIX.lastIndex = m.index + 1;
-      continue;
-    }
-    INLINE_COOKIE_PREFIX.lastIndex = range.valueEnd;
-    const value = text.slice(range.valueStart, range.valueEnd);
-    if (isFullyRedactedValue(value)) continue;
-    const prev = m.index > 0 ? text[m.index - 1] : '';
-    if ((prev === "'" || prev === '"' || prev === '`') && value.startsWith(`${REDACTED}${prev}`)) continue;
-    out += text.slice(cursor, range.valueStart) + REDACTED;
-    cursor = range.valueEnd;
-  }
-  return out + text.slice(cursor);
 }
 
 /** 認証スキームの語のうち、小文字・混在（`basic` / `token` 等）は引用符付きの値だけを対象にする（英文との衝突を避ける）。 */
@@ -880,103 +955,38 @@ function isUnquotedAuthScheme(word: string): boolean {
 }
 
 /**
- * 認証スキームの直後の値が、別の規則が値まで扱う形か。
- * - 別の認証スキーム・値を伴う秘密のコマンドライン引数: `'defer'`（スキームはこの値を消費せず、後続の規則（次のスキーム・`CLI_FLAG`）が値の終端まで伏せる）。
- * - 秘密キー（`password: abc` / `"token": "abc"`）: `end`（キーと値の終端まで 1 つの値として消費する）。
- * そのまま消費すると、`buildToken` の直後の語（別のスキーム・オプション名・キー名）だけが伏せられ、その後ろの本来の値が残る。
- * 該当しなければ null。
+ * `Bearer` / `Basic` / `Token` スキームの値の範囲を集める。引用符付き（複数行・多重エスケープ・小文字スキーム含む）・単独の値・
+ * 改行で折り返された継続トークンが対象。未引用の `basic` / `token` 小文字は英文との衝突を避け、ヘッダー・秘密キーの規則が担う。
+ * 値の位置に別のスキームがあり、そのスキームが値を持つ（その範囲が集まる）ときは、スキームの語自体は値として扱わない
+ * （`Token Bearer abc` の `Bearer`）。ほかの規則（秘密キー・コマンドライン引数）の語は、値として扱ったうえで、それぞれの規則が自分の値の範囲を集める。
  */
-function otherRuleHandling(text: string, valueStart: number, valueEnd: number, quoted: boolean): 'defer' | { end: number } | null {
-  /**
-   * `sep`（`:` / `=`）の後ろの値の終端。値がなければ null。値は同じ行にあるものに限る（次の行の値は行頭のヘッダー規則が
-   * 行末まで伏せるため、ここで消費して取りこぼしを作らない）。
-   */
-  const keyValueEnd = (sep: number): number | null => {
-    let start = sep + 1;
-    for (;;) {
-      const code = text.charCodeAt(start);
-      if (code === 32 || code === 9) start += 1;
-      else if (code === 92 && matchEscapedSpace(text, start) !== -1) start = matchEscapedSpace(text, start);
-      else break;
-    }
-    // 値の位置に別のスキームが続くときは、そのスキームの規則（継続行を含む）に任せる
-    AUTH_SCHEME_NEXT.lastIndex = start;
-    if (AUTH_SCHEME_NEXT.test(text)) return null;
-    const end = readValueEnd(text, start);
-    return end > start ? end : null;
-  };
-  if (quoted) {
-    const key = QUOTED_KEY.exec(text.slice(valueStart, valueEnd))?.[1];
-    if (key === undefined || !isSensitiveTextKey(key)) return null;
-    const sep = skipSpaceOrEscapedSpace(text, valueEnd);
-    const end = text[sep] === ':' || text[sep] === '=' ? keyValueEnd(sep) : null;
-    return end === null ? null : { end };
-  }
-  AUTH_SCHEME_NEXT.lastIndex = valueStart;
-  const next = AUTH_SCHEME_NEXT.exec(text);
-  if (next !== null) {
-    const after = text.charCodeAt(valueStart + next[0].length);
-    return isUnquotedAuthScheme(next[1] ?? '') || after === 34 || after === 39 || after === 92 ? 'defer' : null;
-  }
-  CLI_OPTION_NEXT.lastIndex = valueStart;
-  const flag = CLI_OPTION_NEXT.exec(text)?.[1];
-  if (flag !== undefined && isSensitiveTextKey(flag)) return 'defer';
-  KEY_NEXT.lastIndex = valueStart;
-  const key = KEY_NEXT.exec(text)?.[0];
-  if (key === undefined || !isSensitiveTextKey(key)) return null;
-  const end = keyValueEnd(valueStart + key.length);
-  return end === null ? null : { end };
-}
-
-/**
- * `Bearer` / `Basic` / `Token` スキームの値を伏せる。引用符付き（複数行・多重エスケープ・小文字スキーム含む）・単独の値・
- * 改行で折り返された継続トークンを伏せる。未引用の `basic` / `token` 小文字は英文との衝突を避け、ヘッダー規則が担う。
- * 値の位置に別の認証スキーム・秘密のコマンドライン引数・秘密キーが続くときは、その規則に任せる（`deferredToOtherRule`）。
- */
-function redactAuthSchemes(text: string): string {
-  const facts = quoteFactsOf(text);
-  let out = '';
-  let cursor = 0;
+function collectAuthSchemeRanges(text: string, facts: QuoteFacts, ranges: ValueRange[], extend: ValueExtender): void {
+  type SchemeMatch = { index: number; valueStart: number; valueEnd: number; covered: boolean };
+  const matches: SchemeMatch[] = [];
   AUTH_SCHEME_WORD.lastIndex = 0;
   for (let m = AUTH_SCHEME_WORD.exec(text); m !== null; m = AUTH_SCHEME_WORD.exec(text)) {
     const valueStart = m.index + m[0].length;
     let valueEnd = matchQuotedAt(text, valueStart, facts);
-    const quoted = valueEnd !== -1;
-    let handling: ReturnType<typeof otherRuleHandling> = null;
-    if (quoted) {
-      handling = otherRuleHandling(text, valueStart, valueEnd, true);
-    } else if (isUnquotedAuthScheme(m[1] ?? '')) {
+    if (valueEnd === -1 && isUnquotedAuthScheme(m[1] ?? '')) {
       AUTH_UNQUOTED_VALUE.lastIndex = valueStart;
       const word = AUTH_UNQUOTED_VALUE.exec(text)?.[0];
-      if (word !== undefined) {
-        valueEnd = valueStart + word.length;
-        AUTH_VALUE_CONTINUATION.lastIndex = valueEnd;
-        const continuation = AUTH_VALUE_CONTINUATION.exec(text)?.[0] ?? '';
-        // 折り返された継続行を伴う値は、全体を 1 つの値として伏せる（後続の規則は継続行を扱わない）
-        if (continuation === '') handling = otherRuleHandling(text, valueStart, valueEnd, false);
-        valueEnd += continuation.length;
-      }
+      if (word !== undefined) valueEnd = valueStart + word.length;
     }
-    if (handling === 'defer') {
-      AUTH_SCHEME_WORD.lastIndex = valueStart;
-      continue;
-    }
-    if (handling !== null) valueEnd = Math.max(valueEnd, handling.end);
-    if (valueEnd === -1) {
-      AUTH_SCHEME_WORD.lastIndex = m.index + 1;
-      continue;
-    }
-    out += text.slice(cursor, valueStart) + maskValue(text.slice(valueStart, valueEnd));
-    cursor = valueEnd;
-    AUTH_SCHEME_WORD.lastIndex = valueEnd;
+    if (valueEnd !== -1) valueEnd = extend(valueStart, valueEnd);
+    matches.push({ index: m.index, valueStart, valueEnd, covered: false });
   }
-  return out + text.slice(cursor);
+  // 後ろから見る: 値の位置のスキームが値を持つ（covered）なら、手前のスキームはその語を値にしない
+  for (let k = matches.length - 1; k >= 0; k -= 1) {
+    const cur = matches[k]!;
+    const next = matches[k + 1];
+    const valueIsCoveredScheme = next !== undefined && next.index === cur.valueStart && next.covered;
+    cur.covered = valueIsCoveredScheme || cur.valueEnd !== -1;
+    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false);
+  }
 }
 
-/** `HEADER_PREFIX` に一致した秘密ヘッダーの値を伏せる（複数行引用値・折り返し継続行・部分伏せ字の再検査を含む）。 */
-function redactHeaderLines(text: string): string {
-  const facts = quoteFactsOf(text);
-  let out = '';
+/** 行頭の秘密ヘッダー（`Name: value`、名前が秘密キー）の値の範囲を集める（複数行引用値・折り返し継続行・部分伏せ字の再検査を含む）。 */
+function collectHeaderLineRanges(text: string, facts: QuoteFacts, ranges: ValueRange[]): void {
   let cursor = 0;
   for (const match of text.matchAll(HEADER_PREFIX)) {
     const [whole, , name = ''] = match;
@@ -984,11 +994,91 @@ function redactHeaderLines(text: string): string {
     if (match.index < cursor || !isSensitiveTextKey(name)) continue;
     const valueEnd = readHeaderValueEnd(text, valueStart, facts);
     const value = text.slice(valueStart, valueEnd);
-    if (value === '' || value.trim() === '' || isFullyRedactedValue(value)) continue;
-    out += text.slice(cursor, valueStart) + REDACTED;
+    if (value === '' || value.trim() === '') continue;
+    pushRange(ranges, text, valueStart, valueEnd, true);
     cursor = valueEnd;
   }
-  return out + text.slice(cursor);
+}
+
+/**
+ * `Cookie:` / `Set-Cookie:` ヘッダーの値の範囲を集める。引用符で囲まれた Cookie（`"Cookie: …"`）は閉じ引用符の手前までを値とし、
+ * その中の `Cookie:` は別に読まない（閉じ引用符の外へ広げない）。未引用の Cookie は行末（引用内改行・折り返し継続行を含む）まで。
+ */
+function collectCookieRanges(text: string, facts: QuoteFacts, ranges: ValueRange[]): void {
+  const quotedSpans: Array<[number, number]> = [];
+  for (const m of text.matchAll(QUOTED_INLINE_COOKIE)) {
+    const [whole, quote = '', name = '', sep = '', value = ''] = m;
+    const start = m.index + quote.length + name.length + sep.length;
+    pushRange(ranges, text, start, start + value.length, true);
+    quotedSpans.push([m.index, m.index + whole.length]);
+  }
+  let span = 0;
+  INLINE_COOKIE_PREFIX.lastIndex = 0;
+  for (let m = INLINE_COOKIE_PREFIX.exec(text); m !== null; m = INLINE_COOKIE_PREFIX.exec(text)) {
+    while (span < quotedSpans.length && quotedSpans[span]![1] <= m.index) span += 1;
+    if (span < quotedSpans.length && quotedSpans[span]![0] <= m.index) continue;
+    const [, name = '', colonPart = ''] = m;
+    const range = headerValueRange(text, m.index, name, colonPart, '', facts);
+    if (range === null) {
+      INLINE_COOKIE_PREFIX.lastIndex = m.index + 1;
+      continue;
+    }
+    INLINE_COOKIE_PREFIX.lastIndex = range.valueEnd;
+    pushRange(ranges, text, range.valueStart, range.valueEnd, true);
+  }
+}
+
+function isSpaceCode(code: number): boolean {
+  return (code >= 9 && code <= 13) || code === 32 || code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+}
+
+/**
+ * シェルの語（空白で終わる。引用符付きの部分は空白を含んでよく、エスケープされた引用符 `\"…\"` も 1 つのまとまりとして読む）の終端。
+ * 閉じない引用符は、ただの文字として読む。
+ */
+function readShellWordEnd(text: string, from: number, facts: QuoteFacts): number {
+  const n = text.length;
+  let i = from;
+  while (i < n) {
+    const code = text.charCodeAt(i);
+    if (isSpaceCode(code)) break;
+    if (code === 92 || code === 34 || code === 39) {
+      const quotedEnd = matchQuotedAt(text, i, facts);
+      if (quotedEnd !== -1) {
+        i = quotedEnd;
+        continue;
+      }
+      i = code === 92 ? backslashRunEnd(text, i) : i + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+/** `--password abc` / `-token abc` 形式のコマンドライン引数（名前が秘密キー）の値の範囲を集める。名前の判定は単独・埋め込みを問わず `isSensitiveTextKey`。 */
+function collectCliFlagRanges(text: string, facts: QuoteFacts, ranges: ValueRange[], extend: ValueExtender): void {
+  for (const m of text.matchAll(CLI_FLAG_HEAD)) {
+    if (!isSensitiveTextKey(m[1] ?? '')) continue;
+    const valueStart = m.index + m[0].length;
+    const wordEnd = readShellWordEnd(text, valueStart, facts);
+    if (wordEnd === valueStart) continue;
+    pushRange(ranges, text, valueStart, extend(valueStart, wordEnd), false);
+  }
+}
+
+/** 文脈依存の規則（認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie）の値を、未置換の原文から範囲として集め、統合して一括で伏せる。 */
+function redactContextValues(text: string): string {
+  const facts = quoteFactsOf(text);
+  const ranges: ValueRange[] = [];
+  const extend = createValueExtender(text);
+  collectAuthHeaderRanges(text, facts, ranges);
+  collectAuthSchemeRanges(text, facts, ranges, extend);
+  collectHeaderLineRanges(text, facts, ranges);
+  collectCookieRanges(text, facts, ranges);
+  collectCliFlagRanges(text, facts, ranges, extend);
+  collectKeyValueRanges(text, ranges, extend);
+  return applyValueRanges(text, ranges);
 }
 
 /** 自由文から秘密値・個人情報を伏せる。冪等。 */
@@ -998,20 +1088,8 @@ export function redactText(text: string): string {
   out = out.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
   out = redactUrlUserinfo(out);
 
-  // 引用符付き複数行 Bearer/Basic/Token（小文字スキーム含む）および Authorization ヘッダーを先に処理する（H1）
-  out = redactAuthHeaders(out);
-  out = redactAuthSchemes(out);
-
-  out = redactHeaderLines(out);
-  out = out.replace(QUOTED_INLINE_COOKIE, (_m, quote: string, name: string, sep: string) => `${quote}${name}${sep}${REDACTED}${quote}`);
-  out = redactInlineCookies(out);
-
-  out = out.replace(CLI_FLAG, (match, pre: string, flag: string, space: string, value: string) => {
-    if (!isSensitiveTextKey(flag)) return match;
-    return `${pre}${flag}${space}${maskValue(value)}`;
-  });
-
-  out = redactKeyValues(out);
+  // 認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値は、未置換の原文から範囲を集めて統合し、一括で伏せる（AO-026 R2）
+  out = redactContextValues(out);
 
   out = redactKnownTokens(out);
 

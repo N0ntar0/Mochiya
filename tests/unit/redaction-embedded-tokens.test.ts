@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { isSensitiveKey, redactText, redactValue } from '../../src/core/redaction/redact.ts';
+import { LEAK_FRAGMENTS, MATRIX_EXTRA_PREFIXES, MATRIX_VALUE_FORMS, matrixInputs } from './redaction-context-matrix-cases.ts';
 
 const API_KEY = '[REDACTED:API_KEY]';
 const JWT_MARK = '[REDACTED:JWT]';
@@ -358,15 +359,15 @@ describe('AO-026 R1 HIGH-2: 埋め込まれたスキームが後続の認証ス�
   });
 
   it('直後が秘密のコマンドライン引数でも、その値を伏せる', () => {
-    assertRedacted('buildToken --password DEMOVALUE', 'buildToken --password [REDACTED]', ['DEMOVALUE']);
-    assertRedacted('buildBearer --api-key DEMOVALUE next', 'buildBearer --api-key [REDACTED] next', ['DEMOVALUE']);
-    assertRedacted('Token -token "oneUniqueX twoUniqueY" end', 'Token -token "[REDACTED]" end', ['oneUniqueX', 'twoUniqueY']);
+    assertRedacted('buildToken --password DEMOVALUE', 'buildToken [REDACTED] [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('buildBearer --api-key DEMOVALUE next', 'buildBearer [REDACTED] [REDACTED] next', ['DEMOVALUE']);
+    assertRedacted('Token -token "oneUniqueX twoUniqueY" end', 'Token [REDACTED] "[REDACTED]" end', ['oneUniqueX', 'twoUniqueY']);
   });
 
   it('直後が秘密キー（key: value / key=value / "key": "value"）でも、キーと値を 1 つの値として伏せる', () => {
-    assertRedacted('buildToken password: DEMOVALUE', 'buildToken [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('buildToken password: DEMOVALUE', 'buildToken [REDACTED] [REDACTED]', ['DEMOVALUE']);
     assertRedacted('buildToken token=DEMOVALUE end', 'buildToken [REDACTED] end', ['DEMOVALUE']);
-    assertRedacted('buildBearer "password": "oneUniqueX twoUniqueY"', 'buildBearer "[REDACTED]"', ['oneUniqueX', 'twoUniqueY']);
+    assertRedacted('buildBearer "password": "oneUniqueX twoUniqueY"', 'buildBearer "[REDACTED]": "[REDACTED]"', ['oneUniqueX', 'twoUniqueY']);
     assertRedacted('Basic client_secret="oneUniqueX twoUniqueY" end', 'Basic [REDACTED] end', ['oneUniqueX', 'twoUniqueY']);
   });
 
@@ -551,4 +552,185 @@ describe('AO-026 R1: 冪等性と断片の非残留', () => {
       assert.equal(redactText(once), once, sample);
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// 独立レビュー R2（PR #60）の指摘 R2-1〜5 の回帰テストと、組み合わせ網羅テスト
+// ---------------------------------------------------------------------------
+
+describe('AO-026 R2: 文脈依存の規則は、未置換の原文から値の範囲を集めて統合する（順に置換しない）', () => {
+  it('R2-1: 埋め込まれたスキームが、後続の埋め込まれたスキームと引用符付きの値を消費しない', () => {
+    assertRedacted('buildToken buildBearer DEMOVALUE', 'buildToken [REDACTED] [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('buildToken Bearer DEMOToken "one two"', 'buildToken Bearer [REDACTED] "[REDACTED]"', ['DEMOToken', 'one two']);
+    // 本体（main）でも漏れていた形
+    assertRedacted('Token buildBearer DEMOVALUE', 'Token [REDACTED] [REDACTED]', ['DEMOVALUE']);
+  });
+
+  it('R2-2: 大文字・キャメルケースのコマンドライン引数も、単独・埋め込みを問わず同じ判定で値を伏せる', () => {
+    assertRedacted('buildToken --apiKey DEMOVALUE', 'buildToken [REDACTED] [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('buildToken --Password DEMOVALUE', 'buildToken [REDACTED] [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('Token --apiKey DEMOVALUE', 'Token [REDACTED] [REDACTED]', ['DEMOVALUE']);
+    // 単独（スキームなし）の判定と同じ
+    assertRedacted('run --apiKey DEMOVALUE', 'run --apiKey [REDACTED]', ['DEMOVALUE']);
+    assertRedacted('run --Password DEMOVALUE', 'run --Password [REDACTED]', ['DEMOVALUE']);
+  });
+
+  it('R2-3: コマンドライン引数の値も、エスケープされた引用符（`\\"…\\"`）を 1 つの値として読む', () => {
+    assertRedacted('buildToken Bearer --password \\"one two\\"', 'buildToken Bearer [REDACTED] [REDACTED]', ['one two', 'one', 'two']);
+    assertRedacted('run --password \\"one two\\" next', 'run --password [REDACTED] next', ['one', 'two']);
+    assertRedacted('run --password "one two" next', 'run --password "[REDACTED]" next', ['one', 'two']);
+    assertRedacted("run --password 'one two' next", "run --password '[REDACTED]' next", ['one', 'two']);
+    // 引用符の途中から始まる語、閉じない引用符もただの文字として値に含める
+    assertRedacted('run --password ab"one two"cd next', 'run --password [REDACTED] next', ['one', 'two']);
+    assertRedacted('run --password "unclosed next', 'run --password [REDACTED] next', ['unclosed']);
+  });
+
+  it('R2-4: 継続行を伴う値は、先頭の語がスキームの値でも秘密キーの値でも、継続行まで伏せる', () => {
+    assertRedacted('buildToken token: DEMOVALUE\n  TAILVALUE', 'buildToken [REDACTED] [REDACTED]', ['DEMOVALUE', 'TAILVALUE']);
+    assertRedacted('token: DEMOVALUE\n  TAILVALUE', 'token: [REDACTED]', ['TAILVALUE']);
+    // 行頭以外のキーや `=` 形式でも同じ（再適用で消える非冪等な残り方をしない）
+    assertRedacted('x token: DEMOVALUE\n  TAILVALUE', 'x token: [REDACTED]', ['TAILVALUE']);
+    assertRedacted('password=DEMOVALUE\n  TAILVALUE', 'password=[REDACTED]', ['TAILVALUE']);
+    assertRedacted('run --password DEMOVALUE\n  TAILVALUE', 'run --password [REDACTED]', ['TAILVALUE']);
+    // 継続トークンでない次の行（空白で区切られた複数語・インデントのない行）は残す
+    assertRedacted('password=DEMOVALUE\nnext line', 'password=[REDACTED]\nnext line', ['DEMOVALUE']);
+    assertRedacted('password=DEMOVALUE\n  two words', 'password=[REDACTED]\n  two words', ['DEMOVALUE']);
+  });
+
+  it('R2-5: JWT ヘッダーの最初の JSON キーが非 ASCII 文字を含んでも、UTF-8 として読んで JWT とみなす', () => {
+    const jwt = jwtWithHeader('{"a名":1,"alg":"HS256"}', 'build');
+    assert.equal(jwt, 'buildeyJh5ZCNIjoxLCJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.TAILSIGNATURE');
+    assertRedacted(jwt, `build${JWT_MARK}`, ['TAILSIGNATURE', 'eyJhIjoxfQ']);
+    assertRedacted(jwtWithHeader('{"aé名😀":1}'), JWT_MARK, ['TAILSIGNATURE']);
+    // 検査の上限（64 文字 = 48 バイト）で多バイト文字が途中で切れても、判定できないものとして伏せる
+    for (const pad of [44, 45, 46, 47]) assertRedacted(jwtWithHeader(`{"${'a'.repeat(pad)}😀":1}`), JWT_MARK, ['TAILSIGNATURE']);
+    // JSON の文字列でない（制御文字・不正な UTF-8・不完全な JSON）ものは JWT とみなさない
+    for (const text of ['eyJsonParser.test.ts', 'keyJsonParser.test.ts', 'eyJsonParser.eyJsonParser.eyJsonParser']) assert.equal(redactText(text), text);
+  });
+
+  it('ヘッダー・Cookie の値は、引用符付きでも `[REDACTED]` 1 つにまとめる（同じ範囲の秘密キーの規則に引用符を保たれない）。直前に英数字が付いた名前も対象', () => {
+    assertRedacted('Authorization: "abc def"', 'Authorization: [REDACTED]', ['abc', 'def']);
+    assertRedacted('x Cookie: token="oneUniqueX twoUniqueY" tail', 'x Cookie: [REDACTED]', ['oneUniqueX', 'twoUniqueY', 'tail']);
+    assertRedacted('log buildAuthorization: oneUniqueX twoUniqueY', 'log buildAuthorization: [REDACTED]', ['oneUniqueX', 'twoUniqueY']);
+    assertRedacted('log x_Cookie: sid=oneUniqueX; pref=twoUniqueY', 'log x_Cookie: [REDACTED]', ['oneUniqueX', 'twoUniqueY']);
+  });
+
+  it('閉じ引用符のないエスケープ引用符の直後のキー（`\\"token=abc`）も、引用符なしのキーとして値を伏せる', () => {
+    assertRedacted('x \\"token=oneUniqueX', 'x \\"token=[REDACTED]', ['oneUniqueX']);
+    assertRedacted('x \\"token=oneUniqueX twoUniqueY', 'x \\"token=[REDACTED] twoUniqueY', ['oneUniqueX']);
+    assertRedacted('token=\\"token=\\"token=', 'token=[REDACTED]', []);
+  });
+
+  it('伏せ字化の結果は、範囲の統合の順序（キーとスキームの前後・隣り合う値）に依存しない', () => {
+    assertRedacted('password=\\"abc def\\"ghi next', 'password=[REDACTED] next', ['abc', 'def', 'ghi']);
+    assertRedacted('Bearer abcdef,Token ghijkl', 'Bearer [REDACTED],Token [REDACTED]', ['abcdef', 'ghijkl']);
+  });
+});
+
+describe('AO-026 R2: 組み合わせ網羅（接頭辞 × スキーム・キー・オプションの連鎖 × 値の形）', () => {
+  const leaked = (output: string): string[] => LEAK_FRAGMENTS.filter((fragment) => output.includes(fragment));
+
+  for (const form of MATRIX_VALUE_FORMS) {
+    it(`${form.name}: カナリアが redactText の出力に残らず、冪等である（全組み合わせ）`, () => {
+      const failures: string[] = [];
+      let count = 0;
+      for (const { label, input } of matrixInputs()) {
+        if (!label.endsWith(`/${form.name}`)) continue;
+        count += 1;
+        const out = redactText(input);
+        const leak = leaked(out);
+        if (leak.length > 0) failures.push(`leak ${leak.join(',')}: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+        else if (redactText(out) !== out) failures.push(`not idempotent: ${JSON.stringify(input)} -> ${JSON.stringify(out)} -> ${JSON.stringify(redactText(out))}`);
+      }
+      assert.ok(count > 10_000, `組み合わせが少なすぎる: ${count}`);
+      assert.equal(failures.length, 0, `${failures.length} / ${count} 件が失敗:\n${failures.slice(0, 8).join('\n')}`);
+    });
+  }
+});
+
+describe('AO-026 R2: 組み合わせ網羅（直前が区切り記号・改行の形。1 / 6 に間引く）', () => {
+  it('カナリアが出力に残らず、冪等である', () => {
+    const failures: string[] = [];
+    let count = 0;
+    for (const { input } of matrixInputs(6, 1, MATRIX_EXTRA_PREFIXES)) {
+      count += 1;
+      const out = redactText(input);
+      if (LEAK_FRAGMENTS.some((fragment) => out.includes(fragment))) failures.push(`leak: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+      else if (redactText(out) !== out) failures.push(`not idempotent: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+    }
+    assert.ok(count > 10_000, `組み合わせが少なすぎる: ${count}`);
+    assert.equal(failures.length, 0, `${failures.length} / ${count} 件が失敗:\n${failures.slice(0, 8).join('\n')}`);
+  });
+});
+
+describe('AO-026 R2: 性能（64 KiB の敵対的入力が 1000ms 未満で終わる）', () => {
+  const SIZE = 64 * 1024;
+  const repeat = (unit: string): string => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  const LIMIT_MS = 1_000;
+
+  const inputs: Record<string, string> = {
+    'Token buildBearer の連続（スキームの連鎖）': repeat('Token buildBearer '),
+    'Token Bearer Basic の連続': repeat('Token Bearer Basic '),
+    'Cookie:\\ の連続（値がバックスラッシュで始まり、次のキーを含む）': repeat('Cookie:\\'),
+    'Authorization:\\ の連続': repeat('Authorization:\\'),
+    '継続行が全体に続く secret キーの連続': repeat('\n  buildtoken=token=token='),
+    '継続行が全体に続く Bearer の連続': repeat('\n  Bearer token=abcd'),
+    'Token --apiKey の連続': repeat('Token --apiKey '),
+    '--password + 引用符のない長い値': `--password ${'a'.repeat(SIZE)}`,
+    '--password "（閉じない引用符）の連続': repeat('--password "a '),
+    "--password '（閉じない引用符）の連続": repeat("--password 'a "),
+    '--password \\" の連続': repeat('--password \\"a '),
+    '--password + バックスラッシュ列': `--password ${'\\'.repeat(SIZE)}`,
+    '--password + バックスラッシュと引用符の交互': `--password ${repeat('\\"')}`,
+    'token: 値 + 継続行の連続': `token: a${repeat('\n  abcd')}`,
+    'Bearer 値 + 継続行の連続': `Bearer abcdef${repeat('\n  abcd')}`,
+    'password= の連続（引用符の閉じなし）': repeat('password="'),
+    'token= の連続（空白なし。値が次のキーを含む）': repeat('token='),
+    'password: の連続（空白なし）': repeat('password:'),
+    'token=\\" の連続（空白なし）': repeat('token=\\"'),
+    'password=\\" の連続': repeat('password=\\"a '),
+    'Token password: Token の連続': repeat('Token password: Token '),
+    'Cookie: " の連続': repeat('x Cookie: "a '),
+    'buildAuthorization: の連続': repeat('buildAuthorization: x '),
+    '二重引用の Token の連続': repeat('Token "a" '),
+    'ネストしたスキーム + 引用符': repeat('Token Bearer "a Token \'b" '),
+    '多バイト JWT ヘッダー風の連続': repeat(`eyJ${'5ZCN'.repeat(30)}.BBBBBBBB.`),
+  };
+
+  for (const [name, text] of Object.entries(inputs)) {
+    it(name, () => {
+      const started = performance.now();
+      const once = redactText(text);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+      const again = performance.now();
+      assert.equal(redactText(once), once);
+      assert.ok(performance.now() - again < LIMIT_MS);
+    });
+  }
+});
+
+describe('AO-026 R2: 線形時間（256 KiB の入力でも 1000ms 未満。値・継続行の読みを覚えていないと 2 乗時間になる入力）', () => {
+  const SIZE = 256 * 1024;
+  const repeat = (unit: string): string => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  const LIMIT_MS = 1_000;
+
+  const inputs: Record<string, string> = {
+    'token= の連続（空白なし。値が次のキーを含む）': repeat('token='),
+    'Cookie:\\ の連続': repeat('Cookie:\\'),
+    '継続行が全体に続く secret キーの連続': repeat('\n  buildtoken=token=token='),
+    '継続行が全体に続く token=abcd の連続': repeat('\n  token=abcd'),
+    '継続行が全体に続く値の連続（行末が継続行）': repeat('token=abcd\n '),
+    'Token password: Token の連続': repeat('Token password: Token '),
+    '--password 値 の連続': repeat('--password abcd '),
+  };
+
+  for (const [name, text] of Object.entries(inputs)) {
+    it(name, () => {
+      const started = performance.now();
+      redactText(text);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+    });
+  }
 });

@@ -22,6 +22,7 @@ import type { ControllerConfig } from '../../workflows/lib/config.ts';
 import { UnsafeArgumentError, buildControllerArgs, callController } from '../../workflows/lib/controller.ts';
 import type { ControllerOutcome } from '../../workflows/lib/controller.ts';
 import {
+  SLOT_RELEASED_CODE,
   bindAttemptFromStatus,
   buildReportInput,
   checkBoundAttempt,
@@ -39,9 +40,10 @@ import {
   parseEvidence,
   parseGeneratedInput,
   planInputFor,
+  settleReleasedLease,
   withDerivedIds,
 } from '../../workflows/lib/dispatch.ts';
-import type { Lease } from '../../workflows/lib/dispatch.ts';
+import type { AttemptBinding, Lease } from '../../workflows/lib/dispatch.ts';
 import type { ExecFn, ExecResult } from '../../workflows/lib/exec.ts';
 import { MAX_CLASSIFIABLE_REASON_LENGTH, classifyAgentFailure, fanoutConcurrency, isRetryableAgentFailure, mergeRetries, selectSequentialRetries } from '../../workflows/lib/fanout.ts';
 import { ioFailureCode } from '../../workflows/lib/ops.ts';
@@ -416,6 +418,16 @@ describe('AO-011 dispatch: 実 CLI の出力形式との契約', () => {
     const slot = { slotId: 's-1', taskId: 'task-1', status: 'held' };
     assert.equal((await bindOf(status, 'FAILED', 'RECONCILED_FAILED', [slot])).slotHeld, true);
     assert.equal((await bindOf(status, 'SUCCEEDED', 'RECONCILED_COMPLETED', [{ ...slot, taskId: 'task-other' }])).slotHeld, false);
+    // activeSlots が読めない（欠落・配列でない）ときは、終端でも保持とみなす（fail-closed）
+    for (const activeSlots of [undefined, null, 'none', {}]) {
+      const unreadable = outcome('ok', { status: 'found', attempts: [{ ...one, status: 'CANCELLED' }], result: { dispatchIntents: [intent('attempt-1', 'task-1', 'CANCELLED')], activeSlots } }, 0);
+      assert.deepEqual(bindAttemptFromStatus(unreadable, 'task-1'), { kind: 'terminal', attemptId: 'attempt-1', attemptStatus: 'CANCELLED', slotHeld: true }, String(activeSlots));
+    }
+    // 独立レビュー R1-1: 配列でも、形の読めない要素（null・taskId なし・識別子でない taskId）があれば保持とみなす
+    for (const bad of [null, {}, { taskId: 3 }, { taskId: '' }, 'task-other']) {
+      const unreadable = outcome('ok', { status: 'found', attempts: [{ ...one, status: 'CANCELLED' }], result: { dispatchIntents: [intent('attempt-1', 'task-1', 'CANCELLED')], activeSlots: [{ ...slot, taskId: 'task-other' }, bad] } }, 0);
+      assert.equal((bindAttemptFromStatus(unreadable, 'task-1') as { slotHeld?: boolean }).slotHeld, true, JSON.stringify(bad));
+    }
     // 終端の attempt に未解決の意図が残るなら読み切れない
     assert.deepEqual(bindAttemptFromStatus(await status([cancelled], [intent('attempt-1', 'task-1', 'INTENT_RECORDED')]), 'task-1'), { kind: 'ambiguous' });
     // 計画段階・結果不明・未知の状態
@@ -518,6 +530,40 @@ describe('AO-011 dispatch: 冪等キー・lease・証跡・報告入力', () => 
     assert.equal(leaseKey('wf-1', 2), 'mochiya/leases/wf-1/2');
     assert.ok(leaseKey('wf-1', 2).startsWith(leasePrefix('wf-1')));
     assert.equal(newLease({ status: 'paused', slotMayBeHeld: false, runId: 'r', taskId: 't', attemptId: null, reason: null, retryable: false }), null);
+  });
+
+  it('settleReleasedLease: 終端の attempt かつスロット解放済みを確認できたときだけ settled（固定理由コード）。それ以外はすべて null（held のまま）', () => {
+    const held: Lease = { controllerRunId: 'run-1', taskId: 'task-1', attemptId: 'attempt-1', state: 'held', endedWith: null };
+    const terminal = (attemptStatus: string, slotHeld: boolean, attemptId = 'attempt-1'): AttemptBinding => ({ kind: 'terminal', attemptId, attemptStatus, slotHeld });
+    for (const attemptStatus of ['SUCCEEDED', 'FAILED', 'CANCELLED']) {
+      assert.deepEqual(settleReleasedLease(held, terminal(attemptStatus, false)), { ...held, state: 'settled', endedWith: SLOT_RELEASED_CODE }, attemptStatus);
+    }
+    assert.equal(SLOT_RELEASED_CODE, 'slot-released');
+    // attempt が未束縛の lease（応答喪失後に attempt が分からないまま作った lease）でも、解放が確認できた終端の attempt に束縛して settled にする
+    assert.deepEqual(settleReleasedLease({ ...held, attemptId: null }, terminal('FAILED', false)), { ...held, state: 'settled', endedWith: SLOT_RELEASED_CODE });
+    // スロットが残っている・読めない（slotHeld）なら変えない
+    assert.equal(settleReleasedLease(held, terminal('SUCCEEDED', true)), null);
+    // lease に束縛済みの attempt と別の attempt の解放は、この lease の解放と読まない
+    assert.equal(settleReleasedLease(held, terminal('SUCCEEDED', false, 'attempt-2')), null);
+    // 終端以外・読めない・不明は、いずれも held のまま
+    const others: AttemptBinding[] = [
+      { kind: 'bound', attemptId: 'attempt-1' },
+      { kind: 'none' },
+      { kind: 'ambiguous' },
+      { kind: 'planned', attemptId: 'attempt-1' },
+      { kind: 'unknown-outcome', attemptId: 'attempt-1' },
+      { kind: 'unreadable', retryable: true },
+      { kind: 'unreadable', retryable: false },
+    ];
+    for (const binding of others) assert.equal(settleReleasedLease(held, binding), null, binding.kind);
+    // すでに settled / orphaned の lease は触らない（精算済みの記録・Workflow 終了の記録を上書きしない）
+    for (const state of ['settled', 'orphaned'] as const) assert.equal(settleReleasedLease({ ...held, state }, terminal('SUCCEEDED', false)), null, state);
+    // 元の lease は変えない
+    assert.equal(held.state, 'held');
+    // settled にした lease は、Workflow 終了時にも orphaned へ戻らない
+    const settled = settleReleasedLease(held, terminal('SUCCEEDED', false));
+    assert.ok(settled !== null);
+    assert.equal(markLeaseEnded(settled, 'cancelled').state, 'settled');
   });
 
   it('証跡はホワイトリストで写し、未知のキー・不正値は捨てる（Workflow は検証結果を作らない）', () => {

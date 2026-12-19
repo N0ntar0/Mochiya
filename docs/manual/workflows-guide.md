@@ -76,7 +76,7 @@ t3 workflow start mochiya-dispatch --key <任意の一意キー> \
 | `prepare-N` / `plan-N` | `task show` / `plan --dry-run`。何も起動せずスロットも取らない。実サービスの dry-run 応答は常に `dispatchable: false` なので、**受理された `selected` を実行へ進める計画**として読む（起動可否は `run` 時に Controller が再検査する）。Controller 側の承認ゲート（`needs-approval`）は CLI から回答できないため、その場合は起動せず `stopped` |
 | `approve-dispatch`（ask） | 計画の要約を見て `approve` / `reject`。期限切れ・拒否なら何も起動しない |
 | `dispatch-N` | `run`。**先に `status` で起動済みでないかを突き合わせ**（§5）、未起動のときだけ `run` を呼ぶ。**Controller が永続スロットを確保**し、Workflow は `mochiya/leases/<run>/<N>` に lease（`held`）を記録する。承認時と内容が変わっていたら（`task-changed`）起動しない |
-| `resolve-N` | 運用者に終了確認をしてもらう **attempt を `status` で 1 件に特定**し、**起動済み（attempt `RUNNING` かつ対応する意図 `DISPATCHED`）であることを確かめて** lease に束縛する。取消済み・終端・`PLANNED`・結果不明・複数・読めないときは確認の ask へ進まず、スロットを保持したまま終える。ask の `data` は不変の組 `{ controllerRunId, taskId, attemptId }` で、この値が報告の step にも渡る |
+| `resolve-N` | 運用者に終了確認をしてもらう **attempt を `status` で 1 件に特定**し、**起動済み（attempt `RUNNING` かつ対応する意図 `DISPATCHED`）であることを確かめて** lease に束縛する。取消済み・終端・`PLANNED`・結果不明・複数・読めないときは確認の ask へ進まず、スロットを保持したまま終える（lease は `held` のまま）。**例外**: 対象の attempt が終端（`SUCCEEDED` / `FAILED` / `CANCELLED`）で、`status` の `activeSlots` にそのスロットが残っていない（解放済みと確認できた）ときは、`report` も終了確認も送らず lease を `settled`（`endedWith: slot-released`）にして `slot-released` で終える（Workflow の外で精算された場合など。`held` → `orphaned` で残さない）。`activeSlots` を読めない・スロットが残っている・lease に束縛済みの attempt と別の attempt のときは `settled` にしない（fail-closed）。ask の `data` は不変の組 `{ controllerRunId, taskId, attemptId }` で、この値が報告の step にも渡る |
 | `confirm-N`（ask） | **子が終了したことを確認してから**回答する: `completed` / `failed` / `cancelled`（終了確認済みとして `report` を送る）または `keep-holding`（何も報告せずスロットを保持したまま終える） |
 | `report-N` | 報告の直前に store の lease を読み直し、**運用者に見せた組（ask の `data`）と一致しなければ**（ask の待ち中に lease が差し替えられていたら）`lease-changed` で止まる。そのうえで `status` を再確認し、**見せた attempt が同じ Task の最新の attempt のままのときだけ** `report` を送る（新しい attempt が現れていたら `attempt-changed` で止まる）。精算（`finalized`）が確認できたときだけ lease を `settled` にする。`completed` で証跡が不足なら Controller は検証待ち（`awaitingVerification`）のままにし、スロットも保持される |
 
@@ -108,8 +108,10 @@ const result = await guardedSignal(nodeExec, { binPath: '/abs/t3', baseDir: null
 
 Workflow は子の終了を確認できないため、cancel / stop / 失敗で終わっても**スロットを勝手に解放しません**（解放済みとみなさない = 安全側）。代わりに `onEnd` が lease を `orphaned` に更新して残します。
 
+lease の状態は `held`（スロット保持中）→ `settled`（精算済み、または Controller の `status` で解放済みと確認できた）/ `orphaned`（`held` のまま run が終わった）の 3 つです。`settled` の `endedWith` は、`report` で精算したときは `null`、`report` を経ずに解放済みを確認したときは `slot-released` です。`orphaned` の `endedWith` は run の終わり方（`cancelled` / `stopped` など）です。`settled` は `onEnd` でも変わりません。
+
 ```bash
-t3 workflow store list mochiya/leases/        # held / orphaned の lease（Controller の runId / taskId / attemptId）
+t3 workflow store list mochiya/leases/        # held / settled / orphaned の lease（Controller の runId / taskId / attemptId）
 node src/cli/index.ts status --live --run <controllerRunId> --db <dbPath>   # 子の状態を確認
 node src/cli/index.ts report --live --input report.yaml --db <dbPath>       # 子の終了を確認できたら精算
 ```

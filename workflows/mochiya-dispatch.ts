@@ -21,7 +21,7 @@
  * （後続の step は `task show` を呼び直し、承認時のダイジェストと一致するときだけ進む）。
  */
 import { MAX_TASKS_PER_RUN, parseControllerConfig } from './lib/config.ts';
-import { COMPLETION_CHOICES, isSafeTaskFile, leaseKey, leasePrefix, markLeaseEnded, newLease } from './lib/dispatch.ts';
+import { COMPLETION_CHOICES, SLOT_RELEASED_CODE, isSafeTaskFile, leaseKey, leasePrefix, markLeaseEnded, newLease, settleReleasedLease } from './lib/dispatch.ts';
 import { nodeExec } from './lib/exec.ts';
 import { fanoutConcurrency, mergeRetries, selectSequentialRetries } from './lib/fanout.ts';
 import { ioFailureCode, launchTask, planTask, prepareTask, reportTask, resolveAttempt } from './lib/ops.ts';
@@ -209,8 +209,16 @@ workflow(
             const stored = yield* store.entry(leaseKey(run.id, i), LeaseEntry).get;
             if (Option.isNone(stored)) return data(false, 'lease-missing', null);
             const lease = leaseOf(stored.value);
+            // 前回の実行がスロット解放を確認して settled にした後、step の完了記録前に中断していたら、同じ結果を返す（再実行時の表示を安定させる）
+            if (lease.state === 'settled' && lease.endedWith === SLOT_RELEASED_CODE) return data(false, SLOT_RELEASED_CODE, null);
             // 起動済み（RUNNING + DISPATCHED）であることを、lease に attempt が記録済みでも毎回 status で確かめる（取消済み・不明な attempt を確認させない）。
             const binding = yield* io(() => resolveAttempt(nodeExec, config, lease));
+            // 対象の attempt がすでに終端で、Controller のスロットも解放済みなら、report を送らず lease を settled にする（held → orphaned で残さない）。
+            const released = settleReleasedLease(lease, binding);
+            if (released !== null) {
+              yield* store.entry(leaseKey(run.id, i), LeaseEntry).set(released);
+              return data(false, SLOT_RELEASED_CODE, null);
+            }
             if (binding.kind !== 'bound') return data(false, `attempt-${binding.kind}`, null);
             if (lease.attemptId !== null && lease.attemptId !== binding.attemptId) return data(false, 'attempt-changed', null);
             if (lease.attemptId === null) yield* store.entry(leaseKey(run.id, i), LeaseEntry).set({ ...lease, attemptId: binding.attemptId });

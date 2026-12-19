@@ -350,6 +350,97 @@ describe('AO-011 Workflow 本体（偽 T3 + 偽 Controller）', () => {
     assert.equal(lease(id, 0), undefined);
   });
 
+  /**
+   * 起動（`dispatch-0`）のあと `resolve-0` の前に、子が終わって Controller 側でも状態が変わった状況を再現する（応答喪失・resume を模して `resolve-0` 以降の記録を消して再開する）。
+   * 1 回目は `confirm-0` を keep-holding で終え、`onEnd` の orphaned を held に戻したうえで、DB を `mutate` し、`resolve-0` / `confirm-0` をジャーナルから消して再実行する。
+   */
+  async function resolveAfter(label: string, mutate: (db: FakeDbShape, controllerRunId: string) => void, confirm: string | null = 'completed') {
+    const env = newEnv();
+    const id = runId();
+    const controllerRunId = deriveControllerRunId(id, 0);
+    const answers = { 'approve-dispatch': 'approve', 'confirm-0': 'keep-holding' };
+    const first = await t3.run('mochiya-dispatch', payload([env.taskFile('a', label)], [evidenceFile(env)]), { id, answers });
+    assert.equal(first.error, null, label);
+    const key = `mochiya/leases/${id}/0`;
+    t3.storeData.set(key, { ...(t3.storeData.get(key) as object), state: 'held', endedWith: null });
+    const current = db(env);
+    mutate(current, controllerRunId);
+    writeDb(env, current);
+    const journal = new Map(first.journal);
+    journal.delete('resolve-0');
+    journal.delete('confirm-0');
+    t3.askData.delete('confirm-0');
+    const replay = await t3.run('mochiya-dispatch', payload([env.taskFile('a', label)], [evidenceFile(env)]), { id, answers: { ...answers, 'confirm-0': confirm }, journal });
+    assert.equal(replay.error, null, label);
+    return { env, id, controllerRunId, replay };
+  }
+
+  it('settle: resolve 時に attempt が終端でスロットも解放済みなら、report も終了確認も送らず lease を settled（slot-released）にする。run 終了時に orphaned へ戻らない', async () => {
+    for (const status of ['SUCCEEDED', 'FAILED', 'CANCELLED'] as const) {
+      const { env, id, controllerRunId, replay } = await resolveAfter(status, (current, runIdValue) => {
+        const run = current.runs[runIdValue];
+        if (run === undefined) throw new Error('run missing');
+        run.attempt.status = status;
+        current.held = current.held.filter((h) => h !== runIdValue);
+      });
+      assert.deepEqual(replay.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'slot-released' }] }, status);
+      assert.deepEqual([lease(id, 0).state, lease(id, 0).endedWith], ['settled', 'slot-released'], status);
+      assert.equal(lease(id, 0).attemptId, db(env).runs[controllerRunId]?.attempt.attemptId, status);
+      assert.equal(db(env).reportCalls?.[controllerRunId] ?? 0, 0, `${status}: report を送らない（終了確認を送らない）`);
+      assert.equal(t3.askData.has('confirm-0'), false, `${status}: 完了確認の ask へ進まない`);
+      assert.deepEqual(db(env).held, [], status);
+    }
+  });
+
+  it('settle（独立レビュー R1-3）: settled にした後 step の完了記録前に中断して再実行しても、同じ slot-released を返す', async () => {
+    const { env, id, replay } = await resolveAfter('interrupted', (current, runIdValue) => {
+      const run = current.runs[runIdValue];
+      if (run === undefined) throw new Error('run missing');
+      run.attempt.status = 'SUCCEEDED';
+      current.held = current.held.filter((h) => h !== runIdValue);
+    });
+    assert.equal(lease(id, 0).state, 'settled');
+    const journal = new Map(replay.journal);
+    journal.delete('resolve-0');
+    const again = await t3.run('mochiya-dispatch', payload([env.taskFile('a', 'interrupted')], [evidenceFile(env)]), { id, answers: { 'approve-dispatch': 'approve', 'confirm-0': 'completed' }, journal });
+    assert.equal(again.error, null);
+    assert.deepEqual(again.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'slot-released' }] });
+    assert.deepEqual([lease(id, 0).state, lease(id, 0).endedWith], ['settled', 'slot-released']);
+  });
+
+  it('settle: attempt が終端でもスロットが残っている（activeSlots に載っている）なら settled にせず held のまま（run 終了時に orphaned）。report も送らない', async () => {
+    const { env, id, controllerRunId, replay } = await resolveAfter('slot-held', (current, runIdValue) => {
+      const run = current.runs[runIdValue];
+      if (run === undefined) throw new Error('run missing');
+      run.attempt.status = 'FAILED';
+      // held は残したまま（Controller はスロットを保持している）
+    });
+    assert.deepEqual(replay.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'attempt-terminal' }] });
+    assert.deepEqual([lease(id, 0).state, lease(id, 0).endedWith], ['orphaned', 'completed']);
+    assert.equal(db(env).reportCalls?.[controllerRunId] ?? 0, 0);
+    assert.equal(db(env).held.length, 1);
+  });
+
+  it('settle: 終端でない・特定できない attempt（RUNNING のまま・複数）は、スロットが無くても settled にしない（held のまま）', async () => {
+    // 解放済みに見えても、attempt が RUNNING のままなら束縛して確認へ進む（ここでは keep-holding なので lease は orphaned で残る）
+    const running = await resolveAfter('running', (current) => {
+      current.held = [];
+    }, 'keep-holding');
+    assert.deepEqual(running.replay.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'slot-held' }] });
+    assert.equal(lease(running.id, 0).state, 'orphaned');
+    // 終端の attempt が複数ある（どれが対象か決められない）
+    const ambiguous = await resolveAfter('ambiguous', (current, runIdValue) => {
+      const run = current.runs[runIdValue];
+      if (run === undefined) throw new Error('run missing');
+      run.attempt.status = 'SUCCEEDED';
+      run.extraAttempts = [{ attemptId: 'attempt-later', taskId: run.attempt.taskId, ordinal: 2, status: 'FAILED' }];
+      current.held = [];
+    });
+    assert.deepEqual(ambiguous.replay.value, { tasks: [{ index: 0, dispatch: 'launched', completion: 'attempt-ambiguous' }] });
+    assert.equal(lease(ambiguous.id, 0).state, 'orphaned');
+    assert.equal(db(ambiguous.env).reportCalls?.[ambiguous.controllerRunId] ?? 0, 0);
+  });
+
   it('R1-5: 耐久ジャーナル・store・停止理由に、目的文の秘密値・標準エラーの秘密値・絶対パスを残さない', async () => {
     const SECRETS = ['hunter2', 'sk-abc', 'Bearer abc.def', 'sk-live-TOPSECRET', 'objective-password'];
     const leakyObjective = 'objective-password=hunter2 key sk-live-TOPSECRET "quoted-secret"';

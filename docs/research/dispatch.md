@@ -499,3 +499,17 @@
 | R1-1 (LOW) | 継承した `Symbol.hasInstance` により、基底クラスのインスタンスがサブクラスの `instanceof` で真になった | **採用・親が修正**。Zod のコンストラクタは自前のオブジェクトを返しプロトタイプ連鎖で判定できないため、`new.target` を記録して照合。回帰テスト・変異確認 |
 | R1-2 (LOW) | 公開コンストラクタが `issue.code` を信用し、プログラムで作った ZodError の任意のコードが要約に出た | **採用・親が修正**。Zod 4 の issue コード表を `issue-path.ts` に移して共有し、未知のコードは `unknown`。回帰テスト・変異確認 |
 | 残る注意 | 生の `issues`（ZodError 互換のため保持）は利用者のキー・値を含む | **許容**（レビュアー確認）。本番の直列化経路はなく、表示・保存は `safeIssues` だけを使う |
+
+## AO-011 後続（解放済みスロットの lease の精算・Windows の環境隔離テスト） 委譲・検証・独立レビュー記録（2026-12-19）
+
+| 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
+|---|---|---|---|---|
+| 親（範囲確定・R1 修正・PR 管理） | `claudeAgent` / `claude-opus-5-5` | R1-1〜R1-3 を修正し、R1-1 / R1-3 を変異確認。全テスト再実行 | Claude Max | **PASS** |
+| 実装 | `claudeAgent` / `claude-sonnet-5-5` (`effort: high`) | `delegate_task`（`isolation: worktree`）。隔離 E2E 6/6 PASS（`--with-agent` は not-run）。変異 10 種を検出 | Claude Max | **PASS**（`2d78a02`） |
+| 独立レビュー Round 1（`2d78a02`） | `codex` / `gpt-6.3-astra` (`reasoningEffort: medium`) | 独自再現あり・対象テスト 87 PASS（`reviewIndependence: independent`） | ChatGPT Plus | **No-Go**（MEDIUM 1 / LOW 2）→ 親が修正 |
+
+| 重大度・ID | 指摘内容 | 親の裁定・対応 |
+|---|---|---|
+| R1-1 (MEDIUM) | `activeSlots` が `[null]` / `[{}]` / `[{taskId:3}]` のように形の読めない要素を含むと、対象スロットの有無を判定できないのに `settled` になった | **採用・親が修正**。識別子の `taskId` を持たない要素があれば保持とみなす（fail-closed）。回帰テスト・変異確認 |
+| R1-2 (LOW) | Windows では大小文字違いの環境変数が spawn 時に統合され、混在表記の検証が抜け得た | **採用・親が修正**。大文字版と重複しない `T3Code_MixedProbe` を追加 |
+| R1-3 (LOW) | `settled` の保存後、step の完了記録前に中断すると、再実行時に `attempt-terminal` を返した | **採用・親が修正**。既存の `settled / slot-released` を認識して同じ結果を返す。回帰テスト・変異確認 |

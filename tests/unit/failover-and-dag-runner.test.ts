@@ -2164,7 +2164,14 @@ describe('AO-025 独立レビュー Round 6', () => {
   const BODIES = [GOOGLE_KEY, GITHUB_TOKEN, OPENAI_KEY, AWS_KEY];
   /** 既知トークンの前後に英数字・区切りを直接付けた形（既存の検出の前後条件を外れる）。 */
   const glued = BODIES.flatMap((t) => [`build${t}`, `build-${t}`, `${t}V2`, `(x=build${t}V2)`]);
-  const leaked = (text: string): string[] => BODIES.filter((t) => text.includes(t) || text.includes(t.slice(4, 24)));
+  /** R8: 先行する目印と重なる既知形式・正規化で秘密キーになるキー名（合成値）。 */
+  const overlapping = [
+    'buildxoxo' + 'xoxb-' + '1'.repeat(12) + '-' + '2'.repeat(12) + '-' + 'ABCDEFGHIJKLMNOPQRST',
+    'buildprivat' + 'eyJ' + 'AAAA.BBBB.CCCC',
+    'buildT_O_K_E_N=demo',
+    'buildp-w-d:demo',
+  ];
+  const leaked = (text: string): string[] => [...BODIES.filter((t) => text.includes(t) || text.includes(t.slice(4, 24))), ...overlapping.filter((t) => text.includes(t))];
 
   const handoff = (tag: string): Handoff => ({
     decisions: [`decision-${tag}`],
@@ -2173,7 +2180,7 @@ describe('AO-025 独立レビュー Round 6', () => {
     unresolved: [`open-${tag}`],
   });
   const secretHandoff = (tag: string): Handoff => ({
-    decisions: [`decision-${tag}`, ...glued],
+    decisions: [`decision-${tag}`, ...glued, ...overlapping],
     changedFiles: [`src/${tag}.ts`, `build${GITHUB_TOKEN}`],
     testResults: [{ command: `npm test build${OPENAI_KEY}`, result: 'pass', evidence: `log build${GOOGLE_KEY}` }],
     unresolved: [`${AWS_KEY}V2 remains`],
@@ -2182,7 +2189,7 @@ describe('AO-025 独立レビュー Round 6', () => {
 
   describe('R6-1: 返却する completedHandoffs に、前後に英数字が付いた既知トークンを残さない', () => {
     it('hasEmbeddedSecret: 接頭辞・接尾辞付きの既知トークンを検出し、通常の語は検出しない', () => {
-      for (const word of glued) assert.equal(hasEmbeddedSecret(word), true, word);
+      for (const word of [...glued, ...overlapping]) assert.equal(hasEmbeddedSecret(word), true, word);
       assert.equal(hasEmbeddedSecret(`build${'0123456789abcdef'.repeat(2)}x`), true, '英数字が後ろに付いた 32 桁の 16 進');
       assert.equal(hasEmbeddedSecret('x'.repeat(257)), true, '検査上限を超える語は安全側に倒す');
       for (const word of ['decision-s1', 'src/core/orchestrator/dag-runner.ts', 'npm', 'test:unit', '[REDACTED]', 'step-1.a:b_c']) {
@@ -2227,7 +2234,7 @@ describe('AO-025 独立レビュー Round 6', () => {
   describe('R6-2: 区画 20 文字以内でも、接頭辞・内部区切り付きの既知トークンをステップ ID として受け付けない', () => {
     it('isValidStepId: 実長相当の模擬トークンを含む ID を拒否する（区画はすべて 20 文字以内）', () => {
       assert.equal(GOOGLE_KEY.length, 39);
-      const ids = [`build${GOOGLE_KEY}`, `build-${GOOGLE_KEY}`, `${GOOGLE_KEY}V2`, `s1.${GOOGLE_KEY}`];
+      const ids = [`build${GOOGLE_KEY}`, `build-${GOOGLE_KEY}`, `${GOOGLE_KEY}V2`, `s1.${GOOGLE_KEY}`, overlapping[1]!, overlapping[3]!];
       for (const id of ids) {
         assert.ok(id.split(/[._:-]/).every((seg) => seg.length <= 20), id);
         assert.equal(isValidStepId(id), false, id);

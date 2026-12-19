@@ -41,7 +41,7 @@ import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
-import { redactText, summarizeError } from '../redaction/redact.ts';
+import { isSensitiveKey, redactText, summarizeError } from '../redaction/redact.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -238,38 +238,56 @@ function normalizeReport(report: unknown, invalidReport: HandoffReport): Handoff
 }
 
 /**
- * 末尾側に境界条件を持つ既知形式（AKIA 20・UUID・長い 16 進 32）を、前後条件なしで語のどこかに含むか調べる型。
- * 後ろに英数字が直接付くと `redactText` の検出を逃すため、ここで補う。
+ * `redactText` の既知形式を、前後条件（直前の文字による除外・語境界）を外して並べたもの。
+ * 前後に英数字・区切りが直接付くと共通の検出から外れる形（`buildghp_…`・`buildAIza…`・`AKIA…V2` 等）を、語のどこにあっても検出する。
+ * 正規表現は開始位置の重なりも含めて試すため、目印の重なりによる取りこぼしが起きず、検査量は語の長さにほぼ比例する。
+ * 共通の `redactText` の改修（Issue #59）までの返却境界用で、形式を足すときは redact.ts と揃える。
  */
-const TRAILING_BOUNDED_FORMS: readonly RegExp[] = [
+const UNBOUNDED_FORMS: readonly RegExp[] = [
+  /sk-[A-Za-z0-9_-]{10,}/,
+  /gh[pousr]_[A-Za-z0-9]{16,}/,
+  /github_pat_[A-Za-z0-9_]{16,}/,
+  /xox[abprsoe]?-[A-Za-z0-9-]{8,}/,
+  /AIza[0-9A-Za-z_-]{20,}/,
   /AKIA[0-9A-Z]{16}/,
+  /eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\./,
   /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/,
   /[0-9a-fA-F]{32}/,
+  /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,
+  /(?:authorization|cookie)[ \t]*:/i,
+  /\/home\/[^/\s"'`]+/,
+  /\/Users\/[^/\s"'`]+/,
+  /\/root(?=\/|$|["'`])/,
 ];
-/**
- * `redactText` の検出が始まり得る位置の目印（既知トークンの接頭辞・秘密キー名の一部・ホーム配下のパス・認証情報付き URL・メールアドレス）。
- * 直前の文字で検出から外れる形（`buildghp_…`・`xtoken=…` 等）を拾うため、目印の位置から始まる接尾辞だけを `redactText` で検査する
- * （すべての位置を検査すると語の長さの 2 乗に比例して遅くなるため）。
- */
-const EMBEDDED_START =
-  /sk-|gh[pousr]_|github_pat_|xox|aiza|eyj|token|secret|passw|pwd|cookie|authoriz|bearer|basic|api|session|private|credential|\/home\/|\/users\/|\/root|\/mnt\/|[a-z][a-z0-9+.-]*:\/\/|@|\\\\|[a-z]:[\\/]/gi;
+/** `redactText` の `key=value` / `key: value` 検出と同じく、キー名に使える文字の並び（区切り `:` `=` の直前）。 */
+const KEY_BEFORE_SEPARATOR = /[A-Za-z0-9_.-]+(?=[:=])/g;
 /** これより長い空白なしの語は検査せず秘密値とみなす（1 語あたりの検査量の上限。不透明な長い値は安全側に倒す）。 */
 const MAX_SCANNED_WORD = 256;
 
 /**
- * 空白を含まない語に、既知のトークン形式が埋め込まれているか。`redactText` の既知形式は直前の文字で除外されることがある
- * （`buildghp_…`・`buildAIza…` 等）ため、目印の位置から始まる接尾辞と、末尾条件を持つ形式を前後条件なしで検査する。
+ * 区切りの直前のキー名が、前に文字が付いた形も含めて秘密キーか。`redactText` はキー名を正規化（小文字化・記号除去）して判定するため
+ * （`T_O_K_E_N=…` → `token`）、正規化後の各接尾辞を `isSensitiveKey` で検査する（`buildp-w-d:…` → `pwd`）。
+ */
+function hasSensitiveKeyBeforeSeparator(word: string): boolean {
+  for (const match of word.matchAll(KEY_BEFORE_SEPARATOR)) {
+    const normalized = match[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+    for (let i = 0; i < normalized.length; i += 1) {
+      if (isSensitiveKey(normalized.slice(i))) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 空白を含まない語に、既知のトークン形式・秘密キーの値が埋め込まれているか。`redactText` の既知形式は直前の文字で除外されることがある
+ * （`buildghp_…`・`buildAIza…` 等）ため、語全体の `redactText` に加えて、前後条件を外した形式と、正規化したキー名を検査する。
  * 過剰な検出（`task-implementation` が `sk-…` に見える等）は許容し、取りこぼしを許容しない。
  */
 export function hasEmbeddedSecret(word: string): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
-  if (TRAILING_BOUNDED_FORMS.some((form) => form.test(word))) return true;
-  for (const match of word.matchAll(EMBEDDED_START)) {
-    const suffix = word.slice(match.index);
-    if (redactText(suffix) !== suffix) return true;
-  }
-  return false;
+  if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
+  return hasSensitiveKeyBeforeSeparator(word);
 }
 
 /** 自由文の伏せ字化。`redactText` の後、既知形式が埋め込まれた語を語ごと伏せる（返却境界用。共通の `redactText` は変えない）。 */

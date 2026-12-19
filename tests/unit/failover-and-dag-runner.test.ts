@@ -2656,3 +2656,36 @@ describe('AO-026 独立レビュー R3: 返却境界に、非 ASCII 始まりの
     assert.deepEqual([...forms].sort(), MATRIX_VALUE_FORMS.map((f) => f.name).sort());
   });
 });
+
+describe('AO-026 独立レビュー R4: 返却境界に、main と比べて後退した値（メール・エスケープ深さの違うキー・統合で崩れる引用符）を残さない', () => {
+  const LOCAL_TOKEN = 'ghp' + '_' + '0123456789012345';
+  const AWS_TAIL = 'AKIA' + 'ABCDEFGHIJKL1234';
+
+  const cases: ReadonlyArray<{ name: string; input: string; secrets: readonly string[] }> = [
+    { name: 'R4-1 ローカル部の途中にトークン（包含）', input: `alice${LOCAL_TOKEN}@canary.example`, secrets: ['alice', '0123456789012345', 'canary.example'] },
+    { name: 'R4-1 トークンがドメインへはみ出す（交差）', input: `bob@x.example${AWS_TAIL}`, secrets: ['bob', 'ABCDEFGHIJKL', '1234'] },
+    { name: 'R4-2 エスケープ引用符の直前だけバックスラッシュ 1 個', input: '--password \\"password": CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4-2 開きより閉じが浅い・深い', input: '--token \\\\\\"secret": CANARYZQ \\"apiKey\\\\": TAILZQ', secrets: ['CANARYZQ', 'TAILZQ'] },
+    { name: 'R4-3 Bearer + 引用付きキー', input: 'Bearer password="password": CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4-3 Basic + 引用付きキー', input: 'Basic password="password": CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4-4 引用符で囲まれた Cookie + 引用付きキー', input: '"Cookie: "password": CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4 引用符の消費: スキームの値が Cookie の開き引用符を覆う', input: 'Basic \\"\\"Cookie:\\"CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4 引用符の消費: Cookie の閉じ引用符を内側の Authorization が覆う', input: 'Cookie:"Authorization:"\n"\n"CANARYZQ', secrets: ['CANARYZQ'] },
+    { name: 'R4 引用符の消費: キーの閉じ引用符を内側のスキームが覆う', input: 'apikey=\\"token\t\\"\\" CANARYZQ\\"', secrets: ['CANARYZQ'] },
+    { name: 'R4 引用符の消費: キーの引用値が閉じなくなる', input: 'Password="Authorization:Q"\nCANARYZQ', secrets: ['CANARYZQ'] },
+  ];
+
+  for (const { name, input, secrets } of cases) {
+    it(`${name}: completedHandoffs と priorHandoffs 経由の返却値に残らず、冪等である`, async () => {
+      const { completed, prior } = await returnedHandoffs([input]);
+      for (const [label, handoff] of [['completedHandoffs', completed], ['priorHandoffs', prior]] as const) {
+        assert.ok(handoff !== undefined, label);
+        assert.equal(handoff.decisions[0], 'decision-s1', `${label}: 通常の語は残す`);
+        for (const text of textsOf(handoff)) {
+          for (const secret of secrets) assert.ok(!text.includes(secret), `${label}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
+          assert.equal(redactText(text), text, `${label}: 冪等 ${JSON.stringify(text)}`);
+        }
+      }
+    });
+  }
+});

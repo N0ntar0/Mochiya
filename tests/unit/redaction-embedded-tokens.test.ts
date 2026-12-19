@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { isSensitiveKey, redactText, redactValue } from '../../src/core/redaction/redact.ts';
+import { isSensitiveKey, redactText, redactTextPass, redactValue } from '../../src/core/redaction/redact.ts';
 import { LEAK_FRAGMENTS, MATRIX_EXTRA_PREFIXES, MATRIX_VALUE_FORMS, matrixInputs } from './redaction-context-matrix-cases.ts';
 
 const API_KEY = '[REDACTED:API_KEY]';
@@ -880,4 +880,205 @@ describe('AO-026 R3-7: 間引いた組み合わせ網羅にも、値の形の全
     assert.deepEqual([...counts.keys()].sort(), MATRIX_VALUE_FORMS.map((f) => f.name).sort());
     assert.equal(new Set(counts.values()).size, 1, JSON.stringify([...counts]));
   });
+});
+
+// ---------------------------------------------------------------------------
+// 独立レビュー R4（PR #60）の指摘 R4-1〜R4-4 の回帰テスト（main と比べた後退。R4-5 / R4-6 と、CLI・Unicode 空白等の main 既存の問題は #61 で扱う）
+// ---------------------------------------------------------------------------
+
+/** 出力にカナリアなどの断片が残らず、再適用しても結果が変わらないことを検証する。 */
+function assertSealed(input: string, fragments: readonly string[]): string {
+  const out = redactText(input);
+  for (const fragment of fragments) assert.ok(!out.includes(fragment), `leaked ${JSON.stringify(fragment)}: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+  assert.equal(redactText(out), out, `not idempotent: ${JSON.stringify(input)} -> ${JSON.stringify(out)}`);
+  return out;
+}
+
+describe('AO-026 R4-1: メールアドレス・URL 認証情報も、既知トークン・文脈依存の規則と同じ原文から範囲を集めて統合する', () => {
+  const LOCAL_TOKEN = 'ghp' + '_' + '0123456789012345';
+
+  it('ローカル部の途中にトークンが含まれる（包含）: メールアドレス全体を 1 つにまとめて伏せる（main と同じ）', () => {
+    assert.equal(redactText(`alice${LOCAL_TOKEN}@canary.example`), '[REDACTED:EMAIL]');
+    assert.equal(redactText(`See alice${LOCAL_TOKEN}@canary.example now`), 'See [REDACTED:EMAIL] now');
+  });
+
+  it('トークンの終端がメールアドレスの外へはみ出す（交差）: 全体を 1 つにまとめ、断片を残さない', () => {
+    const crossing = `bob@x.example${AWS.slice(0, 20)}`;
+    const out = assertSealed(crossing, ['ABCDEFGHIJKLMNOP', 'bob', 'x.example']);
+    assert.ok(!/\[REDACTED(?::[A-Z_]+)?\][A-Za-z0-9]/.test(out), out);
+  });
+
+  it('メールアドレスの手前から始まるトークンも、後ろのドメインまで含めて 1 つにまとめる', () => {
+    for (const token of [GITHUB, GITHUB_PAT, SLACK, ANTHROPIC]) {
+      const out = assertSealed(`x${token}@canary.example`, ['canary.example', token.slice(4, 24)]);
+      assert.equal(out, '[REDACTED:EMAIL]', token);
+    }
+  });
+
+  it('トークンだけがローカル部を占めるとき（`token@host`）は、トークンの種別で伏せる', () => {
+    assert.equal(redactText(`${GITHUB}@canary.example`), API_KEY);
+  });
+
+  it('URL 認証情報は従来どおり `[REDACTED]@host` にし、メールアドレスとして重ねて伏せない', () => {
+    assert.equal(redactText('https://user:pass@host.example/path'), 'https://[REDACTED]@host.example/path');
+    assert.equal(redactText(`https://user:${GITHUB}@host.example/path`), 'https://[REDACTED]@host.example/path');
+  });
+
+  it('メールアドレスの範囲を集める処理は線形時間（`@` の連続・長い英数字の連続）', () => {
+    for (const text of ['a@'.repeat(32 * 1024), `${'a'.repeat(64 * 1024)}@x.example`, `${'ghp_'.repeat(16 * 1024)}@x.example`]) {
+      const started = performance.now();
+      redactText(text);
+      assert.ok(performance.now() - started < 1_000);
+    }
+  });
+});
+
+describe('AO-026 R4-2: エスケープの深さが違う引用付きキーも、安全側でキーとして扱う', () => {
+  const OPENERS_CLOSERS: ReadonlyArray<[string, string]> = [
+    ['\\"', '"'],
+    ['"', '\\"'],
+    ['\\\\\\"', '"'],
+    ['\\"', '\\\\"'],
+    ['\\\\"', '\\"'],
+    ["\\'", "'"],
+    ["'", "\\'"],
+  ];
+
+  it('reviewer の入力: `--password \\"password": CANARY`', () => {
+    const out = assertSealed('--password \\"password": CANARY', ['CANARY']);
+    assert.ok(out.startsWith('--password [REDACTED]'), out);
+  });
+
+  it('コマンドライン引数・開きと閉じの深さ・区切りの全組み合わせで、値を残さず冪等', () => {
+    for (const flag of ['--password', '-token', '--apiKey', '--Secret']) {
+      for (const key of ['password', 'token', 'client_secret']) {
+        for (const [open, close] of OPENERS_CLOSERS) {
+          for (const sep of [': ', ':', '=', ' = ']) assertSealed(`${flag} ${open}${key}${close}${sep}CANARYZQ`, ['CANARYZQ']);
+        }
+      }
+    }
+  });
+
+  it('コマンドライン引数以外（行頭・スキーム・ヘッダー・Cookie の値の位置）でも同じ', () => {
+    for (const [open, close] of OPENERS_CLOSERS) {
+      assertSealed(`${open}password${close}: CANARYZQ`, ['CANARYZQ']);
+      assertSealed(`x ${open}token${close}=CANARYZQ`, ['CANARYZQ']);
+      assertSealed(`Bearer ${open}password${close}: CANARYZQ`, ['CANARYZQ']);
+      assertSealed(`Cookie: ${open}password${close}: CANARYZQ`, ['CANARYZQ']);
+    }
+  });
+
+  it('誤検出しない: 秘密でないキーは、深さが違っても値を伏せない', () => {
+    assert.equal(redactText('x \\"name": value'), 'x \\"name": value');
+    assert.equal(redactText('x "mode\\": value'), 'x "mode\\": value');
+  });
+});
+
+describe('AO-026 R4-3 / R4-4: 範囲の統合で引用符が消え、コロンが新たに値の一部になる形も、1 回目から安定した結果にする', () => {
+  const inputs = [
+    'Bearer password="password": CANARYZQ',
+    'Basic password="password": CANARYZQ',
+    'Token password="password": CANARYZQ',
+    'bearer password="password": CANARYZQ',
+    '"Cookie: "password": CANARYZQ',
+    '"Set-Cookie: "password": CANARYZQ',
+    "'Cookie: 'password': CANARYZQ",
+    'build"Cookie: "token": CANARYZQ',
+  ];
+
+  for (const input of inputs) {
+    it(JSON.stringify(input), () => {
+      assertSealed(input, ['CANARYZQ']);
+    });
+  }
+
+  it('結果は 2 回目以降も同じ表現のまま（reviewer の例）', () => {
+    assert.equal(redactText('Bearer password="password": CANARYZQ'), 'Bearer [REDACTED] [REDACTED]');
+    assert.equal(redactText('"Cookie: "password": CANARYZQ'), '"Cookie: [REDACTED]');
+  });
+});
+
+describe('AO-026 R4: 先に置換された規則が引用符を消費した結果、あとの規則の範囲が延びる形を、原文の上で再現する（main と比べて値を残さない）', () => {
+  const cases: ReadonlyArray<[string, string]> = [
+    ['引用符で囲まれた Cookie の開き引用符が、スキームの値（`\\"\\"`）に覆われる', 'Basic \\"\\"Cookie:\\"CANARYZQ'],
+    ['同上（Set-Cookie・大文字のスキーム）', 'TOKEN \\"\\"Set-Cookie:\\"CANARYZQ'],
+    ['Cookie の引用値の閉じ引用符が、内側の Authorization の引用値に消費される（改行をまたぐ）', 'Cookie:"Authorization:"\n"\n"CANARYZQ'],
+    ['同上（閉じ引用符の直前にエスケープ・後ろに空白）', 'Cookie:\\"Authorization:" \n"\nCANARYZQ"'],
+    ['キーの引用値の閉じ引用符が、内側のスキームの引用値に消費される', 'apikey=\\"token\t\\"\\" CANARYZQ\\"'],
+    ['キーの引用値が閉じなくなる（内側の Authorization ヘッダーが行末まで読む）', 'Password="Authorization:Q"\nCANARYZQ'],
+    ['ヘッダー値の途中の引用符を、内側の引用値が消費する', 'ApiKey:Q"token "e\n"\nCANARYZQ"'],
+  ];
+
+  for (const [name, input] of cases) {
+    it(name, () => {
+      assertSealed(input, ['CANARYZQ']);
+    });
+  }
+
+  it('外側の範囲が内側を含むだけの形は延ばさない（後続の行を巻き込まない）', () => {
+    const text = 'Authorization: token="abc"\nnext: line "quoted" value\nlast line';
+    const out = redactText(text);
+    assert.ok(out.includes('next: line "quoted" value'), out);
+    assert.ok(out.endsWith('last line'), out);
+  });
+
+  it('延長の走査量には上限があり、閉じ引用符を消費する形が大量にあっても線形時間で終わる', () => {
+    const unit = 'password="x \\"token\\" y"\n';
+    for (const text of [unit.repeat(3000), 'Cookie:"A:"\n"\n'.repeat(4000), 'k="Authorization:Q"\n'.repeat(3000)]) {
+      const started = performance.now();
+      const once = redactText(text);
+      assert.ok(performance.now() - started < 1_000, `${text.slice(0, 20)}`);
+      assert.equal(redactText(once), once);
+    }
+  });
+});
+
+describe('AO-026 R4: 固定点まで繰り返す（redactText は redactTextPass を、結果が変わらなくなるまで適用する）', () => {
+  it('redactText の出力は、再適用しても変わらない（構造化した入力の組み合わせ）', () => {
+    const pieces = ['Bearer ', 'password=', '"', '\\"', '"password": ', 'Cookie: ', `${GITHUB}`, '@canary.example', 'CANARYZQ', '\n', ' ', '--token '];
+    let seed = 12345;
+    const next = (): number => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return seed / 4294967296;
+    };
+    for (let n = 0; n < 4000; n += 1) {
+      let text = '';
+      for (let k = 0, count = 2 + Math.floor(next() * 6); k < count; k += 1) text += pieces[Math.floor(next() * pieces.length)] as string;
+      const out = redactText(text);
+      assert.equal(redactText(out), out, JSON.stringify(text));
+    }
+  });
+
+  it('伏せるものがない入力は 1 回の検査で返す（そのまま）', () => {
+    const text = 'a plain sentence with src/core/redaction/redact.ts and keyJsonParser.test.ts';
+    assert.equal(redactText(text), text);
+    assert.equal(redactTextPass(text), text);
+  });
+});
+
+describe('AO-026 R4: 性能（64 KiB の敵対的入力が 1000ms 未満で終わる）', () => {
+  const SIZE = 64 * 1024;
+  const repeat = (unit: string): string => unit.repeat(Math.ceil(SIZE / unit.length)).slice(0, SIZE);
+  const LIMIT_MS = 1_000;
+  const inputs: Record<string, string> = {
+    'メールアドレスの連続（トークンがローカル部に含まれる）': repeat(`alice${'ghp' + '_' + '0123456789012345'}@canary.example `),
+    '`@` の連続': repeat('a@'),
+    'URL 認証情報の連続': repeat('https://user:pass@host.example/p '),
+    '深さの違う引用付きキーの連続': repeat('--password \\"password": X '),
+    '引用符の消費（閉じ引用符を内側の範囲が覆う）の連続': repeat('password="x \\"token\\" y"\n'),
+    'Cookie の引用符と Authorization の連続': repeat('Cookie:"Authorization:"\n"\n'),
+    'Bearer + 引用付きキーの連続': repeat('Bearer password="password": X '),
+    '引用付き Cookie の連続（開き引用符がスキームに覆われる）': repeat('Basic \\"\\"Cookie:\\"X '),
+    '固定点まで複数回かかる入力（Bearer + 引用付きキー、改行区切り）': repeat('"Cookie: "password": CANARYZQ\nBearer password="password": CANARYZQ\n'),
+  };
+
+  for (const [name, text] of Object.entries(inputs)) {
+    it(name, () => {
+      const started = performance.now();
+      const once = redactText(text);
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < LIMIT_MS, `expected < ${LIMIT_MS}ms, got ${elapsed.toFixed(1)}ms`);
+      assert.equal(redactText(once), once, '冪等');
+    });
+  }
 });

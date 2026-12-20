@@ -63,14 +63,16 @@ const assignSame = (count: number): string => 'token=a\n'.repeat(count);
 const assignColon = (count: number): string => Array.from({ length: count }, (_, i) => `token: ${pad(i)}`).join('\n') + '\n';
 
 describe('AO-028 R8-2: 異なるパスが密に並ぶ入力（返却境界の語ごとの接尾辞の検査）', () => {
-  it('入力のまま返り、返却境界は base より速く、3 MB が破局的に遅くない（接尾辞の検査を戻すと、手元で約 7 秒かかる）', () => {
+  it('入力のまま返り、返却境界は base の半分未満の時間で、3 MB が破局的に遅くない（最適化の前は、手元で 3 MB に 11 秒を超える）', () => {
     const small = paths(26_000);
     for (const [label, current, base] of ROUTES) assert.equal(current(small), small, label);
-    // 返却境界: base は語ごとに接尾辞をすべて検査する（0.6 MB で約 1.4 秒）。省いた現行は、それより速い
+    // 返却境界: base は語ごとに接尾辞をすべて検査する（0.6 MB で約 1.4 秒）。省いた現行は、手元で base の 0.13 倍。
+    // 接尾辞をすべて検査する（省く判定を外す）と、ほかの最適化を入れても約 0.7 倍なので、上限は 0.5 倍にする（ランナーの速さに依らない比で、省く判定が働いていることを確かめる）
     const { ratio, currentMs, baseMs } = ratioOf(small, redactReturnedText, baseRedactReturnedText, 3);
-    assert.ok(ratio < 1.0, `返却境界の比: 現行 ${currentMs.toFixed(0)} ms / base ${baseMs.toFixed(0)} ms = ${ratio.toFixed(2)}`);
+    assert.ok(ratio < 0.5, `返却境界の比: 現行 ${currentMs.toFixed(0)} ms / base ${baseMs.toFixed(0)} ms = ${ratio.toFixed(2)}`);
     const big = paths(130_000);
-    assert.ok(timeOf(() => redactReturnedText(big)) < 6_000 || minOf(2, () => redactReturnedText(big)) < 6_000, '3 MB の返却境界が 6 秒以上かかる');
+    // 3 MB。手元で約 0.9 秒。最適化の前（`3771d77`）は 11 秒を超える
+    assert.ok(minOf(2, () => redactReturnedText(big)) < 6_000, '3 MB の返却境界が 6 秒以上かかる');
     assert.equal(redactReturnedText(big), big);
   });
 

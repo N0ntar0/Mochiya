@@ -158,8 +158,9 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
           elapsed = Math.min(elapsed, bestOf(() => fn(full)));
         }
         assert.ok(!(fn(full) as string).includes('SIGNATURE') && !(fn(half) as string).includes(unit.trimEnd()), label);
-        // このテストは他のテストと並列に走る（CPU の取り合いで遅くなる）ので、絶対上限は 2 倍にする。3 MB あたり 1000 ms 未満の判定は、逐次に走る `scripts/perf-ratio-redaction.ts` で行う（R12 の M2）
-        assert.ok(elapsed < 2 * LIMIT_MS, `${label} ${JSON.stringify(unit.slice(0, 24))}: ${elapsed.toFixed(0)} ms`);
+        // このテストは、他のテストと並列に走り（CPU の取り合いで遅くなる）、CI の共有ランナーでも走る（手元の約 2 倍遅いことがある。Linux のランナーで `Token b` が 2002 ms）ので、絶対上限は破局的な遅さ（2 乗なら数十秒）を捕まえる 5 倍にする。
+        // 3 MB あたり 1000 ms 未満の判定は、手元で逐次に走る `scripts/perf-ratio-redaction.ts` で行い、2 乗の傾向は下の伸びで判定する（R12 の M2）
+        assert.ok(elapsed < 5 * LIMIT_MS, `${label} ${JSON.stringify(unit.slice(0, 24))}: ${elapsed.toFixed(0)} ms`);
         assert.ok(elapsed / Math.max(elapsedHalf, 1) < 3.0, `${label} ${JSON.stringify(unit.slice(0, 24))}: 1.5 MB ${elapsedHalf.toFixed(0)} ms → 3 MB ${elapsed.toFixed(0)} ms`);
       }
     }

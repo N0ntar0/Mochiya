@@ -1852,3 +1852,19 @@ R1 以降に AO-027 が行をまたいで伏せていた入力。いまは、**�
 - `npm test` 全件 PASS（単体 2480 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
 - `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 801〜812 × 10 万件 = 120 万件、両経路）: 差 0。
 - `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.67 / 1.62 / 1.54 倍（`redactText`）・0.87 / 1.54 / 0.76（返却境界）、異なるファイル名 4.5 MB の返却境界 10.5 秒 → 1.36 秒（0.13 倍）、base が検出しない形式は `redactText` 294 / 262 / 297 ms・返却境界 466 / 395 / 476 ms（3 MB あたり。いずれも 600 ms 未満）、混在 1.78 / 1.70 倍。
+
+### AO-028 独立レビュー R5（PR #65。head `07732f6`）
+
+独立レビュー R5 は No-Go（HIGH 0 / MEDIUM 1 / LOW 2）。R4 の M1・L1 は解消確認済みで、既存 40 関数の型・arity・既定値・実行時の出力も 3771d77 と一致。レビュアーの所見は「M1 の解消後、LOW のみなら Go 可」。指摘は**すべて採用**（親の裁定）。
+
+| 指摘 | 内容 | 裁定・修正 |
+|---|---|---|
+| M1 (MEDIUM。互換性) | 公開の `redactComposed` / `redactComposedPass` が `base` を無条件に `(t) => base(t)` で包むため、3771d77 の `composedPass` にあった `base === undefined` の分岐に届かない。`redactComposed('token=abc', undefined)`・`redactComposedPass('token=abc', undefined)`・第 2 引数の省略は、3771d77 では `token=[REDACTED]`、現 head では `TypeError: base is not a function` | **採用・修正**。公開の関数は `base === undefined ? undefined : (t) => base(t)` として内部の共有関数へ `undefined` を通す。内部の `redactComposedShared` / `redactComposedPassShared` の `base` の型は `SharedFactsBaseTracker \| undefined`。**回帰テスト**（`redaction-perf-equivalence.test.ts`）: 2 関数 × 明示 `undefined` / 省略（6 通り）が 3771d77 の出力（base の処理を行わず、AO-027 の規則だけで固定点まで反復。`token=[REDACTED] Basic [REDACTED]` + 改行 + `--password hunter2 …`）と一致、既存の追跡関数を渡す呼び出し・ほかの省略可能な引数が `undefined` の呼び出し（`redactTextPass(x, undefined)`・`redactTextWithPassLimit(x, 8, undefined)`・`legacyRedactTracked(x, undefined)`・`legacyRedactReturnedTracked(x, undefined)`・`hasEmbeddedSecret(w, undefined)` など）も一致。**変異の確認**: 無条件に包む形へ戻すと、このテストが落ちる。**同種の差の確認**: 公開関数が内部の共有関数・`*WithFacts`・`*With` へ委譲する箇所すべて（`redactComposed` / `redactComposedPass` / `redactTextPass` / `redactTextWithPassLimit` / `redactAoPass` / `legacyRedactTracked` / `legacyRedactReturnedTracked` / `hasEmbeddedSecret`〔`dag-runner.ts`・`legacy-returned.ts`〕/ `hasEmbeddedSecretBeyondBase` / `redactReturnedText` / `redactReturnedTextPass`）に、`undefined`・省略・既定値の引数を渡し、3771d77 と現 head の出力・例外の有無を 22 通りで比べた: **差は 0**（M1 の修正前は `redactComposed*` の 6 通りだけが TypeError）。既定値（`maxPasses`・`maxSuffixScan`・`verdicts`）は、公開の関数の引数に残っていて、`undefined` を渡しても同じ既定値になる |
+| L1 (LOW) | テスト名「最初の 2 組だけ半分に各 45 ms の遅延」が実際と合わない（呼び出しの通し番号が 10 未満: 初回 100 ms・続く 9 回 85 ms で、4 組目の先頭まで遅延する） | **採用・修正**。名前を実際（半分の最初の 10 回〔初回 100 ms + 続く 9 回 85 ms。各 45 ms の遅延。最初の 3〜4 組に当たる〕だけ遅い）に合わせた |
+| L2 (LOW) | `fuzz-redaction-vs-main.ts` の `--count 50_000` のような無効な件数が、`checked: 0` のまま終了コード 0。`perf-ratio-redaction.ts` の `--only no-such-shape` が、測定 0 件のまま `failed: 0`・終了コード 0 | **採用・修正**。`fuzz-redaction-vs-main.ts`: `--count` / `--seed` は 1 以上の整数（桁区切りなし）に限り、無効ならエラー（終了コード 2）。`--show` も 0 以上の整数。`--same-as` は比較元の指定が必須で、比較が 0 件なら失敗（終了コード 1）。`perf-ratio-redaction.ts`: 各引数は正の数に限り（無効ならエラー）、`--only` が当たる入力が 0 件なら `failed` に数えて非 0 で終える。`perf-stages-redaction.ts` も同様（`--runs` の検査、対象が 0 件なら非 0）。**テスト**（`tests/unit/redaction-perf-scripts.test.ts`）: 無効な件数（`50_000`・`0`・`1.5`・`abc`・`-3`。通常と `--same-as` の両方）・`--seed 0`・比較元が空・`--only` が当たらない・無効な `--runs` が、期待の終了コードになること。有効な `--same-as HEAD --count 20` は、`checked: 40`・`differ: 0` で成功すること |
+
+#### R5 後の検証（新しい head）
+
+- `npm test` 全件 PASS（単体 2486 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
+- `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 901〜912 × 10 万件 = 120 万件、両経路）: 差 0。
+- `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.70 / 1.68 / 1.43 倍（`redactText`）・0.89 / 1.51 / 0.77（返却境界）、異なるファイル名 4.5 MB の返却境界 10.5 秒 → 1.37 秒（0.13 倍）、base が検出しない形式は `redactText` 307 / 269 / 305 ms・返却境界 473 / 415 / 471 ms（3 MB あたり。いずれも 600 ms 未満）、混在 1.91 / 1.67 倍。

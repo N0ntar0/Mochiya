@@ -7,6 +7,7 @@
  */
 
 import { CLI_DEFERRED_INPUTS, CLI_DEFERRED_MAIN_OUTPUTS } from './redaction-cli-deferred-fixtures.ts';
+import { MULTILINE_DEFERRED_INPUTS, MULTILINE_DEFERRED_MAIN_OUTPUTS } from './redaction-multiline-deferred-fixtures.ts';
 
 export type GrammarCase = {
   /** 入力が属する文法の要素（AO-004 §4.7 の表の行）。 */
@@ -236,7 +237,7 @@ const ALL_GRAMMAR_CASES: readonly GrammarCase[] = [
  * キー + スキーム語 + 値 + 折り返し継続行の組み合わせ（独立レビュー R1 の裁定）。キーは引用符あり・なし・開き引用符なし、スキームは `Bearer` / `Basic` / `Token` / `bearer`、
  * 値は未引用・引用符を含む語、継続行は LF・CRLF・空白・タブ。1 回目から継続行まで伏せる。
  */
-export const KEY_SCHEME_CONTINUATION_CASES: readonly GrammarCase[] = ['secret":', '"secret":', 'secret:', 'secret='].flatMap((key) =>
+const ALL_KEY_SCHEME_CONTINUATION_CASES: readonly GrammarCase[] = ['secret":', '"secret":', 'secret:', 'secret='].flatMap((key) =>
   ['Bearer', 'Basic', 'Token', 'bearer'].flatMap((scheme) =>
     ['abc', 'token:""', 'ab"c'].flatMap((value) =>
       ['\n', '\r\n'].flatMap((eol) =>
@@ -293,7 +294,11 @@ const ALL_GRAMMAR_KEEP_CASES: readonly KeepCase[] = [
  * 収束しないため AO-029（Issue #64）へ切り出した（独立レビュー R5 の親の裁定）。この PR は base main（\`0478823\`）と同じ読みで、
  * これらの入力は「漏れがない」ことを確かめる回帰入力ではなく、**現状（main と同じ出力）に固定する**既知の取りこぼし（`redaction-cli-deferred-fixtures.ts`）。
  */
-const DEFERRED = new Set<string>(CLI_DEFERRED_INPUTS);
+const CLI_DEFERRED = new Set<string>(CLI_DEFERRED_INPUTS);
+const DEFERRED = new Set<string>([...CLI_DEFERRED_INPUTS, ...MULTILINE_DEFERRED_INPUTS]);
+
+/** キー + スキーム語 + 値 + 折り返し継続行（行をまたぐ値は、独立レビュー R10 の裁定で #64 へ移管したので、行をまたぐ入力は除く）。 */
+export const KEY_SCHEME_CONTINUATION_CASES: readonly GrammarCase[] = ALL_KEY_SCHEME_CONTINUATION_CASES.filter((c) => !DEFERRED.has(c.input));
 
 /** 漏れがないことを確かめる回帰入力（#64 で扱う入力を除く）。 */
 export const GRAMMAR_CASES: readonly GrammarCase[] = ALL_GRAMMAR_CASES.filter((c) => !DEFERRED.has(c.input));
@@ -302,9 +307,19 @@ export const GRAMMAR_KEEP_CASES: readonly KeepCase[] = ALL_GRAMMAR_KEEP_CASES.fi
 
 /** #64（AO-029）で扱う入力。名前・入力・base main の出力（単体・返却境界）。 */
 export const CLI_DEFERRED_CASES: ReadonlyArray<{ name: string; input: string; unit: string; boundary: string }> = [
-  ...ALL_GRAMMAR_CASES.filter((c) => DEFERRED.has(c.input)).map((c) => ({ name: `[${c.area}] ${c.name}`, input: c.input })),
-  ...ALL_GRAMMAR_KEEP_CASES.filter((c) => DEFERRED.has(c.input)).map((c) => ({ name: `[keep] ${c.name}`, input: c.input })),
+  ...ALL_GRAMMAR_CASES.filter((c) => CLI_DEFERRED.has(c.input)).map((c) => ({ name: `[${c.area}] ${c.name}`, input: c.input })),
+  ...ALL_GRAMMAR_KEEP_CASES.filter((c) => CLI_DEFERRED.has(c.input)).map((c) => ({ name: `[keep] ${c.name}`, input: c.input })),
   ...CLI_DEFERRED_EXTRA_INPUTS.map(([name, input]) => ({ name: `[出力の固定] ${name}`, input })),
 ].map((c) => ({ ...c, unit: CLI_DEFERRED_MAIN_OUTPUTS[c.input]?.unit ?? '', boundary: CLI_DEFERRED_MAIN_OUTPUTS[c.input]?.boundary ?? '' }));
+
+/**
+ * 行をまたぐ値（独立レビュー R10 の親の裁定。AO-027 の範囲は行末を越えない）の入力。名前・入力・base main の出力（単体・返却境界。main と異なる入力は、この PR の出力）。
+ * #64（AO-029）で行をまたぐ値の文法を扱うときに、正しい期待値へ置き換える。
+ */
+export const MULTILINE_DEFERRED_CASES: ReadonlyArray<{ name: string; input: string; unit: string; boundary: string }> = [
+  ...ALL_GRAMMAR_CASES.filter((c) => MULTILINE_DEFERRED_MAIN_OUTPUTS[c.input] !== undefined).map((c) => ({ name: `[${c.area}] ${c.name}`, input: c.input })),
+  ...ALL_KEY_SCHEME_CONTINUATION_CASES.filter((c) => MULTILINE_DEFERRED_MAIN_OUTPUTS[c.input] !== undefined).map((c) => ({ name: `[${c.area}] ${c.name}`, input: c.input })),
+  ...ALL_GRAMMAR_KEEP_CASES.filter((c) => MULTILINE_DEFERRED_MAIN_OUTPUTS[c.input] !== undefined).map((c) => ({ name: `[keep] ${c.name}`, input: c.input })),
+].map((c) => ({ ...c, unit: MULTILINE_DEFERRED_MAIN_OUTPUTS[c.input]?.unit ?? '', boundary: MULTILINE_DEFERRED_MAIN_OUTPUTS[c.input]?.boundary ?? '' }));
 
 export { jsonEscaped };

@@ -41,7 +41,7 @@ import { pathToFileURL } from 'node:url';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict' | 'overRedactAssign' | 'overRedactUnclosedQuote';
+type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict' | 'overRedactAssign' | 'aoCrossesLine';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -323,6 +323,17 @@ const jwtPemPart: PartFactory = (rng, bank) => {
 
 /** 文法の部品。`abs` は、この部品が単独で現れたとき、出力に残ってはならない断片。`wrapSafe` は、JSON 文字列化（0〜2 段）で包んでも `abs` が成り立つか。 */
 /** `shell` は、AO-029（#64）へ移した、コマンドライン引数のシェル文法の部品（絶対判定の対象から外す。`--key=value` の `=` 代入や、`x-token=` のような名前は対象のまま）。 */
+/**
+ * 値の目印が、部品の先頭の行より後の行にあるか（行をまたぐ値）。AO-027 の範囲は行末を越えない（独立レビュー R10 の裁定）ので、行をまたぐ値は #64（AO-029）で扱い、
+ * この実装が base main と同じ（`leak` で比べる）であればよい。絶対判定（`absLeak`）の対象から外す。
+ */
+function valueOnLaterLine(piece: { text: string; abs: string[] }): boolean {
+  return piece.abs.some((fragment) => {
+    const at = piece.text.indexOf(fragment);
+    return at !== -1 && /[\r\n]/.test(piece.text.slice(0, at));
+  });
+}
+
 type GrammarPiece = { text: string; abs: string[]; wrapSafe: boolean; keeps?: string[]; shell?: boolean };
 type GrammarFactory = (rng: Rng, bank: CanaryBank) => GrammarPiece;
 
@@ -610,7 +621,7 @@ function generate(rng: Rng): Sample {
     const prefix = pick(rng, ['', '', 'cmd ', '\n', '  ']);
     const suffix = pick(rng, ['', '', ' tail', '\nnext line']);
     const parts = [`${prefix}${piece.text}${suffix}`];
-    return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: piece.shell === true ? [] : piece.abs, keeps: piece.keeps ?? [] };
+    return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: piece.shell === true || valueOnLaterLine(piece) ? [] : piece.abs, keeps: piece.keeps ?? [] };
   }
   // 5 件に 1 件は、文法の部品を 2〜4 個、行（改行）で区切って並べる。行をまたぐ引用符の対応づけは、同じ行の引用符の偶奇には影響しないので、各部品の `abs` は並べても成り立つ
   // （複合入力でも、秘密値と確定できる断片を絶対判定する。比較元と同じ漏れを、差分判定が見逃さない。独立レビュー R1 の M1）
@@ -625,7 +636,7 @@ function generate(rng: Rng): Sample {
       tags: bank.tags,
       extraFragments: bank.extraFragments,
       names: pieces.map((f) => f.name),
-      abs: made.flatMap((m) => (m.shell === true ? [] : m.abs)),
+      abs: made.flatMap((m) => (m.shell === true || valueOnLaterLine(m) ? [] : m.abs)),
       // 伏せすぎの判定は、部品を 1 つだけ置く入力に限る（複合入力では、ほかの部品の引用符が奇数個になる形が、あとの目印を伏せるのは比較元との差の対象ではない）
       keeps: [],
     };
@@ -699,36 +710,10 @@ const CLI_EQUALS_FLAG = /--?[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_
 /** 秘密キーの名前のコマンドライン引数（空白形・`=` 形）を含む入力か。 */
 const CLI_FLAG_IN_INPUT = /(?:^|[^A-Za-z0-9_-])--?[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_-]?key|credential|authorization|cookie|pwd)[=\s\u0085\u00a0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]/i;
 
-/** 行に、閉じていない引用符（エスケープされていない `"` または `'` が奇数個）があるか。 */
-function hasUnclosedQuote(line: string): boolean {
-  let doubles = 0;
-  let singles = 0;
-  for (let i = 0; i < line.length; i += 1) {
-    if (line[i] === '\\') {
-      i += 1;
-      continue;
-    }
-    if (line[i] === '"') doubles += 1;
-    else if (line[i] === "'") singles += 1;
-  }
-  return doubles % 2 === 1 || singles % 2 === 1;
-}
-
-/**
- * 閉じない引用の継続（`unclosedQuoteContinuation`。親の裁定。R9。R1 の設計として許容する、初回から次の行を取り込む形）: 目印の行の**前の行**に閉じていない引用符があり、
- * 目印の行が、インデント付きの語だけの行（代入の行を除く）、または引用符で始まる行。機械的な条件で、行の形以外には依存しない。
- */
-function isUnclosedQuoteContinuation(input: string, fragment: string): boolean {
-  const lines = input.split(/\r?\n/);
-  const at = lines.findIndex((line) => line.includes(fragment));
-  if (at <= 0) return false;
-  const line = lines[at] ?? '';
-  const indentedWordLine = /^[ \t]+\S+[ \t]*$/.test(line) && !/^[ \t]*[A-Za-z_][A-Za-z0-9_.-]*=[^=\s]/.test(line);
-  return hasUnclosedQuote(lines[at - 1] ?? '') && (indentedWordLine || /^["']/.test(line));
-}
-
 /** この実装の、経路ごとの 1 回分の適用（`overRedactConflict` の判定に使う）。 */
 let subjectPass: RedactFn | undefined;
+/** AO-027 の規則だけの 1 回分（不変条件 `aoCrossesLine` の判定に使う）。 */
+let aoPass: RedactFn | undefined;
 
 function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' | 'abs' | 'keeps'>, reference: RedactFn, subject: RedactFn): { kinds: FailureKind[]; leakFragments: number; improvedFragments: number } {
   const refOut = reference(input);
@@ -764,18 +749,24 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   // 伏せすぎ: 秘密値ではない目印（コード・JSON の文字列のあとの次の引数・兄弟のキー・次の行）が、比較元では残るのに、この実装で消えた入力
   const lostKeeps = sample.keeps.filter((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, sample.abs));
   if (lostKeeps.length > 0) {
-    // 両立しない系統（親の裁定。dispatch.md の R6・R7・R8 節）: base main 自身が `K=[REDACTED]` + 改行 + 継続行を、行の形によらず伏せる。
-    // 許容の定義は、形ではなく機械的な条件: **消えた次の行は、この実装の 1 回目の出力に残っていて、その 1 回目の出力に比較元（base main。返却境界では base の返却境界の処理）をかけると消える**。
-    // 条件を満たすものは、行の形で `overRedactConflict`（語だけの行。行末まで一致）と `overRedactAssign`（それ以外。代入の行など）に分けて数える（どちらも失敗にしない）。
-    // 条件を満たさない消失は、従来どおり失敗（`overRedact`）。
+    // 両立しない系統（親の裁定。dispatch.md の R6・R7・R8・R10 節）: base main 自身が `K=[REDACTED]` + 改行 + 継続行を、行の形によらず伏せる。
+    // 許容の定義は、形ではなく機械的な条件を**目印ごとに**判定する（R10 の L2）: **消えた次の行は、この実装の 1 回目の出力に残っていて、その 1 回目の出力に比較元（base main。返却境界では base の返却境界の処理）をかけると消える**。
+    // 条件を満たす目印は、行の形で `overRedactConflict`（語だけの行。行末まで一致）と `overRedactAssign`（それ以外。代入の行など）に分けて数える（どちらも失敗にしない）。
+    // 条件を満たさない目印が 1 つでもあれば、失敗（`overRedact`）。AO-027 の範囲は行末を越えない（R10）ので、初回から次の行を取り込む消失は起きない。
     const firstPass = subjectPass?.(input) ?? '';
-    // 条件: (1) この実装の 1 回目の出力に目印が残っている（初回で消えたものは失敗。R9 の M1）、(2) その 1 回目の出力に比較元をかけると消える
-    const forced = lostKeeps.every((fragment) => firstPass.includes(fragment)) && !lostKeeps.some((fragment) => reference(firstPass).includes(fragment));
     const lineEnd = '(?=\\r?\\n|$)';
-    const bare = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}${lineEnd}`).test(firstPass));
-    // 閉じない引用の継続（裁定済み。R9）は、別に数える（終了コードに含めない）。条件から外れる消失は、従来どおり上の判定
-    const unclosedQuote = lostKeeps.every((fragment) => isUnclosedQuoteContinuation(input, fragment));
-    kinds.push(unclosedQuote ? 'overRedactUnclosedQuote' : !forced ? 'overRedact' : bare ? 'overRedactConflict' : 'overRedactAssign');
+    const found = new Set<FailureKind>();
+    for (const fragment of lostKeeps) {
+      const forced = firstPass.includes(fragment) && !reference(firstPass).includes(fragment);
+      const bare = new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}${lineEnd}`).test(firstPass);
+      found.add(!forced ? 'overRedact' : bare ? 'overRedactConflict' : 'overRedactAssign');
+    }
+    for (const kind of found) kinds.push(kind);
+  }
+  // 不変条件（R10）: AO-027 の範囲は行末を越えない。AO-027 の規則だけの 1 回分の出力で、改行の数が変わらない（PEM は先頭で別に置換するので除く）
+  if (aoPass !== undefined && !input.includes('-----BEGIN')) {
+    const breaks = (text: string): number => (text.match(/[\r\n]/g) ?? []).length;
+    if (breaks(aoPass(input)) !== breaks(input)) kinds.push('aoCrossesLine');
   }
   return { kinds, leakFragments, improvedFragments };
 }
@@ -890,8 +881,9 @@ async function main(): Promise<void> {
   const subject: RedactFn = boundary
     ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
+  aoPass = ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactAoPass: RedactFn }).redactAoPass;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0, overRedactAssign: 0, overRedactUnclosedQuote: 0 };
+  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0, overRedactAssign: 0, aoCrossesLine: 0 };
   let improved = 0;
   // コマンドライン引数（秘密キーの名前のフラグ）を含む入力のうち、この実装と比較元の出力が異なる件数（改善でも退行でもなく「差」。AO-029 まで、コマンドライン引数の読みは比較元と同じ）
   let cliDiff = 0;
@@ -950,11 +942,11 @@ async function main(): Promise<void> {
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedactAssign: counts.overRedactAssign, overRedactUnclosedQuote: counts.overRedactUnclosedQuote, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedactAssign: counts.overRedactAssign, aoCrossesLine: counts.aoCrossesLine, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
   for (const input of cliEqExamples) console.log(`cliEqDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
   for (const input of cliDiffExamples) console.log(`cliDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
-  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact === 0 ? 0 : 1;
+  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact + counts.aoCrossesLine === 0 ? 0 : 1;
 }
 
 await main();

@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { redactReturnedText } from '../../src/core/orchestrator/dag-runner.ts';
 import { redactText, redactTextPass } from '../../src/core/redaction/redact.ts';
-import { CLI_DEFERRED_CASES, GRAMMAR_CASES, GRAMMAR_KEEP_CASES, KEY_SCHEME_CONTINUATION_CASES } from './redaction-value-grammar-cases.ts';
+import { CLI_DEFERRED_CASES, MULTILINE_DEFERRED_CASES, GRAMMAR_CASES, GRAMMAR_KEEP_CASES, KEY_SCHEME_CONTINUATION_CASES } from './redaction-value-grammar-cases.ts';
 
 /** 完全な伏せ字。これを除いたあとに伏せ字の断片が残っていれば、後続の規則で分断されたとみなす。 */
 const COMPLETE_MARKER = /\[REDACTED(?::(?:API_KEY|EMAIL|JWT|PRIVATE_KEY|UUID|HEX))?\]|<HOME>/g;
@@ -165,4 +165,18 @@ describe('AO-027: コマンドライン引数の値の文法は #64（AO-029）�
       assert.equal(redactReturnedText(c.input), c.boundary, `返却境界: ${JSON.stringify(c.input)}`);
     });
   }
+});
+
+describe('AO-027 R10: 行をまたぐ値は #64（AO-029）で扱う。AO-027 の範囲は行末を越えないので、出力は base main と同じ（既知の取りこぼしを現状に固定する。漏れが正しいという主張ではない）', () => {
+  for (const c of MULTILINE_DEFERRED_CASES) {
+    it(`#64: ${c.name}`, () => {
+      assert.equal(redactText(c.input), c.unit, `redactText: ${JSON.stringify(c.input)}`);
+      assert.equal(redactReturnedText(c.input), c.boundary, `返却境界: ${JSON.stringify(c.input)}`);
+    });
+  }
+
+  it('件数: 行をまたぐ入力として移管した入力は、すべて改行を含む', () => {
+    assert.ok(MULTILINE_DEFERRED_CASES.length >= 90, String(MULTILINE_DEFERRED_CASES.length));
+    for (const c of MULTILINE_DEFERRED_CASES) assert.ok(/[\r\n]/.test(c.input), c.name);
+  });
 });

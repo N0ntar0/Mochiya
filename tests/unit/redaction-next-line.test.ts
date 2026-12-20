@@ -44,38 +44,12 @@ const forcedByBase = (firstPass: (input: string) => string, base: (text: string)
 };
 const baseUnit = (text: string): string => legacyRedactText(text);
 const baseBoundary = (text: string): string => legacyRedactReturnedTracked(text).output;
-/**
- * 閉じない引用の継続（`unclosedQuoteContinuation`。親の裁定。R9）: R1 の設計として許容する、初回から次の行を取り込む形。閉じていない引用符を含む値は、行をまたいで続く可能性があり、
- * 漏れを防ぐ側を優先する。機械的な条件: **値の行に閉じていない引用符（エスケープされていない `"` または `\'` が奇数個）があり、かつ次の行が、インデント付きの語だけの行（代入の行を除く）、または引用符で始まる行**。
- * 黙って除外せず、許容する形として明示的に固定し、件数を経路ごとに固定する（将来この範囲が広がったら、件数が変わって気づく）。
- */
-const hasUnclosedQuote = (line: string): boolean => {
-  let doubles = 0;
-  let singles = 0;
-  for (let i = 0; i < line.length; i += 1) {
-    if (line[i] === '\\') {
-      i += 1;
-      continue;
-    }
-    if (line[i] === '"') doubles += 1;
-    else if (line[i] === "'") singles += 1;
-  }
-  return doubles % 2 === 1 || singles % 2 === 1;
-};
-const unclosedQuoteContinuation = (input: string): boolean => {
-  const [first = '', next = ''] = input.split(/\r?\n/);
-  const indentedWordLine = /^[ \t]+\S+[ \t]*$/.test(next) && !/^[ \t]*[A-Za-z_][A-Za-z0-9_.-]*=[^=\s]/.test(next);
-  return hasUnclosedQuote(first) && (indentedWordLine || /^["']/.test(next));
-};
 /** 経路ごとの、base main より多く消える入力の数（フィクスチャの組み合わせの中）。増えたら、base main より多く消える入力が増えている。 */
-const KNOWN_LOST_UNIT = 82;
-const KNOWN_LOST_BOUNDARY = 42;
-/** そのうち、閉じない引用の継続（`unclosedQuoteContinuation`）の件数。 */
-const KNOWN_UNCLOSED_UNIT = 18;
-const KNOWN_UNCLOSED_BOUNDARY = 18;
-/** 残りのうち、語だけの行（`overRedactConflict`）の件数。その残りが代入の行（`overRedactAssign`）。 */
-const KNOWN_BARE_UNIT = 26;
-const KNOWN_BARE_BOUNDARY = 10;
+const KNOWN_LOST_UNIT = 76;
+const KNOWN_LOST_BOUNDARY = 28;
+/** そのうち、語だけの行（`overRedactConflict`）の件数。残りが代入の行（`overRedactAssign`）。 */
+const KNOWN_BARE_UNIT = 38;
+const KNOWN_BARE_BOUNDARY = 14;
 
 describe('AO-027 R6: 次の行を base main より多く伏せない', () => {
   it('組み合わせの数がフィクスチャと一致する', () => {
@@ -85,25 +59,19 @@ describe('AO-027 R6: 次の行を base main より多く伏せない', () => {
 
   it('redactText: base main が次の行の目印を残す入力で、この実装も残す（base main より多く消えた件数が 0）', () => {
     const lost = INPUTS.filter((input, k) => NEXT_LINE_MAIN_KEEPS_UNIT[k] === '1' && !redactText(input).includes('KEEP'));
-    const unclosed = lost.filter(unclosedQuoteContinuation);
-    assert.equal(unclosed.length, KNOWN_UNCLOSED_UNIT, `閉じない引用の継続（unclosedQuoteContinuation）の数: ${unclosed.length}`);
-    const rest = lost.filter((input) => !unclosedQuoteContinuation(input));
-    assert.deepEqual(rest.filter((input) => !forcedByBase(redactTextPass, baseUnit, input)), [], '消えた次の行は、閉じない引用の継続でなければ、1 回目に残り、base main をかけると消えるものだけ');
-    const bare = rest.filter((input) => isConflictUnit(input)).length;
+    assert.deepEqual(lost.filter((input) => !forcedByBase(redactTextPass, baseUnit, input)), [], '消えた次の行は、1 回目に残り、base main をかけると消えるものだけ');
+    const bare = lost.filter((input) => isConflictUnit(input)).length;
     assert.equal(bare, KNOWN_BARE_UNIT, `語だけの行（overRedactConflict）の数: ${bare}`);
-    assert.equal(rest.length - bare, KNOWN_LOST_UNIT - KNOWN_UNCLOSED_UNIT - KNOWN_BARE_UNIT, `代入の行など（overRedactAssign）の数: ${rest.length - bare}`);
+    assert.equal(lost.length - bare, KNOWN_LOST_UNIT - KNOWN_BARE_UNIT, `代入の行など（overRedactAssign）の数: ${lost.length - bare}`);
     assert.equal(lost.length, KNOWN_LOST_UNIT, `base main より多く消える入力の数（redactText）: ${lost.length}`);
   });
 
   it('返却境界: base main が次の行の目印を残す入力で、この実装も残す', () => {
     const lost = INPUTS.filter((input, k) => NEXT_LINE_MAIN_KEEPS_BOUNDARY[k] === '1' && !redactReturnedText(input).includes('KEEP'));
-    const unclosed = lost.filter(unclosedQuoteContinuation);
-    assert.equal(unclosed.length, KNOWN_UNCLOSED_BOUNDARY, `閉じない引用の継続（unclosedQuoteContinuation）の数: ${unclosed.length}`);
-    const rest = lost.filter((input) => !unclosedQuoteContinuation(input));
-    assert.deepEqual(rest.filter((input) => !forcedByBase(redactReturnedTextPass, baseBoundary, input)), [], '消えた次の行は、閉じない引用の継続でなければ、1 回目に残り、base main をかけると消えるものだけ');
-    const bare = rest.filter((input) => isConflictBoundary(input)).length;
+    assert.deepEqual(lost.filter((input) => !forcedByBase(redactReturnedTextPass, baseBoundary, input)), [], '消えた次の行は、1 回目に残り、base main をかけると消えるものだけ');
+    const bare = lost.filter((input) => isConflictBoundary(input)).length;
     assert.equal(bare, KNOWN_BARE_BOUNDARY, `語だけの行（overRedactConflict）の数: ${bare}`);
-    assert.equal(rest.length - bare, KNOWN_LOST_BOUNDARY - KNOWN_UNCLOSED_BOUNDARY - KNOWN_BARE_BOUNDARY, `代入の行など（overRedactAssign）の数: ${rest.length - bare}`);
+    assert.equal(lost.length - bare, KNOWN_LOST_BOUNDARY - KNOWN_BARE_BOUNDARY, `代入の行など（overRedactAssign）の数: ${lost.length - bare}`);
     assert.equal(lost.length, KNOWN_LOST_BOUNDARY, `base main より多く消える入力の数（返却境界）: ${lost.length}`);
   });
 

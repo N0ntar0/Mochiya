@@ -41,7 +41,7 @@ describe('AO-027 R8: 返却境界の語の判定（base の判定 ∪ AO-027 だ
   });
 
   it('R9 の M3: JWT に似た普通のファイル名・単語（`ewk` / `ewo` / `ew0` / `eyA` を含む）は、返却境界で伏せない', () => {
-    for (const name of ['renewkeyring.config.json', 'renewkeyring.config.ts', 'ewkeyring.config.json', 'src/renewkeyring.config.json', 'newKeyStore.eyAbcdef.ghi.json', 'crewoperator.settings.yaml', 'renew0token.config.local', 'docs/renewkeyring.config.md']) {
+    for (const name of ['renewkeyring.config.json', 'renewkeyring.config.ts', 'ewkeyring.config.json', 'src/renewkeyring.config.json', 'newKeyStore.eyAbcdef.ghi.json', 'crewoperator.settings.yaml', 'renew0token.config.local', 'docs/renewkeyring.config.md', '"renewkeyring.config.json"', 'renewkeyring.config.json:42', 'renewkeyring.config.json:42:7', 'renewkeyring.config.json,', '(renewkeyring.config.json).', "'renewkeyring.config.ts';"]) {
       assert.equal(redactReturnedText(name), name, name);
       assert.equal(hasEmbeddedSecret(name), false, name);
     }

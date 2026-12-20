@@ -37,6 +37,8 @@ const INPUTS: ReadonlyArray<readonly [string, string, Kind]> = [
   ['kv', 'level=info msg="request done" api_key=AAAABBBBCCCC user=alice\n'.repeat(70_000), 'normal'],
   // base が検出しない JSON 空白入りの JWT（AO-027 が新たに検出する形式）が密に並ぶ入力（密な入力の扱い。AO-004 §4.7: 2 乗にならない・base の 4.0 倍以内・3 MB あたり 500 ms 未満）
   ['jwt-ws (eyA/ewk/ewo/ew0, dense)', ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ'].map((h) => `${h}.eyJhIjoxfQ.SIGNATURE0123456789 `).join('').repeat(27_500), 'new'],
+  // 短い JSON 空白入りの JWT（ペイロード `e30`・署名なし）が密に並ぶ入力（R10 の M3）
+  ['jwt-ws short (eyA….e30. , dense)', 'eyAiYWxnIjoibm9uZSJ9.e30. '.repeat(115_000), 'new'],
   ['jwt-like file names', Array.from({ length: 60_000 }, (_, i) => `src/renewkeyring${i}.config.json`).join('\n'), 'normal'],
   ['dense', ('token=abcdefghij1234 password: "hello world" Bear' + 'er abcdefgh\n').repeat(60_000), 'dense'],
   ['dense (token= 350k lines)', Array.from({ length: 350_000 }, (_, i) => `token=abcdef${i}`).join('\n'), 'dense'],

@@ -110,12 +110,6 @@ const GAP_CLASS = '[ \\t\\v\\f\\u0085\\u00a0\\u1680\\u180e\\u2000-\\u200d\\u2028
  * 直前に英数字が付いた形（`buildBearer demo`）も対象にするため語境界は要求しない（過剰な伏せ字化は許容する）。
  */
 const AUTH_SCHEME_WORD = new RegExp(`(bearer|basic|token)(${GAP_CLASS}+)`, 'gi');
-/**
- * 未引用の値が、改行で折り返された継続トークン（行末まで）を伴う場合の続き。スキーム・秘密キーの未引用の値に使う。
- * **独立した `key=value` の代入の行（`    name=KEEP`）は、継続行としない**（AO-027 独立レビュー R6。base main〔`legacy-redact.ts`〕は取り込むが、この実装が base より長く読んだ値の後ろの行を、base より多く伏せない）。
- * `dGVzdA==` のような折り返された base64 の末尾（`=` の直後が `=`）は、代入ではなく継続行。
- */
-const VALUE_CONTINUATION = /(?:\r?\n[ \t]+(?![A-Za-z_][A-Za-z0-9_.-]*=[^=\s])[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*/y;
 
 /**
  * 既知のトークン形式。接頭辞が固有のものは直前の文字を条件にしない（`build_ghp_…` のように英数字が直接付いた形も伏せる）。
@@ -181,11 +175,6 @@ type SecretRange = {
   closer?: QuoteCloser;
   /** 引用区画を連結する前の値の終端（先頭の引用区画の終端、または最初の引用符の手前）。ほかの範囲の閉じ引用符を覆うかどうかは、連結した語の終端ではなくこの位置で決める（旧実装と同じ。`settleRanges`）。 */
   core?: number;
-  /**
-   * 値の規則（`plain` / `mask`）の範囲に限る。`false` なら、統合後の範囲の終端で、折り返し継続行を取り込まない（`extendMergedContinuation`）。引用符で始まる値（`password=""`・`Bearer ''`）と、
-   * コマンドライン引数の値（base main と同じ読みで、継続行を取り込まない）は、継続行を取り込まない。統合した範囲は、値の規則の範囲がすべて `false` のときだけ `false`（未指定は取り込んでよい）。
-   */
-  cont?: boolean;
 };
 
 /**
@@ -283,12 +272,50 @@ function isJwtHeaderStart(first: number, second: number, third: number): boolean
   return second === 119 /* w */ && (third === 107 /* k */ || third === 111 /* o */ || third === 48 /* 0 */);
 }
 
+/** 先頭の 3 文字（`isJwtHeaderStart` を満たす）が、JSON の空白を挟む形（`eyA` / `ewk` / `ewo` / `ew0`）か。`ey[IJKL]` は、base main の範囲が同じ判定で集める。 */
+function isJwtWhitespaceHeaderStart(second: number, third: number): boolean {
+  return second === 119 /* w */ || third === 65 /* A */;
+}
+
+/** base64url の文字 → 6 ビットの値（それ以外は -1）。 */
+const BASE64URL_VALUE = (() => {
+  const table = new Int8Array(128).fill(-1);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  for (let i = 0; i < alphabet.length; i += 1) table[alphabet.charCodeAt(i)] = i;
+  return table;
+})();
+/** `decodeBase64UrlRun` が使い回す出力の領域（呼出しごとに領域を作らない。判定のあいだだけ使う）。 */
+const BASE64URL_SCRATCH = new Uint8Array(JWT_HEADER_PROBE);
+
+/**
+ * base64url の文字だけの文字列 `probe`（長さ ≤ `JWT_HEADER_PROBE`）を、バイト列へデコードする（`Buffer.from(probe, 'base64url')` と同じ結果。末尾の端数のビットは捨てる）。
+ * 密に並ぶ JWT で、判定のたびに `Buffer` を作る費用を避けるため、使い回す領域へ書く（返す値は次の呼出しまで有効）。
+ */
+function decodeBase64UrlRun(probe: string): Uint8Array {
+  let bits = 0;
+  let acc = 0;
+  let length = 0;
+  for (let i = 0; i < probe.length; i += 1) {
+    const value = BASE64URL_VALUE[probe.charCodeAt(i)] ?? -1;
+    if (value === -1) break;
+    acc = (acc << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      BASE64URL_SCRATCH[length] = (acc >> bits) & 0xff;
+      length += 1;
+      acc &= (1 << bits) - 1;
+    }
+  }
+  return BASE64URL_SCRATCH.subarray(0, length);
+}
+
 /** `text[start..end)` が JWT ヘッダー（`ey[IJKLA]` / `ew[ko0]` + base64url で、デコードすると JSON オブジェクトの最初の文字列キーで始まる）か。 */
 function isJwtHeader(text: string, start: number, end: number): boolean {
   if (end - start < 3 + 4) return false;
   const truncated = end - start > JWT_HEADER_PROBE;
   const probe = text.slice(start, truncated ? start + JWT_HEADER_PROBE : end);
-  return isJwtHeaderPrefix(Buffer.from(probe, 'base64url'), truncated);
+  return isJwtHeaderPrefix(decodeBase64UrlRun(probe), truncated);
 }
 
 /**
@@ -298,7 +325,7 @@ function isJwtHeader(text: string, start: number, end: number): boolean {
  * 一致したあとも次の区画から検査を続ける（署名の区画が次の JWT のヘッダーを兼ねる `JWT1.JWT2…` の連なりの断片を残さない）。
  * 重なる候補は、呼び出し側が範囲統合で 1 つにまとめる。
  */
-function collectJwtRanges(text: string, ranges: TokenRange[]): void {
+function collectJwtRanges(text: string, ranges: TokenRange[], whitespaceOnly = false): void {
   const n = text.length;
   const segmentEnd = (from: number): number => {
     let i = from;
@@ -319,12 +346,45 @@ function collectJwtRanges(text: string, ranges: TokenRange[]): void {
       if (payloadEnd - payloadStart >= 3 && text.charCodeAt(payloadEnd) === 46) {
         let found = -1;
         for (let p = i; p + 2 < headEnd && found === -1; p += 1) {
-          if (isJwtHeaderStart(text.charCodeAt(p), text.charCodeAt(p + 1), text.charCodeAt(p + 2)) && isJwtHeader(text, p, headEnd)) found = p;
+          if (isJwtHeaderStart(text.charCodeAt(p), text.charCodeAt(p + 1), text.charCodeAt(p + 2)) && (!whitespaceOnly || isJwtWhitespaceHeaderStart(text.charCodeAt(p + 1), text.charCodeAt(p + 2))) && isJwtHeader(text, p, headEnd)) found = p;
         }
         if (found !== -1) ranges.push({ start: found, end: segmentEnd(payloadEnd + 1), kind: 'jwt' });
       }
     }
     i = headEnd;
+  }
+}
+
+/**
+ * `collectJwtRanges(text, ranges, true)` と同じ範囲を、先頭の 3 文字（`eyA` / `ewk` / `ewo` / `ew0`）が現れる位置へ正規表現で飛んで集める（AO-027 独立レビュー R10 の M3。
+ * JSON 空白入りの JWT が密に並ぶ入力で、全文字を 1 つずつ走査する費用を、候補の位置の周りだけにする）。区画の端は、候補の位置から前後に読む。
+ */
+function collectWhitespaceJwtRanges(text: string, ranges: TokenRange[]): void {
+  const n = text.length;
+  const segmentEnd = (from: number): number => {
+    let i = from;
+    while (i < n && isBase64UrlCode(text.charCodeAt(i))) i += 1;
+    return i;
+  };
+  const candidate = /eyA|ew[ko0]/g;
+  let from = 0;
+  while (from < n) {
+    candidate.lastIndex = from;
+    const match = candidate.exec(text);
+    if (match === null) return;
+    const headEnd = segmentEnd(match.index);
+    if (text.charCodeAt(headEnd) === 46) {
+      const payloadStart = headEnd + 1;
+      const payloadEnd = segmentEnd(payloadStart);
+      if (payloadEnd - payloadStart >= 3 && text.charCodeAt(payloadEnd) === 46) {
+        let found = -1;
+        for (let p = match.index; p + 2 < headEnd && found === -1; p += 1) {
+          if (isJwtHeaderStart(text.charCodeAt(p), text.charCodeAt(p + 1), text.charCodeAt(p + 2)) && isJwtWhitespaceHeaderStart(text.charCodeAt(p + 1), text.charCodeAt(p + 2)) && isJwtHeader(text, p, headEnd)) found = p;
+        }
+        if (found !== -1) ranges.push({ start: found, end: segmentEnd(payloadEnd + 1), kind: 'jwt' });
+      }
+    }
+    from = headEnd;
   }
 }
 
@@ -621,7 +681,7 @@ function startsEscapeLetterKey(text: string, i: number, escEnd: number): boolean
 const emptyQuotePairs = new WeakMap<SecretRange[], Map<number, number>>();
 
 /** 範囲を追加する。値全体がすでに `[REDACTED]` なら（置換しても変わらないため）追加しない。 */
-function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core' | 'cont'>): void {
+function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core'>): void {
   // 引用符で始まらない値の末尾の空の引用（`abc""` の `""`）は、秘密を含まないので伏せない（伏せ字の直後に空の引用が残る。`[REDACTED]` + 改行 + 語の行を、2 回目の適用が継続行として伏せない。R7 の M1）
   const first = text.charCodeAt(start);
   if (!plain && first !== 34 && first !== 39 && first !== 92) {
@@ -638,7 +698,7 @@ function pushRange(ranges: SecretRange[], text: string, start: number, end: numb
   }
   if (end < start || isFullyRedactedRange(text, start, end)) return;
   // 形の同じオブジェクトを作る（スプレッドで形が分かれると、数百万の範囲で遅い）
-  ranges.push({ start, end, kind: plain ? 'plain' : 'mask', closer: extra?.closer, core: extra?.core, cont: extra?.cont });
+  ranges.push({ start, end, kind: plain ? 'plain' : 'mask', closer: extra?.closer, core: extra?.core });
 }
 
 /** 引用符（`"` / `'` / `\"`）で始まり、同じ引用符で閉じた値 `[start, end)` の閉じ引用符。そうでなければ undefined。 */
@@ -683,6 +743,8 @@ function trailingQuoteCloser(text: string, start: number, end: number): QuoteClo
 
 /** 同じ範囲の種別が並ぶときに先に読む順（`jwt` を `api-key` より先に）。 */
 const KIND_ORDER: readonly RangeKind[] = ['plain', 'mask', 'home', 'jwt', 'api-key', 'email', 'uuid', 'hex', 'word'];
+/** 種別 → `KIND_ORDER` の位置（整列の比較で `indexOf` を繰り返さない。同じ開始・終端の範囲が多数ある入力で遅くなる）。 */
+const KIND_POSITION = Object.fromEntries(KIND_ORDER.map((kind, index) => [kind, index])) as Record<RangeKind, number>;
 
 /** 範囲を統合するときの優先順位。値の規則（`plain` > `mask`）、ホームパスの順で、トークン・メールアドレスの種別に勝つ（ユーザー名にトークン・メールが入る形は `<HOME>`）。 */
 function kindRank(kind: RangeKind): number {
@@ -698,44 +760,23 @@ function kindRank(kind: RangeKind): number {
 function mergeSecretRanges(ranges: SecretRange[]): SecretRange[] {
   if (ranges.length === 0) return [];
   const leadOrder = (r: SecretRange): number => (r.kind === 'word' ? 3 : r.kind === 'uuid' || r.kind === 'hex' ? 2 : r.kind === 'email' ? 1 : 0);
-  ranges.sort((a, b) => a.start - b.start || leadOrder(a) - leadOrder(b) || b.end - a.end || KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind));
+  ranges.sort((a, b) => a.start - b.start || leadOrder(a) - leadOrder(b) || b.end - a.end || KIND_POSITION[a.kind] - KIND_POSITION[b.kind]);
   const merged: SecretRange[] = [];
-  // 値の規則（`plain` / `mask`）の範囲の数と、そのうち継続行を取り込まない（`cont === false`）範囲の数
-  let valueRanges = 0;
-  let suppressed = 0;
-  const settle = (r: SecretRange): SecretRange => {
-    r.cont = valueRanges > 0 && valueRanges === suppressed ? false : undefined;
-    return r;
-  };
   let current = { ...ranges[0]! };
   let leadKind = current.kind;
-  if (current.kind === 'plain' || current.kind === 'mask') {
-    valueRanges = 1;
-    suppressed = current.cont === false ? 1 : 0;
-  }
   for (let k = 1; k < ranges.length; k += 1) {
     const range = ranges[k]!;
     if (range.start <= current.end) {
       const rank = kindRank(range.kind);
       if (rank > kindRank(leadKind)) leadKind = range.kind;
       current = { start: current.start, end: Math.max(current.end, range.end), kind: leadKind };
-      if (range.kind === 'plain' || range.kind === 'mask') {
-        valueRanges += 1;
-        if (range.cont === false) suppressed += 1;
-      }
       continue;
     }
-    merged.push(settle(current));
+    merged.push(current);
     current = { ...range };
     leadKind = current.kind;
-    valueRanges = 0;
-    suppressed = 0;
-    if (current.kind === 'plain' || current.kind === 'mask') {
-      valueRanges = 1;
-      suppressed = current.cont === false ? 1 : 0;
-    }
   }
-  merged.push(settle(current));
+  merged.push(current);
   return merged;
 }
 
@@ -782,31 +823,8 @@ function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange
 }
 
 /** 統合した範囲を一括で置換する。 */
-/**
- * 統合した値の範囲（`plain` / `mask`）が行末で終わるとき、続く折り返し継続行（行頭が空白で、4 文字以上の語だけの行）も含める（AO-027）。
- * 継続行は、値ごとの範囲の終端で判定すると、統合したあとの終端（`secret":bearer token:""` の `token:` と `""` のように、別の規則が集めた隣り合う範囲）では判定されず、
- * 1 回目で伏せたあとにスキームの文脈が消えて、継続行が残る。空でない引用値で終わる範囲は、継続行を伴わない（`extend` と同じ）。
- */
-function extendMergedContinuation(text: string, merged: SecretRange[]): SecretRange[] {
-  let changed = false;
-  for (const range of merged) {
-    if ((range.kind !== 'plain' && range.kind !== 'mask') || range.cont === false) continue;
-    const next = text.charCodeAt(range.end);
-    if (next !== 10 && next !== 13) continue;
-    // 空でない引用値で終わる範囲（`password="abc"`。範囲が語（返却境界）や、キーを含んで始まっていてもよい）は、継続行を伴わない。空の引用（`""`）で終わる範囲は、対象
-    const last = text.charCodeAt(range.end - 1);
-    if ((last === 34 || last === 39) && range.end - 2 >= range.start && text.charCodeAt(range.end - 2) !== last) continue;
-    const to = extendWithContinuation(text, range.end);
-    if (to > range.end) {
-      range.end = to;
-      changed = true;
-    }
-  }
-  return changed ? mergeSecretRanges(merged) : merged;
-}
-
 function applySecretRanges(text: string, ranges: SecretRange[]): string {
-  const merged = absorbExistingMarkers(text, extendMergedContinuation(text, mergeSecretRanges(ranges)));
+  const merged = absorbExistingMarkers(text, mergeSecretRanges(ranges));
   if (merged.length === 0) return text;
   let out = '';
   let cursor = 0;
@@ -816,12 +834,6 @@ function applySecretRanges(text: string, ranges: SecretRange[]): string {
     cursor = range.end;
   }
   return out + text.slice(cursor);
-}
-
-/** 未引用の値の終端 `end` の後ろに、折り返された継続トークンの行が続くなら、その終端まで広げる。 */
-function extendWithContinuation(text: string, end: number): number {
-  VALUE_CONTINUATION.lastIndex = end;
-  return end + (VALUE_CONTINUATION.exec(text)?.[0].length ?? 0);
 }
 
 /** 値が引用符（`"` / `'`）、またはバックスラッシュの列に続く引用符（`\\"`）で始まるか。 */
@@ -834,93 +846,6 @@ function startsQuotedValue(text: string, start: number): boolean {
 }
 
 /**
- * 値 `text[start, end)` が、この実装自身の折り返し継続行の延長（`createValueExtender` / `extendMergedContinuation`）の対象か（AO-027 独立レビュー R6・R7）。
- * 継続行は、base main（`legacy-redact.ts`。範囲に常に含まれる）が、自分が読んだ値の後ろで取り込む。この実装が足すのは、**引用符を消費する形**の値の後ろだけ:
- * - 閉じない引用符を含む値（`ab"c`。R1 の裁定）
- * - `relaxed`（スキームの値が、秘密キーの値の中にあるとき。`secret":bearer token:""`。R1 の裁定）なら、空の引用（`token:""`）を含む値も
- * 次のどれかの値には足さない（次の行を base main より多く伏せない）: 引用符のない値（`abc\ def`・`aa`）、空の引用だけの値（`abc""`。キーの外のスキーム・キーの値。R7 の M1）、
- * 閉じた空でない引用区画を含む値（`abc"z"`・`"a"b`・`abc\"xy\"`）。256 文字を超える値には足さない（線形時間で答えるため）。
- */
-function allowsOwnContinuation(text: string, start: number, end: number, relaxed: boolean): boolean {
-  if (end - start > DIRECT_SCAN_LIMIT) return false;
-  let doubles = 0;
-  let singles = 0;
-  let lastDouble = -1;
-  let lastSingle = -1;
-  for (let i = start; i < end; i += 1) {
-    const code = text.charCodeAt(i);
-    if ((code !== 34 && code !== 39) || (i > 0 && text.charCodeAt(i - 1) === 92)) continue;
-    if (code === 34) doubles += 1;
-    else singles += 1;
-    const last = code === 34 ? lastDouble : lastSingle;
-    // 間が 1 文字以上の、同じ種類の引用符の隣り合う 2 つは、閉じた空でない引用区画
-    if (last !== -1 && i - last > 1) return false;
-    if (code === 34) lastDouble = i;
-    else lastSingle = i;
-  }
-  return doubles % 2 === 1 || singles % 2 === 1 || (relaxed && doubles + singles > 0);
-}
-
-/** スキームの語（`start`）の直前が、秘密キーの区切り（`:` `=`）か（空白を挟んでよい）。 */
-function followsKeySeparator(text: string, start: number): boolean {
-  let k = start - 1;
-  while (k >= 0 && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k -= 1;
-  return k >= 0 && isKeySeparator(text.charCodeAt(k));
-}
-
-/** 継続行の判定で、範囲の中を直接見る値の長さの上限（これを超える値には、この実装の継続行の延長を足さない）。 */
-const DIRECT_SCAN_LIMIT = 256;
-
-/**
- * 値の範囲の `SecretRange.cont`。統合後の範囲の終端で継続行を取り込むのは、範囲が行末で終わるときだけなので、行末で終わらない範囲は判定しない（未指定）。
- * 引用符で始まる値と、閉じた空でない引用区画を含む値は、取り込まない（`false`）。
- */
-function continuationFlag(text: string, extend: ValueExtender, start: number, end: number, relaxed = false): false | undefined {
-  const next = text.charCodeAt(end);
-  if (next !== 10 && next !== 13) return undefined;
-  return startsQuotedValue(text, start) || !extend.allows(start, end, relaxed) ? false : undefined;
-}
-
-/** 値 `[start, end)` を、伏せたあとに残る断片が出ない終端まで広げる関数（`createValueExtender`）。 */
-type ValueExtender = ((start: number, end: number, relaxed?: boolean) => number) & {
-  /** 値の範囲が、統合後の範囲の終端で折り返し継続行を取り込んでよいか（`SecretRange.cont`）。 */
-  allows: (start: number, end: number, relaxed?: boolean) => boolean;
-};
-
-
-/**
- * 値の終端を広げる関数を作る（1 つの入力に対して 1 つ。直前に読んだ継続行の連なりを覚える）。値の読み（`createWordReader`）は、連結した引用区画・
- * エスケープ引用符の直後に付いた文字まで終端に含める。ここでは、折り返された継続行だけを足す。
- * - 値が引用符（`"` / `'`）で始まり、同じ引用符で終わるとき: そのまま（引用符を保って伏せる）
- * - 引用符を消費する形の未引用の値（`secret":bearer token:""` の空の引用・`ab"c` の閉じない引用符。`allowsOwnContinuation`）: 折り返された継続行まで含める（AO-027 独立レビュー R1 の裁定）。
- *   継続行の連なりの途中の行末から読んでも終端は同じなので、同じ連なりを何度も読まない（継続行が長く続く入力で、キーごとに連なりの終わりまで読み直して 2 乗時間になるのを避ける）
- * - それ以外の値（引用符のない値・閉じた空でない引用区画を含む値・伏せ字だけの値）: 足さない。継続行は、base main の処理（`legacy-redact.ts`。その最終出力が伏せる範囲に常に含まれる）が、base の読みの終端で取り込む。
- *   独立した `key=value` の代入の行は、継続行としない（`VALUE_CONTINUATION`）
- */
-function createValueExtender(text: string): ValueExtender {
-  let chainFrom = -1;
-  let chainTo = -1;
-  const extend = (start: number, end: number, relaxed = false): number => {
-    const first = text.charCodeAt(start);
-    // 引用符で始まり、同じ引用符で終わる値はそのまま。引用区画に未引用の語が続いて終わる値（`"a"x`）は、閉じた空でない引用区画を含むので、継続行を取り込まない（下の判定）
-    if ((first === 34 || first === 39) && text.charCodeAt(end - 1) === first) return end;
-    // すでに伏せ字だけの値（前の適用の出力。`abc"z"` を伏せた `[REDACTED]`）は、次の行を継続行として取り込まない（1 回目に取り込まなかった次の行を、2 回目に伏せて、base main より多く消さない）
-    if (end - start === REDACTED.length && text.startsWith(REDACTED, start)) return end;
-    const next = text.charCodeAt(end);
-    if ((next === 10 || next === 13) && end >= chainFrom && end <= chainTo) return chainTo;
-    // 閉じた空でない引用区画を含む値は、継続行を取り込まない（base main と同じ。独立レビュー R6）。継続行が続く可能性があるときだけ判定する（線形）
-    if ((next === 10 || next === 13) && !allowsOwnContinuation(text, start, end, relaxed)) return end;
-    const to = extendWithContinuation(text, end);
-    if (to > end) {
-      chainFrom = end;
-      chainTo = to;
-    }
-    return to;
-  };
-  return Object.assign(extend, { allows: (start: number, end: number, relaxed = false): boolean => allowsOwnContinuation(text, start, end, relaxed) });
-}
-
-/**
  * 線形時間 O(N) のキー・値スキャナ（R5-HIGH-1 / R5-LOW-1 / R5-LOW-2）。伏せる値の範囲を原文から集める。
  * - `key=value` / `key: value` / `"key"\n:\n"value"` / 多重 JSON 文字列化（`\"` / `\\\"` / `\n` / `\t` / `\u000a`）をすべて検出し、
  *   秘密キーのときだけ値の範囲を返す。未引用の値は、折り返された継続行まで含める。
@@ -930,7 +855,7 @@ function createValueExtender(text: string): ValueExtender {
  *   （`token: token: abc` の 2 つ目）なら、その値も範囲にする（値が次のキーを消費しない）。引用符の対応づけは開始位置で変わるため、
  *   `collectKeyValueRanges` は両方の走査の範囲を集める（どちらかが見つければ伏せる）。
  */
-function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueExtender, reader: WordReader, isSensitive: (key: string) => boolean, nested: boolean): boolean {
+function scanKeyValueRanges(text: string, ranges: SecretRange[], reader: WordReader, isSensitive: (key: string) => boolean, nested: boolean): boolean {
   const n = text.length;
   let i = 0;
   let escapedBoundary = -1;
@@ -939,9 +864,8 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
   /** 値 `[valueStart, valueEnd)` を範囲に追加し、走査を再開する位置を返す。 */
   const take = (valueStart: number, valueEnd: number): number => {
     tookAny = true;
-    // 継続行の延長（R1 の裁定）は、空白を含み引用符を消費する形の値（`secret":bearer token:""`）だけ（`allowsOwnContinuation`）。それ以外の継続行は、base の範囲が取り込む（R7 の M1）
-    const end = extend(valueStart, valueEnd);
-    pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, startsQuotedValue(text, valueStart) ? leadingEndOfRead : -1), core: coreEndOfRead === -1 ? undefined : coreEndOfRead, cont: continuationFlag(text, extend, valueStart, end) });
+    const end = valueEnd;
+    pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, startsQuotedValue(text, valueStart) ? leadingEndOfRead : -1), core: coreEndOfRead === -1 ? undefined : coreEndOfRead });
     if (!nested) return end;
     // 値の直前は区切り（`:` `=` 空白・エスケープ空白）なので、値の位置のキーは語の境界にある（`\\n` の直後の `Set-Cookie:` 等）
     escapedBoundary = valueStart;
@@ -1402,37 +1326,6 @@ type WordReader = {
 const WORD_SCAN_BUDGET_FACTOR = 8;
 const WORD_SCAN_BUDGET_FLOOR = 4096;
 
-/** ASCII の英数字か。 */
-function isAsciiAlnum(code: number): boolean {
-  return isAsciiLetter(code) || (code >= 48 && code <= 57);
-}
-
-function isAsciiLetter(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-/** `[from, to)` に改行（LF・CR）があるか。 */
-/** 行頭の（インデントのあとの）独立した `key=value` の代入の行（`name="KEEP"`・`    name=KEEP`）。`VALUE_CONTINUATION` が継続行にしない行と同じ形。 */
-const ASSIGNMENT_LINE = /[ \t]*[A-Za-z_][A-Za-z0-9_.-]*=[^=\s]/y;
-
-/** `[from, to)` の中の改行の直後が、独立した代入の行か（AO-027 独立レビュー R9 の M1）。 */
-function crossesAssignmentLine(text: string, from: number, to: number): boolean {
-  for (let i = from; i < to; i += 1) {
-    if (text.charCodeAt(i) !== 10) continue;
-    ASSIGNMENT_LINE.lastIndex = i + 1;
-    if (ASSIGNMENT_LINE.test(text)) return true;
-  }
-  return false;
-}
-
-function hasLineBreakBetween(text: string, from: number, to: number): boolean {
-  for (let i = from; i < to; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 10 || code === 13) return true;
-  }
-  return false;
-}
-
 function createWordReader(text: string, facts: QuoteFacts): WordReader {
   const n = text.length;
   let budget = WORD_SCAN_BUDGET_FACTOR * n + WORD_SCAN_BUDGET_FLOOR;
@@ -1484,10 +1377,12 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
           quoteAt = bs;
           result.sawEscaped = true;
         } else if (mode === 'key' && matchEscapedSpace(text, i) !== -1) break;
-        else if (isGapCode(next) || next === 10 || next === 13) {
+        else if (next === 10 || next === 13) {
+          // 行継続（バックスラッシュ + 改行）: 値は行末で終える（AO-027 の範囲は行末を越えない。行をまたぐ値は #64。R10 の裁定）
+          i = bs;
+          break;
+        } else if (isGapCode(next)) {
           i = bs + 1;
-          if (next === 13 && text.charCodeAt(i) === 10) i += 1;
-          if (next === 10 || next === 13) while (i < n && (text.charCodeAt(i) === 32 || text.charCodeAt(i) === 9)) i += 1;
           continue;
         } else {
           i = bs + 1;
@@ -1529,10 +1424,6 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       // 値が引用区画の中から始まるとき（キー・スキーム・閉じ引用符の後ろの語）、確定した区画の閉じ引用符を越えて、次の行の引用符と対になる区画は読まない（`args="--password=don't"` + 改行 + `name='KEEP'`。先頭の区画を除く）
       // スキームの値は、区画と別の種類の引用符（`"` の中の `'`）だけを対象にする（同じ種類の引用符は、区画の閉じにも開きにも読める。`Cookie:"""Bearer\tZQ\""` + 改行 + `dZQ"` の PR #60 の持ち越しの入力を、従来どおり読む）
       if (quotedEnd > limit && limit !== -1 && !leading && (mode !== 'scheme' || text.charCodeAt(quoteAt) !== text.charCodeAt(limit))) quotedEnd = -1;
-      // 語の内部のアポストロフィ（`don't`・`it's`。英字 + `'` + 英字）が、行をまたぐ引用の開き（次の行の `'` と対になる）になる区画は読まない（次の行を値にしない。独立レビュー R7 の M2）
-      if (quotedEnd !== -1 && !leading && quoteAt === i && text.charCodeAt(quoteAt) === 39 && isAsciiLetter(text.charCodeAt(quoteAt - 1)) && isAsciiLetter(text.charCodeAt(quoteAt + 1)) && hasLineBreakBetween(text, quoteAt, quotedEnd)) quotedEnd = -1;
-      // 語の途中の引用符（`ab"c`。直前が英数字）が、次の行の独立した代入の行（`name="KEEP"`）の引用符と対になって、次の行を値に取り込む区画は読まない（`ab"c` は引用符もただの文字として読み、値は行末まで。R6 の M1 の「独立した代入の行は継続行にしない」と同じ扱い。独立レビュー R9 の M1）
-      if (quotedEnd !== -1 && !leading && !cliLike && quoteAt === i && isAsciiAlnum(text.charCodeAt(quoteAt - 1)) && crossesAssignmentLine(text, quoteAt, quotedEnd)) quotedEnd = -1;
       if (quotedEnd !== -1) {
         result.segments = true;
         result.spans.push(spanStart, quotedEnd);
@@ -1822,7 +1713,7 @@ function headerValueRange(text: string, nameStart: number, name: string, colonPa
 }
 
 /** 秘密キーの値の範囲を集める（値の終端から続ける走査と、値の先頭から続ける走査の両方）。 */
-function collectKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueExtender, reader: WordReader): void {
+function collectKeyValueRanges(text: string, ranges: SecretRange[], reader: WordReader): void {
   // 同じキー名の判定（小文字化・正規化・部分一致）は、2 回の走査で使い回す。結果は呼出しの外に残さない
   const verdicts = new Map<string, boolean>();
   const isSensitive = (key: string): boolean => {
@@ -1834,7 +1725,7 @@ function collectKeyValueRanges(text: string, ranges: SecretRange[], extend: Valu
     return verdict;
   };
   // 値を 1 つも読まなかったなら、値の先頭から続ける走査も同じ結果（範囲なし）になるため行わない
-  if (scanKeyValueRanges(text, ranges, extend, reader, isSensitive, false)) scanKeyValueRanges(text, ranges, extend, reader, isSensitive, true);
+  if (scanKeyValueRanges(text, ranges, reader, isSensitive, false)) scanKeyValueRanges(text, ranges, reader, isSensitive, true);
 }
 
 /** キーと値の区切り（`:` `=`）か。 */
@@ -1895,7 +1786,7 @@ function isUnquotedAuthScheme(word: string): boolean {
  * 値の位置に別のスキームがあり、そのスキームが値を持つ（その範囲が集まる）ときは、スキームの語自体は値として扱わない
  * （`Token Bearer abc` の `Bearer`）。ほかの規則（秘密キー・コマンドライン引数）の語は、値として扱ったうえで、それぞれの規則が自分の値の範囲を集める。
  */
-function collectAuthSchemeRanges(text: string, ranges: SecretRange[], extend: ValueExtender, reader: WordReader): void {
+function collectAuthSchemeRanges(text: string, ranges: SecretRange[], reader: WordReader): void {
   type SchemeMatch = { index: number; valueStart: number; valueEnd: number; covered: boolean; closer: QuoteCloser | undefined; core: number | undefined };
   const matches: SchemeMatch[] = [];
   AUTH_SCHEME_WORD.lastIndex = 0;
@@ -1910,7 +1801,7 @@ function collectAuthSchemeRanges(text: string, ranges: SecretRange[], extend: Va
       const end = reader.read(valueStart, 'scheme', 'end');
       leadingEnd = reader.leadingEnd;
       coreEnd = reader.coreEnd;
-      if (end > valueStart && (end - valueStart >= 3 || startsQuotedValue(text, valueStart) || hasWordChar(text, valueStart, end))) valueEnd = extend(valueStart, end, followsKeySeparator(text, m.index));
+      if (end > valueStart && (end - valueStart >= 3 || startsQuotedValue(text, valueStart) || hasWordChar(text, valueStart, end))) valueEnd = end;
     }
     const closer = valueEnd === -1 ? undefined : leadingCloser(text, valueStart, leadingEnd);
     matches.push({ index: m.index, valueStart, valueEnd, covered: false, closer, core: coreEnd === -1 ? undefined : coreEnd });
@@ -1921,7 +1812,7 @@ function collectAuthSchemeRanges(text: string, ranges: SecretRange[], extend: Va
     const next = matches[k + 1];
     const valueIsCoveredScheme = next !== undefined && next.index === cur.valueStart && next.covered;
     cur.covered = valueIsCoveredScheme || cur.valueEnd !== -1;
-    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer, core: cur.core, cont: continuationFlag(text, extend, cur.valueStart, cur.valueEnd, followsKeySeparator(text, cur.index)) });
+    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer, core: cur.core });
   }
 }
 
@@ -2157,6 +2048,46 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
 /** この実装が base に足す JWT のヘッダー（JSON 空白を挟む `eyA` / `ewk` / `ewo` / `ew0`）の先頭。入力にこれがなければ、JWT は base の処理だけで足りる。 */
 const JWT_WHITESPACE_PREFIX = /eyA|ew[ko0]/;
 
+/** 改行（LF・CR）。 */
+const LINE_BREAK = /[\r\n]/;
+
+/**
+ * 範囲を、その開始位置がある行の行末（改行 LF・CR の手前）で切る（AO-027 独立レビュー R10 の親の裁定。AO-027 の範囲は行末を越えない）。
+ * 改行の位置は 1 回だけ集めて二分探索する（改行のない入力は、何もしない）。
+ */
+function clipRangesToLineEnd(text: string, ranges: SecretRange[]): void {
+  if (ranges.length === 0 || !LINE_BREAK.test(text)) return;
+  let breaks: number[] | undefined;
+  for (const range of ranges) {
+    if (range.end <= range.start) continue;
+    if (breaks === undefined) {
+      breaks = [];
+      for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        if (code === 10 || code === 13) breaks.push(i);
+      }
+    }
+    if (breaks.length === 0) return;
+    const at = firstGreaterOrEqual(breaks, range.start);
+    const lineEnd = at < breaks.length ? breaks[at]! : text.length;
+    if (range.end > lineEnd) {
+      range.end = Math.max(lineEnd, range.start);
+    }
+  }
+}
+
+/** 昇順の `values` のうち、`bound` 以上の最初の要素の位置（なければ `values.length`）。 */
+function firstGreaterOrEqual(values: readonly number[], bound: number): number {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (values[mid]! < bound) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
  * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
  * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
@@ -2165,26 +2096,35 @@ function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, ba
   const facts = quoteFactsOf(text);
   const ranges: SecretRange[] = [];
   // base main と同じコードの規則（URL 認証情報・ヘッダー行・既知のトークン〔JWT を除く〕・メールアドレス・識別子）は、`legacy-redact.ts` の範囲に常に含まれるので、ここでは集めない（二重に走査しない）
-  const extend = createValueExtender(text);
   const reader = createWordReader(text, facts);
   collectAuthHeaderRanges(text, facts, ranges);
-  collectAuthSchemeRanges(text, ranges, extend, reader);
+  collectAuthSchemeRanges(text, ranges, reader);
   const conditional: ConditionalRange[] = [];
   collectCookieRanges(text, facts, ranges, conditional);
   // コマンドライン引数（`--key value`）の値の読みは、AO-029（#64）まで base main のまま（`legacy-redact.ts` の範囲に含まれる）。`--key=value` は、秘密キーの `=` 代入として読む
-  collectKeyValueRanges(text, ranges, extend, reader);
+  collectKeyValueRanges(text, ranges, reader);
   // 既知のトークンは JWT（ヘッダーの JSON 空白を AO-027 で足した）だけ。ほかの形式は base の範囲に含まれる
-  if (JWT_WHITESPACE_PREFIX.test(text)) collectJwtRanges(text, ranges);
+  if (JWT_WHITESPACE_PREFIX.test(text)) collectWhitespaceJwtRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts, reader);
   collectHomeRanges(text, settled);
+  // AO-027 の範囲は、その値の行末（改行の手前）を越えない（独立レビュー R10 の親の裁定）。行をまたぐ値は、和集合に含まれる base の範囲だけが扱う（AO-027 が次の行を初回から取り込まない）
+  clipRangesToLineEnd(text, settled);
   // base main が（固定点の反復を含めて）伏せる範囲（入力の座標）を、常に含める（`redactComposed`）
-  for (const range of baseRanges) settled.push({ start: range.start, end: range.end, kind: range.kind, cont: false });
+  for (const range of baseRanges) settled.push({ start: range.start, end: range.end, kind: range.kind });
   if (collectExtra !== undefined) {
     // 呼び出し元が原文の上で決めた範囲は、ほかの範囲と同じく統合してから置換する（先に置換すると値の文法が変わる）
     const covered: number[] = [];
     for (const range of mergeSecretRanges(settled)) covered.push(range.start, range.end);
     const extra = collectExtra(text, covered);
-    for (let k = 0; k + 1 < extra.length; k += 2) settled.push({ start: extra[k]!, end: extra[k + 1]!, kind: 'word' });
+    // すでに統合済みの範囲（`covered`）に全体が含まれる語は、`word`（最も弱い種別）として足しても結果が変わらないので、足さない（統合の整列を重ねない）
+    let cover = 0;
+    for (let k = 0; k + 1 < extra.length; k += 2) {
+      const start = extra[k]!;
+      const end = extra[k + 1]!;
+      while (cover < covered.length && covered[cover + 1]! < end) cover += 2;
+      if (cover < covered.length && covered[cover]! <= start && covered[cover + 1]! >= end) continue;
+      settled.push({ start, end, kind: 'word' });
+    }
   }
   return applySecretRanges(text, settled);
 }

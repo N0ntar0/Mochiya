@@ -1505,3 +1505,51 @@ AO-027 が base より長く伏せた値の跡 `K=[REDACTED]` + 改行 + 継続�
 
 - `npm test` 全件 PASS（単体 2270 / 統合 597 / PoC ゲート 55）。`git diff --check origin/main` も通る。
 - 差分ファジング（比較先 `0478823`）: `redactText` 200 万件・`--boundary` 60 万件で、leak / absLeak / idem / idemSub / marker / overRedact はすべて 0（終了コード 0）。許容する消失: 語だけの行 60 / 4、代入の行 56 / 2、**閉じない引用の継続（`overRedactUnclosedQuote`）0 / 0**（ファザーの生成する入力には、この形が現れない。網羅テストの 18 / 18 が、この形の件数の固定）。改善は 737,662 と 177,566（変更なし）。
+
+### AO-027 独立レビュー R10（PR #63。head `c57f1b8`）
+
+独立レビュー R10 は No-Go（HIGH 0 / MEDIUM 3 / LOW 2）。HIGH は R8 から 3 回続けて 0（base に対する漏れは、和集合の構造で防げている）。残る指摘は毎回「AO-027 自身が行をまたいで次の行を初回から取り込む」形の過剰な伏せで、形ごとに直しても収束しなかった。
+
+| 指摘 | 内容 | 対応 |
+|---|---|---|
+| M1 | `password=ab_"c` + 改行 + `name="KEEP"`、`status "KEEP"` が、初回から次の行を取り込む | 裁定: 構造で止める（下の「裁定」） |
+| M2 | `info: Bearer abc""` + 改行 + `    KEEP`、`ab"c` + 改行 + `KEEP` + 改行 + `MORE` | 同上 |
+| M3 | 短い空白入り JWT（`eyAiYWxnIjoibm9uZSJ9.e30. ` 約 3 MB）の返却経路が 4.16 倍 | 下の「M3」 |
+| L1 | 返却経路で `"renewkeyring.config.json"`・`renewkeyring.config.json:42`・`…json,` を伏せる。`dag-runner.ts:246` のコメントの「デコードする」が誤り | 拡張子の判定の前に末尾の句読点・引用符・`:行番号` を除いた。コメントと §4.7 の JWT の記述を直した。回帰テストを追加 |
+| L2 | ファザーの許容の分類（(a)）が目印ごとでない | 目印ごとに判定（条件を満たさない目印が 1 つでもあれば `overRedact`） |
+
+#### 裁定: AO-027 の範囲は行末を越えない
+
+- AO-027 の範囲を、すべて**その値の行末（改行の手前）で切る**（`clipRangesToLineEnd`）。行をまたぐ値は、和集合に含まれる base main の範囲だけが扱う。これにより、初回から次の行が base より多く消えることは、構造上起きない。許容に残るのは (a)「1 回目の出力に目印が残り、base をかけると消える」形だけ（`overRedactConflict` / `overRedactAssign`。別々に数え続ける）。
+- **(b)「閉じない引用の継続」の裁定（R9）は撤回**: 網羅テストの `unclosedQuoteContinuation` とファザーの `overRedactUnclosedQuote` を外した。
+- AO-027 の範囲を行またぎに延ばす処理を外した: 折り返し継続行の延長（`extendMergedContinuation`・`extendWithContinuation`・`VALUE_CONTINUATION`・`SecretRange.cont`・`ValueExtender`・`allowsOwnContinuation`・`continuationFlag`・`followsKeySeparator`）、閉じない引用符・空の引用の継続（R1）、バックスラッシュ + 改行の行継続（値は行末で終える）、R7 の M2（語の途中のアポストロフィ）と R9 の M1（語の途中の引用符が代入の行をまたぐ区画）の特例。**行をまたぐ引用区画の読み取りは、読みの機構としては残っている**（値の範囲は `clipRangesToLineEnd` が行末で切るので、値の行より先は伏せない）。機構ごと外すかは、#64 の設計（行をまたぐ値の文法）で決める。
+- ファザーの不変条件 `aoCrossesLine`（開発用の検査。失敗として数え、終了コードに含める）: AO-027 の規則だけの 1 回分（`redactAoPass`）の出力で、改行の数が変わらない（PEM は先頭で別に置換するので除く）。2 万 → 200 万件で 0。
+- 絶対判定（`absLeak`）は、値の目印が部品の先頭の行より後の行にある部品（行をまたぐ値）を対象から外した（#64 で扱う。`leak` で base と比べる）。
+
+#### 移管: #64（AO-029）の行をまたぐ値の入力一覧（92 入力）
+
+R1 以降に AO-027 が行をまたいで伏せていた入力。いまは base main と同じ出力（漏れは base と同じ。回帰入力は `tests/unit/redaction-multiline-deferred-fixtures.ts` に、base main の出力〔main と異なる入力は、この PR の出力。49 入力は同じ行の前半を base より多く伏せる〕として固定。`redaction-value-grammar.test.ts` の「#64」の節が検査する）。#64 で行をまたぐ値の文法を決めるとき、この一覧を正しい期待値（行をまたいで伏せる）に置き換える。
+
+| 区分 | 件数 | 内容 |
+|---|---|---|
+| 改行による継続 | 1 | `password=one\` + 改行 + `twoCANARYZQ`（`key=value` の行継続） |
+| 引用値の内側の語 | 9 | R4-2〜R4-7（`ApiKey` / `COOKIE` + `Proxy-Authorization` / `Cookie` + `BEARER` / `Cookie` + `Bearer` + タブ / 引用付きキー + `Authorization` / `eAuthorization` + 単一引用符 + エスケープ引用）、閉じ引用符の直前のバックスラッシュだけを覆う形、ヘッダー値の中の `Authorization` / `Proxy-Authorization` が閉じ引用符を覆う形（旧 main 比）の 3 件 |
+| 独立レビュー R1 | 82 | 引用符を消費する形のあとの折り返し継続行（返却境界で語ごと伏せたあとも残さない）・引用符を消費する形のあと対のない引用符が残る形の 2 件、と、**キー（`secret":` / `"secret":` / `secret:` / `secret=`）× スキーム語（`Bearer` / `Basic` / `Token` / `bearer`）× 値（`token:""` / `ab"c`）× 継続行（LF・CRLF × 空白 2 つ・タブ）の組み合わせ 80 件**（`secret":bearer token:""` + 継続行など） |
+
+- 失うもの: 行をまたぐ値の改善（base が漏らし、AO-027 が伏せていた形）。base より悪化はしない。ファジングの「改善」件数: 737,662 → 684,748（`redactText`。−7.2%）、177,566 → 162,102（返却境界。−8.7%）。
+- #64 に親がコメントする（この一覧と、`redaction-multiline-deferred-fixtures.ts`・`redaction-next-line.test.ts` の許容の定義への参照）。
+
+#### M3: 短い空白入り JWT の返却経路
+
+- 再現（`perf-ratio-redaction.ts` に追加した `jwt-ws short`: `eyAiYWxnIjoibm9uZSJ9.e30. ` × 115,000 = 約 3 MB。base は検出しない）: 返却境界 base 65 ms / 現行 264 ms（4.04〜4.09 倍）、`redactText` 50 / 195 ms（3.9 倍）。
+- 費用の内訳（返却境界。1 回目 182 ms + 2 回目 約 100 ms）: 1 回目 = base の返却境界 68 + AO-027 の収集 80（JWT の収集 24%・base64url のデコード 9%・キー値の走査 9%・キー判定 8%）+ 統合・置換 約 34、2 回目（1 回目の出力 `[REDACTED:JWT] …` を base と AO-027 でもう一度検査）= base 58 + AO-027 29 + 統合。base は何も検出しないので、その分だけが上乗せで、1 か所に集中しない。
+- 削った処理: (1) AO-027 の JWT の収集を、JSON 空白入りの形（`eyA` / `ew[ko0]`）だけにした（`ey[IJKL]` は base の範囲が同じ判定で集める）。さらに、全文字の走査をやめ、候補の 3 文字（`eyA` / `ewk` / `ewo` / `ew0`）の位置へ正規表現で飛んで調べる（`collectWhitespaceJwtRanges`。旧実装と同じ範囲であることを 20 万入力で照合）。(2) base64url のデコードを、判定のたびの `Buffer` の生成から、使い回す領域への書き込みにした（`Buffer.from(…, 'base64url')` と同じ結果であることを 30 万入力で照合）。(3) 範囲の整列の比較を `indexOf` から位置の表引きへ。(4) すでに統合済みの範囲に含まれる語を、`word` として足さない。(5) 改行のない入力で、行末の切り詰めが全文を走査しない。
+- 結果: 返却境界 247 ms / 63 ms = 3.92〜3.95 倍、`redactText` 178 / 48 = 3.75〜3.78 倍（ノイズの少ない測定。比の計測の 9 回の中央値は、この環境が混んだ回で `redactText` 3.42〜3.51 倍・返却境界 3.63〜3.96 倍）。**基準（base の 4.0 倍以内・2 乗でない・3 MB あたり 500 ms 未満）は満たすが、余裕は 0.05〜0.08 倍で小さい**（レビュアーの測定 4.16 倍に対して、この環境では 4.04〜4.09 倍だったものを下げた）。**縮めきれない分**: 2 回目の検査（1 回目の置換が文脈を作らないことの確認）は、取りこぼしを許容しない方針で省けず、base が何も検出しない形式では、検出と置換そのものが上乗せになる。#62 に記録する。親が判断する。
+
+#### R10 後の検証
+
+- `npm test` 全件 PASS（単体 2271 / 統合 597 / PoC ゲート 55）。`git diff --check origin/main` も通る。
+- 差分ファジング（比較先 `0478823`）: `redactText` 200 万件・`--boundary` 60 万件で、leak / absLeak / idem / idemSub / marker / overRedact / aoCrossesLine は**すべて 0**（終了コード 0）。許容する消失は、語だけの行 60 / 4、代入の行 56 / 2（件数は R9 と同じ）。改善は 684,748 と 162,102。
+- 網羅テスト（`redaction-next-line.test.ts`。1,092 入力）: base が残す 854 入力のうち、PR が失う入力は `redactText` 76（語だけの行 38 + 代入の行 38）、返却境界 28（14 + 14）。すべて「1 回目の出力に目印が残り、その出力に base をかけると消える」条件を満たす（満たさない入力は 0。閉じない引用の継続の区分は撤回）。
+- 性能スイープ（スクリプト。194 秒）: 従来の 2,016 単位は最大 73 ms（返却境界 94 ms）、128 KiB の 1,333 形は最大 107 ms（返却境界 118 ms）。1000 ms 以上・2 乗傾向 0 件。
+- 比の計測（`perf-ratio-redaction.ts`。終了コード 0）: 正常入力 1.47〜2.02 倍（`redactText`）・1.55〜1.86 倍（返却境界）、密な入力 2.29 / 2.31 倍（`redactText`）・2.06 / 1.23 倍（返却境界）、JSON 空白入りの JWT の密な入力 2.18 / 2.74 倍、短い形 3.42 / 3.63 倍（上限 4.0）。

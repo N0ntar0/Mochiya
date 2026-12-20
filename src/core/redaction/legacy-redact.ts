@@ -1969,7 +1969,15 @@ type TrackedSegment = { cs: number; ce: number; os: number; oe: number; replaced
  * `output` は `redactTextWithPassLimit` と同じ出力（固定点）。`ranges` は、各回に置換した範囲を、入力の座標へ戻したもの（伏せ字の途中から始まる範囲は、伏せ字の全体へ広げてある）。
  * 収束しない入力は、`redactTextWithPassLimit` と同じく全文を `[REDACTED]` にし、`ranges` は全体の 1 範囲。
  */
-export function legacyRedactTracked(text: string, collectExtra?: ExtraRangeCollector, firstFacts?: QuoteFacts): { output: string; ranges: LegacyTrackedRange[] } {
+export function legacyRedactTracked(text: string, collectExtra?: ExtraRangeCollector): { output: string; ranges: LegacyTrackedRange[] } {
+  return legacyRedactTrackedWithFacts(text, collectExtra, undefined);
+}
+
+/**
+ * `legacyRedactTracked` の本体。呼び出し元が `text` について求めた引用符の位置の事実（`firstFacts`）があれば、1 回目の走査に使う（同じ入力の走査を重ねない。内部用）。
+ * 公開の `legacyRedactTracked` の引数（入力・追加の範囲の収集関数）は、3771d77 から変えない。
+ */
+export function legacyRedactTrackedWithFacts(text: string, collectExtra: ExtraRangeCollector | undefined, firstFacts: QuoteFacts | undefined): { output: string; ranges: LegacyTrackedRange[] } {
   const recorded: LegacyTrackedRange[] = [];
   let current = text;
   let segments: TrackedSegment[] = [{ cs: 0, ce: text.length, os: 0, oe: text.length, replaced: false }];

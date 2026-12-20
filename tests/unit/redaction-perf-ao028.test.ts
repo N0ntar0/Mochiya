@@ -207,7 +207,7 @@ describe('AO-028 R2-M2 / R3-M1: 伸びの判定（measureGrowth）が、模擬�
     }
   });
 
-  it('R2-M2: 初回が 100 ms・以降は半分 40 ms・全体 160 ms、最初の 2 組だけ半分に各 45 ms の遅延も不合格。最初の組の較正は 5 回（100 + 40 × 4 = 260 ms）', () => {
+  it('R2-M2: 初回が 100 ms・以降は半分 40 ms・全体 160 ms、最初の 2 組だけ半分に各 45 ms の遅延も不合格。最初の組の較正は 3 回（100 + 85 + 85 = 270 ms）', () => {
     let halfCalls = 0;
     const log: Array<['half' | 'full', number]> = [];
     const timer: CallTimer = (which) => {
@@ -251,5 +251,34 @@ describe('AO-028 R2-M2 / R3-M1: 伸びの判定（measureGrowth）が、模擬�
     measureGrowth(fast.timer);
     for (const round of roundsOf(fast.log)) assert.deepEqual([round.half.length, round.full.length], [25, 25]);
     assert.equal(roundsOf(fast.log).length, GROWTH_MIN_ROUNDS);
+  });
+
+  // 組の数・反復の上限は、定数ではなくリテラルで確かめる（定数を変える変異で、これらのテストが落ちる）
+  it('R4-L1: 最初の 4 組は伸びが上限以上で、5 組目以降に回復（全体が 160 → 100 ms）すれば、5 組目で合格（最小値で判定）', () => {
+    // 半分は 40 ms（反復 7 回で 280 ms）。全体は、最初の 4 組（28 回）が 160 ms、以降は 100 ms（2.5 倍）
+    const { timer, log } = scripted((which, index) => (which === 'half' ? 40 : index < 28 ? 160 : 100));
+    assert.ok(measureGrowth(timer) < 3.0);
+    assert.equal(roundsOf(log).length, 5);
+  });
+
+  it('R4-L1: 12 組目までに回復すれば合格、回復が 12 組より後なら不合格（組数の上限は 12）', () => {
+    // 全体は、最初の `n` 組（各 7 回）が 160 ms で、以降は 100 ms
+    const run = (slowRounds: number): { growth: number; rounds: number } => {
+      const { timer, log } = scripted((which, index) => (which === 'half' ? 40 : index < 7 * slowRounds ? 160 : 100));
+      const growth = measureGrowth(timer);
+      return { growth, rounds: roundsOf(log).length };
+    };
+    const recovers = run(11);
+    assert.ok(recovers.growth < 3.0, JSON.stringify(recovers));
+    assert.equal(recovers.rounds, 12);
+    const late = run(12);
+    assert.ok(late.growth >= 3.0, JSON.stringify(late));
+    assert.equal(late.rounds, 12);
+  });
+
+  it('R4-L1: 1 回が極端に短い入力は、反復が上限（200 回）で止まる（合計が 250 ms に達しなくても、半分・全体とも 200 回）', () => {
+    const { timer, log } = scripted((which) => (which === 'half' ? 1 : 2));
+    measureGrowth(timer);
+    for (const round of roundsOf(log)) assert.deepEqual([round.half.length, round.full.length], [200, 200]);
   });
 });

@@ -20,6 +20,7 @@ import {
   unquotedAuthValueEnd,
 } from '../../src/core/redaction/legacy-redact.ts';
 import { hasEmbeddedSecret as legacyHasEmbeddedSecret, hasEmbeddedSecretUnpruned as legacyHasEmbeddedSecretUnpruned, lastSuffixToScan, legacyRedactReturnedTracked } from '../../src/core/redaction/legacy-returned.ts';
+import type { ExtraRangeCollector } from '../../src/core/redaction/redact.ts';
 import { AUTH_SCHEME_WORD, collectKeyValueRangesForCheck, firstGreaterOrEqual, isGapCode, isSensitiveTextKey, redactComposed, redactComposedPass } from '../../src/core/redaction/redact.ts';
 
 /** 再現できる乱数列（mulberry32）。 */
@@ -347,5 +348,22 @@ describe('AO-028 R3-L1: 公開の判定関数の型が、最適化の前（3771d
     assert.ok(hasEmbeddedSecret.length <= 2 && legacyHasEmbeddedSecret.length <= 2);
     // 省く判定を切り替える検査用の関数は、別の関数
     assert.equal(hasEmbeddedSecretUnpruned('build-sk-' + 'x'.repeat(20)), hasEmbeddedSecret('build-sk-' + 'x'.repeat(20)));
+  });
+});
+
+describe('AO-028 R4-M1: 公開の追跡関数（legacyRedactTracked / legacyRedactReturnedTracked）の引数・arity が、最適化の前（3771d77）と同じ', () => {
+  it('3771d77 で有効だった 3 引数のコールバックの型（第 2 引数は追加の範囲の収集関数 / 判定の表、第 3 引数は行番号）へ代入でき、arity も同じ', () => {
+    // 型検査（tsc）が通ることが、型の互換の確認
+    const tracked: (text: string, options: ExtraRangeCollector | undefined, lineNo: number) => { output: string } = legacyRedactTracked;
+    const returned: (text: string, verdicts: Map<string, boolean>, lineNo: number) => { output: string } = legacyRedactReturnedTracked;
+    assert.equal(legacyRedactTracked.length, 2);
+    assert.equal(legacyRedactReturnedTracked.length, 1);
+    // 実行結果も 3771d77 と同じ: 第 3 引数（行番号）は、引用符の位置の事実として読まれない
+    const quoted = 'Basic "a b"';
+    const expected = { output: 'Basic "[REDACTED]"', ranges: [{ start: 6, end: 11, kind: 'mask' }] };
+    assert.deepEqual(tracked(quoted, () => [], 1), expected);
+    assert.deepEqual(tracked(quoted, () => [], 1), legacyRedactTracked(quoted, () => []));
+    assert.deepEqual(returned(quoted, new Map(), 1), expected);
+    assert.deepEqual(returned('see build-sk-' + 'x'.repeat(20) + '.ts', new Map(), 1), { output: 'see [REDACTED]', ranges: [{ start: 4, end: 36, kind: 'word' }] });
   });
 });

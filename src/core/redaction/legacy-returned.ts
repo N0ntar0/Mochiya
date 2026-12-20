@@ -6,7 +6,7 @@
  * 出力が元の処理と同じであることは、`redaction-perf-base.test.ts`・`redaction-perf-equivalence.test.ts`・`scripts/fuzz-redaction-vs-main.ts --same-as` で担保する。改変していない元の処理は `scripts/perf-base/`）。
  * `dag-runner.ts` の `redactReturnedText` は、**base の返却境界の処理の出力に AO-027 の処理をかけ、全体を固定点まで反復**する（`redactComposed`）。
  */
-import { isRegexSpaceCode, isSensitiveKey, legacyRedactTracked, redactText } from './legacy-redact.ts';
+import { isRegexSpaceCode, isSensitiveKey, legacyRedactTrackedWithFacts, redactText } from './legacy-redact.ts';
 import type { LegacyTrackedRange, QuoteFacts } from './legacy-redact.ts';
 
 const UNBOUNDED_FORMS: readonly RegExp[] = [
@@ -140,11 +140,16 @@ export { isRegexSpaceCode };
  * 同じ語の判定は 1 回の呼出しの中（各回の入力をまたいで）で使い回す。判定結果は呼出しの外に残さない。
  * `verdicts`（語 → base の判定）は、呼出し側が渡せる（AO-027 R8 の M1: `redactReturnedText` が、AO-027 側の語の判定で base の判定を再利用して、同じ語の検査を重ねない）。
  */
-export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, boolean> = new Map(), firstFacts?: QuoteFacts): { output: string; ranges: LegacyTrackedRange[] } {
+export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, boolean> = new Map()): { output: string; ranges: LegacyTrackedRange[] } {
+  return legacyRedactReturnedTrackedWithFacts(text, verdicts, undefined);
+}
+
+/** `legacyRedactReturnedTracked` の本体。呼び出し元が `text` について求めた引用符の位置の事実（`firstFacts`）を、1 回目の走査に使う（内部用。公開の関数の引数は 3771d77 から変えない）。 */
+export function legacyRedactReturnedTrackedWithFacts(text: string, verdicts: Map<string, boolean>, firstFacts: QuoteFacts | undefined): { output: string; ranges: LegacyTrackedRange[] } {
   // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
   let lastWord = '';
   let lastSecret = false;
-  return legacyRedactTracked(
+  return legacyRedactTrackedWithFacts(
     text,
     (current, covered) =>
       collectWordRanges(current, covered, (start, end) => {

@@ -24,7 +24,7 @@
 import { createHash } from 'node:crypto';
 import { formatSafeConfigIssues, safeConfigIssuesOf } from '../config/config-error.ts';
 import { isKnownZodIssueCode, safeIssuePath } from '../config/issue-path.ts';
-import { existingMarkerSpans, isInertValueRegion, isUnquotedAuthSchemeAt, legacyRedactTracked, mightBeSensitiveKey, quoteFactsOf, schemeWordLengthAt } from './legacy-redact.ts';
+import { existingMarkerSpans, isInertValueRegion, isUnquotedAuthSchemeAt, legacyRedactTrackedWithFacts, mightBeSensitiveKey, quoteFactsOf, schemeWordLengthAt } from './legacy-redact.ts';
 import type { LegacyTrackedRange, QuoteFacts } from './legacy-redact.ts';
 
 const REDACTED = '[REDACTED]';
@@ -2371,7 +2371,7 @@ export function redactComposedShared(text: string, base: SharedFactsBaseTracker,
 
 /** 1 回分（`redactText` はこれを固定点まで繰り返す）: base の範囲と AO-027 の範囲の統合による置換。 */
 export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector): string {
-  return redactComposedPassShared(text, (t, facts) => legacyRedactTracked(t, undefined, facts), collectExtra);
+  return redactComposedPassShared(text, (t, facts) => legacyRedactTrackedWithFacts(t, undefined, facts), collectExtra);
 }
 
 /**
@@ -2395,7 +2395,7 @@ export function redactComposedPassShared(text: string, base: SharedFactsBaseTrac
 
 /** 上限（`maxPasses`）を引数にして公開している（上限に達する分岐の検査用）。通常は `redactText` を使う。 */
 export function redactTextWithPassLimit(text: string, maxPasses: number, collectExtra?: ExtraRangeCollector): string {
-  return redactComposedShared(text, (t, facts) => legacyRedactTracked(t, undefined, facts), collectExtra, maxPasses);
+  return redactComposedShared(text, (t, facts) => legacyRedactTrackedWithFacts(t, undefined, facts), collectExtra, maxPasses);
 }
 
 /**

@@ -10,7 +10,7 @@ import { describe, it } from 'node:test';
 import { redactReturnedText, redactReturnedTextPass } from '../../src/core/orchestrator/dag-runner.ts';
 import { redactText as legacyRedactText } from '../../src/core/redaction/legacy-redact.ts';
 import { legacyRedactReturnedTracked } from '../../src/core/redaction/legacy-returned.ts';
-import { redactText, redactTextPass } from '../../src/core/redaction/redact.ts';
+import { countAoRangesOutsideOriginLine, redactAoPass, redactText, redactTextPass } from '../../src/core/redaction/redact.ts';
 import { NEXT_LINE_MAIN_KEEPS_BOUNDARY, NEXT_LINE_MAIN_KEEPS_UNIT } from './redaction-next-line-fixtures.ts';
 
 const HEADS = ['--password ', '--password=', 'password=', 'password:', 'Bearer ', 'Cookie:'];
@@ -88,5 +88,47 @@ describe('AO-027 R6: 次の行を base main より多く伏せない', () => {
       assert.ok(!redactText(input).includes(marker), redactText(input));
       assert.ok(!redactReturnedText(input).includes(marker), redactReturnedText(input));
     }
+  });
+});
+
+describe('AO-027 R11: 値の開始位置は、キーと同じ行に限る（キーの後ろで値が空のまま行が終わるときは、範囲を作らず base に任せる）', () => {
+  const HEADS = ['password=', 'password=\u3000', 'password:\t', '2token=', '2token=\u2003', 'api_key =', 'api_key\u3000=\u3000', '--password=', '"password":', 'Bearer', 'Basic ', 'Cookie:', 'Authorization:'];
+  const EOLS = ['\n', '\r\n', '\r'];
+  const NEXTS = ['name=KEEP', '    KEEP', 'KEEPLINE here', '"KEEP"'];
+  for (const head of HEADS) {
+    for (const eol of EOLS) {
+      for (const next of NEXTS) {
+        const input = `${head}${eol}${next}`;
+        it(`値が空のまま行が終わる: ${JSON.stringify(input)}`, () => {
+          // AO-027 の範囲は、起点の行の外から始まらず、次の行を覆わない
+          assert.equal(countAoRangesOutsideOriginLine(input), 0);
+          assert.ok(redactAoPass(input).includes('KEEP'), redactAoPass(input));
+          // base main が次の行を残すなら、1 回目の出力でも残す（1 回目から消さない）
+          if (legacyRedactText(input).includes('KEEP')) assert.ok(redactTextPass(input).includes('KEEP'), redactTextPass(input));
+          if (legacyRedactReturnedTracked(input).output.includes('KEEP')) assert.ok(redactReturnedTextPass(input).includes('KEEP'), redactReturnedTextPass(input));
+        });
+      }
+    }
+  }
+
+  it('R11 の再現例: `password=` + U+3000 + 改行 + `name=KEEP` と `2token=` + 改行（LF・CRLF・CR）+ `name=KEEP` は、次の行を残す', () => {
+    for (const input of ['password=\u3000\nname=KEEP', '2token=\nname=KEEP', '2token=\r\nname=KEEP', '2token=\rname=KEEP']) {
+      assert.ok(redactText(input).includes('KEEP'), JSON.stringify(redactText(input)));
+    }
+  });
+
+  it('許容と失敗が混在する入力: 許容する消失（KEEPaa）と、残る行（KEEPbb）を目印ごとに判定する', () => {
+    const input = 'Bearer abc"z"\n    name=KEEPaa\npassword=\u3000\nname=KEEPbb';
+    const out = redactText(input);
+    // KEEPbb（値が空のままの `password=` の次の行）は、初回から残る
+    assert.ok(out.includes('KEEPbb'), out);
+    assert.ok(redactTextPass(input).includes('KEEPbb'));
+    // KEEPaa は、base main が残し、この実装が消す（許容する形: 1 回目に残り、その出力に base をかけると消える）
+    assert.ok(legacyRedactText(input).includes('KEEPaa'));
+    assert.ok(!out.includes('KEEPaa'), out);
+    const first = redactTextPass(input);
+    assert.ok(first.includes('KEEPaa') && !legacyRedactText(first).includes('KEEPaa'), first);
+    // 目印ごとの判定: KEEPbb は許容の条件に入らない（消えていない）ので、失敗にならない
+    assert.ok(out.includes('KEEPbb'));
   });
 });

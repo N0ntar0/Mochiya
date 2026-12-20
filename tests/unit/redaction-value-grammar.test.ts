@@ -167,7 +167,7 @@ describe('AO-027: コマンドライン引数の値の文法は #64（AO-029）�
   }
 });
 
-describe('AO-027 R10: 行をまたぐ値は #64（AO-029）で扱う。AO-027 の範囲は行末を越えないので、出力は base main と同じ（既知の取りこぼしを現状に固定する。漏れが正しいという主張ではない）', () => {
+describe('AO-027 R10: 行をまたぐ値は #64（AO-029）で扱う。AO-027 の範囲は行末を越えないので、次の行以降は base main と同じ出力（既知の取りこぼしを現状に固定する。漏れが正しいという主張ではない）。同じ行は、43 件が base main と同じ出力、49 件が base main より多く伏せる（固定値はその出力）', () => {
   for (const c of MULTILINE_DEFERRED_CASES) {
     it(`#64: ${c.name}`, () => {
       assert.equal(redactText(c.input), c.unit, `redactText: ${JSON.stringify(c.input)}`);

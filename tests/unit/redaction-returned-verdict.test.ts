@@ -60,6 +60,7 @@ describe('AO-027 R8: 返却境界の語の判定（base の判定 ∪ AO-027 だ
     const text = Array.from({ length: 2000 }, (_, i) => `src/module${i}.ts`).join('\n');
     assert.equal(hasEmbeddedSecretBeyondBase('src/module1.ts'), false);
     assert.equal(hasEmbeddedSecret('src/module1.ts'), false);
-    assert.ok(text.length > 0);
+    // 全文を返却境界に通し、出力が入力と一致すること（R11 の L3）
+    assert.equal(redactReturnedText(text), text);
   });
 });

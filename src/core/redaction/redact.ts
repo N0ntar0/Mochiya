@@ -158,7 +158,7 @@ const JWT_HEADER_PROBE = 64;
 /**
  * 伏せる範囲の種別。`plain` は `[REDACTED]`（ヘッダー・Cookie・URL 認証情報）、`mask` は引用符を保つ値（`maskValue`）、
  * `home` は `<HOME>`（ユーザーホームのパス）、`jwt` / `api-key` / `email` / `uuid` / `hex` はそれぞれ `[REDACTED:JWT]` / `[REDACTED:API_KEY]` / `[REDACTED:EMAIL]` / `[REDACTED:UUID]` / `[REDACTED:HEX]`。
- * `word` は呼び出し元が追加した範囲（`redactTextWithExtraRanges`）。ほかの種別と統合するとその種別が優先され（種別の表示を保つ）、単独なら `[REDACTED]`。
+ * `word` は呼び出し元が追加した範囲（`redactComposed` の `collectExtra`）。ほかの種別と統合するとその種別が優先され（種別の表示を保つ）、単独なら `[REDACTED]`。
  */
 type RangeKind = 'plain' | 'mask' | 'home' | 'jwt' | 'api-key' | 'email' | 'uuid' | 'hex' | 'word';
 
@@ -175,6 +175,8 @@ type SecretRange = {
   closer?: QuoteCloser;
   /** 引用区画を連結する前の値の終端（先頭の引用区画の終端、または最初の引用符の手前）。ほかの範囲の閉じ引用符を覆うかどうかは、連結した語の終端ではなくこの位置で決める（旧実装と同じ。`settleRanges`）。 */
   core?: number;
+  /** 検出の起点（キーの区切り・スキームの語の位置。未指定なら範囲の開始）。AO-027 の範囲は、起点の行の外を覆わない（`clipRangesToLineEnd`。独立レビュー R11 の M1）。 */
+  origin?: number;
 };
 
 /**
@@ -637,13 +639,26 @@ function matchEscapedSpace(text: string, pos: number): number {
   return -1;
 }
 
-/** 空白および JSON エスケープ空白を線形時間 O(k) で読み飛ばす（R4-HIGH-1 / R5-LOW-1 / R5-LOW-2）。 */
+/** 値の開始位置 `valueStart` の直前の、空白・改行を除いた最初の文字の位置（キーと値の区切り。検出の起点）。なければ 0。 */
+function originBefore(text: string, valueStart: number): number {
+  let j = valueStart - 1;
+  while (j > 0) {
+    const code = text.charCodeAt(j);
+    if (code === 10 || code === 13 || isGapCode(code)) j -= 1;
+    else break;
+  }
+  return Math.max(j, 0);
+}
+
+/** 空白および JSON エスケープ空白を線形時間 O(k) で読み飛ばす（R4-HIGH-1 / R5-LOW-1 / R5-LOW-2）。実際の改行（LF・CR）では止まる（R11 の M1）。 */
 function skipSpaceOrEscapedSpace(text: string, pos: number): number {
   let i = pos;
   const n = text.length;
   while (i < n) {
     const code = text.charCodeAt(i);
-    if (code === 10 || code === 13 || isGapCode(code)) {
+    // 実際の改行（LF・CR）は読み飛ばさない（AO-027 の値の開始位置は、キーと同じ行に限る。独立レビュー R11 の M1。キーの後ろで値が空のまま行が終わるときは、範囲を作らず base に任せる）
+    if (code === 10 || code === 13) break;
+    if (isGapCode(code)) {
       i += 1;
       continue;
     }
@@ -681,7 +696,7 @@ function startsEscapeLetterKey(text: string, i: number, escEnd: number): boolean
 const emptyQuotePairs = new WeakMap<SecretRange[], Map<number, number>>();
 
 /** 範囲を追加する。値全体がすでに `[REDACTED]` なら（置換しても変わらないため）追加しない。 */
-function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core'>): void {
+function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core' | 'origin'>): void {
   // 引用符で始まらない値の末尾の空の引用（`abc""` の `""`）は、秘密を含まないので伏せない（伏せ字の直後に空の引用が残る。`[REDACTED]` + 改行 + 語の行を、2 回目の適用が継続行として伏せない。R7 の M1）
   const first = text.charCodeAt(start);
   if (!plain && first !== 34 && first !== 39 && first !== 92) {
@@ -698,7 +713,7 @@ function pushRange(ranges: SecretRange[], text: string, start: number, end: numb
   }
   if (end < start || isFullyRedactedRange(text, start, end)) return;
   // 形の同じオブジェクトを作る（スプレッドで形が分かれると、数百万の範囲で遅い）
-  ranges.push({ start, end, kind: plain ? 'plain' : 'mask', closer: extra?.closer, core: extra?.core });
+  ranges.push({ start, end, kind: plain ? 'plain' : 'mask', closer: extra?.closer, core: extra?.core, origin: extra?.origin });
 }
 
 /** 引用符（`"` / `'` / `\"`）で始まり、同じ引用符で閉じた値 `[start, end)` の閉じ引用符。そうでなければ undefined。 */
@@ -865,7 +880,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], reader: WordRea
   const take = (valueStart: number, valueEnd: number): number => {
     tookAny = true;
     const end = valueEnd;
-    pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, startsQuotedValue(text, valueStart) ? leadingEndOfRead : -1), core: coreEndOfRead === -1 ? undefined : coreEndOfRead });
+    pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, startsQuotedValue(text, valueStart) ? leadingEndOfRead : -1), core: coreEndOfRead === -1 ? undefined : coreEndOfRead, origin: originBefore(text, valueStart) });
     if (!nested) return end;
     // 値の直前は区切り（`:` `=` 空白・エスケープ空白）なので、値の位置のキーは語の境界にある（`\\n` の直後の `Set-Cookie:` 等）
     escapedBoundary = valueStart;
@@ -1741,12 +1756,14 @@ const NESTED_HEADER_PREFIX = /(?:(?:proxy-)?authorization|(?:set-)?cookie)[ \t]*
  * 外側の値を読み飛ばして次を探すため、内側のヘッダーは別の範囲として集まらない。伏せる範囲そのものは外側と同じ（統合で消える）。
  * 引用値の内側に入ったヘッダー名の範囲が外側の閉じ引用符を覆う形を、`settleRanges` が判定するために使う。外側の閉じ引用符より後ろの語は対象にしない。
  */
-function pushNestedHeaderRange(text: string, ranges: SecretRange[], valueStart: number, valueEnd: number, closer: QuoteCloser | undefined): void {
+function pushNestedHeaderRange(text: string, ranges: SecretRange[], valueStart: number, valueEnd: number, closer: QuoteCloser | undefined, origin: number): void {
   const limit = closer === undefined ? valueEnd : closer.start + closer.delim.length;
   NESTED_HEADER_PREFIX.lastIndex = valueStart;
   const m = NESTED_HEADER_PREFIX.exec(text);
   if (m === null || m.index >= limit || m.index + m[0].length >= valueEnd) return;
-  ranges.push({ start: m.index + m[0].length, end: valueEnd, kind: 'plain' });
+  // 内側のヘッダー名が、外側のヘッダーと別の行にあるときは、範囲を作らない（起点の行の外を覆わない。base の範囲に任せる）
+  if (hasBreakBetween(text, origin, m.index + m[0].length)) return;
+  ranges.push({ start: m.index + m[0].length, end: valueEnd, kind: 'plain', origin });
 }
 
 /** `Authorization:` / `Proxy-Authorization:` ヘッダーの値の範囲を集める（部分的に伏せ済みの値は再度伏せる。全体が伏せ済みなら対象外）。 */
@@ -1755,15 +1772,25 @@ function collectAuthHeaderRanges(text: string, facts: QuoteFacts, ranges: Secret
   for (let m = AUTH_HEADER_PREFIX.exec(text); m !== null; m = AUTH_HEADER_PREFIX.exec(text)) {
     const [, name = '', colonPart = '', foldPart = ''] = m;
     const range = headerValueRange(text, m.index, name, colonPart, foldPart, facts);
-    if (range === null) {
+    // 値がヘッダー名と同じ行から始まらない（`Authorization:` + 改行 + 値）ときは、範囲を作らず base に任せる（AO-027 の範囲は起点の行の外を覆わない。R11 の M1）
+    if (range === null || hasBreakBetween(text, m.index, range.valueStart)) {
       AUTH_HEADER_PREFIX.lastIndex = m.index + 1;
       continue;
     }
     AUTH_HEADER_PREFIX.lastIndex = range.valueEnd;
     const closer = trailingQuoteCloser(text, range.valueStart, range.valueEnd);
-    pushRange(ranges, text, range.valueStart, range.valueEnd, true, { closer });
-    pushNestedHeaderRange(text, ranges, range.valueStart, range.valueEnd, closer);
+    pushRange(ranges, text, range.valueStart, range.valueEnd, true, { closer, origin: m.index });
+    pushNestedHeaderRange(text, ranges, range.valueStart, range.valueEnd, closer, m.index);
   }
+}
+
+/** `[from, to)` に実際の改行（LF・CR）があるか。ヘッダーの値の開始位置が、ヘッダー名の行の外（折り返された次の行）にあるかの判定に使う。 */
+function hasBreakBetween(text: string, from: number, to: number): boolean {
+  for (let i = from; i < to; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 10 || code === 13) return true;
+  }
+  return false;
 }
 
 /** `[start, end)` に、英数字または ASCII 以外の文字が 1 つでもあるか（`Token =` の `=` のような、記号だけの短い値を除くため）。 */
@@ -1812,7 +1839,7 @@ function collectAuthSchemeRanges(text: string, ranges: SecretRange[], reader: Wo
     const next = matches[k + 1];
     const valueIsCoveredScheme = next !== undefined && next.index === cur.valueStart && next.covered;
     cur.covered = valueIsCoveredScheme || cur.valueEnd !== -1;
-    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer, core: cur.core });
+    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer, core: cur.core, origin: cur.index });
   }
 }
 
@@ -1825,14 +1852,14 @@ function collectCookieRanges(text: string, facts: QuoteFacts, ranges: SecretRang
   for (const m of text.matchAll(QUOTED_INLINE_COOKIE)) {
     const [whole, quote = '', name = '', sep = '', value = ''] = m;
     const start = m.index + quote.length + name.length + sep.length;
-    pushRange(ranges, text, start, start + value.length, true);
+    pushRange(ranges, text, start, start + value.length, true, { origin: m.index });
     quotedSpans.push([m.index, m.index + whole.length]);
     // 開き引用符がほかの範囲（`Basic \"\"Cookie:\"` の `\"\"`）に覆われるときは、引用符で囲まれた Cookie ではなく、引用符なしの Cookie として行末まで読む
     conditional.push({
       coverPos: m.index,
       make: () => {
         const unquoted = headerValueRange(text, m.index + quote.length, name, sep, '', facts);
-        return unquoted === null || isFullyRedactedRange(text, unquoted.valueStart, unquoted.valueEnd) ? null : { start: unquoted.valueStart, end: unquoted.valueEnd, kind: 'plain' };
+        return unquoted === null || hasBreakBetween(text, m.index, unquoted.valueStart) || isFullyRedactedRange(text, unquoted.valueStart, unquoted.valueEnd) ? null : { start: unquoted.valueStart, end: unquoted.valueEnd, kind: 'plain', origin: m.index };
       },
     });
   }
@@ -1843,14 +1870,14 @@ function collectCookieRanges(text: string, facts: QuoteFacts, ranges: SecretRang
     if (span < quotedSpans.length && quotedSpans[span]![0] <= m.index) continue;
     const [, name = '', colonPart = ''] = m;
     const range = headerValueRange(text, m.index, name, colonPart, '', facts);
-    if (range === null) {
+    if (range === null || hasBreakBetween(text, m.index, range.valueStart)) {
       INLINE_COOKIE_PREFIX.lastIndex = m.index + 1;
       continue;
     }
     INLINE_COOKIE_PREFIX.lastIndex = range.valueEnd;
     const closer = trailingQuoteCloser(text, range.valueStart, range.valueEnd);
-    pushRange(ranges, text, range.valueStart, range.valueEnd, true, { closer });
-    pushNestedHeaderRange(text, ranges, range.valueStart, range.valueEnd, closer);
+    pushRange(ranges, text, range.valueStart, range.valueEnd, true, { closer, origin: m.index });
+    pushNestedHeaderRange(text, ranges, range.valueStart, range.valueEnd, closer, m.index);
   }
 }
 
@@ -2055,9 +2082,10 @@ const LINE_BREAK = /[\r\n]/;
  * 範囲を、その開始位置がある行の行末（改行 LF・CR の手前）で切る（AO-027 独立レビュー R10 の親の裁定。AO-027 の範囲は行末を越えない）。
  * 改行の位置は 1 回だけ集めて二分探索する（改行のない入力は、何もしない）。
  */
-function clipRangesToLineEnd(text: string, ranges: SecretRange[]): void {
-  if (ranges.length === 0 || !LINE_BREAK.test(text)) return;
+function clipRangesToLineEnd(text: string, ranges: SecretRange[]): number {
+  if (ranges.length === 0 || !LINE_BREAK.test(text)) return 0;
   let breaks: number[] | undefined;
+  let outside = 0;
   for (const range of ranges) {
     if (range.end <= range.start) continue;
     if (breaks === undefined) {
@@ -2067,13 +2095,24 @@ function clipRangesToLineEnd(text: string, ranges: SecretRange[]): void {
         if (code === 10 || code === 13) breaks.push(i);
       }
     }
-    if (breaks.length === 0) return;
-    const at = firstGreaterOrEqual(breaks, range.start);
+    if (breaks.length === 0) return outside;
+    // 起点の行の行末で切る。範囲が起点の行より後ろから始まるなら、範囲は作らない（起点の行の外を覆わない）
+    const at = firstGreaterOrEqual(breaks, range.origin ?? range.start);
     const lineEnd = at < breaks.length ? breaks[at]! : text.length;
-    if (range.end > lineEnd) {
-      range.end = Math.max(lineEnd, range.start);
+    if (range.start > lineEnd) {
+      range.end = range.start;
+      outside += 1;
+    } else if (range.end > lineEnd) {
+      range.end = lineEnd;
     }
   }
+  // 空になった範囲（行末で切って 0 文字になったもの・起点の行の外から始まるもの）は取り除く（空の範囲を置換すると、伏せ字だけが挿入される）
+  if (breaks !== undefined) {
+    let kept = 0;
+    for (const range of ranges) if (range.end > range.start || range.kind === 'word') ranges[kept++] = range;
+    ranges.length = kept;
+  }
+  return outside;
 }
 
 /** 昇順の `values` のうち、`bound` 以上の最初の要素の位置（なければ `values.length`）。 */
@@ -2092,7 +2131,7 @@ function firstGreaterOrEqual(values: readonly number[], bound: number): number {
  * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
  * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
  */
-function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, baseRanges: readonly LegacyTrackedRange[] = []): string {
+function collectAoRanges(text: string): SecretRange[] {
   const facts = quoteFactsOf(text);
   const ranges: SecretRange[] = [];
   // base main と同じコードの規則（URL 認証情報・ヘッダー行・既知のトークン〔JWT を除く〕・メールアドレス・識別子）は、`legacy-redact.ts` の範囲に常に含まれるので、ここでは集めない（二重に走査しない）
@@ -2107,6 +2146,19 @@ function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, ba
   if (JWT_WHITESPACE_PREFIX.test(text)) collectWhitespaceJwtRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts, reader);
   collectHomeRanges(text, settled);
+  return settled;
+}
+
+/**
+ * AO-027 の範囲のうち、**起点（キーの区切り・スキームの語）の行より後ろから始まる範囲の数**（行末での切り詰め前に数える）。0 でなければならない: AO-027 の範囲は、起点の行の外を覆わない
+ * （独立レビュー R11 の M1。値の開始位置が改行を越える形は、範囲を作らず base に任せる）。ファザーの不変条件 `aoCrossesLine` が使う、開発用の検査。
+ */
+export function countAoRangesOutsideOriginLine(text: string): number {
+  return clipRangesToLineEnd(text, collectAoRanges(text));
+}
+
+function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, baseRanges: readonly LegacyTrackedRange[] = []): string {
+  const settled = collectAoRanges(text);
   // AO-027 の範囲は、その値の行末（改行の手前）を越えない（独立レビュー R10 の親の裁定）。行をまたぐ値は、和集合に含まれる base の範囲だけが扱う（AO-027 が次の行を初回から取り込まない）
   clipRangesToLineEnd(text, settled);
   // base main が（固定点の反復を含めて）伏せる範囲（入力の座標）を、常に含める（`redactComposed`）

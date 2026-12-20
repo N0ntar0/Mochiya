@@ -124,16 +124,22 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     }
   });
 
-  it('R9-M3: base が検出しない JSON 空白入りの JWT（eyA / ewk / ewo / ew0）が密に並ぶ入力（約 3 MB）は、2 乗にならず、1000 ms 未満', () => {
-    const unit = ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ'].map((h) => `${h}.eyJhIjoxfQ.SIGNATURE0123456789 `).join('');
-    const full = unit.repeat(Math.ceil(3_000_000 / unit.length));
-    const half = unit.repeat(Math.ceil(1_500_000 / unit.length));
-    for (const [label, fn] of targets) {
-      const elapsedHalf = bestOf(() => fn(half));
-      const elapsed = bestOf(() => fn(full));
-      assert.ok(!(fn(full) as string).includes('SIGNATURE'), label);
-      assert.ok(elapsed < LIMIT_MS, `${label}: ${elapsed.toFixed(0)} ms`);
-      assert.ok(elapsed / Math.max(elapsedHalf, 1) < 3.2, `${label}: 1.5 MB ${elapsedHalf.toFixed(0)} ms → 3 MB ${elapsed.toFixed(0)} ms`);
+  it('R9-M3 / R11-M2: base が検出しない JSON 空白入りの JWT（eyA / ewk / ewo / ew0。長い形・短い形・さらに短い形）が密に並ぶ入力（約 3 MB）は、比ではなく絶対条件（2 乗にならない・1000 ms 未満）で判定する', () => {
+    const units = [
+      ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ'].map((h) => `${h}.eyJhIjoxfQ.SIGNATURE0123456789 `).join(''),
+      'eyAiYWxnIjoibm9uZSJ9.e30. ',
+      'eyAiYSI6MX0.e30. ',
+    ];
+    for (const unit of units) {
+      const full = unit.repeat(Math.ceil(3_000_000 / unit.length));
+      const half = unit.repeat(Math.ceil(1_500_000 / unit.length));
+      for (const [label, fn] of targets) {
+        const elapsedHalf = bestOf(() => fn(half));
+        const elapsed = bestOf(() => fn(full));
+        assert.ok(!(fn(full) as string).includes('SIGNATURE'), label);
+        assert.ok(elapsed < LIMIT_MS, `${label} ${JSON.stringify(unit.slice(0, 24))}: ${elapsed.toFixed(0)} ms`);
+        assert.ok(elapsed / Math.max(elapsedHalf, 1) < 2.4, `${label} ${JSON.stringify(unit.slice(0, 24))}: 1.5 MB ${elapsedHalf.toFixed(0)} ms → 3 MB ${elapsed.toFixed(0)} ms`);
+      }
     }
   });
 

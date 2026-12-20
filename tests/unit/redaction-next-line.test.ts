@@ -27,7 +27,7 @@ for (const h of HEADS) for (const v of VALUES) for (const n of NEXTS) for (const
  * 次の回の base の処理（固定点の反復）が継続行を伏せる（H3 の漏れを優先した。R7 の H1 で、base の範囲を削る処理を廃止したため、代入の行も含む）。1 回目の出力がこの形になる入力だけは、次の行が base main より多く消えてよい。
  */
 /** 両立しない系統（語だけの継続行。行の全体がその語だけ）。行末まで一致させる（R8 の M2。`KEEPaa=more` のように語のあとに続く行は含めない）。 */
-const CONFLICT_SHAPE = /\[REDACTED\]\r?\n[ \t]+KEEP(?=\r?\n|$)/;
+const CONFLICT_SHAPE = /\[REDACTED\](?:\r\n|\n|\r)[ \t]+KEEP(?=\r\n|\n|\r|$)/;
 /** 各経路は、自身の 1 回目の出力（`redactText` は `redactTextPass`、返却境界は `redactReturnedTextPass`）を基準に判定する（R7 の L2）。 */
 const isConflictUnit = (input: string): boolean => CONFLICT_SHAPE.test(redactTextPass(input));
 const isConflictBoundary = (input: string): boolean => CONFLICT_SHAPE.test(redactReturnedTextPass(input));

@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { hasEmbeddedSecret, hasEmbeddedSecretBeyondBase, redactReturnedText } from '../../src/core/orchestrator/dag-runner.ts';
-import { hasEmbeddedSecret as legacyHasEmbeddedSecret } from '../../src/core/redaction/legacy-returned.ts';
+import { hasEmbeddedSecret as legacyHasEmbeddedSecret, isRegexSpaceCode, isShortAlnumWord } from '../../src/core/redaction/legacy-returned.ts';
 import { GRAMMAR_CASES, GRAMMAR_KEEP_CASES } from './redaction-value-grammar-cases.ts';
 
 const ATOMS = ['a', 'Z', '7', '_', '-', '.', '/', ':', '=', '@', '"', "'", '\\', '`', 'token', 'password', 'Bearer', 'sk-', 'ghp_', 'eyJ', '%', ',', '[REDACTED]'];
@@ -54,6 +54,25 @@ describe('AO-027 R8: 返却境界の語の判定（base の判定 ∪ AO-027 だ
       assert.ok(!redactReturnedText(`build${jwt}`).includes('SIGNATURE'), `build${prefix}`);
       assert.equal(hasEmbeddedSecret(jwt), true, prefix);
     }
+  });
+
+  it('R12 の M2: 語の切り出しの補助が、元の定義と一致する（`isRegexSpaceCode` は `/\\s/` と全コード単位で一致、`isShortAlnumWord` が真の語は秘密値にならない）', () => {
+    for (let code = 0; code <= 0xffff; code += 1) assert.equal(isRegexSpaceCode(code), /\s/.test(String.fromCharCode(code)), `U+${code.toString(16)}`);
+    let seed = 987654;
+    const next = (): number => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+    const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    for (let i = 0; i < 100000; i += 1) {
+      const length = 1 + Math.floor(next() * 15);
+      let word = '';
+      for (let k = 0; k < length; k += 1) word += alphabet[Math.floor(next() * alphabet.length)];
+      assert.equal(isShortAlnumWord(word, 0, word.length), true, word);
+      assert.equal(hasEmbeddedSecret(word), false, word);
+    }
+    for (const word of ['AKIA' + '0'.repeat(12), 'Bearer', 'sk', 'password', 'token', 'Basic', 'x', 'eyJhbGciOiJIUzI1NiJ9', '0123456789abcdef']) {
+      if (isShortAlnumWord(word, 0, word.length)) assert.equal(hasEmbeddedSecret(word), false, word);
+    }
+    assert.equal(isShortAlnumWord('a-b', 0, 3), false);
+    assert.equal(isShortAlnumWord('a'.repeat(16), 0, 16), false);
   });
 
   it('異なるファイル名が多い入力（正常入力）の出力は、入力と同じ', () => {

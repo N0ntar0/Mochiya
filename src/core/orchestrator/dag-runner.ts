@@ -42,7 +42,7 @@ import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
 import { isSensitiveKey, redactAoPass, redactComposed, redactComposedPass, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
-import { hasEmbeddedSecret as legacyHasEmbeddedSecret, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
+import { hasEmbeddedSecret as legacyHasEmbeddedSecret, isRegexSpaceCode, isShortAlnumWord, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -375,6 +375,8 @@ function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): Extr
     let cover = 0;
     const flush = (): void => {
       if (wordStart === -1) return;
+      // 短い英数字だけの語は、秘密値にならない（`isShortAlnumWord`。R12 の M2）
+      if (isShortAlnumWord(current, wordStart, wordEnd)) return;
       const word = current.slice(wordStart, wordEnd);
       let secret = verdicts.get(word);
       if (secret === undefined) {
@@ -388,25 +390,29 @@ function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): Extr
       }
       if (secret) ranges.push(wordStart, wordEnd);
     };
-    for (const match of current.matchAll(NON_SPACE_WORD)) {
-      const start = match.index;
+    // 語（空白でない文字の連続。`/\S+/g` と同じ）を、一致オブジェクトを作らずに切り出す
+    const length = current.length;
+    for (let at = 0; at < length; ) {
+      while (at < length && isRegexSpaceCode(current.charCodeAt(at))) at += 1;
+      if (at >= length) break;
+      const start = at;
+      while (at < length && !isRegexSpaceCode(current.charCodeAt(at))) at += 1;
       if (wordStart !== -1) {
         // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
         while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
         if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
-          wordEnd = start + match[0].length;
+          wordEnd = at;
           continue;
         }
         flush();
       }
       wordStart = start;
-      wordEnd = start + match[0].length;
+      wordEnd = at;
     }
     flush();
     return ranges;
   };
 }
-const NON_SPACE_WORD = /\S+/g;
 
 /**
  * Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。

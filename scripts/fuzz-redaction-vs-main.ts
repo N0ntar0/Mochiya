@@ -38,6 +38,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { classifyLostKeeps, followsSecretOnSameLine } from './fuzz-classify.ts';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
@@ -756,16 +757,7 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
     // 条件を満たす目印は、行の形で `overRedactConflict`（語だけの行。行末まで一致）と `overRedactAssign`（それ以外。代入の行など）に分けて数える（どちらも失敗にしない）。
     // 条件を満たさない目印が 1 つでもあれば、失敗（`overRedact`）。AO-027 の範囲は行末を越えない（R10）ので、初回から次の行を取り込む消失は起きない。
     const firstPass = subjectPass?.(input) ?? '';
-    const lineEnd = '(?=\\r?\\n|$)';
-    const found = new Set<FailureKind>();
-    for (const fragment of lostKeeps) {
-      const forced = firstPass.includes(fragment) && !reference(firstPass).includes(fragment);
-      const bare = new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}${lineEnd}`).test(firstPass);
-      // 行の結合（R11）: 比較元（base）自身が、複数行の範囲を 1 つの伏せ字に置き換え、その結果、目印の行が伏せ字と同じ行になる（`password="[REDACTED]"KEEP`）。
-      // この実装の 2 回目は、同じ行に連結した語（`"…"KEEP`）として読み、伏せる。1 回目の出力に目印が残り、比較元の出力が目印を伏せ字と同じ行に置くものだけを、別に数える（失敗にしない）
-      const joined = firstPass.includes(fragment) && refOut.split(/\r?\n|\r/).some((line) => line.includes(fragment) && line.includes('[REDACTED]'));
-      found.add(forced ? (bare ? 'overRedactConflict' : 'overRedactAssign') : joined ? 'overRedactLineJoined' : 'overRedact');
-    }
+    const found = classifyLostKeeps(lostKeeps, firstPass, refOut, reference);
     for (const kind of found) kinds.push(kind);
   }
   // 不変条件（R10・R11）: AO-027 の範囲は、起点の行の外を覆わない。AO-027 の規則だけの 1 回分の出力で、改行の数が変わらない（PEM は先頭で別に置換するので除く）
@@ -775,14 +767,6 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
     if (breaks(aoPass(input)) !== breaks(input) || (aoOutsideOrigin?.(input) ?? 0) > 0) kinds.push('aoCrossesLine');
   }
   return { kinds, leakFragments, improvedFragments };
-}
-
-/** 目印が、同じ行の前に、その入力の秘密値（カナリア）がある位置にあるか。区画の閉じと引用の開きが曖昧なとき、同じ行の続きを伏せすぎてよい（親の裁定。行をまたぐ・前方の目印は対象）。 */
-function followsSecretOnSameLine(input: string, keep: string, abs: readonly string[]): boolean {
-  const at = input.indexOf(keep);
-  if (at === -1) return false;
-  const prefix = input.slice(input.lastIndexOf('\n', at) + 1, at);
-  return abs.some((fragment) => prefix.includes(fragment));
 }
 
 /** 失敗を保つ範囲で入力を縮める（部品の削除 → 文字の削除）。 */

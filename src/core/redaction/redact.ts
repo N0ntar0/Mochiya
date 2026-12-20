@@ -699,7 +699,7 @@ const emptyQuotePairs = new WeakMap<SecretRange[], Map<number, number>>();
 function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core' | 'origin'>): void {
   // 引用符で始まらない値の末尾の空の引用（`abc""` の `""`）は、秘密を含まないので伏せない（伏せ字の直後に空の引用が残る。`[REDACTED]` + 改行 + 語の行を、2 回目の適用が継続行として伏せない。R7 の M1）
   const first = text.charCodeAt(start);
-  if (!plain && first !== 34 && first !== 39 && first !== 92) {
+  if (!plain && first !== 34 && first !== 39 && first !== 92 && (text.charCodeAt(end - 1) === 34 || text.charCodeAt(end - 1) === 39)) {
     // 同じ終端を持つ範囲（`pwd=` を連ねた入力の各キー）が、同じ末尾の走査を繰り返さないよう、終端ごとの空の引用の組の数を覚える（範囲の配列ごと。AO-027 R8）
     let pairs = emptyQuotePairs.get(ranges);
     if (pairs === undefined) emptyQuotePairs.set(ranges, (pairs = new Map()));
@@ -1771,6 +1771,9 @@ function collectAuthHeaderRanges(text: string, facts: QuoteFacts, ranges: Secret
   AUTH_HEADER_PREFIX.lastIndex = 0;
   for (let m = AUTH_HEADER_PREFIX.exec(text); m !== null; m = AUTH_HEADER_PREFIX.exec(text)) {
     const [, name = '', colonPart = '', foldPart = ''] = m;
+    // 値が折り返された次の行から始まる（`Authorization:` + 改行 + 空白）ときは、折り返しの終端を走査せずに、範囲を作らず base に任せる（AO-027 の範囲は起点の行の外を覆わない。R11 の M1）。
+    // 値の終端まで走査してから別の行と分かると、折り返しの連なりを範囲ごとに読み直して 2 乗時間になる（独立レビュー R12 の M1）
+    if (foldPart !== '') continue;
     const range = headerValueRange(text, m.index, name, colonPart, foldPart, facts);
     // 値がヘッダー名と同じ行から始まらない（`Authorization:` + 改行 + 値）ときは、範囲を作らず base に任せる（AO-027 の範囲は起点の行の外を覆わない。R11 の M1）
     if (range === null || hasBreakBetween(text, m.index, range.valueStart)) {
@@ -1825,9 +1828,16 @@ function collectAuthSchemeRanges(text: string, ranges: SecretRange[], reader: Wo
     let coreEnd = -1;
     // 引用符で始まる値は、スキームを問わず対象にする。未引用の値は `Bearer` / `Basic` / `Token` に限り、1 文字から伏せる（AO-027）。閉じない引用符で始まる値は入力の終わりまで（小文字の `token` / `basic` も）
     if (startsQuotedValue(text, valueStart) || unquotedScheme) {
-      const end = reader.read(valueStart, 'scheme', 'end');
-      leadingEnd = reader.leadingEnd;
-      coreEnd = reader.coreEnd;
+      // すでに伏せ字だけの値（前の回の出力 `Basic [REDACTED]`。直後が空白・改行・入力の終わり）は、読まずに終端を決める（値の読みを繰り返さない。独立レビュー R12 の M2）
+      const markerEnd = valueStart + REDACTED.length;
+      let end: number;
+      if (text.startsWith(REDACTED, valueStart) && (markerEnd >= text.length || isIfsCode(text.charCodeAt(markerEnd)))) {
+        end = markerEnd;
+      } else {
+        end = reader.read(valueStart, 'scheme', 'end');
+        leadingEnd = reader.leadingEnd;
+        coreEnd = reader.coreEnd;
+      }
       if (end > valueStart && (end - valueStart >= 3 || startsQuotedValue(text, valueStart) || hasWordChar(text, valueStart, end))) valueEnd = end;
     }
     const closer = valueEnd === -1 ? undefined : leadingCloser(text, valueStart, leadingEnd);

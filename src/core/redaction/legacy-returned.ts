@@ -71,6 +71,25 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
 }
 
 /**
+ * `[start, end)` が、英数字だけの短い語（15 文字以下）か。この語は、`hasEmbeddedSecret` が偽になる（`redactText` の形式は、記号〔`-` `_` `.` `:` `=` `@` `/`〕か 16 文字以上を要する。
+ * 秘密キー名は区切りが要る）。密に並ぶ短い語で、語ごとの切り出しと判定の表の検索を省くために使う。`redaction-returned-verdict.test.ts` が、乱数の語で `hasEmbeddedSecret` が偽であることを確かめる。
+ */
+export function isShortAlnumWord(text: string, start: number, end: number): boolean {
+  if (end - start > 15) return false;
+  for (let i = start; i < end; i += 1) {
+    const code = text.charCodeAt(i);
+    if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122))) return false;
+  }
+  return true;
+}
+
+/** 正規表現の `\s` に一致する文字か（ECMAScript の WhiteSpace と LineTerminator）。語の切り出しを、一致オブジェクトを作らずに行うために使う。 */
+export function isRegexSpaceCode(code: number): boolean {
+  if (code < 0x80) return code === 32 || (code >= 9 && code <= 13);
+  return code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+}
+
+/**
  * 自由文の伏せ字化（返却境界用。共通の `redactText` は変えない）。既知形式が埋め込まれた語（`hasEmbeddedSecret`）は、語ごと伏せる。
  * 語の判定は**共通の規則の置換より前の原文**に対して行い、共通の規則の範囲と統合してから一括で置換する（`redactTextWithExtraRanges`。AO-026 R7-1）。
  * 共通の規則で先に置換すると、埋め込まれたトークンがマーカーになって交差していた UUID・16 進値・外側の `sk-` が失われ、語全体を伏せる判定が成立しない
@@ -88,6 +107,8 @@ export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, 
     let cover = 0;
     const flush = (): void => {
       if (wordStart === -1) return;
+      // 短い英数字だけの語は、秘密値にならない（既知の形式・キー名はすべて、記号か 16 文字以上を要する）。語を切り出さず、判定の表も引かない（AO-027 独立レビュー R12 の M2）
+      if (isShortAlnumWord(current, wordStart, wordEnd)) return;
       const word = current.slice(wordStart, wordEnd);
       let secret = verdicts.get(word);
       if (secret === undefined) {
@@ -96,22 +117,26 @@ export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, 
       }
       if (secret) ranges.push(wordStart, wordEnd);
     };
-    for (const match of current.matchAll(NON_SPACE_WORD)) {
-      const start = match.index;
+    // 語（空白でない文字の連続。`/\S+/g` と同じ）を、一致オブジェクトを作らずに切り出す
+    const length = current.length;
+    for (let at = 0; at < length; ) {
+      while (at < length && isRegexSpaceCode(current.charCodeAt(at))) at += 1;
+      if (at >= length) break;
+      const start = at;
+      while (at < length && !isRegexSpaceCode(current.charCodeAt(at))) at += 1;
       if (wordStart !== -1) {
         // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
         while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
         if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
-          wordEnd = start + match[0].length;
+          wordEnd = at;
           continue;
         }
         flush();
       }
       wordStart = start;
-      wordEnd = start + match[0].length;
+      wordEnd = at;
     }
     flush();
     return ranges;
   });
 }
-const NON_SPACE_WORD = /\S+/g;

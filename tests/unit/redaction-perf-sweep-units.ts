@@ -82,6 +82,22 @@ export const SWEEP_CHAINS: readonly SweepShape[] = CHAIN_FRONTS.flatMap((front) 
 );
 
 /**
+ * ヘッダーの折り返し（`Authorization:` + 改行 + 空白）の反復 + 末尾（独立レビュー R12 の M1）。値が折り返された次の行から始まるヘッダーが並ぶと、
+ * 値の終端（折り返しの連なりの終わり）まで走査してから別の行と分かる処理を、ヘッダーごとに繰り返して 2 乗時間になっていた（32 → 64 KiB で 3.97 倍）。
+ */
+export const FOLD_HEADS: readonly string[] = ['Authorization:', 'Proxy-Authorization:', 'Cookie:', 'Set-Cookie:', 'Authorization: ', 'Authorization:\t', '"Authorization":', 'authorization :'];
+export const FOLD_BREAKS: readonly string[] = ['\n ', '\r\n\t', '\n  ', '\n\t ', '\r ', '\n'];
+export const FOLD_TAILS: readonly string[] = ['sample', '"sample"', ' x', '\n  CANARY', ''];
+export const SWEEP_HEADER_FOLDS: readonly SweepShape[] = FOLD_HEADS.flatMap((head) =>
+  FOLD_BREAKS.flatMap((brk) =>
+    FOLD_TAILS.map((tail) => ({
+      name: JSON.stringify(`${head}${brk}…${tail}`),
+      build: (size: number) => `${head}${brk}`.repeat(Math.max(1, Math.floor((size - tail.length) / (head.length + brk.length)))) + tail,
+    })),
+  ),
+);
+
+/**
  * 反復する前半（ヘッダー・キー・空の区画・スキーム）+ 長い末尾（バックスラッシュ + 改行、空白・制御文字、引用符なしの長い語）の組み合わせ（独立レビュー R4）。
  * 前半が多数の範囲を作り、末尾が同じ位置まで読まれる（各範囲が同じ末尾を読み直す・切り出す）ときの 2 乗時間を見る。
  */
@@ -126,6 +142,7 @@ export const SWEEP_SHAPES_REPRESENTATIVE: readonly SweepShape[] = [
   ),
   ...SWEEP_EMPTY_SEGMENTS,
   ...SWEEP_CHAINS.filter((shape, index) => index % 3 === 0),
+  ...SWEEP_HEADER_FOLDS.filter((shape, index) => index % 4 === 0),
   ...SWEEP_FRONT_TAIL.filter((shape, index) => index % 2 === 0),
   // 独立レビュー R4 の再現式そのもの
   { name: 'R4-H3', build: (size) => ('Cookie:"pwd="\n'.repeat(Math.floor(size / 28)) + '"' + '\\\n '.repeat(size)).slice(0, size) },

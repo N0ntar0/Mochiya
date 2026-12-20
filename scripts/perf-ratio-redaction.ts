@@ -36,12 +36,16 @@ const INPUTS: ReadonlyArray<readonly [string, string, Kind]> = [
   ['mixed', ('status ok: build passed in src/core/redaction/redact.ts, see docs/specs/AO-004.md and key=value ' + 'x'.repeat(24) + '\n').repeat(30_000), 'normal'],
   ['prose', 'The quick brown fox jumps over the lazy dog while the build token budget is checked. '.repeat(52_000), 'normal'],
   ['kv', 'level=info msg="request done" api_key=AAAABBBBCCCC user=alice\n'.repeat(70_000), 'normal'],
-  // base が検出しない JSON 空白入りの JWT（AO-027 が新たに検出する形式）が密に並ぶ入力（密な入力の扱い。AO-004 §4.7: 2 乗にならない・base の 4.0 倍以内・3 MB あたり 500 ms 未満）
+  // base が検出しない形式（AO-027 だけが検出する、JSON 空白入りの JWT・短い認証スキームの値）が密に並ぶ入力。比ではなく絶対条件（1.5 MB → 3 MB の伸びが 3.0 倍未満・3 MB あたり 1000 ms 未満。AO-004 §4.7。R11 の再裁定）で判定する
   ['jwt-ws (eyA/ewk/ewo/ew0, dense)', ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ'].map((h) => `${h}.eyJhIjoxfQ.SIGNATURE0123456789 `).join('').repeat(27_500), 'new'],
   // 短い JSON 空白入りの JWT（ペイロード `e30`・署名なし）が密に並ぶ入力（R10 の M3）
   ['jwt-ws short (eyA….e30. , dense)', 'eyAiYWxnIjoibm9uZSJ9.e30. '.repeat(115_000), 'new'],
   // さらに短い JSON 空白入りの JWT（ヘッダー 12 文字・ペイロード `e30`・署名なし）が密に並ぶ入力（R11 の M2）
   ['jwt-ws shorter (eyAiYSI6MX0.e30. , dense)', 'eyAiYSI6MX0.e30. '.repeat(176_000), 'new'],
+  // AO-027 だけが検出する、短い認証スキームの値（1 文字から）が密に並ぶ入力（R12 の M2。base は何も検出しない）
+  ['short Basic values (Basic x, dense)', 'Basic x\n'.repeat(375_000), 'new'],
+  ['short Bearer values (Bearer a, dense)', 'Bearer a\n'.repeat(333_000), 'new'],
+  ['short Token values (Token b, dense)', 'Token b\n'.repeat(375_000), 'new'],
   ['jwt-like file names', Array.from({ length: 60_000 }, (_, i) => `src/renewkeyring${i}.config.json`).join('\n'), 'normal'],
   ['dense', ('token=abcdefghij1234 password: "hello world" Bear' + 'er abcdefgh\n').repeat(60_000), 'dense'],
   ['dense (token= 350k lines)', Array.from({ length: 350_000 }, (_, i) => `token=abcdef${i}`).join('\n'), 'dense'],

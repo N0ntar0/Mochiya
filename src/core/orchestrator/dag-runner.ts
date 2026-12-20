@@ -41,8 +41,8 @@ import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
-import { isSensitiveKey, redactAoPass, redactComposed, redactComposedPass, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
-import { hasEmbeddedSecret as legacyHasEmbeddedSecret, isRegexSpaceCode, isShortAlnumWord, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
+import { isSensitiveKey, redactAoPass, redactComposedPassShared, redactComposedShared, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
+import { collectWordRanges, hasEmbeddedSecret as legacyHasEmbeddedSecret, lastSuffixToScan, legacyRedactReturnedTrackedWithFacts } from '../redaction/legacy-returned.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -282,7 +282,7 @@ const SCAN_RELEVANT_CHAR = /[-_.:=@/\\"'`]/;
 /** これより長い空白なしの語は検査せず秘密値とみなす（不透明な長い値は安全側に倒す）。 */
 const MAX_SCANNED_WORD = 256;
 /**
- * 記号を含む語で、各位置からの接尾辞をすべて `redactText` で検査する長さの既定上限。検査量は長さの 2 乗に比例するため、
+ * 記号を含む語で、接尾辞を `redactText` で検査する長さの既定上限（検査するのは、最後の対象の記号または接頭辞・語の開始位置までに始まる接尾辞。`lastSuffixToScan`）。検査量は長さの 2 乗に比例しうるため、
  * 返却する自由文ではこれを超える記号入りの語を検査せず語ごと伏せる（過剰な伏せ字化は許容する）。ステップ ID は数が少ないため 200 文字まで検査する。
  */
 const DEFAULT_MAX_SUFFIX_SCAN = 128;
@@ -303,12 +303,21 @@ function hasSensitiveKeyBeforeSeparator(word: string): boolean {
 
 /**
  * 空白を含まない語に、既知のトークン形式・秘密キーの値が埋め込まれているか。`redactText` の既知形式のうち前後条件が残るもの
- * （単独の `sk-`・`"build"token"…` 等）は直前の文字で除外されることがあるため、記号を含む語ではすべての位置から始まる接尾辞を
- * `redactText` で検査する（規則の列挙や窓の長さに頼らない）。末尾条件を持つ形式（UUID・16 進）は前後条件を外した形式で検査し、
+ * （単独の `sk-`・`"build"token"…` 等）は直前の文字で除外されることがあるため、記号を含む語では、接尾辞を `redactText` で検査する
+ * （規則の列挙や窓の長さに頼らない。検査するのは、最後の対象の記号または接頭辞・語の開始位置までに始まる接尾辞で、それより後ろから始まる接尾辞は、検査しても変わらないと確かめられるので省く。`lastSuffixToScan`）。末尾条件を持つ形式（UUID・16 進）は前後条件を外した形式で検査し、
  * 前後条件を外した形式・正規化したキー名の検査は、全体の検査より先に安く判定するために行う。
  * `maxSuffixScan` を超える記号入りの語は秘密値とみなす。過剰な検出（`task-implementation` が単独の `sk-…` に見える等）は許容し、取りこぼしを許容しない。
  */
 export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
+  return hasEmbeddedSecretWith(word, maxSuffixScan, true);
+}
+
+/** `hasEmbeddedSecret` から、接尾辞を省く判定（`lastSuffixToScan`）を外し、すべての接尾辞を検査するもの（検査用。公開の `hasEmbeddedSecret` の型は変えない）。 */
+export function hasEmbeddedSecretUnpruned(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
+  return hasEmbeddedSecretWith(word, maxSuffixScan, false);
+}
+
+function hasEmbeddedSecretWith(word: string, maxSuffixScan: number, pruneInert: boolean): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
   if (UNBOUNDED_FORMS.some((form) => form.test(word)) || hasWhitespaceJwtForm(word)) return true;
@@ -316,7 +325,9 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
   // 記号を含まない英数字だけの語で `redactText` が変える形式（AKIA・AIza は前後を問わず検出し、16 進は前後条件を外した形式で検査済み）
   if (!SCAN_RELEVANT_CHAR.test(word)) return false;
   if (word.length > maxSuffixScan) return true;
-  for (let i = 1; i < word.length; i += 1) {
+  // `redactText` が変えない接尾辞（`lastSuffixToScan` より後ろから始まるもの）は検査しない（`pruneInert` を偽にすると、すべての接尾辞を検査する。検査用）
+  const lastSuffix = pruneInert ? Math.min(lastSuffixToScan(word), word.length - 1) : word.length - 1;
+  for (let i = 1; i <= lastSuffix; i += 1) {
     const suffix = word.slice(i);
     if (redactText(suffix) !== suffix) return true;
   }
@@ -329,12 +340,23 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
  * base が false のとき、base の長さの判定は通っているので、残るのは、語全体・既知の形式・キー名（この実装の規則）と、各接尾辞を AO-027 の規則が変えるか。
  */
 export function hasEmbeddedSecretBeyondBase(word: string): boolean {
+  return hasEmbeddedSecretBeyondBaseWith(word, true);
+}
+
+/** `hasEmbeddedSecretBeyondBase` から、接尾辞を省く判定を外したもの（検査用）。 */
+export function hasEmbeddedSecretBeyondBaseUnpruned(word: string): boolean {
+  return hasEmbeddedSecretBeyondBaseWith(word, false);
+}
+
+function hasEmbeddedSecretBeyondBaseWith(word: string, pruneInert: boolean): boolean {
   if (redactAoPass(word) !== word) return true;
   // 既知の形式・キー名の判定は、この実装の規則（JWT のヘッダーの JSON 空白の形式・`isSensitiveKey`）が base より広い（安い判定なので、base の判定を使い回さない）
   if (UNBOUNDED_FORMS.some((form) => form.test(word)) || hasWhitespaceJwtForm(word)) return true;
   if (hasSensitiveKeyBeforeSeparator(word)) return true;
   if (!SCAN_RELEVANT_CHAR.test(word)) return false;
-  for (let i = 1; i < word.length; i += 1) {
+  // `redactText` が変えない接尾辞（`lastSuffixToScan` より後ろから始まるもの）は検査しない（`pruneInert` を偽にすると、すべての接尾辞を検査する。検査用）
+  const lastSuffix = pruneInert ? Math.min(lastSuffixToScan(word), word.length - 1) : word.length - 1;
+  for (let i = 1; i <= lastSuffix; i += 1) {
     const suffix = word.slice(i);
     if (redactAoPass(suffix) !== suffix) return true;
   }
@@ -352,13 +374,13 @@ export function hasEmbeddedSecretBeyondBase(word: string): boolean {
  */
 export function redactReturnedText(text: string): string {
   const legacyVerdicts = new Map<string, boolean>();
-  return redactComposed(text, (current) => legacyRedactReturnedTracked(current, legacyVerdicts), createReturnedWordCollector(legacyVerdicts));
+  return redactComposedShared(text, (current, facts) => legacyRedactReturnedTrackedWithFacts(current, legacyVerdicts, facts), createReturnedWordCollector(legacyVerdicts));
 }
 
 /** 返却境界の 1 回分の処理（固定点まで反復しない）。次の行の保護の検査が、境界自身の 1 回目の出力を基準にするために公開している。通常は `redactReturnedText` を使う。 */
 export function redactReturnedTextPass(text: string): string {
   const legacyVerdicts = new Map<string, boolean>();
-  return redactComposedPass(text, (current) => legacyRedactReturnedTracked(current, legacyVerdicts), createReturnedWordCollector(legacyVerdicts));
+  return redactComposedPassShared(text, (current, facts) => legacyRedactReturnedTrackedWithFacts(current, legacyVerdicts, facts), createReturnedWordCollector(legacyVerdicts));
 }
 
 /**
@@ -368,16 +390,14 @@ export function redactReturnedTextPass(text: string): string {
  */
 function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): ExtraRangeCollector {
   const verdicts = new Map<string, boolean>();
-  return (current, covered) => {
-    const ranges: number[] = [];
-    let wordStart = -1;
-    let wordEnd = -1;
-    let cover = 0;
-    const flush = (): void => {
-      if (wordStart === -1) return;
-      // 短い英数字だけの語は、秘密値にならない（`isShortAlnumWord`。R12 の M2）
-      if (isShortAlnumWord(current, wordStart, wordEnd)) return;
-      const word = current.slice(wordStart, wordEnd);
+  // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
+  let lastWord = '';
+  let lastSecret = false;
+  return (current, covered) =>
+    // 短い英数字だけの語は、秘密値にならない（`collectWordRanges` が判定を呼ばない。R12 の M2）
+    collectWordRanges(current, covered, (start, end) => {
+      if (end - start === lastWord.length && current.startsWith(lastWord, start)) return lastSecret;
+      const word = current.slice(start, end);
       let secret = verdicts.get(word);
       if (secret === undefined) {
         let legacy = legacyVerdicts.get(word);
@@ -388,30 +408,10 @@ function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): Extr
         secret = legacy || hasEmbeddedSecretBeyondBase(word);
         verdicts.set(word, secret);
       }
-      if (secret) ranges.push(wordStart, wordEnd);
-    };
-    // 語（空白でない文字の連続。`/\S+/g` と同じ）を、一致オブジェクトを作らずに切り出す
-    const length = current.length;
-    for (let at = 0; at < length; ) {
-      while (at < length && isRegexSpaceCode(current.charCodeAt(at))) at += 1;
-      if (at >= length) break;
-      const start = at;
-      while (at < length && !isRegexSpaceCode(current.charCodeAt(at))) at += 1;
-      if (wordStart !== -1) {
-        // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
-        while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
-        if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
-          wordEnd = at;
-          continue;
-        }
-        flush();
-      }
-      wordStart = start;
-      wordEnd = at;
-    }
-    flush();
-    return ranges;
-  };
+      lastWord = word;
+      lastSecret = secret;
+      return secret;
+    });
 }
 
 /**

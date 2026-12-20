@@ -1684,3 +1684,187 @@ R1 以降に AO-027 が行をまたいで伏せていた入力。いまは、**�
 - L1（通常経路のテストが追跡関数を直接検査していない）: `redaction-perf-base.test.ts` に `legacyRedactTracked(input).output` との直接比較を追加した（親が対応）。
 - L2（テストコメントの単独 CR の旧説明）: `redaction-fuzz-classify.test.ts` のコメントを、(a) は LF・CRLF のみ、(c) は単独の CR の後ろでも起きる、に直した（親が対応）。
 - L3（R13 の性能要約の最大値）: 上の R13 節の要約に、ファイル名 1k 行の 2.29 倍を除いた最大値であることを明記した（親が対応）。
+
+## AO-028（Issue #62）伏せ字処理の性能 実装・検証記録（2026-12-20）
+
+- ブランチ `perf/ao-028-redaction-performance`（`3771d77` = PR #63〔AO-027〕のマージ直後から）。比較の基準は 2 つ: 出力の比較元は `3771d77`（最適化の前の実装。出力を 1 文字も変えない）、性能の比較元は `0478823` の元の処理（`scripts/perf-base/`）。測定はすべてこの環境（Linux・Node 24）の手元。実 LLM・認証・契約使用量は使っていない（合成入力のみ）。
+- 実装は親の指示で、サブエージェント（Sonnet 5.5）が行った。**独立レビューは親が実施する**（この節は実装時の記録で、レビューの結果は未記載）。
+
+### 現状の測定（`3771d77`。Issue の受入条件のうち、#63 で満たしたものの確認）
+
+| 項目 | 測定（最適化の前） | 判定 |
+|---|---|---|
+| R8-1 秘密キーの代入が密な入力（`redactText`・4.5 MB。base の元の処理との比） | `token=` + 連番 1.9〜2.7 倍（5 回の中央値 2.5 倍前後で揺れる）、`token=a\n` 2.1〜2.4 倍、`token: ` + 連番 1.9〜2.3 倍。混在の密な入力（perf-ratio の `dense`）2.17 / 2.02 倍 | 受入条件の 2.5 倍以内を**安定して満たさない**（揺れで超える。目標の 2.0 倍には届かない） |
+| R8-2 異なるファイル名（`src/core/fileNNNNNN.ts`・4.5 MB・返却境界） | base（`0478823` の元の処理）10.4 秒、**`3771d77` は 17.4 秒（1.65 倍遅い）**。1 MB で 2.3 秒 → 3.8 秒 | **未達**。「#63 で main の写しより速くなった可能性」は外れた（AO-027 の語の判定が、base の判定に AO-027 の接尾辞の検査を重ねるため、base より遅くなっていた）。数秒以内に届かない |
+| 短い `Basic x` / `Bearer a` / `Token b` の密な入力（3 MB） | `redactText` 749 / 705 / 785 ms・返却境界 903 / 818 / 905 ms（伸びは線形） | 1000 ms 未満は満たすが、目標の 600 ms 未満には届かない |
+| JSON 空白入りの JWT の密な入力（3 MB） | `redactText` 141〜259 ms・返却境界 189〜350 ms | 満たす（600 ms 未満・線形） |
+
+### 費用の内訳（`scripts/perf-stages-redaction.ts`。5 回の中央値。ms。**例外: 異なるファイル名 4.5 MB の返却境界（base の元の処理・全体・語の判定）は、1 回が約 10 秒かかるので 1 回の測定**。同じ入力の `redactText` の段階は 5 回の中央値）
+
+公開している関数を段階ごとに単独で実行して、差から求めた（内部の関数は書き換えていない）。「base の 1 回目」は `legacyRedactTracked` の全体から固定点の確認を引いたもの。AO-027 の収集は `countAoRangesOutsideOriginLine`（範囲の収集 + 行末での切り詰め）。「二重に作られる範囲の統合ほか」は、1 回分（`redactTextPass`）から base の全体と AO-027 の収集（1 回目）を引いたもの。
+
+| 入力（`redactText`） | base の元の処理 | 全体 | base の 1 回目 | base の固定点の確認 | AO-027 の収集（1 回目） | 統合・置換 | 2 回目以降の反復（AO-027 の走査） |
+|---|---|---|---|---|---|---|---|
+| `token=` + 連番（4.5 MB）最適化前 | 521 | 1364 | 363 | 227 | 397 | 188 | 189 |
+| 同 最適化後 | 530 | 866 | 306 | 128 | 198 | 91 | 143 |
+| `token=a`（4.5 MB）最適化前 | 830 | 1847 | 695 | 369 | 369 | 143 | 271 |
+| 同 最適化後 | 817 | 1272 | 450 | 184 | 236 | 201 | 200 |
+| `token: ` + 連番（4.5 MB）最適化前 | 718 | 1526 | 500 | 275 | 391 | 164 | 197 |
+| 同 最適化後 | 694 | 991 | 328 | 192 | 171 | 134 | 166 |
+| `Basic x`（3 MB）最適化前 | 117 | 745 | 0 | 119 | 162 | 75 | 388 |
+| 同 最適化後 | 120 | 340 | 0 | 42 | 99 | 64 | 135 |
+| `Token b`（3 MB）最適化前 | 116 | 746 | 0 | 119 | 171 | 93 | 363 |
+| 同 最適化後 | 121 | 365 | 0 | 37 | 111 | 60 | 158 |
+
+返却境界（`redactReturnedText`）:
+
+| 入力 | base の元の処理 | 全体（最適化前 → 後） | 語の判定（接尾辞の検査を含む） | 接尾辞をすべて検査する場合 |
+|---|---|---|---|---|
+| 異なるファイル名 4.5 MB（19.5 万語） | 10,536〜10,770 | 17,393 → 1,355 | 16,694 → 976 | 17,653 → 5,683（R1 の L3 で、判定の構成を同じにして省く判定の有無だけを切り替えた値。最適化前の 17,653 は省く判定がなく、`dag-runner.ts` の判定で測った値） |
+| `token=` + 連番 4.5 MB | 2,677 | 3,606 → 2,329 | 1,938 → 1,110（34.5 万語） | 3,568 → 2,291 |
+| `token=a` 4.5 MB | 841 | 1,877 → 1,175 | 1 語（`token=a`。計測上 0 ms） | — |
+| `Basic x` 3 MB | 167 | 887 → 458 | 0 語（短い英数字だけ。計測上 0 ms） | — |
+| `Token b` 3 MB | 164 | 899 → 456 | 0 語（短い英数字だけ。計測上 0 ms） | — |
+
+読み取れること:
+- **R8-2 の主因は接尾辞の検査**（最適化前の返却境界の 4.5 MB で、語の判定が 16.7 秒 / 17.4 秒＝96%。接尾辞をすべて検査すると語ごとに最大 22 回の `redactText` を base と AO-027 の両方で呼ぶ）。
+- 密な代入の `redactText` は、固定点の確認（base の 2 回目 + AO-027 の 2 回目）が全体の約 35〜40%、AO-027 の収集（1 回目）が約 20〜30%。**キー・値の走査が base と AO-027 に 1 回ずつあり、それぞれ値の先頭から続ける 2 回目の走査も行う**ことが、収集の費用の約半分を占めていた（CPU プロファイル）。
+- 短い `Basic` / `Token` の入力は、1 回目で値が長くなる（`x` → `[REDACTED]`）ので、2 回目の検査の入力が 2 倍になり、base の 1 回目が何も検出しない分、AO-027 の収集と 2 回目の走査だけが上乗せになる。ヘッダー・Cookie・キー・値・コマンドライン引数の収集は、入力に `:` も `=` も `-` もなくても全体を走査していた。
+
+### 最適化（出力は 1 文字も変えない）
+
+詳細な根拠は AO-004 §4.7「AO-028」。要約:
+
+1. **値の先頭から続ける走査（キー・値の 2 回目の走査）を、省ける入力で省く**（`isInertValueRegion`。base 側 `legacy-redact.ts`・AO-027 側 `redact.ts`）。1 回目の走査が読んだ値の領域のどこにも、その走査でだけ見つかる範囲がない（バックスラッシュ・引用符つきのキーの候補・秘密キーの語がなく、領域の外へはみ出す語がない）ときは、2 回目の走査は同じ範囲を重ねて追加するだけなので、走査せずに同じ範囲（同じ順序・同じ内容の別のオブジェクト）を足す。AO-027 側は、読みの費用の上限（走査の間で共有する）と読みの再利用の状態も同じにするため、1 回目の走査が呼んだ `reader.read` を同じ順に呼び直す。上限に近い入力（残りが読みの費用の合計以下）では省かない。
+2. **規則が必ず要する文字がない入力で、その規則の収集を省く**: ヘッダー・Cookie は `:`、キーと値は `:` か `=`、コマンドライン引数は `-`。引用符の位置の事実の走査は、base と AO-027 で同じ入力に 1 回だけ（`legacyRedactTracked` の `firstFacts`）。JWT の収集は、`ey[IJKL]` がない入力で省く。
+3. **返却境界の語の接尾辞の検査を、検査しても変わらないと確かめられる接尾辞に限って省く**（`lastSuffixToScan`）: 語の末尾側の、英数字と `/ . - _` だけの部分に、既知のトークンの接頭辞・JWT のヘッダー（`ey` `ew`）・ホームパスの語がなければ、その中から始まる接尾辞は、どの規則も要する文字・語を含まないので変わらない。**検査する接尾辞の候補の位置を絞る**（受入条件）。検査するのは、**最後の対象の記号（英数字と `/ . - _` 以外の文字）の位置、または最後の接頭辞・語の開始位置までに始まる接尾辞**（それより後ろから始まる接尾辞だけを省く）。記号も接頭辞・語もない語は、接尾辞を 1 つも検査しない。語全体の検査・UNBOUNDED の形式・キー名の検査は先に行うまま。
+4. **割り当ての削減**: 認証スキームの語を、一致オブジェクトを作らずに探す（`schemeWordLengthAt`）・スキームの一致を配列に貯めず、値の位置に次のスキームが続く連なりだけ配列にする・値の位置の語を数値で比べる・伏せ字の位置を `indexOf` で探す（`existingMarkerSpans`。範囲がなければ探さない）・秘密キーの語の判定を直前の 2 語で使い回す・秘密キーになりえない語（英字が 3 文字未満）の判定をしない（`mightBeSensitiveKey`。数字だけの値が表を膨らませていた）・範囲がすでに整列していれば整列しない・語を足さなかったときは統合をやり直さない・行末の探索を前回の位置から進める・語の切り出しを 1 回の走査にして、短い英数字だけの語を判定に回さない（`collectWordRanges`）。
+
+### 出力の同値性の検証
+
+- **単体**（`tests/unit/redaction-perf-equivalence.test.ts`。16 件〔R1 で 15 → 16〕）: 最適化した部品ごとに、元の定義（正規表現・省かない手順）と同じ結果になることを、無作為な入力（再現できる乱数列）で確かめる。スキームの語の探索を元の 2 つの正規表現と各 20 万件、空白の判定を全コード単位、未引用の値の終端を元の正規表現と 10 万件、伏せ字の位置を `EXISTING_MARKER` と 20 万件、秘密キーの必要条件を 20 万語、**値の先頭から続ける走査を省く最適化の有無で、範囲（順序・内容）と読みの費用の残りが一致すること**を base 側・AO-027 側で各 20 万件（費用の上限に近い入力を含む）、行末の探索を先頭からの二分探索と 5 万配列、**接尾辞の検査を省く最適化の有無で、語の判定が一致すること**を 4 万語（既知のトークンの接頭辞・JWT・ホームパス・記号・空白・Unicode を含む。30 万語の確認も実施。71 秒）。変異で、テストが落ちることを確認した（`isInertValueRegion` が領域の語の秘密キー判定を外す → 2 件、`lastSuffixToScan` が `sk-` を対象から外す → 2 件、接尾辞の検査を省く判定を既定で外す → `redaction-perf-ao028.test.ts` の異なるパスの返却境界が落ちる）。
+- **既存の回帰入力・網羅テスト**: `redaction*.test.ts`・`failover-and-dag-runner.test.ts` など（1,325 件）が全件 PASS。
+- **差分ファジング（最適化の前後の出力の比較）**: `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（構造化した入力と、記号・キー名・スキームの語・引用符・バックスラッシュ・改行を無作為に並べた入力を半分ずつ。**両経路**の出力を文字列として比較）。seed 201〜212 × 10 万件 = **120 万件（両経路で 240 万回の比較）で差 0**（最終のコードで実施。実行は約 3 分 20 秒 × 12 並列）。開発中の seed 1〜13・101〜106 の実行も、すべて差 0。
+- **差分ファジング（`0478823` との比較。AO-027 のレビューと同じ基準）**: `redactText` 200 万件（seed 301〜310 × 20 万件）・`--boundary` 60 万件（seed 401〜404 × 15 万件）で、**leak / absLeak / idem / idemSub / marker / overRedact / aoCrossesLine はすべて 0**（終了コード 0）。許容する消失（`overRedactConflict` / `overRedactAssign` / `overRedactLineJoined`）の件数は、最適化の前後で出力が一致するため、AO-027 の記録と同じ分類・同じ傾向（`redactText` 合計 130 / 224 / 4、`--boundary` 17 / 17 / 0。seed が異なるので件数は AO-027 の記録と一致しない）。改善（比較元では値が残る）は 68,000 件前後 / 20 万件。
+
+### 測定結果（最適化後。`scripts/perf-ratio-redaction.ts`・9 回の中央値。終了コード 0。**例外: 異なるファイル名 4.5 MB は、base の返却境界が約 10 秒かかるので 3 回の中央値**）
+
+| 種別 | 入力 | `redactText` | 返却境界 |
+|---|---|---|---|
+| 正常（2.5 倍以内） | ファイル名 1k / 5k / 20k × 12 行 | 0.24 / 0.28 / 0.54 | 0.17 / 0.15 / 0.32 |
+| 正常 | JWT / 混在 / 文章 / `key=value` | 1.13 / 1.47 / 0.58 / 1.31 | 1.48 / 1.69 / 0.78 / 1.67 |
+| 正常 | JWT 風のファイル名 6 万行 | 0.47 | 0.34（base 5.4 秒 → 1.9 秒） |
+| 異なる語（返却境界は base 以下・5000 ms 未満） | 異なるファイル名 4.5 MB | 0.28 | **0.13（10.4 秒 → 1.37 秒）** |
+| 密（2.5 倍以内） | 連番入りの JWT 7 万個 / 混在 / `token=` 35 万行 | 0.67 / 1.88 / 1.84 | 0.80 / 1.76 / 1.02 |
+| 秘密キーの代入が密（2.5 倍以内。目標 2.0 倍以内） | `token=` + 連番 / `token=a` / `token: ` + 連番（各 4.5 MB） | **1.65 / 1.64 / 1.44**（最適化前 2.0〜2.7） | 0.89 / 1.40 / 0.79 |
+| base が検出しない形式（絶対条件: 伸び 3.0 倍未満・3 MB あたり 600 ms 未満） | JSON 空白入りの JWT（長い形・短い形・さらに短い形） | 103 / 124 / 160 ms、伸び 1.94〜1.96 | 174 / 219 / 283 ms、伸び 1.99〜2.04 |
+| 同上 | 短い `Basic x` / `Bearer a` / `Token b` | 290 / 274 / 306 ms、伸び 1.80〜2.18 | 459 / 412 / 462 ms、伸び 1.91〜2.04 |
+
+- 目標との対応: 密な代入は **2.0 倍以内を達成**（最悪 1.65 倍。受入条件の 2.5 倍以内は余裕を持って満たす）。base が検出しない形式の密な入力は **3 MB あたり 600 ms 未満を達成**（最悪 462 ms。最適化前は最悪 905 ms）。正常な入力は 2.5 倍以内（最大 1.69 倍）。2 乗の傾向は 0 件（性能スイープ: 下記）。
+
+### 性能スイープ（`scripts/perf-sweep-redaction.ts`。131 秒。終了コード 0）
+
+従来の 2,016 単位（16 / 32 / 64 KiB）は最大 32 ms（`redactText`）・33 ms（返却境界）、128 KiB の 1,573 形は最大 70 ms・89 ms。1000 ms 以上・2 乗傾向（32 → 64 KiB の伸びが 3 倍超）は **0 件**（AO-027 R12 の記録: 最大 36 / 43 ms、101 / 92 ms と同程度）。
+
+### 性能テスト（`tests/unit/redaction-perf-ao028.test.ts`。Issue の受入条件）
+
+対象は、異なるパス・連番入りの JWT・異なる代入値（`token=NNNNNN` / `token=a` / `token: NNNNNN`）。CI の共有ランナーで揺れても落ちない形にした: (1) 絶対上限は破局的な遅さだけを捕まえる値（3 MB の異なるパスの返却境界 6 秒。最適化の前は手元で 11 秒を超え、現行は約 0.9 秒）、(2) base（`scripts/perf-base/`）との比は、同じプロセスで交互に測った最小値の比（上限 3.5 倍。手元は 0.1〜1.9 倍。異なるパスの返却境界は、手元で 0.13 倍、接尾辞の検査を省く判定を外すと 0.7 倍なので、上限は 0.5 倍）、(3) 入力を倍にしたときの伸びは 3.0 倍未満で、上限を超えたら測り直して各サイズの最小値で判定する。目標の倍率（密な代入 2.0 倍以内など）は、手元で逐次に走る `perf-ratio-redaction.ts` が判定する。
+
+### 未解決・縮めきれない分
+
+- **固定点の確認（2 回目の走査）**: 密な代入で全体の約 35〜40%（base の 2 回目 128〜192 ms + AO-027 の 2 回目 143〜200 ms。4.5 MB）。1 回目の出力が入力より長くなる形式（`x` → `[REDACTED]`）では、2 回目の入力が長くなる。「差分のある行だけを再検査する」案は、引用符の位置の事実・継続行・複数行の値・ヘッダーの折り返しが行をまたいで文脈を作るため、出力が変わらないことを根拠づけられず（出力の同値性は無作為な入力では証明できない）、取りこぼしを許容しない方針に反するので入れていない。
+- 記号（`:` `=` `@` `\` や引用符）を含む語は、（長さ 128 文字以下で）**最後の記号の位置までに始まる接尾辞**を検査する（記号より後ろの、英数字と `/ . - _` だけの接尾辞は省く。語が `file:42` のように記号で終わらないなら、検査する接尾辞の数は語の長さのおおむね全体）。異なる語が大量に並ぶ入力で、記号を含む語（`file:42:7` など）が密だと、返却境界は引き続き遅い（base と同じ O(語数 × 長さ) の形）。`ew`・`ey` を含む語（`renewkeyring`）は、その位置までの接尾辞を検査する。
+
+### AO-028 独立レビュー R1（PR #65。head `e3c3ff5`）
+
+独立レビュー R1 は No-Go（HIGH 0 / MEDIUM 2 / LOW 3）。製品コードの出力の回帰・性能基準の違反はなし。指摘は**すべて採用**（親の裁定）。
+
+| 指摘 | 内容 | 裁定・修正 |
+|---|---|---|
+| M1 (MEDIUM) | `redaction-perf-ao028.test.ts` の `growthOf` が、全体 250 ms 以下で 0 を返すため、40 ms → 160 ms のような 4 倍の伸びでも合格する | **採用・修正**。省く条件を撤廃し、全ケースで伸びを判定する。半分の入力の 1 回が短いときは、合計が 250 ms 以上になるまで同じ入力を繰り返し（半分・全体とも同じ回数。上限 200 回）、1 回あたりの時間で比べる。上限（3.0 倍）を超えたら、最大 3 回、各サイズの最小値で測り直す仕組みは維持。**確認**: `redactText` の経路に、入力長の 2 乗の空ループを足す変異で、伸びの判定が落ちる |
+| M2 (MEDIUM) | 「読みの費用を使い切る」とされる 3 入力が、終了時に 80% 以上の費用を残しており、境界に達していない | **採用・修正**。`createWordReader` に初期の費用の上限の引数（既定は従来どおり入力長の 8 倍 + 4096。公開の処理は既定のまま）を足し、検査用の `collectKeyValueRangesForCheck` から初期値と、通った分岐（`replayed`）・判定に使った値（`charge` / `leftBefore`）を指定・取得できるようにした。テストは、4 入力で、1 回目の走査の後の残りを `charge` の 1・半分・−1・同値・+1・+2・10 倍にして、**省く分岐を通るのは残りが `charge` を上回るときだけ**（下回る・同じなら省かずに走査する）こと、範囲と費用の残りが、省かない場合（最適化の前）と一致することを確かめる。費用を使い切る側の分岐が、範囲を実際に変える入力があること（検査が空振りでないこと）も確かめる。**確認**: 判定を `>=` に変える変異で落ちる |
+| L1 (LOW) | `isAoGap` と `gapFromRegex` が、同じ `AUTH_SCHEME_WORD.source` 由来で、自己比較になっている | **採用・修正**。本番の `isGapCode`（`redact.ts` から公開）を、独立に書いた期待集合（仕様の列挙。U+0020・U+0009・U+000B・U+000C・U+0085・U+00A0・U+1680・U+180E・U+2000〜U+200D・U+2028・U+2029・U+202F・U+205F・U+2060・U+3000・U+FEFF）と、正規表現（`GAP_CLASS`）の両方と、全 65,536 コード単位で比べる。スキーム語の探索のテストも、本番の `isGapCode` を使う |
+| L2 (LOW) | 文書は「記号を含む語はすべての接尾辞を検査」と書くが、実装は最後の対象の記号または接頭辞の開始位置まで（`lastSuffixToScan`）。`legacy-redact.ts` / `legacy-returned.ts` 冒頭の「改変せずに写した」も不正確 | **採用・修正**。dispatch.md（AO-028 の節の最適化 3 と未解決）と AO-004 §4.7 を、実装（最後の対象の記号・最後の接頭辞または語の開始位置までに始まる接尾辞を検査し、それより後ろから始まるものだけを省く）に合わせた。両ファイルの冒頭の注釈を、AO-028 で出力を変えない最適化を加えたこと（出力の同値は `redaction-perf-base.test.ts`・`redaction-perf-equivalence.test.ts`・`--same-as` で担保。改変していない元の処理は `scripts/perf-base/`）に更新。`lastSuffixToScan` の注釈が指していたテストの名前も直した |
+| L3 (LOW) | `perf-stages-redaction.ts` の接尾辞省略の効果が、判定の構成の違い（省く側は base ∪ AO-027 だけ、省かない側は `dag-runner.ts` の `hasEmbeddedSecret`）で、省略の効果だけを分離していない | **採用・修正**。両方とも `legacyHasEmbeddedSecret ∪ hasEmbeddedSecretBeyondBase` で、`pruneInert` の有無だけを切り替える。異なるファイル名 4.5 MB の測定: 省く 960 ms / 省かない 5,683 ms（修正前の比較は 976 / 6,995。構成が違った） |
+
+#### R1 後の検証（新しい head）
+
+- `npm test` 全件 PASS（単体 2467 / 統合 597 / PoC ゲート 55）。`git diff --check` も通る。
+- `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 501〜512 × 10 万件 = **120 万件、両経路で 240 万回の比較**）: 差 0（終了コード 0）。
+- `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.73 / 1.61 / 1.45 倍（`redactText`）、返却境界 0.88 / 1.46 / 0.72、異なるファイル名 4.5 MB の返却境界 10.5 秒 → 1.37 秒（0.13 倍）、base が検出しない形式は最悪 467 ms / 3 MB・伸び 1.78〜2.15、正常な入力は最大 1.71 倍、密な混在 1.88 / 1.70 倍。R1 前（e3c3ff5）の測定と同じ範囲（製品コードの変更は、検査用の引数と `isGapCode` の公開だけ）。
+
+#### R1 の修正後の CI の失敗と対応（head `0c92d71`）
+
+- PR の CI と dispatch（3-OS）の Verify (Linux / Node 24) が、`redaction-perf-ao028.test.ts` の「`token=a`: … 伸びが線形」の `redactText` の伸びの判定（上限 3.0 倍）で失敗した。原因は M1 の修正（250 ms 以下を判定から外す条件の撤廃）で、これまで判定されていなかった短い時間の形が判定の対象になり、共有ランナーの揺れ（と、数 MB で 1 回の時間が飛ぶ GC の影響）で 1 組の測定が上限を超えたこと。製品コードの非線形ではない（手元の測定: `token=a` / `token=NNNNNN` / `token: NNNNNN` の `redactText`・返却境界で、半分 → 全体（`token=a` で 0.1 → 0.2 / 0.2 → 0.4 / 0.4 → 0.8 MB。ほかの形も同じ行数）の伸びは 1.92〜2.48 倍。どの大きさでも 2 乗の傾向はない。1.6 → 3.2 MB の `redactText` も 2.35 倍）。
+- 対応（閾値 3.0 倍と、全ケースで判定することは維持）: (1) 伸びは 0.4 → 0.8 MB 程度の大きさで見る（GC の閾値をまたぐ数 MB を避ける）、(2) 半分と全体を 1 組として最大 12 組測り、各サイズの最小値で伸びを求め、上限未満になった時点（2 組目以降）で終える（失敗時の再測定を伸びの判定すべてに適用）、(3) 1 回が短い入力は、合計 250 ms 以上になるまで同じ入力を繰り返して 1 回あたりで比べる。**検出力の確認**: `redactText` の経路に入力長の 2 乗の空ループを足す変異で、異なるパス・連番入りの JWT・3 種の代入値のすべてが落ちる。**安定性の確認**: 24 コアに CPU を占有する 26 個の無限ループを走らせた状態でも、7 件とも PASS。
+
+### AO-028 独立レビュー R2（PR #65。head `6b6d743`）
+
+独立レビュー R2 は No-Go（HIGH 0 / MEDIUM 2 / LOW 2）。指摘は**すべて採用**（親の裁定）。
+
+| 指摘 | 内容 | 裁定・修正 |
+|---|---|---|
+| M1 (MEDIUM。新規・互換性) | 引用符情報の共有のため、`redactComposed` / `redactComposedPass` が `base(withoutPem, facts)` と呼ぶようになり、従来の `BaseTracker` の契約（引数は入力の文字列だけ）と衝突した。3771d77 で動いた `redactComposed('token=abc', legacyRedactTracked)`・`legacyRedactReturnedTracked` を渡す呼び出しが、第 2 引数の意味の違い（`collectExtra` / `verdicts`）で TypeError になり、`tsc` も TS2345 | **採用・修正**。公開の `BaseTracker` は元の契約（`(text) => …`）に戻した。facts の共有は内部の別の型（`SharedFactsBaseTracker`）・別の関数（`redactComposedShared` / `redactComposedPassShared`）に分け、`redactText`・`redactTextPass`・`redactTextWithPassLimit` と返却境界（`dag-runner.ts`）だけが使う。公開の `redactComposed` / `redactComposedPass` は、追跡関数に入力の文字列だけを渡す。**回帰テスト**（`redaction-perf-equivalence.test.ts`）: 3771d77 の出力（2 入力 × 4 通り: `redactComposed` / `redactComposedPass` × `legacyRedactTracked` / `legacyRedactReturnedTracked`。`token=abc` → `token=[REDACTED]` / `[REDACTED]` ほか）と一致すること、追跡関数が受け取る引数が 1 つだけであること |
+| M2 (MEDIUM。R1 の M1 の残り) | 伸びの測定の反復回数を、初回の 1 回の測定から決め、実測の合計が 250 ms 以上か確認していない（半分の合計が 121〜236 ms だった）。模擬計測「初回 100 ms・以降 半分 40 ms / 全体 160 ms・最初の 2 組だけ半分に各 45 ms の遅延」で、2.91 倍になり誤って合格する | **採用・修正**。`measureGrowth(callOnce)` に切り出し、(1) 半分の入力を、**実測の合計が 250 ms 以上になるまで**反復し（上限 200 回）、その実際の反復回数を全体の測定にも使う、(2) 半分と全体を 1 組として測り、各サイズの最小値で判定する。**最低 4 組**は測り（最初の数組の遅延で、伸びが小さく見えて合格にならない）、上限以上なら 12 組まで測り続ける。計時を引数に注入できるので、**模擬の計時のテスト**を追加: 安定して 40 → 160 ms は不合格、指摘の形（初回 100 ms・最初の 2 組の半分が遅い）も不合格（最低の組数を 2 に下げる変異で落ちる）、線形（40 → 80 ms）と全体の最初の数回だけ遅い揺れは合格、反復の回数は半分の実測の合計で決まり、全体も同じ回数（300 ms の呼び出しは 1 回、10 ms の呼び出しは 25 回） |
+| L1 (LOW) | `legacy-returned.ts` と `dag-runner.ts` に、「記号を含む語ではすべての位置から始まる接尾辞を検査」の旧説明が残る | **採用・修正**。両ファイルの 2 か所ずつを、`lastSuffixToScan` の実際（最後の対象の記号または接頭辞・語の開始位置までに始まる接尾辞を検査し、それより後ろから始まるものは、検査しても変わらないと確かめられるので省く）に直した |
+| L2 (LOW) | `perf-ratio-redaction.ts` の注釈に旧上限 1000 ms が残る（実判定は 600 ms）。dispatch.md の `token=a` の「語の判定なし」が不正確 | **採用・修正**。注釈を 600 ms（AO-028 で 1000 ms から締めた）に直した。表の `token=a` を「1 語（`token=a`。計測上 0 ms）」、`Basic x` / `Token b` を「0 語（短い英数字だけ。計測上 0 ms）」に訂正した |
+
+#### R2 後の検証（新しい head）
+
+- `npm test` 全件 PASS（単体 2473 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
+- `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 601〜612 × 10 万件 = 120 万件、両経路）: 差 0。
+- `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値）: 1 回目の全体の実行で、`Token b` の返却境界が 798 ms（FAIL）。同じ実行の base の時間が他の実行より大きく（`Token b` で 272 ms。ほかの実行は 117〜176 ms。`Bearer a` も 201 ms）、環境（ほかのプロセスの負荷）の揺れによる。同じ入力の再実行（`--only "short "`）は `failed: 0`（`Basic x` 350 / 455、`Bearer a` 247 / 371、`Token b` 325 / 430 ms。いずれも 3 MB あたり 600 ms 未満）。ほかの入力は 1 回目の実行でも基準内（密な代入 1.58 / 1.70 / 1.47 倍、異なるファイル名 4.5 MB の返却境界 0.12 倍・1.5 秒、連番入りの JWT 0.64 / 0.82 倍、混在 1.83 / 1.72 倍）。
+
+### AO-028 独立レビュー R3（PR #65。head `c063f91`）
+
+独立レビュー R3 は No-Go（HIGH 0 / MEDIUM 1 / LOW 2）。R2 の M1・L1・L2 の解消は確認済みで、製品の出力差・性能基準の違反はなし。指摘は**すべて採用**（親の裁定）。
+
+| 指摘 | 内容 | 裁定・修正 |
+|---|---|---|
+| M1 (MEDIUM。R2 の M2 の残り) | 250 ms の下限の確保が最初の組だけで、最初の呼び出しが遅いと、以降の組が少ない反復回数のまま判定される。半分を 260, 55, 55, 55, 40, 40, … ms・全体を常に 160 ms とする模擬計時で、反復 1 回・4 組で終わり 160 / 55 = 2.91 倍で誤って合格になる（定常は 4.00 倍）。実計測でも、半分の合計が 290 / 253 / 223 / 206 ms のように 250 ms を割る。「初回 1 回の所要時間だけから反復回数を決める」旧方式に戻す変異でも、追加済みの模擬テスト 4 件がすべて通る | **採用・修正**。**各組ごとに**、半分の入力を、その組の実測の合計が 250 ms に達するまで反復し（呼び出しが長ければ 1 回。上限 200 回）、同じ組の全体も同じ回数だけ実行して、1 回あたりの時間（合計 / 回数）で各サイズの最小値を更新する。最低 4 組・上限以上なら 12 組まで、は R2 のまま。**模擬テスト**: 指摘の再現例（260, 55, 55, 55, 40, …）は不合格・各組で半分の実測の合計が 250 ms 以上かつ全体も同じ回数、初回 100 ms・以降 40 ms の半分は最初の組の較正が 5 回（100 + 40 × 4 = 260 ms）で全体も 5 回、R2 の再現例・安定した 4 倍も不合格、線形と全体の揺れは合格、反復は各組で半分の実測の合計で決まる（300 ms は 1 回・10 ms は 25 回）。**変異の確認**: 最初の組で反復回数を決めて以降の組に使い回す旧方式に戻すと、指摘の再現例のテストと R2 の再現例のテストが落ちる |
+| L1 (LOW) | `pruneInert?: boolean` の追加で、`['a.ts', 'b.ts'].some(hasEmbeddedSecretBeyondBase)` のような既存の関数参照が TS2345 になる（3771d77 は診断 0）。`hasEmbeddedSecret`・legacy 側も同様 | **採用・修正**。公開の関数は従来のシグネチャに戻した（`hasEmbeddedSecret(word, maxSuffixScan?)`・`hasEmbeddedSecretBeyondBase(word)`・legacy の `hasEmbeddedSecret(word, maxSuffixScan?)`）。省略の有無を切り替える検査用の関数は別の関数に分離した（`hasEmbeddedSecretUnpruned` / `hasEmbeddedSecretBeyondBaseUnpruned` / legacy の `hasEmbeddedSecretUnpruned`）。同値性のテスト・段階測定のスクリプトは、検査用の関数を使う。**型互換の回帰テスト**: 3 つの公開関数をコールバックの型（`(word, index, all) => boolean`）へ代入でき、`some` / `map` に渡せること。`hasEmbeddedSecretBeyondBase` の引数を 1 つ足す変異で、`tsc` が TS2322 で落ちる |
+| L2 (LOW) | 異なるファイル名 4.5 MB は、段階測定で返却境界・語の判定が 1 回、比率測定で 3 回の測定なのに、見出しと表は 5 回 / 9 回の中央値 | **採用・修正**。dispatch.md の「費用の内訳」「測定結果」と R1・R2 後の perf-ratio の記述の見出しに、例外（段階測定の返却境界・語の判定は 1 回、比率測定は 3 回）を明記した。`perf-stages-redaction.ts` と `perf-ratio-redaction.ts` の冒頭の注釈にも、例外を書いた |
+
+#### R3 後の検証（新しい head）
+
+- `npm test` 全件 PASS（単体 2476 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
+- `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 701〜712 × 10 万件 = 120 万件、両経路）: 差 0。
+- `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.73 / 1.68 / 1.35 倍（`redactText`）・0.87 / 1.49 / 0.72（返却境界）、異なるファイル名 4.5 MB の返却境界 10.6 秒 → 1.36 秒（0.13 倍）、base が検出しない形式は `redactText` 300 / 269 / 302 ms・返却境界 462 / 413 / 489 ms（3 MB あたり。いずれも 600 ms 未満）、混在 1.70 / 1.67 倍。製品コードの出力と性能は、R2 後と同じ（このラウンドの製品コードの変更は、公開関数のシグネチャの整理だけ）。
+
+### AO-028 独立レビュー R4（PR #65。head `8048320`）
+
+独立レビュー R4 は No-Go（HIGH 0 / MEDIUM 1 / LOW 2）。R3 の 3 件は解消確認済み。レビュアーの所見は「M1 の修正後、LOW のみなら Go 可」。指摘は**すべて採用**（親の裁定）。
+
+| 指摘 | 内容 | 裁定・修正 |
+|---|---|---|
+| M1 (MEDIUM。互換性) | 公開の `legacyRedactTracked` / `legacyRedactReturnedTracked` に足した第 3 引数 `firstFacts?: QuoteFacts` が、3771d77 で有効だった 3 引数のコールバック型 `(text, options, lineNo: number) => { output }` と衝突する（TS2322 × 2）。実行時も、第 3 引数の行番号が引用符の位置の事実として読まれ、`a('Basic "a b"', () => [], 1)` が、3771d77 の `Basic "[REDACTED]"`（範囲 `[{ start: 6, end: 11, kind: "mask" }]`）から `Basic "a b"`（範囲なし）に変わる | **採用・修正**。公開の 2 関数を 3771d77 と同じ引数・同じ arity に戻した（`legacyRedactTracked(text, collectExtra?)`・`legacyRedactReturnedTracked(text, verdicts = new Map())`）。引用符の位置の事実を受け取る本体は、内部用の別名の関数に分けた（`legacyRedactTrackedWithFacts` / `legacyRedactReturnedTrackedWithFacts`）。`redactText` の経路（`redact.ts`）と返却境界（`dag-runner.ts`）は、内部用の関数を呼ぶ。**回帰テスト**: 3771d77 の 3 引数のコールバック型へ代入でき（`tsc` が通る）、arity が 2 / 1 のままで、実行結果が 3771d77 と一致すること（`Basic "a b"` が `Basic "[REDACTED]"`・範囲 `[{ start: 6, end: 11, kind: "mask" }]`、返却境界の `see build-sk-…ts` が `see [REDACTED]`・範囲 `[{ start: 4, end: 36, kind: "word" }]`。期待値は 3771d77 の実行で得た）。**変異の確認**: 公開の `legacyRedactTracked` に第 3 引数を戻すと、`tsc` が TS2322 で落ちる。**全エクスポートの比較**（下） |
+| L1 (LOW) | 伸びの判定は、有限回の測定の限界として許容するが、テストを補強する: 5 組目以降に回復して合格／不合格になるケースと、反復の上限に達するケースの模擬テスト。`GROWTH_MAX_ROUNDS` 12 → 4・`GROWTH_MAX_REPS` 200 → 25 の変異で落ちること | **採用・修正**。模擬テストを 3 件追加した（数値はリテラルで確かめ、定数を変える変異で落ちる）: (1) 最初の 4 組が 160 ms・以降 100 ms（半分 40 ms）→ 5 組目で合格（2.5 倍）、(2) 回復が 11 組までなら合格（12 組で終了）・12 組まで遅いと不合格（12 組で終了）、(3) 1 回が 1 ms の半分・2 ms の全体は、反復が上限の 200 回で止まる（半分・全体とも）。**変異の確認**: `GROWTH_MAX_ROUNDS` 12 → 4 で (1)(2) の 2 件が、`GROWTH_MAX_REPS` 200 → 25 で (3) が落ちる |
+| L2 (LOW) | テスト名（初回 100 ms・以降 40 ms・5 回・260 ms）と実際の期待値（`[100, 85, 85]`・3 回・270 ms）が合っていない | **採用・修正**。R2 の再現例のテストの名前を、実際の期待値（較正は 3 回〔100 + 85 + 85 = 270 ms〕）に合わせた。5 回・260 ms の較正は、別のテスト（R3 の「初回 100 ms・以降 40 ms」）が確かめている |
+
+#### 全エクスポートの比較（3771d77 と現 head）
+
+`tsc --declaration --emitDeclarationOnly` で、両方の `src/` の宣言を生成して比較した（`export` の行）。さらに、実行時の `Function.length`（arity）を、`redact.ts`・`legacy-redact.ts`・`legacy-returned.ts`・`dag-runner.ts` の既存のエクスポートの関数 40 個で比べた。
+- **既存のエクスポートの型・arity の差は 0**（追加の関数と型だけ。`legacy-returned.ts` の `isRegexSpaceCode` は、`legacy-redact.ts` の定義を再エクスポートする形に変わったが、同じ関数・同じ型）。
+- 追加したエクスポート（22 関数・2 型・2 定数）: `redact.ts`: `redactComposedShared` / `redactComposedPassShared` / `SharedFactsBaseTracker`（型）/ `collectKeyValueRangesForCheck` / `firstGreaterOrEqual` / `isGapCode` / `isSensitiveTextKey` / `AUTH_SCHEME_WORD`（定数）。`legacy-redact.ts`: `legacyRedactTrackedWithFacts` / `quoteFactsOf` / `QuoteFacts`（型）/ `existingMarkerSpans` / `EXISTING_MARKER`（定数）/ `isInertValueRegion` / `mightBeSensitiveKey` / `schemeWordLengthAt` / `isUnquotedAuthSchemeAt` / `unquotedAuthValueEnd` / `isRegexSpaceCode` / `collectKeyValueRangesForCheck`。`legacy-returned.ts`: `legacyRedactReturnedTrackedWithFacts` / `collectWordRanges` / `lastSuffixToScan` / `hasEmbeddedSecretUnpruned`。`dag-runner.ts`: `hasEmbeddedSecretUnpruned` / `hasEmbeddedSecretBeyondBaseUnpruned`。すべて内部の最適化と検査用で、既存の関数の引数は増やしていない。
+
+#### R4 後の検証（新しい head）
+
+- `npm test` 全件 PASS（単体 2480 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
+- `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 801〜812 × 10 万件 = 120 万件、両経路）: 差 0。
+- `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.67 / 1.62 / 1.54 倍（`redactText`）・0.87 / 1.54 / 0.76（返却境界）、異なるファイル名 4.5 MB の返却境界 10.5 秒 → 1.36 秒（0.13 倍）、base が検出しない形式は `redactText` 294 / 262 / 297 ms・返却境界 466 / 395 / 476 ms（3 MB あたり。いずれも 600 ms 未満）、混在 1.78 / 1.70 倍。
+
+### AO-028 独立レビュー R5（PR #65。head `07732f6`）
+
+独立レビュー R5 は No-Go（HIGH 0 / MEDIUM 1 / LOW 2）。R4 の M1・L1 は解消確認済みで、既存 40 関数の型・arity・既定値・実行時の出力も 3771d77 と一致。レビュアーの所見は「M1 の解消後、LOW のみなら Go 可」。指摘は**すべて採用**（親の裁定）。
+
+| 指摘 | 内容 | 裁定・修正 |
+|---|---|---|
+| M1 (MEDIUM。互換性) | 公開の `redactComposed` / `redactComposedPass` が `base` を無条件に `(t) => base(t)` で包むため、3771d77 の `composedPass` にあった `base === undefined` の分岐に届かない。`redactComposed('token=abc', undefined)`・`redactComposedPass('token=abc', undefined)`・第 2 引数の省略は、3771d77 では `token=[REDACTED]`、現 head では `TypeError: base is not a function` | **採用・修正**。公開の関数は `base === undefined ? undefined : (t) => base(t)` として内部の共有関数へ `undefined` を通す。内部の `redactComposedShared` / `redactComposedPassShared` の `base` の型は `SharedFactsBaseTracker \| undefined`。**回帰テスト**（`redaction-perf-equivalence.test.ts`）: 2 関数 × 明示 `undefined` / 省略（6 通り）が 3771d77 の出力（base の処理を行わず、AO-027 の規則だけで固定点まで反復。`token=[REDACTED] Basic [REDACTED]` + 改行 + `--password hunter2 …`）と一致、既存の追跡関数を渡す呼び出し・ほかの省略可能な引数が `undefined` の呼び出し（`redactTextPass(x, undefined)`・`redactTextWithPassLimit(x, 8, undefined)`・`legacyRedactTracked(x, undefined)`・`legacyRedactReturnedTracked(x, undefined)`・`hasEmbeddedSecret(w, undefined)` など）も一致。**変異の確認**: 無条件に包む形へ戻すと、このテストが落ちる。**同種の差の確認**: 公開関数が内部の共有関数・`*WithFacts`・`*With` へ委譲する箇所すべて（`redactComposed` / `redactComposedPass` / `redactTextPass` / `redactTextWithPassLimit` / `redactAoPass` / `legacyRedactTracked` / `legacyRedactReturnedTracked` / `hasEmbeddedSecret`〔`dag-runner.ts`・`legacy-returned.ts`〕/ `hasEmbeddedSecretBeyondBase` / `redactReturnedText` / `redactReturnedTextPass`）に、`undefined`・省略・既定値の引数を渡し、3771d77 と現 head の出力・例外の有無を 22 通りで比べた: **差は 0**（M1 の修正前は `redactComposed*` の 6 通りだけが TypeError）。既定値（`maxPasses`・`maxSuffixScan`・`verdicts`）は、公開の関数の引数に残っていて、`undefined` を渡しても同じ既定値になる |
+| L1 (LOW) | テスト名「最初の 2 組だけ半分に各 45 ms の遅延」が実際と合わない（呼び出しの通し番号が 10 未満: 初回 100 ms・続く 9 回 85 ms で、4 組目の先頭まで遅延する） | **採用・修正**。名前を実際（半分の最初の 10 回〔初回 100 ms + 続く 9 回 85 ms。各 45 ms の遅延。最初の 3〜4 組に当たる〕だけ遅い）に合わせた |
+| L2 (LOW) | `fuzz-redaction-vs-main.ts` の `--count 50_000` のような無効な件数が、`checked: 0` のまま終了コード 0。`perf-ratio-redaction.ts` の `--only no-such-shape` が、測定 0 件のまま `failed: 0`・終了コード 0 | **採用・修正**。`fuzz-redaction-vs-main.ts`: `--count` / `--seed` は 1 以上の整数（桁区切りなし）に限り、無効ならエラー（終了コード 2）。`--show` も 0 以上の整数。`--same-as` は比較元の指定が必須で、比較が 0 件なら失敗（終了コード 1）。`perf-ratio-redaction.ts`: 各引数は正の数に限り（無効ならエラー）、`--only` が当たる入力が 0 件なら `failed` に数えて非 0 で終える。`perf-stages-redaction.ts` も同様（`--runs` の検査、対象が 0 件なら非 0）。**テスト**（`tests/unit/redaction-perf-scripts.test.ts`）: 無効な件数（`50_000`・`0`・`1.5`・`abc`・`-3`。通常と `--same-as` の両方）・`--seed 0`・比較元が空・`--only` が当たらない・無効な `--runs` が、期待の終了コードになること。有効な `--same-as HEAD --count 20` は、`checked: 40`・`differ: 0` で成功すること |
+
+#### R5 後の検証（新しい head）
+
+- `npm test` 全件 PASS（単体 2486 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
+- `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 901〜912 × 10 万件 = 120 万件、両経路）: 差 0。
+- `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.70 / 1.68 / 1.43 倍（`redactText`）・0.89 / 1.51 / 0.77（返却境界）、異なるファイル名 4.5 MB の返却境界 10.5 秒 → 1.37 秒（0.13 倍）、base が検出しない形式は `redactText` 307 / 269 / 305 ms・返却境界 473 / 415 / 471 ms（3 MB あたり。いずれも 600 ms 未満）、混在 1.91 / 1.67 倍。

@@ -29,12 +29,16 @@
  * 0 件にならない入力は例外にせず、すべて最小化して 1 件ずつ確認する。比較元に旧 main（`0478823^1`）を指定すれば、PR #60 が「#61 で扱う」とした入力が残らないことも数えられる。
  * 改善（比較元では値が残り、作業ツリーの実装では消える入力）は `improved` に数える。
  *
+ * `--same-as <ref>`（AO-028）: 最適化の前後で**出力が 1 文字も変わらない**ことを確かめる。`<ref>` の `src/` を一時ディレクトリへ展開し、`redactText` と返却境界（`redactReturnedText`）の**両経路**で、
+ * 構造化した入力（上の生成器）と、記号・キー名・スキームの語・改行・引用符・バックスラッシュを無作為に並べた入力（`noiseInput`）の出力を、文字列として比較する。1 件でも違えば終了コード 1。
+ *
  * 使い方: `node scripts/fuzz-redaction-vs-main.ts [--count 200000] [--seed 1] [--ref 0478823] [--boundary]`
+ *        `node scripts/fuzz-redaction-vs-main.ts --same-as <ref> [--count 1000000] [--seed 1]`
  * 比較元の実装は `git show <ref>:src/core/redaction/redact.ts` を一時ディレクトリへ置いて読み込む（リポジトリへは書かない）。
  * 終了コードは、後退が 1 件でもあれば 1。
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -813,6 +817,17 @@ function contextOf(input: string, fragment: string | undefined): string {
   return at === -1 ? input.slice(0, 160) : input.slice(Math.max(0, at - 90), at + 40);
 }
 
+/** 正の整数の引数（`--count 50000`）。数でない・0 以下・小数（`50_000` のような書き方を含む）は、黙って 0 件で終えずに、エラーで終える。 */
+function positiveIntArg(name: string, fallback: string): number {
+  const raw = argValue(name, fallback);
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) {
+    console.error(`${name} は 1 以上の整数（桁区切りなし）で指定する: ${JSON.stringify(raw)}`);
+    process.exit(2);
+  }
+  return value;
+}
+
 function argValue(name: string, fallback: string): string {
   const at = process.argv.indexOf(name);
   return at !== -1 && process.argv[at + 1] !== undefined ? (process.argv[at + 1] as string) : fallback;
@@ -853,12 +868,88 @@ async function loadReferenceBoundary(ref: string, repoRoot: string): Promise<{ r
   };
 }
 
+/** `--same-as` の無作為な入力で並べる断片（記号・秘密キー名・スキームの語・改行・引用符・バックスラッシュ・値の語・既知トークンの接頭辞）。 */
+const NOISE_PIECES: readonly string[] = [
+  'token', 'Token', 'password', 'api_key', 'secret', 'Authorization', 'Cookie', 'Set-Cookie', 'Bearer', 'Basic', 'x-token', 'client_secret', 'pwd', 'passwd', 'id_token',
+  '=', ':', ': ', '= ', ' = ', '\\', '\\n', '\\"', '"', "'", '`', '\n', '\r\n', '\r', '\n  ', ' ', '  ', '\t', ',', ';', '&', '--', '-', '_', '.', '/', '@', '://', '[', ']', '{', '}',
+  'a', 'b', 'abc123', '000123', 'value', 'tail', 'x', 'null', 'true', '[REDACTED]', '[REDACTED:API_KEY]', '<HOME>', 'src/core/file000001.ts', '/hom' + 'e/alice', 'C:\\Us' + 'ers\\bob',
+  'ghp_' + 'a'.repeat(36), 'sk-' + 'b'.repeat(40), 'AKIA' + 'C'.repeat(16), 'eyJhbGciOiJub25lIn0.eyJhIjoxfQ.sig', 'eyAiYWxnIjoibm9uZSJ9.e30.', 'alice' + '@' + 'example.com', 'https://u:p@host/x',
+  '0123456789abcdef0123456789abcdef', '12345678-1234-1234-1234-123456789abc', '-----BEG' + 'IN PRIVATE KEY-----', '-----E' + 'ND PRIVATE KEY-----', '\\u0009', '\\u000a', '\u00a0', '\u2028',
+];
+
+/** 記号・キー名・スキームの語・改行・引用符を無作為に並べた入力（構造を持たせない。部品の境界の取りこぼしを見る）。 */
+function noiseInput(rng: Rng): string {
+  const length = 1 + Math.floor(rng() * 14);
+  let out = '';
+  for (let k = 0; k < length; k += 1) out += pick(rng, NOISE_PIECES);
+  return out;
+}
+
+/**
+ * `--same-as <ref>`: 作業ツリーの `redactText` / `redactReturnedText` が、`<ref>` の実装と**同じ出力**を返すことを、`count` 件の入力で確かめる（両経路）。
+ * `<ref>` の `src/` は一時ディレクトリへ展開し、依存パッケージ（`node_modules`）はリポジトリのものを指す。
+ */
+async function runSameAs(ref: string, repoRoot: string, count: number, seed: number): Promise<void> {
+  if (ref === '') {
+    console.error('--same-as には比較元の ref を指定する');
+    process.exit(2);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'mochiya-fuzz-same-'));
+  try {
+    const archive = execFileSync('git', ['archive', ref, 'src'], { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 });
+    execFileSync('tar', ['-x', '-C', dir], { input: archive });
+    symlinkSync(join(repoRoot, 'node_modules'), join(dir, 'node_modules'));
+    const refRedact = (await import(pathToFileURL(join(dir, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn };
+    const refDag = (await import(pathToFileURL(join(dir, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn };
+    const subjectRedact = (await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn };
+    const subjectDag = (await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn };
+    const rng = makeRng(seed);
+    let differ = 0;
+    let checked = 0;
+    const shown: string[] = [];
+    const check = (input: string): void => {
+      for (const [label, expected, actual] of [['redactText', refRedact.redactText, subjectRedact.redactText], ['redactReturnedText', refDag.redactReturnedText, subjectDag.redactReturnedText]] as const) {
+        checked += 1;
+        const want = expected(input);
+        const got = actual(input);
+        if (want !== got) {
+          differ += 1;
+          if (shown.length < 20) shown.push(`${label}\t${JSON.stringify(input)}\tref=${JSON.stringify(want)}\tnow=${JSON.stringify(got)}`);
+        }
+      }
+    };
+    const started = Date.now();
+    for (let n = 0; n < count; n += 1) {
+      if (n % 2 === 0) {
+        const sample = generate(rng);
+        check(render(sample.parts, sample.joiners, sample.wrap));
+      } else {
+        check(noiseInput(rng));
+      }
+    }
+    console.log(JSON.stringify({ sameAs: ref, seed, count, routes: 2, checked, differ, ms: Date.now() - started }));
+    for (const line of shown) console.log(line);
+    // 比較が 0 件なら、検証したことにならない（0 件で成功にしない）
+    process.exitCode = checked > 0 && differ === 0 ? 0 : 1;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
+  if (process.argv.includes('--same-as')) {
+    await runSameAs(argValue('--same-as', ''), resolve(import.meta.dirname, '..'), positiveIntArg('--count', '1000000'), positiveIntArg('--seed', '1'));
+    return;
+  }
   const boundary = process.argv.includes('--boundary');
-  const count = Number(argValue('--count', '200000'));
-  const seed = Number(argValue('--seed', '1'));
+  const count = positiveIntArg('--count', '200000');
+  const seed = positiveIntArg('--seed', '1');
   const ref = argValue('--ref', '0478823');
   const maxShown = Number(argValue('--show', '40'));
+  if (!Number.isInteger(maxShown) || maxShown < 0) {
+    console.error(`--show は 0 以上の整数で指定する: ${argValue('--show', '40')}`);
+    process.exit(2);
+  }
   // 指定した種類の失敗だけを最小化して示す（`--kind leak`。件数は全種類を数える）
   const onlyKind = process.argv.includes('--kind') ? (argValue('--kind', '') as FailureKind) : undefined;
   const repoRoot = resolve(import.meta.dirname, '..');

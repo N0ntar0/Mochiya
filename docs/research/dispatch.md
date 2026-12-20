@@ -1830,3 +1830,25 @@ R1 以降に AO-027 が行をまたいで伏せていた入力。いまは、**�
 - `npm test` 全件 PASS（単体 2476 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
 - `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 701〜712 × 10 万件 = 120 万件、両経路）: 差 0。
 - `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.73 / 1.68 / 1.35 倍（`redactText`）・0.87 / 1.49 / 0.72（返却境界）、異なるファイル名 4.5 MB の返却境界 10.6 秒 → 1.36 秒（0.13 倍）、base が検出しない形式は `redactText` 300 / 269 / 302 ms・返却境界 462 / 413 / 489 ms（3 MB あたり。いずれも 600 ms 未満）、混在 1.70 / 1.67 倍。製品コードの出力と性能は、R2 後と同じ（このラウンドの製品コードの変更は、公開関数のシグネチャの整理だけ）。
+
+### AO-028 独立レビュー R4（PR #65。head `8048320`）
+
+独立レビュー R4 は No-Go（HIGH 0 / MEDIUM 1 / LOW 2）。R3 の 3 件は解消確認済み。レビュアーの所見は「M1 の修正後、LOW のみなら Go 可」。指摘は**すべて採用**（親の裁定）。
+
+| 指摘 | 内容 | 裁定・修正 |
+|---|---|---|
+| M1 (MEDIUM。互換性) | 公開の `legacyRedactTracked` / `legacyRedactReturnedTracked` に足した第 3 引数 `firstFacts?: QuoteFacts` が、3771d77 で有効だった 3 引数のコールバック型 `(text, options, lineNo: number) => { output }` と衝突する（TS2322 × 2）。実行時も、第 3 引数の行番号が引用符の位置の事実として読まれ、`a('Basic "a b"', () => [], 1)` が、3771d77 の `Basic "[REDACTED]"`（範囲 `[{ start: 6, end: 11, kind: "mask" }]`）から `Basic "a b"`（範囲なし）に変わる | **採用・修正**。公開の 2 関数を 3771d77 と同じ引数・同じ arity に戻した（`legacyRedactTracked(text, collectExtra?)`・`legacyRedactReturnedTracked(text, verdicts = new Map())`）。引用符の位置の事実を受け取る本体は、内部用の別名の関数に分けた（`legacyRedactTrackedWithFacts` / `legacyRedactReturnedTrackedWithFacts`）。`redactText` の経路（`redact.ts`）と返却境界（`dag-runner.ts`）は、内部用の関数を呼ぶ。**回帰テスト**: 3771d77 の 3 引数のコールバック型へ代入でき（`tsc` が通る）、arity が 2 / 1 のままで、実行結果が 3771d77 と一致すること（`Basic "a b"` が `Basic "[REDACTED]"`・範囲 `[{ start: 6, end: 11, kind: "mask" }]`、返却境界の `see build-sk-…ts` が `see [REDACTED]`・範囲 `[{ start: 4, end: 36, kind: "word" }]`。期待値は 3771d77 の実行で得た）。**変異の確認**: 公開の `legacyRedactTracked` に第 3 引数を戻すと、`tsc` が TS2322 で落ちる。**全エクスポートの比較**（下） |
+| L1 (LOW) | 伸びの判定は、有限回の測定の限界として許容するが、テストを補強する: 5 組目以降に回復して合格／不合格になるケースと、反復の上限に達するケースの模擬テスト。`GROWTH_MAX_ROUNDS` 12 → 4・`GROWTH_MAX_REPS` 200 → 25 の変異で落ちること | **採用・修正**。模擬テストを 3 件追加した（数値はリテラルで確かめ、定数を変える変異で落ちる）: (1) 最初の 4 組が 160 ms・以降 100 ms（半分 40 ms）→ 5 組目で合格（2.5 倍）、(2) 回復が 11 組までなら合格（12 組で終了）・12 組まで遅いと不合格（12 組で終了）、(3) 1 回が 1 ms の半分・2 ms の全体は、反復が上限の 200 回で止まる（半分・全体とも）。**変異の確認**: `GROWTH_MAX_ROUNDS` 12 → 4 で (1)(2) の 2 件が、`GROWTH_MAX_REPS` 200 → 25 で (3) が落ちる |
+| L2 (LOW) | テスト名（初回 100 ms・以降 40 ms・5 回・260 ms）と実際の期待値（`[100, 85, 85]`・3 回・270 ms）が合っていない | **採用・修正**。R2 の再現例のテストの名前を、実際の期待値（較正は 3 回〔100 + 85 + 85 = 270 ms〕）に合わせた。5 回・260 ms の較正は、別のテスト（R3 の「初回 100 ms・以降 40 ms」）が確かめている |
+
+#### 全エクスポートの比較（3771d77 と現 head）
+
+`tsc --declaration --emitDeclarationOnly` で、両方の `src/` の宣言を生成して比較した（`export` の行）。さらに、実行時の `Function.length`（arity）を、`redact.ts`・`legacy-redact.ts`・`legacy-returned.ts`・`dag-runner.ts` の既存のエクスポートの関数 40 個で比べた。
+- **既存のエクスポートの型・arity の差は 0**（追加の関数と型だけ。`legacy-returned.ts` の `isRegexSpaceCode` は、`legacy-redact.ts` の定義を再エクスポートする形に変わったが、同じ関数・同じ型）。
+- 追加したエクスポート（22 関数・2 型・2 定数）: `redact.ts`: `redactComposedShared` / `redactComposedPassShared` / `SharedFactsBaseTracker`（型）/ `collectKeyValueRangesForCheck` / `firstGreaterOrEqual` / `isGapCode` / `isSensitiveTextKey` / `AUTH_SCHEME_WORD`（定数）。`legacy-redact.ts`: `legacyRedactTrackedWithFacts` / `quoteFactsOf` / `QuoteFacts`（型）/ `existingMarkerSpans` / `EXISTING_MARKER`（定数）/ `isInertValueRegion` / `mightBeSensitiveKey` / `schemeWordLengthAt` / `isUnquotedAuthSchemeAt` / `unquotedAuthValueEnd` / `isRegexSpaceCode` / `collectKeyValueRangesForCheck`。`legacy-returned.ts`: `legacyRedactReturnedTrackedWithFacts` / `collectWordRanges` / `lastSuffixToScan` / `hasEmbeddedSecretUnpruned`。`dag-runner.ts`: `hasEmbeddedSecretUnpruned` / `hasEmbeddedSecretBeyondBaseUnpruned`。すべて内部の最適化と検査用で、既存の関数の引数は増やしていない。
+
+#### R4 後の検証（新しい head）
+
+- `npm test` 全件 PASS（単体 2480 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
+- `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 801〜812 × 10 万件 = 120 万件、両経路）: 差 0。
+- `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.67 / 1.62 / 1.54 倍（`redactText`）・0.87 / 1.54 / 0.76（返却境界）、異なるファイル名 4.5 MB の返却境界 10.5 秒 → 1.36 秒（0.13 倍）、base が検出しない形式は `redactText` 294 / 262 / 297 ms・返却境界 466 / 395 / 476 ms（3 MB あたり。いずれも 600 ms 未満）、混在 1.78 / 1.70 倍。

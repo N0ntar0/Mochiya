@@ -11,7 +11,7 @@
  * 比較元は、**`0478823` の元の処理**（`scripts/perf-base/` に、改変せずに写したもの。範囲の記録も最適化も入っていない。独立レビュー R13 の M1）。
  * 超えたら終了コード 1。
  *
- * 測る回数は `--runs`（既定 9。中央値）。**例外: `paths`（異なるファイル名 4.5 MB）は、base の返却境界が 1 回約 10 秒かかるので 3 回**（入力ごとの回数。`INPUTS` の 4 つ目の要素）。
+ * 測る回数は `--runs`（既定 9。中央値。正の整数）。**例外: `paths`（異なるファイル名 4.5 MB）は、base の返却境界が 1 回約 10 秒かかるので 3 回**（入力ごとの回数。`INPUTS` の 4 つ目の要素）。
  *
  * 使い方: `node scripts/perf-ratio-redaction.ts [--runs 9] [--normal 2.5] [--dense 2.5] [--assign 2.5] [--only <名前に含まれる文字列>]`
  * 入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
@@ -20,26 +20,13 @@ import { redactReturnedText } from '../src/core/orchestrator/dag-runner.ts';
 import { redactReturnedText as baseRedactReturnedText } from './perf-base/base-returned.ts';
 import { redactText as baseRedactText } from './perf-base/base-redact.ts';
 import { redactText } from '../src/core/redaction/redact.ts';
+import { positiveIntArg, positiveNumberArg, rawArg } from './lib/cli-args.ts';
 
-function argValue(name: string, fallback: number): number {
-  const at = process.argv.indexOf(name);
-  if (at === -1 || process.argv[at + 1] === undefined) return fallback;
-  const value = Number(process.argv[at + 1]);
-  // 数でない・0 以下の値は、黙って NaN の比較（常に偽）で測定を成功にせず、エラーで終える
-  if (!Number.isFinite(value) || value <= 0) {
-    console.error(`${name} は正の数で指定する: ${JSON.stringify(process.argv[at + 1])}`);
-    process.exit(2);
-  }
-  return value;
-}
-
-const onlyAt = process.argv.indexOf('--only');
-const only = onlyAt !== -1 ? process.argv[onlyAt + 1] : undefined;
-
-const runs = argValue('--runs', 9);
-const normalLimit = argValue('--normal', 2.5);
-const denseLimit = argValue('--dense', 2.5);
-const assignLimit = argValue('--assign', 2.5);
+const only = rawArg('--only');
+const runs = positiveIntArg('--runs', 9);
+const normalLimit = positiveNumberArg('--normal', 2.5);
+const denseLimit = positiveNumberArg('--dense', 2.5);
+const assignLimit = positiveNumberArg('--assign', 2.5);
 const pathsMs = 5000;
 const newDetectionMsPer3MB = 600;
 const newDetectionGrowthLimit = 3.0;

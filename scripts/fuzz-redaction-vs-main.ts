@@ -43,6 +43,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyLostKeeps, followsSecretOnSameLine } from './fuzz-classify.ts';
+import { hasFlag, nonNegativeIntArg, positiveIntArg, requireWellFormedOptions, stringArg } from './lib/cli-args.ts';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
@@ -817,22 +818,6 @@ function contextOf(input: string, fragment: string | undefined): string {
   return at === -1 ? input.slice(0, 160) : input.slice(Math.max(0, at - 90), at + 40);
 }
 
-/** 正の整数の引数（`--count 50000`）。数でない・0 以下・小数（`50_000` のような書き方を含む）は、黙って 0 件で終えずに、エラーで終える。 */
-function positiveIntArg(name: string, fallback: string): number {
-  const raw = argValue(name, fallback);
-  const value = Number(raw);
-  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) {
-    console.error(`${name} は 1 以上の整数（桁区切りなし）で指定する: ${JSON.stringify(raw)}`);
-    process.exit(2);
-  }
-  return value;
-}
-
-function argValue(name: string, fallback: string): string {
-  const at = process.argv.indexOf(name);
-  return at !== -1 && process.argv[at + 1] !== undefined ? (process.argv[at + 1] as string) : fallback;
-}
-
 /** 比較元の `redact.ts` を一時ディレクトリへ置き、作業ツリーの設定モジュールを絶対 URL で参照するよう書き換えて読み込む。 */
 async function loadReference(ref: string, repoRoot: string): Promise<{ redactText: RedactFn; cleanup: () => void }> {
   const dir = mkdtempSync(join(tmpdir(), 'mochiya-fuzz-ref-'));
@@ -937,21 +922,19 @@ async function runSameAs(ref: string, repoRoot: string, count: number, seed: num
 }
 
 async function main(): Promise<void> {
+  // モードの分岐の前に、全モードの値付きオプションの欠落・重複を拒否する（`--same-as` では使わない `--show` / `--ref` / `--kind` も）
+  requireWellFormedOptions(['--same-as', '--count', '--seed', '--ref', '--show', '--kind']);
   if (process.argv.includes('--same-as')) {
-    await runSameAs(argValue('--same-as', ''), resolve(import.meta.dirname, '..'), positiveIntArg('--count', '1000000'), positiveIntArg('--seed', '1'));
+    await runSameAs(stringArg('--same-as', ''), resolve(import.meta.dirname, '..'), positiveIntArg('--count', 1_000_000), positiveIntArg('--seed', 1));
     return;
   }
   const boundary = process.argv.includes('--boundary');
-  const count = positiveIntArg('--count', '200000');
-  const seed = positiveIntArg('--seed', '1');
-  const ref = argValue('--ref', '0478823');
-  const maxShown = Number(argValue('--show', '40'));
-  if (!Number.isInteger(maxShown) || maxShown < 0) {
-    console.error(`--show は 0 以上の整数で指定する: ${argValue('--show', '40')}`);
-    process.exit(2);
-  }
+  const count = positiveIntArg('--count', 200_000);
+  const seed = positiveIntArg('--seed', 1);
+  const ref = stringArg('--ref', '0478823');
+  const maxShown = nonNegativeIntArg('--show', 40);
   // 指定した種類の失敗だけを最小化して示す（`--kind leak`。件数は全種類を数える）
-  const onlyKind = process.argv.includes('--kind') ? (argValue('--kind', '') as FailureKind) : undefined;
+  const onlyKind = hasFlag('--kind') ? (stringArg('--kind', '') as FailureKind) : undefined;
   const repoRoot = resolve(import.meta.dirname, '..');
   const loaded = boundary ? await loadReferenceBoundary(ref, repoRoot) : await loadReference(ref, repoRoot);
   const { redactText: reference, cleanup } = loaded;

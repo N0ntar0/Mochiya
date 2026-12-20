@@ -1,17 +1,17 @@
 /**
- * `redactText` と返却境界（`redactReturnedText`）の、base main（`legacy-redact.ts` / `legacy-returned.ts`）に対する実行時間の比（AO-027 独立レビュー R7 の M4・R8 の M1）。
+ * `redactText` と返却境界（`redactReturnedText`）の、base main（`0478823`。`scripts/perf-base/` の写し）に対する実行時間の比（AO-027 独立レビュー R7 の M4・R8 の M1）。
  * 同じプロセスで、base と現行を**交互に**実行し、中央値の比を求める（絶対時間の上限は置かない。実行環境の揺れで判定が変わるため）。
  * 正常な入力（ファイル名・文章・JWT・`key=value`）は 2.5 倍以内、秘密値が密な入力は 3.0 倍以内。超えたら終了コード 1。
  * **base が検出しない形式（JSON 空白入りの JWT）だけが密に並ぶ入力**（`new` の種別）は、比較の分母が「何もしない処理」になり、検出単位が短く密なほど比が際限なく悪化するため、比ではなく**絶対条件**で判定する
  * （AO-027 独立レビュー R11 の再裁定）: 2 乗の傾向がない（1.5 MB → 3 MB が 3.0 倍未満）、3 MB あたり 1000 ms 未満。base との比は参考として表示する。
- * base の返却境界は、範囲の記録つきの実行（`legacyRedactReturnedTracked`。記録のない main とほぼ同じ時間）。
+ * 比較元は、**`0478823` の元の処理**（`scripts/perf-base/` に、改変せずに写したもの。範囲の記録も R12 の最適化も入っていない。独立レビュー R13 の M1）。
  *
  * 使い方: `node scripts/perf-ratio-redaction.ts [--runs 9] [--normal 2.5] [--dense 3.0]`
  * 入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
  */
 import { redactReturnedText } from '../src/core/orchestrator/dag-runner.ts';
-import { legacyRedactReturnedTracked } from '../src/core/redaction/legacy-returned.ts';
-import { redactText as legacyRedactText } from '../src/core/redaction/legacy-redact.ts';
+import { redactReturnedText as baseRedactReturnedText } from './perf-base/base-returned.ts';
+import { redactText as baseRedactText } from './perf-base/base-redact.ts';
 import { redactText } from '../src/core/redaction/redact.ts';
 
 function argValue(name: string, fallback: number): number {
@@ -37,7 +37,7 @@ const INPUTS: ReadonlyArray<readonly [string, string, Kind]> = [
   ['prose', 'The quick brown fox jumps over the lazy dog while the build token budget is checked. '.repeat(52_000), 'normal'],
   ['kv', 'level=info msg="request done" api_key=AAAABBBBCCCC user=alice\n'.repeat(70_000), 'normal'],
   // base が検出しない形式（AO-027 だけが検出する、JSON 空白入りの JWT・短い認証スキームの値）が密に並ぶ入力。比ではなく絶対条件（1.5 MB → 3 MB の伸びが 3.0 倍未満・3 MB あたり 1000 ms 未満。AO-004 §4.7。R11 の再裁定）で判定する
-  ['jwt-ws (eyA/ewk/ewo/ew0, dense)', ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ'].map((h) => `${h}.eyJhIjoxfQ.SIGNATURE0123456789 `).join('').repeat(27_500), 'new'],
+  ['jwt-ws (eyA/ewk/ewo/ew0, dense)', ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ'].map((h) => `${h}.eyJhIjoxfQ.SIGNATURE0123456789 `).join('').repeat(13_750), 'new'],
   // 短い JSON 空白入りの JWT（ペイロード `e30`・署名なし）が密に並ぶ入力（R10 の M3）
   ['jwt-ws short (eyA….e30. , dense)', 'eyAiYWxnIjoibm9uZSJ9.e30. '.repeat(115_000), 'new'],
   // さらに短い JSON 空白入りの JWT（ヘッダー 12 文字・ペイロード `e30`・署名なし）が密に並ぶ入力（R11 の M2）
@@ -59,8 +59,8 @@ const time = (fn: () => unknown): number => {
 };
 
 const routes: ReadonlyArray<readonly [string, (text: string) => unknown, (text: string) => unknown]> = [
-  ['redactText', legacyRedactText, redactText],
-  ['redactReturnedText', (text) => legacyRedactReturnedTracked(text), redactReturnedText],
+  ['redactText', baseRedactText, redactText],
+  ['redactReturnedText', baseRedactReturnedText, redactReturnedText],
 ];
 let failed = 0;
 for (const [name, text, kind] of INPUTS) {

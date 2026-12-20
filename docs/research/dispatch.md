@@ -1628,7 +1628,7 @@ R1 以降に AO-027 が行をまたいで伏せていた入力。いまは、**�
 
 - 原因: `followsSecretOnSameLine` が、目印の直前の行境界を `lastIndexOf('\n')` だけで求め、単独の CR（`\r`）の後ろの目印を、同じ行にある（伏せすぎの判定から除外してよい）とみなしていた。
 - 修正: CR と LF の両方から求める。ファザーの「伏せすぎ」の分類（`followsSecretOnSameLine`・`classifyLostKeeps`）を `scripts/fuzz-classify.ts` に切り出し、**単体テストで確かめられるようにした**（`tests/unit/redaction-fuzz-classify.test.ts`: LF・CRLF・単独の CR の同じ行の判定、語だけの行・代入の行の分類、初回から消す形〔変異: 1 回目の出力に目印がない〕が失敗になること、目印ごとの分類〔許容と失敗が混在する入力〕）。再現入力 `password="CANARYaZQ Bearer ""` + CR + `"KEEPda` は、別の行として判定される。
-- 行境界の判定の確認（ほかの箇所）: ファザーの `valueOnLaterLine`・`aoCrossesLine` の改行の数・行の結合の判定（`split(/\r\n|\n|\r/)`）、分類の正規表現（`[REDACTED]` + 行境界 + 空白 + 目印 + 行末。`\r\n|\n|\r`）、網羅テストの `CONFLICT_SHAPE` を、すべて LF・CRLF・単独の CR に対応させた。base main は単独の CR を継続行の改行として扱わないので、単独の CR の後ろの次の行は、この実装も消さない（許容する消失は LF・CRLF のみ）。
+- 行境界の判定の確認（ほかの箇所）: ファザーの `valueOnLaterLine`・`aoCrossesLine` の改行の数・行の結合の判定（`split(/\r\n|\n|\r/)`）、分類の正規表現（`[REDACTED]` + 行境界 + 空白 + 目印 + 行末。`\r\n|\n|\r`）、網羅テストの `CONFLICT_SHAPE` を、すべて LF・CRLF・単独の CR に対応させた。**単独の CR の扱い（R13 の L1 で訂正）**: base main は、単独の CR を、折り返し継続行の改行（`[REDACTED]` + 改行 + 空白で始まる行）として扱わない。このため、**語だけの行・代入の行の条件 (a) に当たる消失は、LF・CRLF だけ**（`Bearer abc"z"` + CR + `    KEEPaa` は、base も PR も次の行を残す）。ただし、**単独の CR の後ろの行も、条件 (c)（行の結合）で消えることがある**: 例 `password="CANARYaZQ Bearer ""` + CR + `"KEEPda`（base main の出力 `password="[REDACTED]"KEEPda` は、複数行の範囲を 1 つの伏せ字にして行を結合し、目印を伏せ字と同じ行に置く。この実装の 2 回目が、結合した行の連結した語として伏せる。`overRedactLineJoined`）。
 
 #### R12 後の検証
 
@@ -1641,3 +1641,39 @@ R1 以降に AO-027 が行をまたいで伏せていた入力。いまは、**�
 
 - dispatch（3-OS）の CI の Verify (Linux) で、`redaction-perf-sweep.test.ts` の「base が検出しない形式が密に並ぶ入力」のテストが落ちた（`redactReturnedText "Token b\n"` が 2002 ms。絶対上限を 2 倍の 2000 ms にしていた。PR の CI は success）。共有ランナーは手元の約 2 倍遅く、テストは並列に走る。
 - 訂正: テストの絶対上限を、破局的な遅さ（2 乗なら数十秒）を捕まえる 5 倍（5000 ms）にした。**3 MB あたり 1000 ms 未満の判定は、手元で逐次に走る `perf-ratio-redaction.ts` が行い**（合意済みの絶対条件）、**2 乗の傾向は、テストの伸び（1.5 MB → 3 MB が 3.0 倍未満。測り直して各サイズの最小値で判定）が捕まえる**。
+
+### AO-027 独立レビュー R13（PR #63。head `8b1f309`）
+
+独立レビュー R13 は No-Go（HIGH 0 / MEDIUM 1 / LOW 2）。R12 の M1〜M3、M2 の最適化の同値性（1,764 入力で差 0）、base の一致、安定性に問題はなかった。No-Go の理由は、性能の判定の信頼性だけ。製品コード（`src/`）は変えていない。
+
+| 指摘 | 内容 | 対応 |
+|---|---|---|
+| M1 | perf-ratio の返却経路の比較元（`legacyRedactReturnedTracked`）に、R12 の最適化（短い英数字の判定の省略・語の切り出し）と範囲の記録の費用が入っていて、実際の base と一致しない | 比較元を `0478823` の元の処理にした（下の「M1」） |
+| L1 | dispatch.md の「単独の CR の後ろの行は消さない」は、条件 (c) で消える場合があり不正確。§4.7 に条件 (a) だけを許容する旧説明が残っていないか | 両文書を、許容は (a) と (c)・目印ごとに判定、に統一（下の「L1」） |
+| L2 | 長い空白入り JWT だけ、2.97 → 5.94 MB で計測して 3 MB に換算していた | 規定どおり 1.5 → 3 MB（繰り返しを半分に）で計測 |
+
+#### M1: perf-ratio の比較元
+
+- 比較元を、`0478823` の元の処理に差し替えた。`scripts/perf-base/base-redact.ts`（`git show 0478823:src/core/redaction/redact.ts` を**改変せずに**写した。import の相対パスだけ、置き場に合わせて直した）と、`scripts/perf-base/base-returned.ts`（`git show 0478823:src/core/orchestrator/dag-runner.ts` の `UNBOUNDED_FORMS` から `redactReturnedText` までを**改変せずに**写した。import だけ `./base-redact.ts` から読む形にした）。ファイル冒頭に、写したこととコミットを書いた。配布衛生テスト（`distribution-hygiene.test.ts`）は通る。`scripts/perf-ratio-redaction.ts` は、`redactText` と返却処理の両方で、この写しを比較元にする（範囲の記録も R12 の最適化も入っていない）。
+- 新しいテスト（`tests/unit/redaction-perf-base.test.ts`）: 写した base の出力が、追跡版（`legacy-redact.ts` の `redactText`・`legacy-returned.ts` の `legacyRedactReturnedTracked`）の出力と一致することを、既存の回帰入力（文法・目印・キー + スキーム + 継続行・CLI・行をまたぐ値の移管入力）と、頭 10 × 値 12 × 次の行 5 × 改行 3 の行列 1,800 入力、複合入力で確かめる（2 つの経路とも）。これにより、R12 の最適化（短い英数字の語の省略・語の切り出し）が出力を変えていないことも、追跡版を通して確認できる。
+- 新しい比較元で perf-ratio を測り直した（9 回の中央値。終了コード 0。全種別が基準内）:
+
+| 種別 | 入力 | `redactText` | 返却境界 |
+|---|---|---|---|
+| 正常（2.5 倍以内） | ファイル名 1k / 5k / 20k × 12 行 | 2.29（1 ms 台で、ノイズ）/ 1.80 / 1.61 | 1.63 / 1.65 / 1.66 |
+| 正常 | JWT / 混在 / 文章 / `key=value` | 1.62 / 1.50 / 1.63 / 1.81 | 1.74 / 1.53 / 1.36 / 1.85 |
+| 密（3.0 倍以内） | `token=` + `password:` + スキーム / `token=` 連番 35 万行 | 2.21 / 2.08 | 2.09 / 1.34 |
+| base が検出しない形式（絶対条件: 1.5 → 3 MB の伸び 3.0 倍未満・3 MB あたり 1000 ms 未満） | JSON 空白入り JWT（長い形・短い形・さらに短い形） | 141 / 195 / 253 ms、伸び 1.97〜1.99 | 190 / 277 / 364 ms、伸び 1.95〜2.06 |
+| 同上 | 短い `Basic x` / `Bearer a` / `Token b` | 739 / 681 / 737 ms、伸び 1.97〜2.05 | 880 / 825 / 897 ms、伸び 1.99〜2.09 |
+| 参考 | JWT 風のファイル名 | 1.85 | 1.68 |
+
+- 返却経路の比較元を元の処理にしても、正常入力（最大 1.85 倍）・密な入力（最大 2.21 倍）の比は、基準内（旧比較元とほぼ同じ）。base が検出しない形式の絶対条件は、変わらず満たす（最悪 897 ms）。
+
+#### L1: 単独の CR と条件 (c)
+
+- R12 の M3 の記述「単独の CR の後ろの次の行は、この実装も消さない（許容する消失は LF・CRLF のみ）」は、条件 (a) についてだけ正しい。**条件 (c)（行の結合）では、単独の CR の後ろの行も消える**: 例 `password="CANARYaZQ Bearer ""` + CR + `"KEEPda` は、base main の出力 `password="[REDACTED]"KEEPda`（複数行の範囲を 1 つの伏せ字にして行を結合し、目印を伏せ字と同じ行に置く）に対し、この実装の 2 回目が、結合した行の連結した語として伏せる（`overRedactLineJoined`）。上の例を、`classifyLostKeeps` で `overRedactLineJoined` に分類されることを確認した。
+- 直した記述: dispatch.md の R12 節（行境界の確認の項）に、単独の CR の扱い（(a) は LF・CRLF だけ、(c) は単独の CR の後ろでも起きる）を書いた。AO-004 §4.7（値の文法の項）: 「許容に残るのは (1 回目に残り、base をかけると消える形)」だけ、という旧説明を、「(a) と (c) の 2 つだけ。目印ごとに判定する」に直し、「許容する次の行の消失の定義」に (a)・(c) の 2 条件と、(a) は LF・CRLF だけ・(c) は単独の CR の後ろでも起きうることを明記した。
+
+#### R13 後の検証
+
+- `npm test` 全件 PASS（単体 2443 / 統合 597 / PoC ゲート 55）。`git diff --check origin/main` も通る。製品コード（`src/`）の変更なし（差分ファジング・性能スイープの再実行は不要。最後の測定は R12 の記録）。

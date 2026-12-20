@@ -46,7 +46,7 @@ const INPUTS: ReadonlyArray<readonly [string, string, Kind] | readonly [string, 
   ['mixed', ('status ok: build passed in src/core/redaction/redact.ts, see docs/specs/AO-004.md and key=value ' + 'x'.repeat(24) + '\n').repeat(30_000), 'normal'],
   ['prose', 'The quick brown fox jumps over the lazy dog while the build token budget is checked. '.repeat(52_000), 'normal'],
   ['kv', 'level=info msg="request done" api_key=AAAABBBBCCCC user=alice\n'.repeat(70_000), 'normal'],
-  // base が検出しない形式（AO-027 だけが検出する、JSON 空白入りの JWT・短い認証スキームの値）が密に並ぶ入力。比ではなく絶対条件（1.5 MB → 3 MB の伸びが 3.0 倍未満・3 MB あたり 1000 ms 未満。AO-004 §4.7。R11 の再裁定）で判定する
+  // base が検出しない形式（AO-027 だけが検出する、JSON 空白入りの JWT・短い認証スキームの値）が密に並ぶ入力。比ではなく絶対条件（1.5 MB → 3 MB の伸びが 3.0 倍未満・3 MB あたり 600 ms 未満。AO-004 §4.7。R11 の再裁定。上限は AO-028 で 1000 ms から締めた）で判定する
   ['jwt-ws (eyA/ewk/ewo/ew0, dense)', ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ'].map((h) => `${h}.eyJhIjoxfQ.SIGNATURE0123456789 `).join('').repeat(13_750), 'new'],
   // 短い JSON 空白入りの JWT（ペイロード `e30`・署名なし）が密に並ぶ入力（R10 の M3）
   ['jwt-ws short (eyA….e30. , dense)', 'eyAiYWxnIjoibm9uZSJ9.e30. '.repeat(115_000), 'new'],

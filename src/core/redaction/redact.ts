@@ -2320,7 +2320,13 @@ function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, ba
 }
 
 /** base の処理（固定点まで反復する）を、置換した範囲を入力の座標で記録しながら行う関数（`legacyRedactTracked` / `legacyRedactReturnedTracked`）。 */
-export type BaseTracker = (text: string, facts?: QuoteFacts) => { output: string; ranges: readonly LegacyTrackedRange[] };
+export type BaseTracker = (text: string) => { output: string; ranges: readonly LegacyTrackedRange[] };
+
+/**
+ * `BaseTracker` に、同じ入力について求めた引用符の位置の事実（base の規則と AO-027 の規則で共有する）を渡す内部用の形。公開の契約（`BaseTracker`。引数は入力の文字列だけ）とは別の型にしてある
+ * （`legacyRedactReturnedTracked` など、第 2 引数に別の意味を持つ関数を、そのまま `BaseTracker` として渡せる契約を保つ）。`redactText` と返却境界の処理が使う。
+ */
+export type SharedFactsBaseTracker = (text: string, facts: QuoteFacts) => { output: string; ranges: readonly LegacyTrackedRange[] };
 
 /** 固定点に達するまで 1 回分の処理を、結果を変える適用で繰り返す回数の上限（実際の入力では 2〜3 回で収束する。上限は無限ループの保険）。 */
 const MAX_REDACTION_PASSES = 8;
@@ -2328,7 +2334,7 @@ const MAX_REDACTION_PASSES = 8;
 /**
  * AO-027 の規則による 1 回分の伏せ字化。`baseRanges` は、base の処理が（固定点の反復を含めて）伏せる範囲（`text` の座標）で、AO-027 の範囲と**統合してから**一括で置換する。
  */
-function composedPass(text: string, base: BaseTracker | undefined, baseKnownFixed: string | undefined, collectExtra: ExtraRangeCollector | undefined): { next: string; baseOutput: string | undefined } {
+function composedPass(text: string, base: SharedFactsBaseTracker | undefined, baseKnownFixed: string | undefined, collectExtra: ExtraRangeCollector | undefined): { next: string; baseOutput: string | undefined } {
   const withoutPem = text.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
   // `withoutPem` が base の固定点そのもの（前の回の base の出力）なら、base は何も変えないので、再び実行しない
   if (base === undefined || withoutPem === baseKnownFixed) return { next: redactSecretRanges(withoutPem, collectExtra), baseOutput: baseKnownFixed };
@@ -2346,6 +2352,12 @@ function composedPass(text: string, base: BaseTracker | undefined, baseKnownFixe
  * 結果を変える適用は `maxPasses` 回まで許し、その後の検査でも変わるなら（収束しないなら）、全文を `[REDACTED]` にする（安全側。`[REDACTED]` 自体は固定点）。
  */
 export function redactComposed(text: string, base: BaseTracker, collectExtra?: ExtraRangeCollector, maxPasses: number = MAX_REDACTION_PASSES): string {
+  // 公開の契約（`BaseTracker`）は、入力の文字列だけを渡す。引用符の位置の事実の共有（`redactComposedShared`）は、内部の経路だけが使う
+  return redactComposedShared(text, (t) => base(t), collectExtra, maxPasses);
+}
+
+/** `redactComposed` の本体。base の処理に、同じ入力の引用符の位置の事実を渡す（内部用。`redactText` と返却境界の処理が使う）。 */
+export function redactComposedShared(text: string, base: SharedFactsBaseTracker, collectExtra?: ExtraRangeCollector, maxPasses: number = MAX_REDACTION_PASSES): string {
   let current = text;
   let baseOutput: string | undefined;
   for (let changes = 0; ; changes += 1) {
@@ -2359,7 +2371,7 @@ export function redactComposed(text: string, base: BaseTracker, collectExtra?: E
 
 /** 1 回分（`redactText` はこれを固定点まで繰り返す）: base の範囲と AO-027 の範囲の統合による置換。 */
 export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector): string {
-  return redactComposedPass(text, (t, facts) => legacyRedactTracked(t, undefined, facts), collectExtra);
+  return redactComposedPassShared(text, (t, facts) => legacyRedactTracked(t, undefined, facts), collectExtra);
 }
 
 /**
@@ -2373,12 +2385,17 @@ export function redactAoPass(text: string): string {
 
 /** `redactComposed` の 1 回分（固定点まで反復しない）。 */
 export function redactComposedPass(text: string, base: BaseTracker, collectExtra?: ExtraRangeCollector): string {
+  return redactComposedPassShared(text, (t) => base(t), collectExtra);
+}
+
+/** `redactComposedPass` の本体（引用符の位置の事実を base に渡す内部用。`redactComposedShared` と対）。 */
+export function redactComposedPassShared(text: string, base: SharedFactsBaseTracker, collectExtra?: ExtraRangeCollector): string {
   return composedPass(text, base, undefined, collectExtra).next;
 }
 
 /** 上限（`maxPasses`）を引数にして公開している（上限に達する分岐の検査用）。通常は `redactText` を使う。 */
 export function redactTextWithPassLimit(text: string, maxPasses: number, collectExtra?: ExtraRangeCollector): string {
-  return redactComposed(text, (t, facts) => legacyRedactTracked(t, undefined, facts), collectExtra, maxPasses);
+  return redactComposedShared(text, (t, facts) => legacyRedactTracked(t, undefined, facts), collectExtra, maxPasses);
 }
 
 /**

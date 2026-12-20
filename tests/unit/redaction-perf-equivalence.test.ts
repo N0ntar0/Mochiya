@@ -14,12 +14,13 @@ import {
   existingMarkerSpans,
   isRegexSpaceCode,
   isUnquotedAuthSchemeAt,
+  legacyRedactTracked,
   mightBeSensitiveKey,
   schemeWordLengthAt,
   unquotedAuthValueEnd,
 } from '../../src/core/redaction/legacy-redact.ts';
-import { hasEmbeddedSecret as legacyHasEmbeddedSecret, lastSuffixToScan } from '../../src/core/redaction/legacy-returned.ts';
-import { AUTH_SCHEME_WORD, collectKeyValueRangesForCheck, firstGreaterOrEqual, isGapCode, isSensitiveTextKey } from '../../src/core/redaction/redact.ts';
+import { hasEmbeddedSecret as legacyHasEmbeddedSecret, lastSuffixToScan, legacyRedactReturnedTracked } from '../../src/core/redaction/legacy-returned.ts';
+import { AUTH_SCHEME_WORD, collectKeyValueRangesForCheck, firstGreaterOrEqual, isGapCode, isSensitiveTextKey, redactComposed, redactComposedPass } from '../../src/core/redaction/redact.ts';
 
 /** 再現できる乱数列（mulberry32）。 */
 function makeRng(seed: number): () => number {
@@ -301,5 +302,35 @@ describe('AO-028: 返却境界の語の判定で、接尾辞の検査を省く�
     assert.equal(lastSuffixToScan('build:src/core/a.ts'), 'build:'.length - 1);
     assert.equal(lastSuffixToScan('task-implementation'), 'task-implementation'.indexOf('sk-'));
     assert.equal(lastSuffixToScan('src/home/x'), 'src/home/x'.indexOf('/home'));
+  });
+});
+
+describe('AO-028 R2-M1: 公開の BaseTracker の契約（引数は入力の文字列だけ）が、最適化の前（3771d77）と同じ出力になる', () => {
+  // 期待値は、3771d77 の `redactComposed` / `redactComposedPass` に、同じ追跡関数をそのまま渡して得た出力（引用符の位置の事実の共有は内部の経路だけが使う）
+  const CASES: ReadonlyArray<readonly [input: string, composedLegacy: string, composedReturned: string, passLegacy: string, passReturned: string]> = [
+    ['token=abc', 'token=[REDACTED]', '[REDACTED]', 'token=[REDACTED]', '[REDACTED]'],
+    [
+      'see ghp_' + 'A'.repeat(20) + ' end build-sk-' + 'x'.repeat(20) + '.ts\nBasic abc\npassword: "x y"',
+      'see [REDACTED:API_KEY] end build-sk-' + 'x'.repeat(20) + '.ts\nBasic [REDACTED]\npassword: [REDACTED]',
+      'see [REDACTED:API_KEY] end [REDACTED]\nBasic [REDACTED]\n[REDACTED] [REDACTED]',
+      'see [REDACTED:API_KEY] end build-sk-' + 'x'.repeat(20) + '.ts\nBasic [REDACTED]\npassword: [REDACTED]',
+      'see [REDACTED:API_KEY] end [REDACTED]\nBasic [REDACTED]\n[REDACTED] [REDACTED]',
+    ],
+  ];
+  it('redactComposed / redactComposedPass に、legacyRedactTracked・legacyRedactReturnedTracked をそのまま渡しても動き、3771d77 と同じ出力になる', () => {
+    for (const [input, composedLegacy, composedReturned, passLegacy, passReturned] of CASES) {
+      assert.equal(redactComposed(input, legacyRedactTracked), composedLegacy, input);
+      assert.equal(redactComposed(input, legacyRedactReturnedTracked), composedReturned, input);
+      assert.equal(redactComposedPass(input, legacyRedactTracked), passLegacy, input);
+      assert.equal(redactComposedPass(input, legacyRedactReturnedTracked), passReturned, input);
+    }
+  });
+  it('追跡関数が受け取る引数は、入力の文字列だけ（第 2 引数に何も渡さない）', () => {
+    const seen: number[] = [];
+    redactComposed('token=abc', (...args: [string]) => {
+      seen.push(args.length);
+      return legacyRedactTracked(args[0]);
+    });
+    assert.ok(seen.length > 0 && seen.every((count) => count === 1), JSON.stringify(seen));
   });
 });

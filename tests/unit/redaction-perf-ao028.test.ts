@@ -44,34 +44,50 @@ function ratioOf(text: string, current: (text: string) => string, base: (text: s
   return { ratio: currentMs / Math.max(baseMs, 1), currentMs, baseMs };
 }
 
-/** 伸びを測るときに確保する合計時間（ミリ秒）。これより短い 1 回の時間は、同じ入力を繰り返して合計をこの時間以上にし、1 回あたりの時間で比べる（短い時間でも、4 倍の伸びを判定から外さない）。 */
+/** 伸びを測るときに確保する、半分の入力の実測の合計時間（ミリ秒）。 */
 const GROWTH_MIN_TOTAL_MS = 250;
 /** 1 つの入力の繰り返しの上限（1 回が極端に短い入力で、測定が終わらなくならないように）。 */
 const GROWTH_MAX_REPS = 200;
-/** 伸びの測定の回数（半分と全体を 1 組として、最小値を更新しながら測る）。最初の 2 組で上限未満なら終える。 */
+/** 伸びの測定の組数（半分と全体を 1 組として、各サイズの最小値を更新しながら測る）。合格にするには、最低でもこの組数を測る（最初の数組の遅延で、誤って合格にしない）。 */
+const GROWTH_MIN_ROUNDS = 4;
+/** 上限を超えている間は、この組数まで測り続ける。 */
 const GROWTH_MAX_ROUNDS = 12;
+
+/** 1 回分の処理（`half` は半分の入力、`full` は全体）の所要時間（ミリ秒）を返す計時。本番はその場で実測し、検証では決めた値を返す。 */
+type CallTimer = (which: 'half' | 'full') => number;
 
 /**
  * 半分の入力からの伸び（全体 / 半分の 1 回あたりの時間）。すべての入力で伸びを判定する（時間が短いことを理由に省かない）。
- * 半分の入力の 1 回が短いときは、合計が `GROWTH_MIN_TOTAL_MS` 以上になるまで同じ入力を繰り返し（半分・全体とも同じ回数）、1 回あたりの時間で比べる。
- * CI の共有ランナーでは、揺れの大きい時間帯に当たると、伸びが 1 組の測定だけで上限を超える。そこで、半分と全体を 1 組として最大 `GROWTH_MAX_ROUNDS` 回測り、
- * 各サイズの最小値で伸びを求める（上限未満になった時点で終える）。2 乗なら、最小値でも伸びは約 4 倍のまま。
+ * 1. 半分の入力を、**実測の合計が `GROWTH_MIN_TOTAL_MS` 以上になるまで**繰り返し、その実際の反復回数（`reps`。上限 `GROWTH_MAX_REPS`）を、全体の測定にも使う（半分・全体とも同じ回数）。
+ * 2. 半分と全体を 1 組として、`reps` 回ずつ測って 1 回あたりの時間を求め、各サイズの最小値を更新する。最低 `GROWTH_MIN_ROUNDS` 組は測り、伸びが上限未満になってもそこまでは終えない
+ *    （CI の共有ランナーの揺れで、最初の数組だけ半分が遅いと、伸びが小さく見えて誤って合格になる）。上限以上なら `GROWTH_MAX_ROUNDS` 組まで測り続ける。2 乗なら、最小値でも伸びは約 4 倍のまま。
  * 入力の大きさは、GC の閾値をまたいで 1 回の時間が飛ぶ大きさ（数 MB）を避け、0.2〜0.8 MB 程度にする。
  */
-function growthOf(current: (text: string) => string, half: string, full: string): number {
-  const reps = Math.min(GROWTH_MAX_REPS, Math.max(1, Math.ceil(GROWTH_MIN_TOTAL_MS / Math.max(timeOf(() => current(half)), 0.05))));
-  const perCall = (text: string): number =>
-    timeOf(() => {
-      for (let rep = 0; rep < reps; rep += 1) current(text);
-    }) / reps;
-  let halfMs = Infinity;
-  let fullMs = Infinity;
-  for (let round = 0; round < GROWTH_MAX_ROUNDS; round += 1) {
-    halfMs = Math.min(halfMs, perCall(half));
-    fullMs = Math.min(fullMs, perCall(full));
-    if (round >= 1 && fullMs / Math.max(halfMs, 0.01) < GROWTH_LIMIT) break;
+function measureGrowth(callOnce: CallTimer): number {
+  // 半分の入力の実測の合計が下限に達するまで反復する。この間の合計も、最初の組の半分の測定として使う
+  let calibrationTotal = 0;
+  let reps = 0;
+  while (reps < GROWTH_MAX_REPS && (reps === 0 || calibrationTotal < GROWTH_MIN_TOTAL_MS)) {
+    calibrationTotal += callOnce('half');
+    reps += 1;
+  }
+  const perCall = (which: 'half' | 'full'): number => {
+    let total = 0;
+    for (let rep = 0; rep < reps; rep += 1) total += callOnce(which);
+    return total / reps;
+  };
+  let halfMs = calibrationTotal / reps;
+  let fullMs = perCall('full');
+  for (let round = 1; round < GROWTH_MAX_ROUNDS; round += 1) {
+    if (round >= GROWTH_MIN_ROUNDS && fullMs / Math.max(halfMs, 0.01) < GROWTH_LIMIT) break;
+    halfMs = Math.min(halfMs, perCall('half'));
+    fullMs = Math.min(fullMs, perCall('full'));
   }
   return fullMs / Math.max(halfMs, 0.01);
+}
+
+function growthOf(current: (text: string) => string, half: string, full: string): number {
+  return measureGrowth((which) => timeOf(() => current(which === 'half' ? half : full)));
 }
 
 const pad = (n: number): string => String(n).padStart(6, '0');
@@ -152,4 +168,50 @@ describe('AO-028 R8-1: 秘密キーの代入が密に並ぶ入力（異なる代
       for (const line of [lines[0]!, lines[Math.floor(lines.length / 2)]!, lines[lines.length - 1]!]) assert.match(line, /^token[=:] ?\[REDACTED\]$/, name);
     });
   }
+});
+
+describe('AO-028 R2-M2: 伸びの判定（measureGrowth）が、模擬の計時で、2 乗を落とし、線形を通す', () => {
+  /** 呼び出しの順に決めた時間を返す計時。`script(which, index)` は、その種類の `index` 番目（0 から）の呼び出しの時間。 */
+  const scripted = (script: (which: 'half' | 'full', index: number) => number): { timer: CallTimer; calls: { half: number; full: number } } => {
+    const calls = { half: 0, full: 0 };
+    return { timer: (which) => script(which, calls[which]++), calls };
+  };
+
+  it('安定して 40 ms → 160 ms（4 倍。2 乗）は不合格', () => {
+    const { timer } = scripted((which) => (which === 'half' ? 40 : 160));
+    assert.ok(measureGrowth(timer) >= GROWTH_LIMIT);
+  });
+
+  it('初回の呼び出しが 100 ms で、以降は半分 40 ms・全体 160 ms、最初の 2 組だけ半分に各 45 ms の遅延（反復を初回の 1 回から決め、最初の 2 組で終えると 2.91 倍で誤って合格になる形）も不合格', () => {
+    // 半分の呼び出しの通し番号: 0 が初回（100 ms）。較正（85 ms ずつ。100 + 85 + 85 = 270 ms で 250 ms に達し、反復は 3 回）と、最初の 2 組の半分（85 ms ずつ）が遅く、以降は 40 ms
+    let halfCalls = 0;
+    const timer: CallTimer = (which) => {
+      if (which === 'full') return 160;
+      const index = halfCalls++;
+      if (index === 0) return 100;
+      return index < 6 ? 85 : 40;
+    };
+    // 最初の 2 組だけで終えると、半分は 85 ms 前後・全体は 160 ms で、伸びは 1.9 倍に見える。最低の組数まで測れば、半分の最小値は 40 ms になり、伸びは 4 倍
+    assert.ok(measureGrowth(timer) >= GROWTH_LIMIT);
+    assert.ok(halfCalls >= 6 + 3, `最低の組数まで測る（半分の呼び出し ${halfCalls} 回）`);
+  });
+
+  it('線形（40 ms → 80 ms）は合格。最初の 1 組だけ全体が遅くても（揺れ）、最小値で合格', () => {
+    const stable = scripted((which) => (which === 'half' ? 40 : 80));
+    assert.ok(measureGrowth(stable.timer) < GROWTH_LIMIT);
+    let fullCalls = 0;
+    const jitter: CallTimer = (which) => (which === 'half' ? 40 : fullCalls++ < 6 ? 400 : 80);
+    assert.ok(measureGrowth(jitter) < GROWTH_LIMIT);
+  });
+
+  it('反復は、半分の入力の実測の合計が 250 ms に達するまで（呼び出しが長ければ 1 回）で、全体の測定も同じ回数', () => {
+    const slow = scripted((which) => (which === 'half' ? 300 : 600));
+    measureGrowth(slow.timer);
+    // 300 ms の呼び出しは 1 回で 250 ms に達する: 反復は 1 回で、半分・全体とも最低の組数だけ呼ぶ
+    assert.deepEqual(slow.calls, { half: GROWTH_MIN_ROUNDS, full: GROWTH_MIN_ROUNDS });
+    const fast = scripted((which) => (which === 'half' ? 10 : 20));
+    measureGrowth(fast.timer);
+    // 10 ms の呼び出しは 25 回で 250 ms に達する（実測の合計で決める）
+    assert.equal(fast.calls.full / GROWTH_MIN_ROUNDS, 25);
+  });
 });

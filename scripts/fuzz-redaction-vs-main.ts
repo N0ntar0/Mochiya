@@ -41,7 +41,7 @@ import { pathToFileURL } from 'node:url';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict' | 'overRedactConflictAssign';
+type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict' | 'overRedactAssign';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -736,12 +736,15 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   // 伏せすぎ: 秘密値ではない目印（コード・JSON の文字列のあとの次の引数・兄弟のキー・次の行）が、比較元では残るのに、この実装で消えた入力
   const lostKeeps = sample.keeps.filter((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, sample.abs));
   if (lostKeeps.length > 0) {
-    // 両立しない 1 系統（dispatch.md の R6 節）: この実装が base より長く伏せた値の跡 `[REDACTED]` + 改行 + 語だけの継続行は、2 回目の適用が（base の範囲として）伏せる。
-    // 1 回目の出力がこの形のものだけを `overRedactConflict` として別に数える（失敗にしない）。それ以外は `overRedact`（失敗）
+    // 両立しない 1 系統（dispatch.md の R6・R7 節）: この実装が base より長く伏せた値の跡 `[REDACTED]` + 改行 + **語だけの継続行**（行の全体が、その語だけ）は、2 回目の適用が（base の範囲として）伏せる。
+    // 1 回目の出力がこの形（行末まで一致）のものだけを `overRedactConflict` として別に数える（失敗にしない）。
+    // 代入の行（`name=KEEP`）・語のあとに続きがある行は、同じ形でも別計上にせず、失敗（`overRedactAssign` / `overRedact`）として数える（R8 の M2）。
+    // `overRedactAssign` は、1 回目の出力が `[REDACTED]` + 改行 + 代入の行の形のもの（base 自身も `K=[REDACTED]` + 改行 + 代入の行を伏せるため、1 回目の出力が固定点にならない原因の同じ系統。件数は dispatch.md に記録）
     const firstPass = subjectPass?.(input) ?? '';
-    const bare = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}`).test(firstPass));
-    const assign = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+(?:[A-Za-z_][A-Za-z0-9_.-]*=)?${fragment}`).test(firstPass));
-    kinds.push(bare ? 'overRedactConflict' : assign ? 'overRedactConflictAssign' : 'overRedact');
+    const lineEnd = '(?=\\r?\\n|$)';
+    const bare = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}${lineEnd}`).test(firstPass));
+    const assign = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+(?:[A-Za-z_][A-Za-z0-9_.-]*=)${fragment}${lineEnd}`).test(firstPass));
+    kinds.push(bare ? 'overRedactConflict' : assign ? 'overRedactAssign' : 'overRedact');
   }
   return { kinds, leakFragments, improvedFragments };
 }
@@ -857,7 +860,7 @@ async function main(): Promise<void> {
     ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0, overRedactConflictAssign: 0 };
+  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0, overRedactAssign: 0 };
   let improved = 0;
   // コマンドライン引数（秘密キーの名前のフラグ）を含む入力のうち、この実装と比較元の出力が異なる件数（改善でも退行でもなく「差」。AO-029 まで、コマンドライン引数の読みは比較元と同じ）
   let cliDiff = 0;
@@ -916,11 +919,11 @@ async function main(): Promise<void> {
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedactConflictAssign: counts.overRedactConflictAssign, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedactAssign: counts.overRedactAssign, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
   for (const input of cliEqExamples) console.log(`cliEqDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
   for (const input of cliDiffExamples) console.log(`cliDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
-  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact === 0 ? 0 : 1;
+  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact + counts.overRedactAssign === 0 ? 0 : 1;
 }
 
 await main();

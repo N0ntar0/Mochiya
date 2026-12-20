@@ -78,9 +78,9 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
  * 最後の回でも判定を行うため、結果に語として伏せるべき語は残らない。
  * 語は、共通の規則が伏せる範囲の内側の空白を区切りとみなさずにつなぐ（置換で空白が消えると前後が 1 つの語になるため。`key=' 'tail` の `tail`）。
  * 同じ語の判定は 1 回の呼出しの中（各回の入力をまたいで）で使い回す。判定結果は呼出しの外に残さない。
+ * `verdicts`（語 → base の判定）は、呼出し側が渡せる（AO-027 R8 の M1: `redactReturnedText` が、AO-027 側の語の判定で base の判定を再利用して、同じ語の検査を重ねない）。
  */
-export function legacyRedactReturnedTracked(text: string): { output: string; ranges: LegacyTrackedRange[] } {
-  const verdicts = new Map<string, boolean>();
+export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, boolean> = new Map()): { output: string; ranges: LegacyTrackedRange[] } {
   return legacyRedactTracked(text, (current, covered) => {
     const ranges: number[] = [];
     let wordStart = -1;

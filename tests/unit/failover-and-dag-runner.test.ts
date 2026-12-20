@@ -2873,6 +2873,7 @@ describe('AO-027 独立レビュー対象（#61）: 返却境界に、値の文�
         const text = handoff.decisions[index + 1] ?? '';
         for (const secret of c.secrets) if (text.includes(secret)) failures.push(`${label}: [${c.area}] ${c.name}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
         if (redactText(text) !== text) failures.push(`${label}: [${c.area}] ${c.name}: 冪等でない ${JSON.stringify(text)}`);
+        if (redactReturnedText(text) !== text) failures.push(`${label}: [${c.area}] ${c.name}: 返却境界で冪等でない ${JSON.stringify(text)}`);
         const rest = text.replace(COMPLETE_MARKER, '');
         for (const fragment of MARKER_FRAGMENTS) if (rest.includes(fragment)) failures.push(`${label}: [${c.area}] ${c.name}: 伏せ字が分断されている ${JSON.stringify(text)}`);
       });
@@ -2925,6 +2926,7 @@ describe('AO-027 独立レビュー対象（#61）: 返却境界に、値の文�
         const text = handoff.decisions[index + 1] ?? '';
         for (const secret of c.secrets) if (text.includes(secret)) failures.push(`${label}: ${c.name}: leaked ${JSON.stringify(secret)} in ${JSON.stringify(text)}`);
         if (redactText(text) !== text) failures.push(`${label}: ${c.name}: 冪等でない ${JSON.stringify(text)}`);
+        if (redactReturnedText(text) !== text) failures.push(`${label}: ${c.name}: 返却境界で冪等でない ${JSON.stringify(text)}`);
       });
       assert.equal(failures.length, 0, `${failures.length} 件が失敗:\n${failures.slice(0, 8).join('\n')}`);
     }

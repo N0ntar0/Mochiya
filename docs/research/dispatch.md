@@ -1320,7 +1320,7 @@ R3 の表の 9 件を、統合の導入後に測り直した（PR の出力に�
 
 #### 対応した構造
 
-1. `src/core/redaction/legacy-redact.ts`（base main の `redact.ts` を**改変せず**に写し、末尾に `legacyRedactTracked` を追加）: base の固定点の反復をそのまま実行し、各回で置換した範囲を、**入力の座標**に戻して記録する（`TrackedSegment[]`）。出力は base の `redactText` と同じ（`redaction-legacy-tracked.test.ts`）。置換の区間の探索は単調な位置で進め、線形時間。
+1. `src/core/redaction/legacy-redact.ts`（base main の `redact.ts` を**改変せず**に写し、末尾に `legacyRedactTracked` を追加）: base の固定点の反復をそのまま実行し、各回で置換した範囲を、**入力の座標**に戻して記録する（`TrackedSegment[]`）。出力は base の `redactText` と同じ（`redaction-legacy-tracked.test.ts`）。座標の変換（現在の座標 → 入力の座標）は、区間の配列に対する**二分探索**（1 回あたり O(log n)）で、置換した範囲の数に対して O(n log n)。置換の適用で区間を作り直すときの、変更のない部分の区間の探索は、単調な位置で進める（置換ごとに先頭から探さない）。
 2. `src/core/redaction/legacy-returned.ts`（base の返却境界の処理を改変せずに写し、`legacyRedactReturnedTracked` を追加）。
 3. `redactComposed(text, base, collectExtra, maxPasses)`: 各回で、base の記録した範囲（入力の座標。base の固定点の反復を含む）と、AO-027 の範囲（原文から集める）を統合して置換し、固定点まで反復する。結果は base の最終出力が伏せる断片をすべて含むので、「main は伏せるのに PR は残す」後退は構造上起こらない（base の範囲は短くしない）。`redactText` と `redactReturnedText` は、base と追加の範囲だけが違う同じ関数。
 4. `legacy-ranges.ts` と `legacyRangeEnd` を削除。AO-027 側の base と重複する収集は、性能のため一部外した（出力は base の範囲に含まれる）。
@@ -1353,7 +1353,7 @@ AO-027 が base より長く伏せた値の跡 `K=[REDACTED]` + 改行 + 継続�
 | 秘密値が密（敵対） | 386 | 896 | **2.32**（上限 3.0） |
 | `key=value` の行 | 332 | 612 | 1.85 |
 
-  性能スイープ（`scripts/perf-sweep-redaction.ts`。151 秒）: 従来の 2,016 単位は最大 43 ms（返却境界 47 ms）、128 KiB の 1,218 形は最大 103 ms。2 乗傾向 0 件。記録つきの base の実行で `Token\t=\ a` の反復が 2 乗になっていた箇所（置換区間の先頭からの探索）を単調な位置で線形にした（16〜512 KiB で線形）。
+  性能スイープ（`scripts/perf-sweep-redaction.ts`。151 秒）: 従来の 2,016 単位は最大 43 ms（返却境界 47 ms）、128 KiB の 1,218 形は最大 103 ms。2 乗傾向 0 件。記録つきの base の実行で `Token\t=\ a` の反復が 2 乗になっていた箇所（置換区間の先頭からの探索）を単調な位置で進める探索にして、2 乗をなくした（16〜512 KiB で、入力長に対しておおむね線形。座標の変換が二分探索なので、厳密には O(n log n)）。
 - 誤検出（追跡ファイル全体）: 変わる行は自己参照のみ。改善（#61 に記録された入力 172 件）: main が値を残す 120 / この PR で残る 0。
 - 変異で検出できない箇所: base の返却境界の語の範囲（AO-027 側の収集と重複するため、外しても出力が変わらない）。冗長だが、構造上の安全のために残している。
 - 回帰テスト: H1 / H2 / L1 の入力（`password=[REDACTED]` + 改行 + ` a=CANARYaZQ` を含む）、M1 / M2（`abc""`・語の途中の `'`）、記録つきの base の等価性（`redaction-legacy-tracked.test.ts`）、境界の基準の次の行の網羅。
@@ -1391,3 +1391,54 @@ AO-027 が base より長く伏せた値の跡 `K=[REDACTED]` + 改行 + 継続�
 
 - `npm test` 全件 PASS（単体 2260 / 統合 597 / PoC ゲート 55）。`git diff --check origin/main` も通る。
 - 差分ファジング（比較先 `0478823`）: `redactText` 200 万件・`--boundary` 60 万件で、leak / absLeak / idem / idemSub / marker / overRedact は**すべて 0**、`overRedactConflict` / `Assign` は 60 / 56 と 4 / 2、改善は 737,709 と 177,580（R7 と同じ件数。`pushRange` の変更が出力を変えない）。
+
+### AO-027 独立レビュー R8（再実施。PR #63。head `67f119f`）
+
+独立レビュー R8（再実施）は No-Go（HIGH 0 / MEDIUM 2 / LOW 2）。位置の写像・base の再現（438 入力で差 0）・冪等性・`pushRange` に問題はなかった。
+
+| 指摘 | 内容 | 対応 |
+|---|---|---|
+| M1 | 返却経路の性能が正常入力の基準（2.5 倍）を超える。異なるファイル名の連番 2 万行 × 12 反復（4.43 MB）で 2.68 倍（935 ms → 2509 ms）、1,000 行・5,000 行で 2.7 倍。密な入力（`token=` 連番 35 万行）は 2.86〜3.29 倍と振れる | 下の「M1: 原因と修正」 |
+| M2 | `overRedactConflict` の分類が緩い（目印の右端に行末の条件がなく、`KEEPaa=more` のような代入の行が語だけの行として分類される） | 下の「M2」 |
+| L1 | §4.7 の性能基準が旧基準（絶対時間 1 秒未満）。dispatch.md の「線形時間」が二分探索の実態と合わない | §4.7 を R7 の裁定（同一プロセスで交互・中央値の比。正常 2.5 倍・密 3.0 倍・絶対上限なし）に更新。R7 節の記述を、座標の変換は二分探索（O(log n)）・区間の探索は単調な位置、に訂正 |
+| L2 | 返却経路の冪等性テストが `redactText` の再適用だけ | `failover-and-dag-runner.test.ts` の 2 か所に、`redactReturnedText` 自身の再適用（`redactReturnedText(text) === text`）を追加（全件通る） |
+
+#### M1: 原因と修正
+
+- 計測（`perf12.ts`。main の `redactReturnedText` と現行を同一プロセスで交互に 9 回、中央値）: 異なるファイル名の連番 5,000 行で main 191 ms / PR 524 ms（2.74 倍）。**費用の大半は語の検査**: `hasEmbeddedSecret` を 5,000 語に適用すると、base 186 ms・現行 325 ms（base の境界全体 193 ms のほぼすべて）。現行の検査は、語ごとに各接尾辞を**共通の `redactText`（合成。base の処理 + AO-027 の処理）**で検査していて、base 側の語の検査（base の `redactText`）と同じ接尾辞を二度検査していた。
+- 修正: 語の判定を「**base の判定 ∪ AO-027 の規則だけの判定**」に分けた。base の判定は、base の処理（`legacyRedactReturnedTracked`）が同じ呼出しで求めた語の判定（語 → 真偽の `Map`）を共有して再利用する。AO-027 側（`hasEmbeddedSecretBeyondBase`）は、base の判定が偽の語に対して、語全体・既知の形式・キー名（この実装の規則は base より広い。例: JWT ヘッダーの JSON 空白の形式 `ew[ko0]…`）と、各接尾辞を AO-027 の規則だけ（`redactAoPass`）が変えるか、だけを調べる。`redactText(x) !== x` は、base の `redactText(x) !== x` または `redactAoPass(x) !== x` と同じ（どちらも変えないなら、合成の 1 回目が何も変えず固定点）。安全性の構造（base の全範囲を含む）は変えていない。
+- 同じ判定になることの検査（`redaction-returned-verdict.test.ts`）: 文法の入力の語・ファイル名・生成した語（約 2 万語。秘密値と判定される語が 100 以上）で、元の定義（`hasEmbeddedSecret`）と分解した判定（`legacyHasEmbeddedSecret(word) || hasEmbeddedSecretBeyondBase(word)`）が一致する。作成中に、JWT の形式が base と違う語（`renewkeyring.config.json`）の不一致を見つけ、既知の形式・キー名の判定も AO-027 側に含めた。
+- 結果（`scripts/perf-ratio-redaction.ts`。main の代わりに base の写し〔`legacy-redact.ts` / `legacy-returned.ts`〕と現行を同一プロセスで交互に 9 回、中央値）:
+
+| 入力 | `redactText` | `redactReturnedText` |
+|---|---|---|
+| 異なるファイル名 1,000 行 | 1.55 倍 | 1.67 倍（2.74 倍から） |
+| 異なるファイル名 5,000 行 | 1.81 倍 | 1.69 倍（2.74 倍から） |
+| 異なるファイル名 2 万行 × 12（4.43 MB） | 1.62 倍 | 1.69 倍（2.58〜2.68 倍から） |
+| JWT 13 万個 | 1.69 倍 | 1.55 倍 |
+| 混在 | 1.47 倍 | 1.60 倍 |
+| 通常の文章 | 1.60 倍 | 1.73 倍 |
+| `key=value` の行 | 1.91 倍 | 1.83 倍 |
+| 密（`token=` + `password:` + スキーム） | 2.27 倍 | 2.19 倍 |
+| 密（`token=` 連番 35 万行） | **2.46 倍** | 1.38 倍 |
+
+  正常入力はすべて 2.5 倍以内（最大 1.91 倍）。密な入力は、レビュアーの計測の振れ（2.86〜3.29 倍）に対し、この環境で最大 2.46 倍（目標 2.7 倍以内。この環境の実測で、余裕は 0.24 倍）。**残る費用の内訳**（35 万行の密な入力の `redactText`。CPU プロファイル）: キー名の判定（base と AO-027 の両方）各 7〜8%、`scanKeyValueRanges` 各 6%、GC 11%、範囲の追加・統合 各 3〜6%。1 か所に集中せず、base と AO-027 の両方が同じキー・値の走査を行う構造上の費用（それ以上は #62）。base の返却境界の「base」は、範囲の記録つきの実行（記録のない main と同じ時間: 同じ入力で main 972 ms / 記録つき 957 ms）。
+- 検査の追加: `scripts/perf-ratio-redaction.ts`（比の計測。正常 2.5 倍・密 3.0 倍を超えると終了コード 1。`npm test` には入れない）、`redaction-perf-sweep.test.ts` に「異なるファイル名 5,000 行が入力のまま返り、1000 ms 未満」。
+
+#### M2: `overRedactConflict` の分類の厳格化
+
+- 分類を、1 回目の出力の**行末まで一致**する「語だけの継続行」（`[REDACTED]` + 改行 + 空白 + 語 + 行末）に限った（`fuzz-redaction-vs-main.ts`・`redaction-next-line.test.ts`）。語のあとに続きがある行（`KEEPaa=more`）は系統に入れない。代入の行は、別計上の許容ではなく失敗（`overRedactAssign`。終了コードに含める）にした。
+- 親の指示のもう 1 点（`"Bearer abc"z"` + 改行 + `    KEEPaa=more"` の PR の挙動の確認）: **先頭に引用符がある形（指摘の入力を、実際の引用符・バックスラッシュあり／なしの両方で再現）は、PR の出力が base main と同じ**で次の行を残す（`"Bearer [REDACTED]"z"` + 改行 + `    KEEPaa=more"`）。**先頭の引用符がない形**（`Bearer abc"z"` + 改行 + `    KEEPaa=more`）は、base main は次の行を残し、PR は消す（1 回目の出力は `"Bearer [REDACTED]` + 改行 + `    KEEPaa=more"` で、2 回目の base の処理が `[REDACTED]` に続く行として取り込む）。**修正できない**: base main 自身が、`K=[REDACTED]` + 改行 + 継続行を、**行の形によらず**（語だけ・代入・`KEEPaa=more` のいずれも）伏せる（`password=[REDACTED]` / `--password=[REDACTED]` / `Bearer [REDACTED]` + 改行 + インデントの行はすべて main の出力で消える。`password:` / `--password ` / `Cookie:` では、main は元の入力の段階で取り込む）。よって、この実装の 1 回目の出力（`K=[REDACTED]` + 改行 + 行）が、base を含む固定点にならない。これを避けるには、1 回目の出力で値の跡を `[REDACTED]` にしないしかなく、R6 の H3（`Bearer [REDACTED]` + 改行 + `  CANARY` を伏せる）と矛盾する。語だけの行の系統（合意済み）と同じ原因なので、代入の行にも適用される。
+- テスト（`redaction-next-line.test.ts`）: 系統の外の入力（代入の行）は、**1 回目の出力に base main をかけると、その行が消える**ことを機械的に確かめ（`forcedByBase`）、件数を経路ごとに固定した（`redactText` 26 / 返却境界 10。失う入力の総数は 52 / 20 のまま）。
+
+#### R8（再実施）後の検証
+
+- `npm test` 全件 PASS（単体 2263 / 統合 597 / PoC ゲート 55）。`git diff --check origin/main` も通る。性能スイープ（スクリプト）は M1 の変更後に再実行していないが、`pushRange` の変更後の実行（1000 ms 以上・2 乗傾向 0 件）から、返却境界の語の判定だけが変わった（出力は同じ）。
+- 差分ファジング（比較先 `0478823`。分類を厳格化したあと）:
+
+| 計測 | 件数 | leak | idem / idemSub | marker | absLeak | `overRedact`（系統の外） | `overRedactConflict`（語だけの行） | `overRedactAssign`（代入の行。失敗として計上） | 改善 |
+|---|---|---|---|---|---|---|---|---|---|
+| `redactText` | 200 万 | **0** | 0 / 0 | 0 | **0** | **0** | 60 | **56** | 737,709 |
+| `--boundary` | 60 万 | **0** | 0 / 0 | 0 | **0** | **0** | 4 | **2** | 177,580 |
+
+  出力は R7 / R8 と同じ件数（M1 の変更は出力を変えない）。**`overRedactAssign` は 56 / 2 件で、終了コードは 1**（親の指示で、代入の行を系統の外として失敗に数えた。上の M2 のとおり、base main 自身が `K=[REDACTED]` + 改行 + 継続行を行の形によらず伏せるので、修正できない。親の裁定が必要: 代入の行を、語だけの行と同じ系統として許容するか、仕様として許容しない〔H3 を撤回する〕か）。

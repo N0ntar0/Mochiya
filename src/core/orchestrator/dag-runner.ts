@@ -41,8 +41,8 @@ import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
-import { isSensitiveKey, redactComposed, redactComposedPass, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
-import { legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
+import { isSensitiveKey, redactAoPass, redactComposed, redactComposedPass, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
+import { hasEmbeddedSecret as legacyHasEmbeddedSecret, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -310,6 +310,24 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
 }
 
 /**
+ * `hasEmbeddedSecret` のうち、base の判定（`legacyHasEmbeddedSecret`）が false の語に対して、AO-027 の規則が語を変えるかだけを調べる。
+ * `hasEmbeddedSecret(word) === legacyHasEmbeddedSecret(word) || hasEmbeddedSecretBeyondBase(word)`（`redactText` の変化は、base の変化または AO-027 の規則だけの変化と同じ。`redactAoPass`）。
+ * base が false のとき、base の長さの判定は通っているので、残るのは、語全体・既知の形式・キー名（この実装の規則）と、各接尾辞を AO-027 の規則が変えるか。
+ */
+export function hasEmbeddedSecretBeyondBase(word: string): boolean {
+  if (redactAoPass(word) !== word) return true;
+  // 既知の形式・キー名の判定は、この実装の規則（JWT のヘッダーの JSON 空白の形式・`isSensitiveKey`）が base より広い（安い判定なので、base の判定を使い回さない）
+  if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
+  if (hasSensitiveKeyBeforeSeparator(word)) return true;
+  if (!SCAN_RELEVANT_CHAR.test(word)) return false;
+  for (let i = 1; i < word.length; i += 1) {
+    const suffix = word.slice(i);
+    if (redactAoPass(suffix) !== suffix) return true;
+  }
+  return false;
+}
+
+/**
  * 自由文の伏せ字化（返却境界用。共通の `redactText` は変えない）。既知形式が埋め込まれた語（`hasEmbeddedSecret`）は、語ごと伏せる。
  * 語の判定は**共通の規則の置換より前の原文**に対して行い、共通の規則の範囲と統合してから一括で置換する（`redactTextWithExtraRanges`。AO-026 R7-1）。
  * 共通の規則で先に置換すると、埋め込まれたトークンがマーカーになって交差していた UUID・16 進値・外側の `sk-` が失われ、語全体を伏せる判定が成立しない
@@ -319,16 +337,22 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
  * 同じ語の判定は 1 回の呼出しの中（各回の入力をまたいで）で使い回す。判定結果は呼出しの外に残さない。
  */
 export function redactReturnedText(text: string): string {
-  return redactComposed(text, legacyRedactReturnedTracked, createReturnedWordCollector());
+  const legacyVerdicts = new Map<string, boolean>();
+  return redactComposed(text, (current) => legacyRedactReturnedTracked(current, legacyVerdicts), createReturnedWordCollector(legacyVerdicts));
 }
 
 /** 返却境界の 1 回分の処理（固定点まで反復しない）。次の行の保護の検査が、境界自身の 1 回目の出力を基準にするために公開している。通常は `redactReturnedText` を使う。 */
 export function redactReturnedTextPass(text: string): string {
-  return redactComposedPass(text, legacyRedactReturnedTracked, createReturnedWordCollector());
+  const legacyVerdicts = new Map<string, boolean>();
+  return redactComposedPass(text, (current) => legacyRedactReturnedTracked(current, legacyVerdicts), createReturnedWordCollector(legacyVerdicts));
 }
 
-/** 語として伏せるべき語（`hasEmbeddedSecret`）の範囲を集める関数。判定結果は、この関数の寿命（1 回の呼出し）の中だけで使い回す。 */
-function createReturnedWordCollector(): ExtraRangeCollector {
+/**
+ * 語として伏せるべき語（`hasEmbeddedSecret`）の範囲を集める関数。判定結果は、この関数の寿命（1 回の呼出し）の中だけで使い回す。
+ * `legacyVerdicts` は、base の返却境界の処理（`legacyRedactReturnedTracked`）が同じ呼出しで求めた語の判定（語 → base の `hasEmbeddedSecret`）。
+ * 語の判定は、base の判定 ∪ AO-027 の規則だけの判定（`hasEmbeddedSecretBeyondBase`）として求め、base が検査済みの語（接尾辞ごとの `redactText`）を重ねて検査しない（R8 の M1）。
+ */
+function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): ExtraRangeCollector {
   const verdicts = new Map<string, boolean>();
   return (current, covered) => {
     const ranges: number[] = [];
@@ -340,7 +364,12 @@ function createReturnedWordCollector(): ExtraRangeCollector {
       const word = current.slice(wordStart, wordEnd);
       let secret = verdicts.get(word);
       if (secret === undefined) {
-        secret = hasEmbeddedSecret(word);
+        let legacy = legacyVerdicts.get(word);
+        if (legacy === undefined) {
+          legacy = legacyHasEmbeddedSecret(word);
+          legacyVerdicts.set(word, legacy);
+        }
+        secret = legacy || hasEmbeddedSecretBeyondBase(word);
         verdicts.set(word, secret);
       }
       if (secret) ranges.push(wordStart, wordEnd);

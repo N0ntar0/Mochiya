@@ -114,6 +114,16 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     }
   });
 
+  it('R8-M1: 異なるファイル名が多い正常な入力（5 千行。語ごとの検査が主な費用なので、語の数で見る）は、入力のまま返り、返却境界でも 1000 ms 未満', () => {
+    const text = Array.from({ length: 5_000 }, (_, i) => `src/module${i}.ts`).join('\n');
+    for (const [label, fn] of targets) {
+      let out = '';
+      const elapsed = timeOf(() => (out = fn(text) as string));
+      assert.equal(out, text, label);
+      assert.ok(elapsed < LIMIT_MS, `${label}: ${elapsed.toFixed(0)} ms`);
+    }
+  });
+
   it('H3: 値が `:` や `\\` で始まるスキームの連続（64 KiB）が、両方で 1000 ms 未満', () => {
     for (const unit of ['Basic\u000b:', 'Bearer　:', 'Token　\\a', 'Bearer \\\\a']) {
       const text = repeatTo(unit, 65_534);

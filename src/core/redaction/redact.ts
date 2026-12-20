@@ -2210,6 +2210,15 @@ export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector)
   return redactComposedPass(text, (t) => legacyRedactTracked(t), collectExtra);
 }
 
+/**
+ * AO-027 の規則だけの 1 回分（base の範囲を含めない）。返却境界の語の判定（`hasEmbeddedSecret`）が、base の判定（base の `redactText` が語を変えるか）と分けて、
+ * AO-027 の規則が語を変えるかだけを調べるために公開している。`redactText(x) !== x` は、base の `redactText(x) !== x` または `redactAoPass(x) !== x`
+ * と同じ（どちらも変えないなら、合成の 1 回目が何も変えず、固定点）。
+ */
+export function redactAoPass(text: string): string {
+  return composedPass(text, undefined, undefined, undefined).next;
+}
+
 /** `redactComposed` の 1 回分（固定点まで反復しない）。 */
 export function redactComposedPass(text: string, base: BaseTracker, collectExtra?: ExtraRangeCollector): string {
   return composedPass(text, base, undefined, collectExtra).next;

@@ -1299,17 +1299,32 @@ function headerValueRange(text: string, nameStart: number, name: string, colonPa
 function collectKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueExtender, skipInertNested = true): void {
   // 同じキー名の判定（小文字化・正規化・部分一致）は、2 回の走査で使い回す。結果は呼出しの外に残さない
   const verdicts = new Map<string, boolean>();
-  // 直前に判定した語と同じ語（同じキーが並ぶ入力）は、語を切り出さず、判定の表も引かない
+  // 直前に判定した 2 つの語と同じ語（同じキーが並ぶ入力・`Basic` と `[REDACTED]` が交互に並ぶ入力）は、語を切り出さず、判定の表も引かない
   let lastWord = '';
   let lastVerdict = false;
+  let previousWord = '';
+  let previousVerdict = false;
   const isSensitive = (start: number, end: number): boolean => {
-    if (end - start === lastWord.length && end > start && text.startsWith(lastWord, start)) return lastVerdict;
+    const length = end - start;
+    if (length === lastWord.length && end > start && text.startsWith(lastWord, start)) return lastVerdict;
+    if (length === previousWord.length && end > start && text.startsWith(previousWord, start)) {
+      // 古いほうの語に当たった: 順番を入れ替える（次も同じ語なら、先に比べる）
+      const word = previousWord;
+      const verdict = previousVerdict;
+      previousWord = lastWord;
+      previousVerdict = lastVerdict;
+      lastWord = word;
+      lastVerdict = verdict;
+      return verdict;
+    }
     const key = text.slice(start, end);
     let verdict = verdicts.get(key);
     if (verdict === undefined) {
       verdict = isSensitiveTextKey(key);
       verdicts.set(key, verdict);
     }
+    previousWord = lastWord;
+    previousVerdict = lastVerdict;
     lastWord = key;
     lastVerdict = verdict;
     return verdict;
@@ -1589,6 +1604,8 @@ function readShellWordEnd(text: string, from: number, facts: QuoteFacts): number
 
 /** `--password abc` / `-token abc` 形式のコマンドライン引数（名前が秘密キー）の値の範囲を集める。名前の判定は単独・埋め込みを問わず `isSensitiveTextKey`。 */
 function collectCliFlagRanges(text: string, facts: QuoteFacts, ranges: SecretRange[], extend: ValueExtender): void {
+  // コマンドライン引数は `-` で始まる（`CLI_FLAG_HEAD`）。入力に `-` がなければ、一致しない
+  if (!text.includes('-')) return;
   for (const m of text.matchAll(CLI_FLAG_HEAD)) {
     if (!isSensitiveTextKey(m[1] ?? '')) continue;
     const valueStart = m.index + m[0].length;
@@ -1715,14 +1732,17 @@ function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector): s
   const ranges: SecretRange[] = [];
   const userinfoAts = new Set<number>();
   const extend = createValueExtender(text);
+  // ヘッダー・Cookie の規則は `:` を、キーと値の規則は `:` か `=` を要する。入力にこの文字がなければ、範囲は 1 つも作られないので、走査を省く
+  const hasColon = text.includes(':');
+  const hasSeparator = hasColon || text.includes('=');
   collectUrlUserinfoRanges(text, ranges, userinfoAts);
-  collectAuthHeaderRanges(text, facts, ranges);
+  if (hasColon) collectAuthHeaderRanges(text, facts, ranges);
   collectAuthSchemeRanges(text, facts, ranges, extend);
-  collectHeaderLineRanges(text, facts, ranges);
+  if (hasColon) collectHeaderLineRanges(text, facts, ranges);
   const conditional: ConditionalRange[] = [];
-  collectCookieRanges(text, facts, ranges, conditional);
+  if (hasColon) collectCookieRanges(text, facts, ranges, conditional);
   collectCliFlagRanges(text, facts, ranges, extend);
-  collectKeyValueRanges(text, ranges, extend);
+  if (hasSeparator) collectKeyValueRanges(text, ranges, extend);
   collectTokenRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts);
   collectEmailRanges(text, settled, userinfoAts);
@@ -2025,26 +2045,33 @@ export function legacyRedactTracked(text: string, collectExtra?: ExtraRangeColle
     const ranges: SecretRange[] = [];
     const userinfoAts = new Set<number>();
     const extend = createValueExtender(current);
+    // ヘッダー・Cookie の規則は `:` を、キーと値の規則は `:` か `=` を要する。入力にこの文字がなければ、範囲は 1 つも作られないので、走査を省く
+    const hasColon = current.includes(':');
+    const hasSeparator = hasColon || current.includes('=');
     collectUrlUserinfoRanges(current, ranges, userinfoAts);
-    collectAuthHeaderRanges(current, facts, ranges);
+    if (hasColon) collectAuthHeaderRanges(current, facts, ranges);
     collectAuthSchemeRanges(current, facts, ranges, extend);
-    collectHeaderLineRanges(current, facts, ranges);
+    if (hasColon) collectHeaderLineRanges(current, facts, ranges);
     const conditional: ConditionalRange[] = [];
-    collectCookieRanges(current, facts, ranges, conditional);
+    if (hasColon) collectCookieRanges(current, facts, ranges, conditional);
     collectCliFlagRanges(current, facts, ranges, extend);
-    collectKeyValueRanges(current, ranges, extend);
+    if (hasSeparator) collectKeyValueRanges(current, ranges, extend);
     collectTokenRanges(current, ranges);
     const settled = settleRanges(current, ranges, conditional, facts);
     collectEmailRanges(current, settled, userinfoAts);
     collectHomeRanges(current, settled);
     collectIdentifierRanges(current, settled);
+    let mergedBeforeExtra: SecretRange[] | undefined;
     if (collectExtra !== undefined) {
+      mergedBeforeExtra = mergeSecretRanges(settled);
       const covered: number[] = [];
-      for (const range of mergeSecretRanges(settled)) covered.push(range.start, range.end);
+      for (const range of mergedBeforeExtra) covered.push(range.start, range.end);
       const extra = collectExtra(current, covered);
+      // 語を 1 つも足さなかったなら、統合した範囲はそのまま使える（同じ範囲の統合をやり直さない）
+      if (extra.length > 0) mergedBeforeExtra = undefined;
       for (let k = 0; k + 1 < extra.length; k += 2) settled.push({ start: extra[k]!, end: extra[k + 1]!, kind: 'word' });
     }
-    const merged = absorbExistingMarkers(current, mergeSecretRanges(settled));
+    const merged = absorbExistingMarkers(current, mergedBeforeExtra ?? mergeSecretRanges(settled));
     apply(
       merged.map((range) => ({
         start: range.start,

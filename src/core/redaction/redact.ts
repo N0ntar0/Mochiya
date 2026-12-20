@@ -1726,17 +1726,32 @@ function headerValueRange(text: string, nameStart: number, name: string, colonPa
 function collectKeyValueRanges(text: string, ranges: SecretRange[], reader: WordReader, skipInertNested = true): void {
   // 同じキー名の判定（小文字化・正規化・部分一致）は、2 回の走査で使い回す。結果は呼出しの外に残さない
   const verdicts = new Map<string, boolean>();
-  // 直前に判定した語と同じ語（同じキーが並ぶ入力）は、語を切り出さず、判定の表も引かない
+  // 直前に判定した 2 つの語と同じ語（同じキーが並ぶ入力・`Basic` と `[REDACTED]` が交互に並ぶ入力）は、語を切り出さず、判定の表も引かない
   let lastWord = '';
   let lastVerdict = false;
+  let previousWord = '';
+  let previousVerdict = false;
   const isSensitive = (start: number, end: number): boolean => {
-    if (end - start === lastWord.length && end > start && text.startsWith(lastWord, start)) return lastVerdict;
+    const length = end - start;
+    if (length === lastWord.length && end > start && text.startsWith(lastWord, start)) return lastVerdict;
+    if (length === previousWord.length && end > start && text.startsWith(previousWord, start)) {
+      // 古いほうの語に当たった: 順番を入れ替える（次も同じ語なら、先に比べる）
+      const word = previousWord;
+      const verdict = previousVerdict;
+      previousWord = lastWord;
+      previousVerdict = lastVerdict;
+      lastWord = word;
+      lastVerdict = verdict;
+      return verdict;
+    }
     const key = text.slice(start, end);
     let verdict = verdicts.get(key);
     if (verdict === undefined) {
       verdict = isSensitiveTextKey(key);
       verdicts.set(key, verdict);
     }
+    previousWord = lastWord;
+    previousVerdict = lastVerdict;
     lastWord = key;
     lastVerdict = verdict;
     return verdict;
@@ -2236,12 +2251,14 @@ function collectAoRanges(text: string, facts: QuoteFacts = quoteFactsOf(text)): 
   const ranges: SecretRange[] = [];
   // base main と同じコードの規則（URL 認証情報・ヘッダー行・既知のトークン〔JWT を除く〕・メールアドレス・識別子）は、`legacy-redact.ts` の範囲に常に含まれるので、ここでは集めない（二重に走査しない）
   const reader = createWordReader(text, facts);
-  collectAuthHeaderRanges(text, facts, ranges);
+  // ヘッダー・Cookie の規則は `:` を、キーと値の規則は `:` か `=` を要する。入力にこの文字がなければ、範囲は 1 つも作られないので、走査を省く
+  const hasColon = text.includes(':');
+  if (hasColon) collectAuthHeaderRanges(text, facts, ranges);
   collectAuthSchemeRanges(text, ranges, reader);
   const conditional: ConditionalRange[] = [];
-  collectCookieRanges(text, facts, ranges, conditional);
+  if (hasColon) collectCookieRanges(text, facts, ranges, conditional);
   // コマンドライン引数（`--key value`）の値の読みは、AO-029（#64）まで base main のまま（`legacy-redact.ts` の範囲に含まれる）。`--key=value` は、秘密キーの `=` 代入として読む
-  collectKeyValueRanges(text, ranges, reader);
+  if (hasColon || text.includes('=')) collectKeyValueRanges(text, ranges, reader);
   // 既知のトークンは JWT（ヘッダーの JSON 空白を AO-027 で足した）だけ。ほかの形式は base の範囲に含まれる
   if (JWT_WHITESPACE_PREFIX.test(text)) collectWhitespaceJwtRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts, reader);

@@ -42,7 +42,7 @@ import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
 import { isSensitiveKey, redactAoPass, redactComposed, redactComposedPass, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
-import { hasEmbeddedSecret as legacyHasEmbeddedSecret, isRegexSpaceCode, lastSuffixToScan, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
+import { collectWordRanges, hasEmbeddedSecret as legacyHasEmbeddedSecret, lastSuffixToScan, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -372,72 +372,28 @@ export function redactReturnedTextPass(text: string): string {
  */
 function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): ExtraRangeCollector {
   const verdicts = new Map<string, boolean>();
-  return (current, covered) => {
-    const ranges: number[] = [];
-    let wordStart = -1;
-    let wordEnd = -1;
-    let wordShortAlnum = false;
-    let cover = 0;
-    // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
-    let lastWord = '';
-    let lastSecret = false;
-    const flush = (): void => {
-      if (wordStart === -1) return;
-      // 短い英数字だけの語は、秘密値にならない（`isShortAlnumWord`。R12 の M2）
-      if (wordShortAlnum) return;
-      let secret: boolean | undefined;
-      if (wordEnd - wordStart === lastWord.length && current.startsWith(lastWord, wordStart)) {
-        secret = lastSecret;
-      } else {
-        const word = current.slice(wordStart, wordEnd);
-        secret = verdicts.get(word);
-        if (secret === undefined) {
-          let legacy = legacyVerdicts.get(word);
-          if (legacy === undefined) {
-            legacy = legacyHasEmbeddedSecret(word);
-            legacyVerdicts.set(word, legacy);
-          }
-          secret = legacy || hasEmbeddedSecretBeyondBase(word);
-          verdicts.set(word, secret);
+  // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
+  let lastWord = '';
+  let lastSecret = false;
+  return (current, covered) =>
+    // 短い英数字だけの語は、秘密値にならない（`collectWordRanges` が判定を呼ばない。R12 の M2）
+    collectWordRanges(current, covered, (start, end) => {
+      if (end - start === lastWord.length && current.startsWith(lastWord, start)) return lastSecret;
+      const word = current.slice(start, end);
+      let secret = verdicts.get(word);
+      if (secret === undefined) {
+        let legacy = legacyVerdicts.get(word);
+        if (legacy === undefined) {
+          legacy = legacyHasEmbeddedSecret(word);
+          legacyVerdicts.set(word, legacy);
         }
-        lastWord = word;
-        lastSecret = secret;
+        secret = legacy || hasEmbeddedSecretBeyondBase(word);
+        verdicts.set(word, secret);
       }
-      if (secret) ranges.push(wordStart, wordEnd);
-    };
-    // 語（空白でない文字の連続。`/\S+/g` と同じ）を、一致オブジェクトを作らずに切り出す
-    const length = current.length;
-    for (let at = 0; at < length; ) {
-      while (at < length && isRegexSpaceCode(current.charCodeAt(at))) at += 1;
-      if (at >= length) break;
-      const start = at;
-      // ASCII の印字文字（33〜126）は空白でないので、関数を呼ばずに進む
-      // 切り出しと同時に、短い英数字だけの語（`isShortAlnumWord`）かを調べる（語を 2 回走査しない）
-      let alnum = true;
-      let code = current.charCodeAt(at);
-      while (at < length && ((code > 32 && code < 127) || !isRegexSpaceCode(code))) {
-        if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122))) alnum = false;
-        code = current.charCodeAt(++at);
-      }
-      const shortAlnum = alnum && at - start <= 15;
-      if (wordStart !== -1) {
-        // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
-        while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
-        if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
-          wordEnd = at;
-          // つないだ語は、共通の規則の範囲の内側の空白を含むので、英数字だけの語ではない
-          wordShortAlnum = false;
-          continue;
-        }
-        flush();
-      }
-      wordStart = start;
-      wordEnd = at;
-      wordShortAlnum = shortAlnum;
-    }
-    flush();
-    return ranges;
-  };
+      lastWord = word;
+      lastSecret = secret;
+      return secret;
+    });
 }
 
 /**

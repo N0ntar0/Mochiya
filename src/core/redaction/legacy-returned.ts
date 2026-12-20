@@ -130,65 +130,67 @@ export { isRegexSpaceCode };
  * `verdicts`（語 → base の判定）は、呼出し側が渡せる（AO-027 R8 の M1: `redactReturnedText` が、AO-027 側の語の判定で base の判定を再利用して、同じ語の検査を重ねない）。
  */
 export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, boolean> = new Map(), firstFacts?: QuoteFacts): { output: string; ranges: LegacyTrackedRange[] } {
-  return legacyRedactTracked(text, (current, covered) => {
-    const ranges: number[] = [];
-    let wordStart = -1;
-    let wordEnd = -1;
-    let wordShortAlnum = false;
-    let cover = 0;
-    // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
-    let lastWord = '';
-    let lastSecret = false;
-    const flush = (): void => {
-      if (wordStart === -1) return;
-      // 短い英数字だけの語は、秘密値にならない（既知の形式・キー名はすべて、記号か 16 文字以上を要する）。語を切り出さず、判定の表も引かない（AO-027 独立レビュー R12 の M2）
-      if (wordShortAlnum) return;
-      let secret: boolean | undefined;
-      if (wordEnd - wordStart === lastWord.length && current.startsWith(lastWord, wordStart)) {
-        secret = lastSecret;
-      } else {
-        const word = current.slice(wordStart, wordEnd);
-        secret = verdicts.get(word);
+  // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
+  let lastWord = '';
+  let lastSecret = false;
+  return legacyRedactTracked(
+    text,
+    (current, covered) =>
+      collectWordRanges(current, covered, (start, end) => {
+        if (end - start === lastWord.length && current.startsWith(lastWord, start)) return lastSecret;
+        const word = current.slice(start, end);
+        let secret = verdicts.get(word);
         if (secret === undefined) {
           secret = hasEmbeddedSecret(word);
           verdicts.set(word, secret);
         }
         lastWord = word;
         lastSecret = secret;
-      }
-      if (secret) ranges.push(wordStart, wordEnd);
-    };
-    // 語（空白でない文字の連続。`/\S+/g` と同じ）を、一致オブジェクトを作らずに切り出す
-    const length = current.length;
-    for (let at = 0; at < length; ) {
-      while (at < length && isRegexSpaceCode(current.charCodeAt(at))) at += 1;
-      if (at >= length) break;
-      const start = at;
-      // ASCII の印字文字（33〜126）は空白でないので、関数を呼ばずに進む
-      // 切り出しと同時に、短い英数字だけの語（`isShortAlnumWord`）かを調べる（語を 2 回走査しない）
-      let alnum = true;
-      let code = current.charCodeAt(at);
-      while (at < length && ((code > 32 && code < 127) || !isRegexSpaceCode(code))) {
-        if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122))) alnum = false;
-        code = current.charCodeAt(++at);
-      }
-      const shortAlnum = alnum && at - start <= 15;
-      if (wordStart !== -1) {
-        // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
-        while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
-        if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
-          wordEnd = at;
-          // つないだ語は、共通の規則の範囲の内側の空白を含むので、英数字だけの語ではない
-          wordShortAlnum = false;
-          continue;
-        }
-        flush();
-      }
-      wordStart = start;
-      wordEnd = at;
-      wordShortAlnum = shortAlnum;
+        return secret;
+      }),
+    firstFacts,
+  );
+}
+
+/**
+ * 語（空白でない文字の連続。`/\S+/g` と同じ）を、一致オブジェクトを作らずに切り出し、秘密値として伏せる語の範囲（`[開始, 終了)` を平らに並べた配列）を返す。
+ * 共通の規則の範囲（`covered`。統合済み・開始位置の昇順）の内側の空白は、語の区切りとみなさずにつなぐ（置換で空白が消えると前後が 1 つの語になるため）。
+ * 短い英数字だけの語（`isShortAlnumWord` と同じ定義。切り出しと同時に判定する）は秘密値にならないので、`isSecret` を呼ばない。語の切り出しの状態は、この関数の局所変数だけに持つ（判定の関数の閉包に持たせない。密な入力で遅くなる）。
+ * `redactReturnedText`（`dag-runner.ts`）の AO-027 側の語の判定と、base の判定の両方が使う。
+ */
+export function collectWordRanges(current: string, covered: readonly number[], isSecret: (start: number, end: number) => boolean): number[] {
+  const ranges: number[] = [];
+  let wordStart = -1;
+  let wordEnd = -1;
+  let wordShortAlnum = false;
+  let cover = 0;
+  const length = current.length;
+  for (let at = 0; at < length; ) {
+    while (at < length && isRegexSpaceCode(current.charCodeAt(at))) at += 1;
+    if (at >= length) break;
+    const start = at;
+    // ASCII の印字文字（33〜126）は空白でないので、関数を呼ばずに進む。切り出しと同時に、短い英数字だけの語かを調べる（語を 2 回走査しない）
+    let alnum = true;
+    let code = current.charCodeAt(at);
+    while (at < length && ((code > 32 && code < 127) || !isRegexSpaceCode(code))) {
+      if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122))) alnum = false;
+      code = current.charCodeAt(++at);
     }
-    flush();
-    return ranges;
-  }, firstFacts);
+    if (wordStart !== -1) {
+      // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
+      while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
+      if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
+        wordEnd = at;
+        // つないだ語は、共通の規則の範囲の内側の空白を含むので、英数字だけの語ではない
+        wordShortAlnum = false;
+        continue;
+      }
+      if (!wordShortAlnum && isSecret(wordStart, wordEnd)) ranges.push(wordStart, wordEnd);
+    }
+    wordStart = start;
+    wordEnd = at;
+    wordShortAlnum = alnum && at - start <= 15;
+  }
+  if (wordStart !== -1 && !wordShortAlnum && isSecret(wordStart, wordEnd)) ranges.push(wordStart, wordEnd);
+  return ranges;
 }

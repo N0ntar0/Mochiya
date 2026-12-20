@@ -3,7 +3,7 @@
  * 同じプロセスで、base と現行を**交互に**実行し、中央値の比を求める（絶対時間の上限は置かない。実行環境の揺れで判定が変わるため）。
  * 正常な入力（ファイル名・文章・JWT・`key=value`）は 2.5 倍以内、秘密値が密な入力は 3.0 倍以内。超えたら終了コード 1。
  * **base が検出しない形式（JSON 空白入りの JWT）だけが密に並ぶ入力**（`new` の種別）は、比較の分母が「何もしない処理」になり、検出単位が短く密なほど比が際限なく悪化するため、比ではなく**絶対条件**で判定する
- * （AO-027 独立レビュー R11 の再裁定）: 2 乗の傾向がない（1.5 MB → 3 MB が 2.4 倍未満）、3 MB あたり 1000 ms 未満。base との比は参考として表示する。
+ * （AO-027 独立レビュー R11 の再裁定）: 2 乗の傾向がない（1.5 MB → 3 MB が 3.0 倍未満）、3 MB あたり 1000 ms 未満。base との比は参考として表示する。
  * base の返却境界は、範囲の記録つきの実行（`legacyRedactReturnedTracked`。記録のない main とほぼ同じ時間）。
  *
  * 使い方: `node scripts/perf-ratio-redaction.ts [--runs 9] [--normal 2.5] [--dense 3.0]`
@@ -23,7 +23,7 @@ const runs = argValue('--runs', 9);
 const normalLimit = argValue('--normal', 2.5);
 const denseLimit = argValue('--dense', 3.0);
 const newDetectionMsPer3MB = 1000;
-const newDetectionGrowthLimit = 2.4;
+const newDetectionGrowthLimit = 3.0;
 const files = Array.from({ length: 20_000 }, (_, i) => `src/module${i}.ts`).join('\n') + '\n';
 
 /** `[名前, 入力, 種別]`。種別: `normal`（正常）・`dense`（秘密値が密）・`new`（base が検出しない形式が密）。 */

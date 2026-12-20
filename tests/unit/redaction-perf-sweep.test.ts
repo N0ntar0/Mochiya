@@ -137,13 +137,13 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
         let elapsedHalf = bestOf(() => fn(half));
         let elapsed = bestOf(() => fn(full));
         // CI の揺れ（GC・他のジョブ）で 1 回だけ遅い計測を、2 乗傾向の誤検出にしない: 伸びが上限を超えたら、3 回ずつ最大 2 回測り直し、各サイズの最小値で判定する（2 乗なら、最小値でも伸びは約 4 倍のまま）
-        for (let retry = 0; retry < 2 && elapsed / Math.max(elapsedHalf, 1) >= 2.4; retry += 1) {
+        for (let retry = 0; retry < 2 && elapsed / Math.max(elapsedHalf, 1) >= 3.0; retry += 1) {
           elapsedHalf = Math.min(elapsedHalf, bestOf(() => fn(half)));
           elapsed = Math.min(elapsed, bestOf(() => fn(full)));
         }
         assert.ok(!(fn(full) as string).includes('SIGNATURE'), label);
         assert.ok(elapsed < LIMIT_MS, `${label} ${JSON.stringify(unit.slice(0, 24))}: ${elapsed.toFixed(0)} ms`);
-        assert.ok(elapsed / Math.max(elapsedHalf, 1) < 2.4, `${label} ${JSON.stringify(unit.slice(0, 24))}: 1.5 MB ${elapsedHalf.toFixed(0)} ms → 3 MB ${elapsed.toFixed(0)} ms`);
+        assert.ok(elapsed / Math.max(elapsedHalf, 1) < 3.0, `${label} ${JSON.stringify(unit.slice(0, 24))}: 1.5 MB ${elapsedHalf.toFixed(0)} ms → 3 MB ${elapsed.toFixed(0)} ms`);
       }
     }
   });

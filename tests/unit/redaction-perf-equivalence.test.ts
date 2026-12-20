@@ -21,7 +21,7 @@ import {
 } from '../../src/core/redaction/legacy-redact.ts';
 import { hasEmbeddedSecret as legacyHasEmbeddedSecret, hasEmbeddedSecretUnpruned as legacyHasEmbeddedSecretUnpruned, lastSuffixToScan, legacyRedactReturnedTracked } from '../../src/core/redaction/legacy-returned.ts';
 import type { ExtraRangeCollector } from '../../src/core/redaction/redact.ts';
-import { AUTH_SCHEME_WORD, collectKeyValueRangesForCheck, firstGreaterOrEqual, isGapCode, isSensitiveTextKey, redactComposed, redactComposedPass } from '../../src/core/redaction/redact.ts';
+import { AUTH_SCHEME_WORD, collectKeyValueRangesForCheck, firstGreaterOrEqual, isGapCode, isSensitiveTextKey, redactComposed, redactComposedPass, redactTextPass, redactTextWithPassLimit } from '../../src/core/redaction/redact.ts';
 
 /** 再現できる乱数列（mulberry32）。 */
 function makeRng(seed: number): () => number {
@@ -365,5 +365,37 @@ describe('AO-028 R4-M1: 公開の追跡関数（legacyRedactTracked / legacyReda
     assert.deepEqual(tracked(quoted, () => [], 1), legacyRedactTracked(quoted, () => []));
     assert.deepEqual(returned(quoted, new Map(), 1), expected);
     assert.deepEqual(returned('see build-sk-' + 'x'.repeat(20) + '.ts', new Map(), 1), { output: 'see [REDACTED]', ranges: [{ start: 4, end: 36, kind: 'word' }] });
+  });
+});
+
+describe('AO-028 R5-M1: 省略可能な引数が undefined のときの公開関数の挙動が、最適化の前（3771d77）と同じ', () => {
+  // 期待値は、3771d77 の同じ呼び出しの出力。`base` が未指定（`undefined`・省略）のときは、base の処理を行わず、AO-027 の規則だけで固定点まで反復する
+  const INPUT = 'token=abc Basic zzz\n--password hunter2 build-sk-' + 'x'.repeat(20) + '.ts';
+  const AO_ONLY = 'token=[REDACTED] Basic [REDACTED]\n--password hunter2 build-sk-' + 'x'.repeat(20) + '.ts';
+  const WITH_BASE = 'token=[REDACTED] Basic [REDACTED]\n--password [REDACTED] build-sk-' + 'x'.repeat(20) + '.ts';
+  const composed = redactComposed as unknown as (text: string, base?: unknown, extra?: unknown, max?: unknown) => string;
+  const composedPass = redactComposedPass as unknown as (text: string, base?: unknown, extra?: unknown) => string;
+
+  it('redactComposed / redactComposedPass は、base が undefined（明示・省略）でも、3771d77 と同じ出力（TypeError にならない）', () => {
+    assert.equal(composed(INPUT, undefined), AO_ONLY);
+    assert.equal(composed(INPUT), AO_ONLY);
+    assert.equal(composed(INPUT, undefined, undefined, undefined), AO_ONLY);
+    assert.equal(composedPass(INPUT, undefined), AO_ONLY);
+    assert.equal(composedPass(INPUT), AO_ONLY);
+    assert.equal(composedPass(INPUT, undefined, undefined), AO_ONLY);
+  });
+  it('既存の追跡関数を渡す呼び出し・ほかの省略可能な引数が undefined の呼び出しも、3771d77 と同じ出力', () => {
+    assert.equal(composed(INPUT, legacyRedactTracked), WITH_BASE);
+    assert.equal(composed(INPUT, legacyRedactTracked, undefined, undefined), WITH_BASE);
+    assert.equal(composedPass(INPUT, legacyRedactTracked, undefined), WITH_BASE);
+    assert.equal(redactTextPass(INPUT, undefined), WITH_BASE);
+    assert.equal(redactTextWithPassLimit(INPUT, 8, undefined), WITH_BASE);
+    assert.equal(redactTextWithPassLimit(INPUT, 0), '[REDACTED]');
+    assert.deepEqual(legacyRedactTracked(INPUT, undefined).output, WITH_BASE);
+    assert.equal(legacyRedactReturnedTracked(INPUT, undefined).output, '[REDACTED] Basic [REDACTED]\n--password [REDACTED] [REDACTED]');
+    const word = 'build-sk-' + 'y'.repeat(20) + '.ts';
+    assert.equal(hasEmbeddedSecret(word, undefined), true);
+    assert.equal(legacyHasEmbeddedSecret(word, undefined), true);
+    assert.equal(hasEmbeddedSecretBeyondBase(word), false);
   });
 });

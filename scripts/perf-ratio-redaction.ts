@@ -23,7 +23,14 @@ import { redactText } from '../src/core/redaction/redact.ts';
 
 function argValue(name: string, fallback: number): number {
   const at = process.argv.indexOf(name);
-  return at !== -1 && process.argv[at + 1] !== undefined ? Number(process.argv[at + 1]) : fallback;
+  if (at === -1 || process.argv[at + 1] === undefined) return fallback;
+  const value = Number(process.argv[at + 1]);
+  // 数でない・0 以下の値は、黙って NaN の比較（常に偽）で測定を成功にせず、エラーで終える
+  if (!Number.isFinite(value) || value <= 0) {
+    console.error(`${name} は正の数で指定する: ${JSON.stringify(process.argv[at + 1])}`);
+    process.exit(2);
+  }
+  return value;
 }
 
 const onlyAt = process.argv.indexOf('--only');
@@ -83,8 +90,10 @@ const routes: ReadonlyArray<readonly [string, (text: string) => unknown, (text: 
   ['redactReturnedText', baseRedactReturnedText, redactReturnedText],
 ];
 let failed = 0;
+let measured = 0;
 for (const [name, text, kind, runsOverride] of INPUTS) {
   if (only !== undefined && !name.includes(only)) continue;
+  measured += 1;
   const inputRuns = runsOverride ?? runs;
   for (const [label, base, current] of routes) {
     const baseTimes: number[] = [];
@@ -107,6 +116,11 @@ for (const [name, text, kind, runsOverride] of INPUTS) {
     if ((kind !== 'new' && ratio > limit) || slow || pathsSlow) failed += 1;
     console.log(`${name.padEnd(40)} ${label.padEnd(20)} base ${baseMs.toFixed(0).padStart(5)} ms  current ${currentMs.toFixed(0).padStart(5)} ms  x${ratio.toFixed(2)}${kind !== 'new' && ratio > limit ? `  > ${limit}` : ''}${pathsSlow ? `  >= ${pathsMs} ms` : ''}${kind === 'new' ? `  [absolute] ${msPer3MB.toFixed(0)} ms/3MB, growth x${growth.toFixed(2)}${slow ? '  FAIL' : ''}` : ''}`);
   }
+}
+// 測定の対象が 0 件（`--only` が、どの入力の名前にも当たらない）なら、測定したことにならない（成功にしない）
+if (measured === 0) {
+  console.error(`--only ${JSON.stringify(only)} に当たる入力がない`);
+  failed += 1;
 }
 console.log(JSON.stringify({ runs, normalLimit, denseLimit, assignLimit, pathsMs, newDetectionMsPer3MB, newDetectionGrowthLimit, failed }));
 process.exitCode = failed > 0 ? 1 : 0;

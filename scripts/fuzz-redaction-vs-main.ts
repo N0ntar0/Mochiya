@@ -817,6 +817,17 @@ function contextOf(input: string, fragment: string | undefined): string {
   return at === -1 ? input.slice(0, 160) : input.slice(Math.max(0, at - 90), at + 40);
 }
 
+/** 正の整数の引数（`--count 50000`）。数でない・0 以下・小数（`50_000` のような書き方を含む）は、黙って 0 件で終えずに、エラーで終える。 */
+function positiveIntArg(name: string, fallback: string): number {
+  const raw = argValue(name, fallback);
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) {
+    console.error(`${name} は 1 以上の整数（桁区切りなし）で指定する: ${JSON.stringify(raw)}`);
+    process.exit(2);
+  }
+  return value;
+}
+
 function argValue(name: string, fallback: string): string {
   const at = process.argv.indexOf(name);
   return at !== -1 && process.argv[at + 1] !== undefined ? (process.argv[at + 1] as string) : fallback;
@@ -879,6 +890,10 @@ function noiseInput(rng: Rng): string {
  * `<ref>` の `src/` は一時ディレクトリへ展開し、依存パッケージ（`node_modules`）はリポジトリのものを指す。
  */
 async function runSameAs(ref: string, repoRoot: string, count: number, seed: number): Promise<void> {
+  if (ref === '') {
+    console.error('--same-as には比較元の ref を指定する');
+    process.exit(2);
+  }
   const dir = mkdtempSync(join(tmpdir(), 'mochiya-fuzz-same-'));
   try {
     const archive = execFileSync('git', ['archive', ref, 'src'], { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 });
@@ -914,7 +929,8 @@ async function runSameAs(ref: string, repoRoot: string, count: number, seed: num
     }
     console.log(JSON.stringify({ sameAs: ref, seed, count, routes: 2, checked, differ, ms: Date.now() - started }));
     for (const line of shown) console.log(line);
-    process.exitCode = differ === 0 ? 0 : 1;
+    // 比較が 0 件なら、検証したことにならない（0 件で成功にしない）
+    process.exitCode = checked > 0 && differ === 0 ? 0 : 1;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -922,14 +938,18 @@ async function runSameAs(ref: string, repoRoot: string, count: number, seed: num
 
 async function main(): Promise<void> {
   if (process.argv.includes('--same-as')) {
-    await runSameAs(argValue('--same-as', ''), resolve(import.meta.dirname, '..'), Number(argValue('--count', '1000000')), Number(argValue('--seed', '1')));
+    await runSameAs(argValue('--same-as', ''), resolve(import.meta.dirname, '..'), positiveIntArg('--count', '1000000'), positiveIntArg('--seed', '1'));
     return;
   }
   const boundary = process.argv.includes('--boundary');
-  const count = Number(argValue('--count', '200000'));
-  const seed = Number(argValue('--seed', '1'));
+  const count = positiveIntArg('--count', '200000');
+  const seed = positiveIntArg('--seed', '1');
   const ref = argValue('--ref', '0478823');
   const maxShown = Number(argValue('--show', '40'));
+  if (!Number.isInteger(maxShown) || maxShown < 0) {
+    console.error(`--show は 0 以上の整数で指定する: ${argValue('--show', '40')}`);
+    process.exit(2);
+  }
   // 指定した種類の失敗だけを最小化して示す（`--kind leak`。件数は全種類を数える）
   const onlyKind = process.argv.includes('--kind') ? (argValue('--kind', '') as FailureKind) : undefined;
   const repoRoot = resolve(import.meta.dirname, '..');

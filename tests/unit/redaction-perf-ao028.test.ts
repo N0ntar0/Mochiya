@@ -207,7 +207,7 @@ describe('AO-028 R2-M2 / R3-M1: 伸びの判定（measureGrowth）が、模擬�
     }
   });
 
-  it('R2-M2: 初回が 100 ms・以降は半分 40 ms・全体 160 ms、最初の 2 組だけ半分に各 45 ms の遅延も不合格。最初の組の較正は 3 回（100 + 85 + 85 = 270 ms）', () => {
+  it('R2-M2: 初回が 100 ms・以降は半分 40 ms・全体 160 ms で、半分の最初の 10 回（初回 100 ms + 続く 9 回 85 ms。各 45 ms の遅延。最初の 3〜4 組に当たる）だけ遅くても不合格。最初の組の較正は 3 回（100 + 85 + 85 = 270 ms）', () => {
     let halfCalls = 0;
     const log: Array<['half' | 'full', number]> = [];
     const timer: CallTimer = (which) => {

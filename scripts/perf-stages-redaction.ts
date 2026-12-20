@@ -28,6 +28,10 @@ function argValue(name: string, fallback: string): string {
 }
 
 const runs = Number(argValue('--runs', '5'));
+if (!Number.isInteger(runs) || runs < 1) {
+  console.error(`--runs は 1 以上の整数で指定する: ${argValue('--runs', '5')}`);
+  process.exit(2);
+}
 const only = process.argv.includes('--only') ? argValue('--only', '') : undefined;
 
 const pad = (n: number): string => String(n).padStart(6, '0');
@@ -49,8 +53,10 @@ const time = (fn: () => unknown): number => {
 const measure = (fn: () => unknown): number => median(Array.from({ length: runs }, () => time(fn)));
 const fmt = (ms: number): string => `${Math.max(0, ms).toFixed(0)}`.padStart(6);
 
+let measured = 0;
 for (const [name, text] of INPUTS) {
   if (only !== undefined && !name.includes(only)) continue;
+  measured += 1;
   const once = (fn: () => unknown, count = runs): number => median(Array.from({ length: count }, () => time(fn)));
   const slow = name.startsWith('distinct paths') ? 1 : runs;
   console.log(`\n## ${name}`);
@@ -83,4 +89,9 @@ for (const [name, text] of INPUTS) {
   const suffixAllMs = verdictMs(false);
   console.log('redactReturnedText (base の元の処理 / 現行の全体):', fmt(returnedMain), '/', fmt(returned), 'ms');
   console.log(`  語の判定（接尾辞の検査を含む。${words.length} 語）  現行 ${fmt(suffixMs)} ms / 接尾辞をすべて検査する場合 ${fmt(suffixAllMs)} ms`);
+}
+// 測定の対象が 0 件（`--only` が、どの入力の名前にも当たらない）なら、成功にしない
+if (measured === 0) {
+  console.error(`--only ${JSON.stringify(only)} に当たる入力がない`);
+  process.exitCode = 1;
 }

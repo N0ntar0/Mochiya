@@ -2353,11 +2353,12 @@ function composedPass(text: string, base: SharedFactsBaseTracker | undefined, ba
  */
 export function redactComposed(text: string, base: BaseTracker, collectExtra?: ExtraRangeCollector, maxPasses: number = MAX_REDACTION_PASSES): string {
   // 公開の契約（`BaseTracker`）は、入力の文字列だけを渡す。引用符の位置の事実の共有（`redactComposedShared`）は、内部の経路だけが使う
-  return redactComposedShared(text, (t) => base(t), collectExtra, maxPasses);
+  // `base` が未指定（`undefined`）の呼び出しも、3771d77 と同じく受け付ける（base の処理を行わず、AO-027 の規則だけで固定点まで反復する）
+  return redactComposedShared(text, base === undefined ? undefined : (t) => base(t), collectExtra, maxPasses);
 }
 
 /** `redactComposed` の本体。base の処理に、同じ入力の引用符の位置の事実を渡す（内部用。`redactText` と返却境界の処理が使う）。 */
-export function redactComposedShared(text: string, base: SharedFactsBaseTracker, collectExtra?: ExtraRangeCollector, maxPasses: number = MAX_REDACTION_PASSES): string {
+export function redactComposedShared(text: string, base: SharedFactsBaseTracker | undefined, collectExtra?: ExtraRangeCollector, maxPasses: number = MAX_REDACTION_PASSES): string {
   let current = text;
   let baseOutput: string | undefined;
   for (let changes = 0; ; changes += 1) {
@@ -2385,11 +2386,11 @@ export function redactAoPass(text: string): string {
 
 /** `redactComposed` の 1 回分（固定点まで反復しない）。 */
 export function redactComposedPass(text: string, base: BaseTracker, collectExtra?: ExtraRangeCollector): string {
-  return redactComposedPassShared(text, (t) => base(t), collectExtra);
+  return redactComposedPassShared(text, base === undefined ? undefined : (t) => base(t), collectExtra);
 }
 
 /** `redactComposedPass` の本体（引用符の位置の事実を base に渡す内部用。`redactComposedShared` と対）。 */
-export function redactComposedPassShared(text: string, base: SharedFactsBaseTracker, collectExtra?: ExtraRangeCollector): string {
+export function redactComposedPassShared(text: string, base: SharedFactsBaseTracker | undefined, collectExtra?: ExtraRangeCollector): string {
   return composedPass(text, base, undefined, collectExtra).next;
 }
 

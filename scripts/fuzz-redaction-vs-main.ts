@@ -41,7 +41,7 @@ import { pathToFileURL } from 'node:url';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict' | 'overRedactAssign';
+type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict' | 'overRedactAssign' | 'overRedactUnclosedQuote';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -699,6 +699,34 @@ const CLI_EQUALS_FLAG = /--?[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_
 /** 秘密キーの名前のコマンドライン引数（空白形・`=` 形）を含む入力か。 */
 const CLI_FLAG_IN_INPUT = /(?:^|[^A-Za-z0-9_-])--?[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_-]?key|credential|authorization|cookie|pwd)[=\s\u0085\u00a0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]/i;
 
+/** 行に、閉じていない引用符（エスケープされていない `"` または `'` が奇数個）があるか。 */
+function hasUnclosedQuote(line: string): boolean {
+  let doubles = 0;
+  let singles = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    if (line[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (line[i] === '"') doubles += 1;
+    else if (line[i] === "'") singles += 1;
+  }
+  return doubles % 2 === 1 || singles % 2 === 1;
+}
+
+/**
+ * 閉じない引用の継続（`unclosedQuoteContinuation`。親の裁定。R9。R1 の設計として許容する、初回から次の行を取り込む形）: 目印の行の**前の行**に閉じていない引用符があり、
+ * 目印の行が、インデント付きの語だけの行（代入の行を除く）、または引用符で始まる行。機械的な条件で、行の形以外には依存しない。
+ */
+function isUnclosedQuoteContinuation(input: string, fragment: string): boolean {
+  const lines = input.split(/\r?\n/);
+  const at = lines.findIndex((line) => line.includes(fragment));
+  if (at <= 0) return false;
+  const line = lines[at] ?? '';
+  const indentedWordLine = /^[ \t]+\S+[ \t]*$/.test(line) && !/^[ \t]*[A-Za-z_][A-Za-z0-9_.-]*=[^=\s]/.test(line);
+  return hasUnclosedQuote(lines[at - 1] ?? '') && (indentedWordLine || /^["']/.test(line));
+}
+
 /** この実装の、経路ごとの 1 回分の適用（`overRedactConflict` の判定に使う）。 */
 let subjectPass: RedactFn | undefined;
 
@@ -745,7 +773,9 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
     const forced = lostKeeps.every((fragment) => firstPass.includes(fragment)) && !lostKeeps.some((fragment) => reference(firstPass).includes(fragment));
     const lineEnd = '(?=\\r?\\n|$)';
     const bare = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}${lineEnd}`).test(firstPass));
-    kinds.push(!forced ? 'overRedact' : bare ? 'overRedactConflict' : 'overRedactAssign');
+    // 閉じない引用の継続（裁定済み。R9）は、別に数える（終了コードに含めない）。条件から外れる消失は、従来どおり上の判定
+    const unclosedQuote = lostKeeps.every((fragment) => isUnclosedQuoteContinuation(input, fragment));
+    kinds.push(unclosedQuote ? 'overRedactUnclosedQuote' : !forced ? 'overRedact' : bare ? 'overRedactConflict' : 'overRedactAssign');
   }
   return { kinds, leakFragments, improvedFragments };
 }
@@ -861,7 +891,7 @@ async function main(): Promise<void> {
     ? ((await import(pathToFileURL(join(repoRoot, 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn }).redactReturnedText
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0, overRedactAssign: 0 };
+  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0, overRedactAssign: 0, overRedactUnclosedQuote: 0 };
   let improved = 0;
   // コマンドライン引数（秘密キーの名前のフラグ）を含む入力のうち、この実装と比較元の出力が異なる件数（改善でも退行でもなく「差」。AO-029 まで、コマンドライン引数の読みは比較元と同じ）
   let cliDiff = 0;
@@ -920,7 +950,7 @@ async function main(): Promise<void> {
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedactAssign: counts.overRedactAssign, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedactAssign: counts.overRedactAssign, overRedactUnclosedQuote: counts.overRedactUnclosedQuote, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
   for (const input of cliEqExamples) console.log(`cliEqDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
   for (const input of cliDiffExamples) console.log(`cliDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);

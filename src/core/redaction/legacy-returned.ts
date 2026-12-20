@@ -57,7 +57,16 @@ function hasSensitiveKeyBeforeSeparator(word: string): boolean {
  * 前後条件を外した形式・正規化したキー名の検査は、全体の検査より先に安く判定するために行う。
  * `maxSuffixScan` を超える記号入りの語は秘密値とみなす。過剰な検出（`task-implementation` が単独の `sk-…` に見える等）は許容し、取りこぼしを許容しない。
  */
-export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN, pruneInert: boolean = true): boolean {
+export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
+  return hasEmbeddedSecretWith(word, maxSuffixScan, true);
+}
+
+/** `hasEmbeddedSecret` から、接尾辞を省く判定（`lastSuffixToScan`）を外し、すべての接尾辞を検査するもの（検査用。公開の `hasEmbeddedSecret` の型は変えない）。 */
+export function hasEmbeddedSecretUnpruned(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
+  return hasEmbeddedSecretWith(word, maxSuffixScan, false);
+}
+
+function hasEmbeddedSecretWith(word: string, maxSuffixScan: number, pruneInert: boolean): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
   if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;

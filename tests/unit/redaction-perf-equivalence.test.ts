@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { hasEmbeddedSecret, hasEmbeddedSecretBeyondBase } from '../../src/core/orchestrator/dag-runner.ts';
+import { hasEmbeddedSecret, hasEmbeddedSecretBeyondBase, hasEmbeddedSecretBeyondBaseUnpruned, hasEmbeddedSecretUnpruned } from '../../src/core/orchestrator/dag-runner.ts';
 import {
   collectKeyValueRangesForCheck as legacyCollectKeyValueRangesForCheck,
   EXISTING_MARKER,
@@ -19,7 +19,7 @@ import {
   schemeWordLengthAt,
   unquotedAuthValueEnd,
 } from '../../src/core/redaction/legacy-redact.ts';
-import { hasEmbeddedSecret as legacyHasEmbeddedSecret, lastSuffixToScan, legacyRedactReturnedTracked } from '../../src/core/redaction/legacy-returned.ts';
+import { hasEmbeddedSecret as legacyHasEmbeddedSecret, hasEmbeddedSecretUnpruned as legacyHasEmbeddedSecretUnpruned, lastSuffixToScan, legacyRedactReturnedTracked } from '../../src/core/redaction/legacy-returned.ts';
 import { AUTH_SCHEME_WORD, collectKeyValueRangesForCheck, firstGreaterOrEqual, isGapCode, isSensitiveTextKey, redactComposed, redactComposedPass } from '../../src/core/redaction/redact.ts';
 
 /** 再現できる乱数列（mulberry32）。 */
@@ -284,10 +284,10 @@ describe('AO-028: 返却境界の語の判定で、接尾辞の検査を省く�
     let pruned = 0;
     for (let n = 0; n < 40_000; n += 1) {
       const word = randomText(rng, pieces, 8);
-      const full = hasEmbeddedSecret(word, undefined, false);
+      const full = hasEmbeddedSecretUnpruned(word);
       assert.equal(hasEmbeddedSecret(word), full, JSON.stringify(word));
-      assert.equal(legacyHasEmbeddedSecret(word), legacyHasEmbeddedSecret(word, undefined, false), JSON.stringify(word));
-      assert.equal(hasEmbeddedSecretBeyondBase(word), hasEmbeddedSecretBeyondBase(word, false), JSON.stringify(word));
+      assert.equal(legacyHasEmbeddedSecret(word), legacyHasEmbeddedSecretUnpruned(word), JSON.stringify(word));
+      assert.equal(hasEmbeddedSecretBeyondBase(word), hasEmbeddedSecretBeyondBaseUnpruned(word), JSON.stringify(word));
       if (full) secrets += 1;
       if (lastSuffixToScan(word) < word.length - 1) pruned += 1;
     }
@@ -332,5 +332,20 @@ describe('AO-028 R2-M1: 公開の BaseTracker の契約（引数は入力の文�
       return legacyRedactTracked(args[0]);
     });
     assert.ok(seen.length > 0 && seen.every((count) => count === 1), JSON.stringify(seen));
+  });
+});
+
+describe('AO-028 R3-L1: 公開の判定関数の型が、最適化の前（3771d77）と互換', () => {
+  it('関数参照をそのままコールバックの型に代入できる（型検査が通る）。`hasEmbeddedSecretBeyondBase` は 1 引数のまま', () => {
+    // 型の互換は、代入が型検査を通ることで確かめる（`hasEmbeddedSecret` の第 2 引数は上限の数なので、`some` に渡す実行は意味を持たない）
+    const asCallback: Array<(word: string, index: number, all: string[]) => boolean> = [hasEmbeddedSecret, hasEmbeddedSecretBeyondBase, legacyHasEmbeddedSecret];
+    assert.equal(asCallback.length, 3);
+    const words = ['a.ts', 'b.ts'];
+    assert.equal(words.some(hasEmbeddedSecretBeyondBase), false);
+    assert.deepEqual(words.map(hasEmbeddedSecretBeyondBase), [false, false]);
+    assert.equal(hasEmbeddedSecretBeyondBase.length, 1);
+    assert.ok(hasEmbeddedSecret.length <= 2 && legacyHasEmbeddedSecret.length <= 2);
+    // 省く判定を切り替える検査用の関数は、別の関数
+    assert.equal(hasEmbeddedSecretUnpruned('build-sk-' + 'x'.repeat(20)), hasEmbeddedSecret('build-sk-' + 'x'.repeat(20)));
   });
 });

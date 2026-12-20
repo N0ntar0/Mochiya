@@ -308,7 +308,16 @@ function hasSensitiveKeyBeforeSeparator(word: string): boolean {
  * 前後条件を外した形式・正規化したキー名の検査は、全体の検査より先に安く判定するために行う。
  * `maxSuffixScan` を超える記号入りの語は秘密値とみなす。過剰な検出（`task-implementation` が単独の `sk-…` に見える等）は許容し、取りこぼしを許容しない。
  */
-export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN, pruneInert: boolean = true): boolean {
+export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
+  return hasEmbeddedSecretWith(word, maxSuffixScan, true);
+}
+
+/** `hasEmbeddedSecret` から、接尾辞を省く判定（`lastSuffixToScan`）を外し、すべての接尾辞を検査するもの（検査用。公開の `hasEmbeddedSecret` の型は変えない）。 */
+export function hasEmbeddedSecretUnpruned(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
+  return hasEmbeddedSecretWith(word, maxSuffixScan, false);
+}
+
+function hasEmbeddedSecretWith(word: string, maxSuffixScan: number, pruneInert: boolean): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
   if (UNBOUNDED_FORMS.some((form) => form.test(word)) || hasWhitespaceJwtForm(word)) return true;
@@ -330,7 +339,16 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
  * `hasEmbeddedSecret(word) === legacyHasEmbeddedSecret(word) || hasEmbeddedSecretBeyondBase(word)`（`redactText` の変化は、base の変化または AO-027 の規則だけの変化と同じ。`redactAoPass`）。
  * base が false のとき、base の長さの判定は通っているので、残るのは、語全体・既知の形式・キー名（この実装の規則）と、各接尾辞を AO-027 の規則が変えるか。
  */
-export function hasEmbeddedSecretBeyondBase(word: string, pruneInert: boolean = true): boolean {
+export function hasEmbeddedSecretBeyondBase(word: string): boolean {
+  return hasEmbeddedSecretBeyondBaseWith(word, true);
+}
+
+/** `hasEmbeddedSecretBeyondBase` から、接尾辞を省く判定を外したもの（検査用）。 */
+export function hasEmbeddedSecretBeyondBaseUnpruned(word: string): boolean {
+  return hasEmbeddedSecretBeyondBaseWith(word, false);
+}
+
+function hasEmbeddedSecretBeyondBaseWith(word: string, pruneInert: boolean): boolean {
   if (redactAoPass(word) !== word) return true;
   // 既知の形式・キー名の判定は、この実装の規則（JWT のヘッダーの JSON 空白の形式・`isSensitiveKey`）が base より広い（安い判定なので、base の判定を使い回さない）
   if (UNBOUNDED_FORMS.some((form) => form.test(word)) || hasWhitespaceJwtForm(word)) return true;

@@ -243,11 +243,11 @@ function normalizeReport(report: unknown, invalidReport: HandoffReport): Handoff
  * 前後に英数字・区切りが直接付くと共通の検出から外れる形（16 進・UUID・ホームパス等）を、語のどこにあっても検出する。
  * 既知のトークン形式（GitHub・AKIA・Slack・AIza・`sk-`）は共通の `redactText` が前後を問わず検出する（Issue #59）ため、ここには持たない。
  * JWT だけは、共通の `redactText` が厳密なヘッダー判定で誤検出を避ける（`keyJsonParser.test.ts` を伏せない）一方、返却する自由文では
- * 取りこぼしを避けるため、ヘッダーのデコードを見ない緩い形（`ey[IJKLA]` / `ew[ko0]`（`{"` と、`{` + JSON の空白 + `"` の base64url の接頭辞）+ 区画 2 つ。ペイロードは `e30` の 3 文字から）で検査する。
+ * 取りこぼしを避けるため、ヘッダーのデコードを見ない緩い形（`ey[IJKL]`（`{"` の base64url の接頭辞）+ 区画 2 つ。`{` + JSON の空白 + `"` の形〔`eyA` / `ew[ko0]`〕は、下の `hasWhitespaceJwtForm` で別に、区画の先頭・ヘッダーのデコードを見て判定する。ペイロードは `e30` の 3 文字から）で検査する。
  * 正規表現は開始位置の重なりも含めて試すため、目印の重なりによる取りこぼしが起きず、検査量は語の長さにほぼ比例する。
  */
 const UNBOUNDED_FORMS: readonly RegExp[] = [
-  /(?:ey[IJKLA]|ew[ko0])[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}\./,
+  /ey[IJKL][A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}\./,
   /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/,
   /[0-9a-fA-F]{32}/,
   /[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,
@@ -257,6 +257,17 @@ const UNBOUNDED_FORMS: readonly RegExp[] = [
   /\/mnt\/[A-Za-z]\/Users\/[^/\s"'`]+/i,
   /\/root(?=\/|$|["'`])/,
 ];
+
+/**
+ * JSON の空白を挟むヘッダー（`{ "alg":…}` の base64url。`eyA` / `ewk` / `ewo` / `ew0`）の緩い検査（AO-027。base main の `ey[IJKL]` の検査は上の `UNBOUNDED_FORMS` のまま）。
+ * 先頭の 3 文字（`ew` + `k` など）は、英単語の途中にも現れる（`renewkeyring.config.json` の `ewk`）ので、`ey[IJKL]` と違って、
+ * 区画 3 つ（ヘッダー・ペイロード・署名）が続く語のうち、**既知のファイルの拡張子（`.json`・`.ts` 等）で終わる語は伏せない**（ヘッダーはデコードしない。前に文字が付く形・ヘッダーが JSON でなくても伏せる緩さは、`ey[IJKL]` と同じ。R9 の M3）。
+ */
+const WHITESPACE_JWT_FORM = /(?:eyA|ew[ko0])[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]/;
+const FILE_EXTENSION_END = /\.(?:json|jsonc|ts|tsx|mts|cts|js|jsx|mjs|cjs|md|mdx|ya?ml|toml|txt|log|py|rb|go|rs|java|kt|sh|bash|ps1|css|scss|html?|xml|csv|lock|conf|cfg|ini|env|sql|svg|png|jpe?g|gif|pdf|zip|gz|tgz|local|example|sample|template|tpl|bak|tmp|orig|dist|map|properties|gradle)$/i;
+function hasWhitespaceJwtForm(word: string): boolean {
+  return WHITESPACE_JWT_FORM.test(word) && !FILE_EXTENSION_END.test(word);
+}
 /**
  * `redactText` の `key=value` / `key: value` 検出と同じく、キー名に使える文字の並び（区切り `:` `=` の直前）。
  * 共通処理と同じく、キーと区切りの間の JSON エスケープ空白（`\n` `\r` `\t` `\u0009` `\u000a` `\u000d` `\u0020`、多重 `\` 含む）は
@@ -297,7 +308,7 @@ function hasSensitiveKeyBeforeSeparator(word: string): boolean {
 export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
-  if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
+  if (UNBOUNDED_FORMS.some((form) => form.test(word)) || hasWhitespaceJwtForm(word)) return true;
   if (hasSensitiveKeyBeforeSeparator(word)) return true;
   // 記号を含まない英数字だけの語で `redactText` が変える形式（AKIA・AIza は前後を問わず検出し、16 進は前後条件を外した形式で検査済み）
   if (!SCAN_RELEVANT_CHAR.test(word)) return false;
@@ -317,7 +328,7 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
 export function hasEmbeddedSecretBeyondBase(word: string): boolean {
   if (redactAoPass(word) !== word) return true;
   // 既知の形式・キー名の判定は、この実装の規則（JWT のヘッダーの JSON 空白の形式・`isSensitiveKey`）が base より広い（安い判定なので、base の判定を使い回さない）
-  if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
+  if (UNBOUNDED_FORMS.some((form) => form.test(word)) || hasWhitespaceJwtForm(word)) return true;
   if (hasSensitiveKeyBeforeSeparator(word)) return true;
   if (!SCAN_RELEVANT_CHAR.test(word)) return false;
   for (let i = 1; i < word.length; i += 1) {

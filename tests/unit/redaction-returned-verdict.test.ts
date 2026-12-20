@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { hasEmbeddedSecret, hasEmbeddedSecretBeyondBase } from '../../src/core/orchestrator/dag-runner.ts';
+import { hasEmbeddedSecret, hasEmbeddedSecretBeyondBase, redactReturnedText } from '../../src/core/orchestrator/dag-runner.ts';
 import { hasEmbeddedSecret as legacyHasEmbeddedSecret } from '../../src/core/redaction/legacy-returned.ts';
 import { GRAMMAR_CASES, GRAMMAR_KEEP_CASES } from './redaction-value-grammar-cases.ts';
 
@@ -38,6 +38,22 @@ describe('AO-027 R8: 返却境界の語の判定（base の判定 ∪ AO-027 だ
       assert.equal(split, whole, JSON.stringify(word));
     }
     assert.ok(secrets > 100, `秘密値と判定される語が十分にある（${secrets}）`);
+  });
+
+  it('R9 の M3: JWT に似た普通のファイル名・単語（`ewk` / `ewo` / `ew0` / `eyA` を含む）は、返却境界で伏せない', () => {
+    for (const name of ['renewkeyring.config.json', 'renewkeyring.config.ts', 'ewkeyring.config.json', 'src/renewkeyring.config.json', 'newKeyStore.eyAbcdef.ghi.json', 'crewoperator.settings.yaml', 'renew0token.config.local', 'docs/renewkeyring.config.md']) {
+      assert.equal(redactReturnedText(name), name, name);
+      assert.equal(hasEmbeddedSecret(name), false, name);
+    }
+  });
+
+  it('R9 の M3: JSON の空白を挟むヘッダーの形式（eyA / ewk / ewo / ew0）の JWT は、返却境界で伏せる（検出力を落とさない）', () => {
+    for (const prefix of ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ']) {
+      const jwt = `${prefix}.eyJhIjoxfQ.SIGNATURE0123456789`;
+      assert.ok(!redactReturnedText(`token ${jwt}`).includes('SIGNATURE'), prefix);
+      assert.ok(!redactReturnedText(`build${jwt}`).includes('SIGNATURE'), `build${prefix}`);
+      assert.equal(hasEmbeddedSecret(jwt), true, prefix);
+    }
   });
 
   it('異なるファイル名が多い入力（正常入力）の出力は、入力と同じ', () => {

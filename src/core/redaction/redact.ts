@@ -1402,11 +1402,29 @@ type WordReader = {
 const WORD_SCAN_BUDGET_FACTOR = 8;
 const WORD_SCAN_BUDGET_FLOOR = 4096;
 
+/** ASCII の英数字か。 */
+function isAsciiAlnum(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57);
+}
+
 function isAsciiLetter(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
 /** `[from, to)` に改行（LF・CR）があるか。 */
+/** 行頭の（インデントのあとの）独立した `key=value` の代入の行（`name="KEEP"`・`    name=KEEP`）。`VALUE_CONTINUATION` が継続行にしない行と同じ形。 */
+const ASSIGNMENT_LINE = /[ \t]*[A-Za-z_][A-Za-z0-9_.-]*=[^=\s]/y;
+
+/** `[from, to)` の中の改行の直後が、独立した代入の行か（AO-027 独立レビュー R9 の M1）。 */
+function crossesAssignmentLine(text: string, from: number, to: number): boolean {
+  for (let i = from; i < to; i += 1) {
+    if (text.charCodeAt(i) !== 10) continue;
+    ASSIGNMENT_LINE.lastIndex = i + 1;
+    if (ASSIGNMENT_LINE.test(text)) return true;
+  }
+  return false;
+}
+
 function hasLineBreakBetween(text: string, from: number, to: number): boolean {
   for (let i = from; i < to; i += 1) {
     const code = text.charCodeAt(i);
@@ -1513,6 +1531,8 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       if (quotedEnd > limit && limit !== -1 && !leading && (mode !== 'scheme' || text.charCodeAt(quoteAt) !== text.charCodeAt(limit))) quotedEnd = -1;
       // 語の内部のアポストロフィ（`don't`・`it's`。英字 + `'` + 英字）が、行をまたぐ引用の開き（次の行の `'` と対になる）になる区画は読まない（次の行を値にしない。独立レビュー R7 の M2）
       if (quotedEnd !== -1 && !leading && quoteAt === i && text.charCodeAt(quoteAt) === 39 && isAsciiLetter(text.charCodeAt(quoteAt - 1)) && isAsciiLetter(text.charCodeAt(quoteAt + 1)) && hasLineBreakBetween(text, quoteAt, quotedEnd)) quotedEnd = -1;
+      // 語の途中の引用符（`ab"c`。直前が英数字）が、次の行の独立した代入の行（`name="KEEP"`）の引用符と対になって、次の行を値に取り込む区画は読まない（`ab"c` は引用符もただの文字として読み、値は行末まで。R6 の M1 の「独立した代入の行は継続行にしない」と同じ扱い。独立レビュー R9 の M1）
+      if (quotedEnd !== -1 && !leading && !cliLike && quoteAt === i && isAsciiAlnum(text.charCodeAt(quoteAt - 1)) && crossesAssignmentLine(text, quoteAt, quotedEnd)) quotedEnd = -1;
       if (quotedEnd !== -1) {
         result.segments = true;
         result.spans.push(spanStart, quotedEnd);

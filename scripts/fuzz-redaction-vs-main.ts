@@ -737,11 +737,12 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   const lostKeeps = sample.keeps.filter((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, sample.abs));
   if (lostKeeps.length > 0) {
     // 両立しない系統（親の裁定。dispatch.md の R6・R7・R8 節）: base main 自身が `K=[REDACTED]` + 改行 + 継続行を、行の形によらず伏せる。
-    // 許容の定義は、形ではなく機械的な条件: **消えた次の行は、この実装の 1 回目の出力に、比較元（base main。返却境界では base の返却境界の処理）をかけると消える**。
+    // 許容の定義は、形ではなく機械的な条件: **消えた次の行は、この実装の 1 回目の出力に残っていて、その 1 回目の出力に比較元（base main。返却境界では base の返却境界の処理）をかけると消える**。
     // 条件を満たすものは、行の形で `overRedactConflict`（語だけの行。行末まで一致）と `overRedactAssign`（それ以外。代入の行など）に分けて数える（どちらも失敗にしない）。
     // 条件を満たさない消失は、従来どおり失敗（`overRedact`）。
     const firstPass = subjectPass?.(input) ?? '';
-    const forced = !lostKeeps.some((fragment) => reference(firstPass).includes(fragment));
+    // 条件: (1) この実装の 1 回目の出力に目印が残っている（初回で消えたものは失敗。R9 の M1）、(2) その 1 回目の出力に比較元をかけると消える
+    const forced = lostKeeps.every((fragment) => firstPass.includes(fragment)) && !lostKeeps.some((fragment) => reference(firstPass).includes(fragment));
     const lineEnd = '(?=\\r?\\n|$)';
     const bare = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}${lineEnd}`).test(firstPass));
     kinds.push(!forced ? 'overRedact' : bare ? 'overRedactConflict' : 'overRedactAssign');

@@ -124,6 +124,19 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     }
   });
 
+  it('R9-M3: base が検出しない JSON 空白入りの JWT（eyA / ewk / ewo / ew0）が密に並ぶ入力（約 3 MB）は、2 乗にならず、1000 ms 未満', () => {
+    const unit = ['eyAiYWxnIjoiSFMyNTYifQ', 'ewkiYWxnIjoiSFMyNTYifQ', 'ewoiYWxnIjoiSFMyNTYifQ', 'ew0iYWxnIjoiSFMyNTYifQ'].map((h) => `${h}.eyJhIjoxfQ.SIGNATURE0123456789 `).join('');
+    const full = unit.repeat(Math.ceil(3_000_000 / unit.length));
+    const half = unit.repeat(Math.ceil(1_500_000 / unit.length));
+    for (const [label, fn] of targets) {
+      const elapsedHalf = bestOf(() => fn(half));
+      const elapsed = bestOf(() => fn(full));
+      assert.ok(!(fn(full) as string).includes('SIGNATURE'), label);
+      assert.ok(elapsed < LIMIT_MS, `${label}: ${elapsed.toFixed(0)} ms`);
+      assert.ok(elapsed / Math.max(elapsedHalf, 1) < 3.2, `${label}: 1.5 MB ${elapsedHalf.toFixed(0)} ms → 3 MB ${elapsed.toFixed(0)} ms`);
+    }
+  });
+
   it('H3: 値が `:` や `\\` で始まるスキームの連続（64 KiB）が、両方で 1000 ms 未満', () => {
     for (const unit of ['Basic\u000b:', 'Bearer　:', 'Token　\\a', 'Bearer \\\\a']) {
       const text = repeatTo(unit, 65_534);

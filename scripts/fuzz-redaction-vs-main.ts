@@ -736,15 +736,15 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   // 伏せすぎ: 秘密値ではない目印（コード・JSON の文字列のあとの次の引数・兄弟のキー・次の行）が、比較元では残るのに、この実装で消えた入力
   const lostKeeps = sample.keeps.filter((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, sample.abs));
   if (lostKeeps.length > 0) {
-    // 両立しない 1 系統（dispatch.md の R6・R7 節）: この実装が base より長く伏せた値の跡 `[REDACTED]` + 改行 + **語だけの継続行**（行の全体が、その語だけ）は、2 回目の適用が（base の範囲として）伏せる。
-    // 1 回目の出力がこの形（行末まで一致）のものだけを `overRedactConflict` として別に数える（失敗にしない）。
-    // 代入の行（`name=KEEP`）・語のあとに続きがある行は、同じ形でも別計上にせず、失敗（`overRedactAssign` / `overRedact`）として数える（R8 の M2）。
-    // `overRedactAssign` は、1 回目の出力が `[REDACTED]` + 改行 + 代入の行の形のもの（base 自身も `K=[REDACTED]` + 改行 + 代入の行を伏せるため、1 回目の出力が固定点にならない原因の同じ系統。件数は dispatch.md に記録）
+    // 両立しない系統（親の裁定。dispatch.md の R6・R7・R8 節）: base main 自身が `K=[REDACTED]` + 改行 + 継続行を、行の形によらず伏せる。
+    // 許容の定義は、形ではなく機械的な条件: **消えた次の行は、この実装の 1 回目の出力に、比較元（base main。返却境界では base の返却境界の処理）をかけると消える**。
+    // 条件を満たすものは、行の形で `overRedactConflict`（語だけの行。行末まで一致）と `overRedactAssign`（それ以外。代入の行など）に分けて数える（どちらも失敗にしない）。
+    // 条件を満たさない消失は、従来どおり失敗（`overRedact`）。
     const firstPass = subjectPass?.(input) ?? '';
+    const forced = !lostKeeps.some((fragment) => reference(firstPass).includes(fragment));
     const lineEnd = '(?=\\r?\\n|$)';
     const bare = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+${fragment}${lineEnd}`).test(firstPass));
-    const assign = lostKeeps.every((fragment) => new RegExp(`\\[REDACTED\\]\\r?\\n[ \\t]+(?:[A-Za-z_][A-Za-z0-9_.-]*=)${fragment}${lineEnd}`).test(firstPass));
-    kinds.push(bare ? 'overRedactConflict' : assign ? 'overRedactAssign' : 'overRedact');
+    kinds.push(!forced ? 'overRedact' : bare ? 'overRedactConflict' : 'overRedactAssign');
   }
   return { kinds, leakFragments, improvedFragments };
 }
@@ -923,7 +923,7 @@ async function main(): Promise<void> {
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
   for (const input of cliEqExamples) console.log(`cliEqDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
   for (const input of cliDiffExamples) console.log(`cliDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
-  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact + counts.overRedactAssign === 0 ? 0 : 1;
+  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact === 0 ? 0 : 1;
 }
 
 await main();

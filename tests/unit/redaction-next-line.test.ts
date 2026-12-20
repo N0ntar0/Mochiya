@@ -31,17 +31,18 @@ const CONFLICT_SHAPE = /\[REDACTED\]\r?\n[ \t]+KEEP(?=\r?\n|$)/;
 const isConflictUnit = (input: string): boolean => CONFLICT_SHAPE.test(redactTextPass(input));
 const isConflictBoundary = (input: string): boolean => CONFLICT_SHAPE.test(redactReturnedTextPass(input));
 /**
- * 系統の外で、base main より多く消える入力（代入の行 `name=KEEP`。R8 の M2: 別の系統として許容せず、件数を固定して記録する）。
- * 原因は同じ: base main 自身が `K=[REDACTED]` + 改行 + 継続行（代入の行を含む）を伏せるので、1 回目の出力（`K=[REDACTED]` + 改行 + 代入の行）が固定点にならない。
- * 次の `forcedByBase` で、この実装の 1 回目の出力に base main をかけると、その行が消えること（修正しても、固定点の反復で base が伏せる）を機械的に確かめる。
+ * 許容の定義（親の裁定。R8）: **形ではなく機械的な条件**。base main より多く消える入力の、消えた次の行は、この実装の 1 回目の出力に base main をかけると消える。
+ * 原因: base main 自身が `K=[REDACTED]` + 改行 + 継続行（語だけの行・代入の行を問わず）を伏せるので、1 回目の出力（`K=[REDACTED]` + 改行 + 行）が固定点にならない
+ * （1 回目に base より長く値を伏せることと、冪等性・base の範囲の包含を両立できる、行の形によらない唯一の形）。条件を満たさない消失は失敗。
+ * 条件を満たすものは、語だけの行（`overRedactConflict`）と代入の行（`overRedactAssign`）に分けて数え続ける。
  */
 const forcedByBase = (firstPass: (input: string) => string, input: string): boolean => !legacyRedactText(firstPass(input)).includes('KEEP');
 /** 経路ごとの、base main より多く消える入力の数（フィクスチャの組み合わせの中）。増えたら、base main より多く消える入力が増えている。 */
 const KNOWN_LOST_UNIT = 52;
 const KNOWN_LOST_BOUNDARY = 20;
-/** そのうち、語だけの継続行の系統（`overRedactConflict`）の外（代入の行）の件数。 */
-const KNOWN_ASSIGN_UNIT = 26;
-const KNOWN_ASSIGN_BOUNDARY = 10;
+/** そのうち、語だけの行（`overRedactConflict`）の件数。残りが代入の行（`overRedactAssign`）。 */
+const KNOWN_BARE_UNIT = 26;
+const KNOWN_BARE_BOUNDARY = 10;
 
 describe('AO-027 R6: 次の行を base main より多く伏せない', () => {
   it('組み合わせの数がフィクスチャと一致する', () => {
@@ -51,17 +52,19 @@ describe('AO-027 R6: 次の行を base main より多く伏せない', () => {
 
   it('redactText: base main が次の行の目印を残す入力で、この実装も残す（base main より多く消えた件数が 0）', () => {
     const lost = INPUTS.filter((input, k) => NEXT_LINE_MAIN_KEEPS_UNIT[k] === '1' && !redactText(input).includes('KEEP'));
-    const outside = lost.filter((input) => !isConflictUnit(input));
-    assert.ok(outside.every((input) => forcedByBase(redactTextPass, input)), '系統の外は、1 回目の出力に base main をかけると消えるものだけ');
-    assert.equal(outside.length, KNOWN_ASSIGN_UNIT, `語だけの行の系統の外（代入の行）の数: ${outside.length}`);
+    assert.deepEqual(lost.filter((input) => !forcedByBase(redactTextPass, input)), [], '消えた次の行は、1 回目の出力に base main をかけると消えるものだけ');
+    const bare = lost.filter((input) => isConflictUnit(input)).length;
+    assert.equal(bare, KNOWN_BARE_UNIT, `語だけの行（overRedactConflict）の数: ${bare}`);
+    assert.equal(lost.length - bare, KNOWN_LOST_UNIT - KNOWN_BARE_UNIT, `代入の行など（overRedactAssign）の数: ${lost.length - bare}`);
     assert.equal(lost.length, KNOWN_LOST_UNIT, `base main より多く消える入力の数（redactText）: ${lost.length}`);
   });
 
   it('返却境界: base main が次の行の目印を残す入力で、この実装も残す', () => {
     const lost = INPUTS.filter((input, k) => NEXT_LINE_MAIN_KEEPS_BOUNDARY[k] === '1' && !redactReturnedText(input).includes('KEEP'));
-    const outside = lost.filter((input) => !isConflictBoundary(input));
-    assert.ok(outside.every((input) => forcedByBase(redactReturnedTextPass, input)), '系統の外は、1 回目の出力に base main をかけると消えるものだけ');
-    assert.equal(outside.length, KNOWN_ASSIGN_BOUNDARY, `語だけの行の系統の外（代入の行）の数: ${outside.length}`);
+    assert.deepEqual(lost.filter((input) => !forcedByBase(redactReturnedTextPass, input)), [], '消えた次の行は、1 回目の出力に base main をかけると消えるものだけ');
+    const bare = lost.filter((input) => isConflictBoundary(input)).length;
+    assert.equal(bare, KNOWN_BARE_BOUNDARY, `語だけの行（overRedactConflict）の数: ${bare}`);
+    assert.equal(lost.length - bare, KNOWN_LOST_BOUNDARY - KNOWN_BARE_BOUNDARY, `代入の行など（overRedactAssign）の数: ${lost.length - bare}`);
     assert.equal(lost.length, KNOWN_LOST_BOUNDARY, `base main より多く消える入力の数（返却境界）: ${lost.length}`);
   });
 

@@ -865,6 +865,8 @@ export function existingMarkerSpans(text: string): number[] {
  * 範囲は増える方向にしか変わらない。伏せ字の位置と範囲を線形の 2 ポインタで突き合わせる。
  */
 function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange[] {
+  // 範囲がなければ、伏せ字の位置を調べる必要がない
+  if (merged.length === 0) return merged;
   const markers = existingMarkerSpans(text);
   if (markers.length === 0) return merged;
   let changed = false;
@@ -1147,18 +1149,26 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
   return tookAny;
 }
 
-/** 引用符の位置に関する事実。引用符付きの値の探索を、閉じる引用符がないときに 1 回も走査せず失敗させるために使う。 */
-type QuoteFacts = {
+/**
+ * 引用符の位置に関する事実。引用符付きの値の探索を、閉じる引用符がないときに 1 回も走査せず失敗させるために使う。
+ * base の規則（このファイル）と AO-027 の規則（`redact.ts`）は同じ事実を使い、同じ入力では 1 回だけ求める（`legacyRedactTracked` の `firstFacts`）。base の規則は先頭の 3 つの項目だけを読む。
+ */
+export type QuoteFacts = {
   /** エスケープされていない `"` の最後の位置（なければ -1）。奇数個のバックスラッシュの直後の引用符はエスケープ済みとみなす。 */
   lastUnescapedDouble: number;
   /** エスケープされていない `'` の最後の位置（なければ -1）。 */
   lastUnescapedSingle: number;
   /** 直前がバックスラッシュである `"` / `'` の最後の位置（なければ -1）。 */
   lastBackslashedQuote: number;
+  /**
+   * 開きのバックスラッシュが r 個（r ≥ 1）のエスケープ引用の閉じ引用符になりうる引用符（直前のバックスラッシュの個数が `r + k * (2r + 2)`。`k` は閉じの直前にある内容のバックスラッシュの個数）の最後の位置。
+   * キーは `r * 2 + (引用符が ' なら 1、" なら 0)`。段数に上限はない（AO-027。多重 JSON の閉じ引用符を、開きの深さと対応させる）。
+   */
+  lastQuoteByRun: Map<number, number>;
 };
 
-function quoteFactsOf(text: string): QuoteFacts {
-  const facts: QuoteFacts = { lastUnescapedDouble: -1, lastUnescapedSingle: -1, lastBackslashedQuote: -1 };
+export function quoteFactsOf(text: string): QuoteFacts {
+  const facts: QuoteFacts = { lastUnescapedDouble: -1, lastUnescapedSingle: -1, lastBackslashedQuote: -1, lastQuoteByRun: new Map() };
   let run = 0;
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -1171,7 +1181,16 @@ function quoteFactsOf(text: string): QuoteFacts {
         if (code === 34) facts.lastUnescapedDouble = i;
         else facts.lastUnescapedSingle = i;
       }
-      if (run > 0) facts.lastBackslashedQuote = i;
+      if (run > 0) {
+        facts.lastBackslashedQuote = i;
+        // 直前のバックスラッシュが `run` 個の引用符は、`run = r + k × (2r + 2)`（k ≥ 0）を満たす開き r 個の閉じになりうる。k ごとに r を求める（段数に上限を置かない。
+        // 1 つの引用符につき高々 run / 2 回で、入力全体では引用符の直前のバックスラッシュの総数に比例する）
+        const kind = code === 39 ? 1 : 0;
+        for (let k = 0; 2 * k <= run; k += 1) {
+          const rest = run - 2 * k;
+          if (rest >= 1 && rest % (1 + 2 * k) === 0) facts.lastQuoteByRun.set((rest / (1 + 2 * k)) * 2 + kind, i);
+        }
+      }
     }
     run = 0;
   }
@@ -1927,7 +1946,7 @@ type TrackedSegment = { cs: number; ce: number; os: number; oe: number; replaced
  * `output` は `redactTextWithPassLimit` と同じ出力（固定点）。`ranges` は、各回に置換した範囲を、入力の座標へ戻したもの（伏せ字の途中から始まる範囲は、伏せ字の全体へ広げてある）。
  * 収束しない入力は、`redactTextWithPassLimit` と同じく全文を `[REDACTED]` にし、`ranges` は全体の 1 範囲。
  */
-export function legacyRedactTracked(text: string, collectExtra?: ExtraRangeCollector): { output: string; ranges: LegacyTrackedRange[] } {
+export function legacyRedactTracked(text: string, collectExtra?: ExtraRangeCollector, firstFacts?: QuoteFacts): { output: string; ranges: LegacyTrackedRange[] } {
   const recorded: LegacyTrackedRange[] = [];
   let current = text;
   let segments: TrackedSegment[] = [{ cs: 0, ce: text.length, os: 0, oe: text.length, replaced: false }];
@@ -2001,7 +2020,8 @@ export function legacyRedactTracked(text: string, collectExtra?: ExtraRangeColle
     for (const match of current.matchAll(PEM_BLOCK)) pem.push({ start: match.index, end: match.index + match[0].length, label: '[REDACTED:PRIVATE_KEY]', kind: 'plain' });
     apply(pem);
     // 範囲の収集と置換（`redactSecretRanges` と `applySecretRanges` の手順）
-    const facts = quoteFactsOf(current);
+    // 呼び出し元が `text` について求めた事実があり、1 回目の入力が `text` のままなら（PEM の置換が何も変えなかった）、それを使う（同じ入力の走査を重ねない）
+    const facts = firstFacts !== undefined && changes === 0 && current === text ? firstFacts : quoteFactsOf(current);
     const ranges: SecretRange[] = [];
     const userinfoAts = new Set<number>();
     const extend = createValueExtender(current);

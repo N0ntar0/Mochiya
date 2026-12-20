@@ -42,7 +42,7 @@ import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
 import { isSensitiveKey, redactAoPass, redactComposed, redactComposedPass, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
-import { hasEmbeddedSecret as legacyHasEmbeddedSecret, isRegexSpaceCode, isShortAlnumWord, lastSuffixToScan, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
+import { hasEmbeddedSecret as legacyHasEmbeddedSecret, isRegexSpaceCode, lastSuffixToScan, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -356,13 +356,13 @@ export function hasEmbeddedSecretBeyondBase(word: string, pruneInert: boolean = 
  */
 export function redactReturnedText(text: string): string {
   const legacyVerdicts = new Map<string, boolean>();
-  return redactComposed(text, (current) => legacyRedactReturnedTracked(current, legacyVerdicts), createReturnedWordCollector(legacyVerdicts));
+  return redactComposed(text, (current, facts) => legacyRedactReturnedTracked(current, legacyVerdicts, facts), createReturnedWordCollector(legacyVerdicts));
 }
 
 /** 返却境界の 1 回分の処理（固定点まで反復しない）。次の行の保護の検査が、境界自身の 1 回目の出力を基準にするために公開している。通常は `redactReturnedText` を使う。 */
 export function redactReturnedTextPass(text: string): string {
   const legacyVerdicts = new Map<string, boolean>();
-  return redactComposedPass(text, (current) => legacyRedactReturnedTracked(current, legacyVerdicts), createReturnedWordCollector(legacyVerdicts));
+  return redactComposedPass(text, (current, facts) => legacyRedactReturnedTracked(current, legacyVerdicts, facts), createReturnedWordCollector(legacyVerdicts));
 }
 
 /**
@@ -376,6 +376,7 @@ function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): Extr
     const ranges: number[] = [];
     let wordStart = -1;
     let wordEnd = -1;
+    let wordShortAlnum = false;
     let cover = 0;
     // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
     let lastWord = '';
@@ -383,7 +384,7 @@ function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): Extr
     const flush = (): void => {
       if (wordStart === -1) return;
       // 短い英数字だけの語は、秘密値にならない（`isShortAlnumWord`。R12 の M2）
-      if (isShortAlnumWord(current, wordStart, wordEnd)) return;
+      if (wordShortAlnum) return;
       let secret: boolean | undefined;
       if (wordEnd - wordStart === lastWord.length && current.startsWith(lastWord, wordStart)) {
         secret = lastSecret;
@@ -411,19 +412,28 @@ function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): Extr
       if (at >= length) break;
       const start = at;
       // ASCII の印字文字（33〜126）は空白でないので、関数を呼ばずに進む
+      // 切り出しと同時に、短い英数字だけの語（`isShortAlnumWord`）かを調べる（語を 2 回走査しない）
+      let alnum = true;
       let code = current.charCodeAt(at);
-      while (at < length && ((code > 32 && code < 127) || !isRegexSpaceCode(code))) code = current.charCodeAt(++at);
+      while (at < length && ((code > 32 && code < 127) || !isRegexSpaceCode(code))) {
+        if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122))) alnum = false;
+        code = current.charCodeAt(++at);
+      }
+      const shortAlnum = alnum && at - start <= 15;
       if (wordStart !== -1) {
         // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
         while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
         if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
           wordEnd = at;
+          // つないだ語は、共通の規則の範囲の内側の空白を含むので、英数字だけの語ではない
+          wordShortAlnum = false;
           continue;
         }
         flush();
       }
       wordStart = start;
       wordEnd = at;
+      wordShortAlnum = shortAlnum;
     }
     flush();
     return ranges;

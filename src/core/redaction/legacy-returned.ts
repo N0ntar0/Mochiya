@@ -5,7 +5,7 @@
  * `dag-runner.ts` の `redactReturnedText` は、**base の返却境界の処理の出力に AO-027 の処理をかけ、全体を固定点まで反復**する（`redactComposed`）。このファイルは触らない。
  */
 import { isRegexSpaceCode, isSensitiveKey, legacyRedactTracked, redactText } from './legacy-redact.ts';
-import type { LegacyTrackedRange } from './legacy-redact.ts';
+import type { LegacyTrackedRange, QuoteFacts } from './legacy-redact.ts';
 
 const UNBOUNDED_FORMS: readonly RegExp[] = [
   /ey[IJKL][A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}\./,
@@ -129,11 +129,12 @@ export { isRegexSpaceCode };
  * 同じ語の判定は 1 回の呼出しの中（各回の入力をまたいで）で使い回す。判定結果は呼出しの外に残さない。
  * `verdicts`（語 → base の判定）は、呼出し側が渡せる（AO-027 R8 の M1: `redactReturnedText` が、AO-027 側の語の判定で base の判定を再利用して、同じ語の検査を重ねない）。
  */
-export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, boolean> = new Map()): { output: string; ranges: LegacyTrackedRange[] } {
+export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, boolean> = new Map(), firstFacts?: QuoteFacts): { output: string; ranges: LegacyTrackedRange[] } {
   return legacyRedactTracked(text, (current, covered) => {
     const ranges: number[] = [];
     let wordStart = -1;
     let wordEnd = -1;
+    let wordShortAlnum = false;
     let cover = 0;
     // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
     let lastWord = '';
@@ -141,7 +142,7 @@ export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, 
     const flush = (): void => {
       if (wordStart === -1) return;
       // 短い英数字だけの語は、秘密値にならない（既知の形式・キー名はすべて、記号か 16 文字以上を要する）。語を切り出さず、判定の表も引かない（AO-027 独立レビュー R12 の M2）
-      if (isShortAlnumWord(current, wordStart, wordEnd)) return;
+      if (wordShortAlnum) return;
       let secret: boolean | undefined;
       if (wordEnd - wordStart === lastWord.length && current.startsWith(lastWord, wordStart)) {
         secret = lastSecret;
@@ -164,21 +165,30 @@ export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, 
       if (at >= length) break;
       const start = at;
       // ASCII の印字文字（33〜126）は空白でないので、関数を呼ばずに進む
+      // 切り出しと同時に、短い英数字だけの語（`isShortAlnumWord`）かを調べる（語を 2 回走査しない）
+      let alnum = true;
       let code = current.charCodeAt(at);
-      while (at < length && ((code > 32 && code < 127) || !isRegexSpaceCode(code))) code = current.charCodeAt(++at);
+      while (at < length && ((code > 32 && code < 127) || !isRegexSpaceCode(code))) {
+        if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122))) alnum = false;
+        code = current.charCodeAt(++at);
+      }
+      const shortAlnum = alnum && at - start <= 15;
       if (wordStart !== -1) {
         // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
         while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
         if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
           wordEnd = at;
+          // つないだ語は、共通の規則の範囲の内側の空白を含むので、英数字だけの語ではない
+          wordShortAlnum = false;
           continue;
         }
         flush();
       }
       wordStart = start;
       wordEnd = at;
+      wordShortAlnum = shortAlnum;
     }
     flush();
     return ranges;
-  });
+  }, firstFacts);
 }

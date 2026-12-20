@@ -24,8 +24,8 @@
 import { createHash } from 'node:crypto';
 import { formatSafeConfigIssues, safeConfigIssuesOf } from '../config/config-error.ts';
 import { isKnownZodIssueCode, safeIssuePath } from '../config/issue-path.ts';
-import { existingMarkerSpans, isInertValueRegion, isUnquotedAuthSchemeAt, legacyRedactTracked, mightBeSensitiveKey, schemeWordLengthAt } from './legacy-redact.ts';
-import type { LegacyTrackedRange } from './legacy-redact.ts';
+import { existingMarkerSpans, isInertValueRegion, isUnquotedAuthSchemeAt, legacyRedactTracked, mightBeSensitiveKey, quoteFactsOf, schemeWordLengthAt } from './legacy-redact.ts';
+import type { LegacyTrackedRange, QuoteFacts } from './legacy-redact.ts';
 
 const REDACTED = '[REDACTED]';
 
@@ -833,6 +833,8 @@ const RANGE_LABELS: Record<Exclude<RangeKind, 'mask'>, string> = {
  * 範囲は増える方向にしか変わらない。伏せ字の位置と範囲を線形の 2 ポインタで突き合わせる。
  */
 function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange[] {
+  // 範囲がなければ、伏せ字の位置を調べる必要がない
+  if (merged.length === 0) return merged;
   const markers = existingMarkerSpans(text);
   if (markers.length === 0) return merged;
   let changed = false;
@@ -1089,50 +1091,6 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], reader: WordRea
   return tookAny;
 }
 
-/** 引用符の位置に関する事実。引用符付きの値の探索を、閉じる引用符がないときに 1 回も走査せず失敗させるために使う。 */
-type QuoteFacts = {
-  /** エスケープされていない `"` の最後の位置（なければ -1）。奇数個のバックスラッシュの直後の引用符はエスケープ済みとみなす。 */
-  lastUnescapedDouble: number;
-  /** エスケープされていない `'` の最後の位置（なければ -1）。 */
-  lastUnescapedSingle: number;
-  /** 直前がバックスラッシュである `"` / `'` の最後の位置（なければ -1）。 */
-  lastBackslashedQuote: number;
-  /**
-   * 開きのバックスラッシュが r 個（r ≥ 1）のエスケープ引用の閉じ引用符になりうる引用符（直前のバックスラッシュの個数が `r + k * (2r + 2)`。`k` は閉じの直前にある内容のバックスラッシュの個数）の最後の位置。
-   * キーは `r * 2 + (引用符が ' なら 1、" なら 0)`。段数に上限はない（AO-027。多重 JSON の閉じ引用符を、開きの深さと対応させる）。
-   */
-  lastQuoteByRun: Map<number, number>;
-};
-
-function quoteFactsOf(text: string): QuoteFacts {
-  const facts: QuoteFacts = { lastUnescapedDouble: -1, lastUnescapedSingle: -1, lastBackslashedQuote: -1, lastQuoteByRun: new Map() };
-  let run = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 92) {
-      run += 1;
-      continue;
-    }
-    if (code === 34 || code === 39) {
-      if (run % 2 === 0) {
-        if (code === 34) facts.lastUnescapedDouble = i;
-        else facts.lastUnescapedSingle = i;
-      }
-      if (run > 0) {
-        facts.lastBackslashedQuote = i;
-        // 直前のバックスラッシュが `run` 個の引用符は、`run = r + k × (2r + 2)`（k ≥ 0）を満たす開き r 個の閉じになりうる。k ごとに r を求める（段数に上限を置かない。
-        // 1 つの引用符につき高々 run / 2 回で、入力全体では引用符の直前のバックスラッシュの総数に比例する）
-        const kind = code === 39 ? 1 : 0;
-        for (let k = 0; 2 * k <= run; k += 1) {
-          const rest = run - 2 * k;
-          if (rest >= 1 && rest % (1 + 2 * k) === 0) facts.lastQuoteByRun.set((rest / (1 + 2 * k)) * 2 + kind, i);
-        }
-      }
-    }
-    run = 0;
-  }
-  return facts;
-}
 
 function backslashRunEnd(text: string, from: number): number {
   let i = from;
@@ -2274,8 +2232,7 @@ export function firstGreaterOrEqual(values: readonly number[], bound: number, fr
  * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
  * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
  */
-function collectAoRanges(text: string): SecretRange[] {
-  const facts = quoteFactsOf(text);
+function collectAoRanges(text: string, facts: QuoteFacts = quoteFactsOf(text)): SecretRange[] {
   const ranges: SecretRange[] = [];
   // base main と同じコードの規則（URL 認証情報・ヘッダー行・既知のトークン〔JWT を除く〕・メールアドレス・識別子）は、`legacy-redact.ts` の範囲に常に含まれるので、ここでは集めない（二重に走査しない）
   const reader = createWordReader(text, facts);
@@ -2300,8 +2257,8 @@ export function countAoRangesOutsideOriginLine(text: string): number {
   return clipRangesToLineEnd(text, collectAoRanges(text));
 }
 
-function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, baseRanges: readonly LegacyTrackedRange[] = []): string {
-  const settled = collectAoRanges(text);
+function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, baseRanges: readonly LegacyTrackedRange[] = [], facts?: QuoteFacts): string {
+  const settled = collectAoRanges(text, facts);
   // AO-027 の範囲は、その値の行末（改行の手前）を越えない（独立レビュー R10 の親の裁定）。行をまたぐ値は、和集合に含まれる base の範囲だけが扱う（AO-027 が次の行を初回から取り込まない）
   clipRangesToLineEnd(text, settled);
   // base main が（固定点の反復を含めて）伏せる範囲（入力の座標）を、常に含める（`redactComposed`）
@@ -2330,7 +2287,7 @@ function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, ba
 }
 
 /** base の処理（固定点まで反復する）を、置換した範囲を入力の座標で記録しながら行う関数（`legacyRedactTracked` / `legacyRedactReturnedTracked`）。 */
-export type BaseTracker = (text: string) => { output: string; ranges: readonly LegacyTrackedRange[] };
+export type BaseTracker = (text: string, facts?: QuoteFacts) => { output: string; ranges: readonly LegacyTrackedRange[] };
 
 /** 固定点に達するまで 1 回分の処理を、結果を変える適用で繰り返す回数の上限（実際の入力では 2〜3 回で収束する。上限は無限ループの保険）。 */
 const MAX_REDACTION_PASSES = 8;
@@ -2342,8 +2299,10 @@ function composedPass(text: string, base: BaseTracker | undefined, baseKnownFixe
   const withoutPem = text.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
   // `withoutPem` が base の固定点そのもの（前の回の base の出力）なら、base は何も変えないので、再び実行しない
   if (base === undefined || withoutPem === baseKnownFixed) return { next: redactSecretRanges(withoutPem, collectExtra), baseOutput: baseKnownFixed };
-  const tracked = base(withoutPem);
-  return { next: redactSecretRanges(withoutPem, collectExtra, tracked.ranges), baseOutput: tracked.output };
+  // 引用符の位置の事実は、base の規則と AO-027 の規則で同じ入力に 1 回だけ求める
+  const facts = quoteFactsOf(withoutPem);
+  const tracked = base(withoutPem, facts);
+  return { next: redactSecretRanges(withoutPem, collectExtra, tracked.ranges, facts), baseOutput: tracked.output };
 }
 
 /**
@@ -2367,7 +2326,7 @@ export function redactComposed(text: string, base: BaseTracker, collectExtra?: E
 
 /** 1 回分（`redactText` はこれを固定点まで繰り返す）: base の範囲と AO-027 の範囲の統合による置換。 */
 export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector): string {
-  return redactComposedPass(text, (t) => legacyRedactTracked(t), collectExtra);
+  return redactComposedPass(text, (t, facts) => legacyRedactTracked(t, undefined, facts), collectExtra);
 }
 
 /**
@@ -2386,7 +2345,7 @@ export function redactComposedPass(text: string, base: BaseTracker, collectExtra
 
 /** 上限（`maxPasses`）を引数にして公開している（上限に達する分岐の検査用）。通常は `redactText` を使う。 */
 export function redactTextWithPassLimit(text: string, maxPasses: number, collectExtra?: ExtraRangeCollector): string {
-  return redactComposed(text, (t) => legacyRedactTracked(t), collectExtra, maxPasses);
+  return redactComposed(text, (t, facts) => legacyRedactTracked(t, undefined, facts), collectExtra, maxPasses);
 }
 
 /**

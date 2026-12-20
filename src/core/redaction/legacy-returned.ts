@@ -1,8 +1,10 @@
 /**
  * 【base の返却境界の伏せ字処理（AO-027 独立レビュー R7 の親の裁定）】PR #60 マージ後の main（`0478823`）の `src/core/orchestrator/dag-runner.ts` から、
- * `UNBOUNDED_FORMS` から `redactReturnedText` までを、**改変せずに**写したもの（`redactReturnedText` を `legacyRedactReturnedTracked` に改名し、`./legacy-redact.ts` から読む点と、最後の呼び出しだけが違う）。
+ * `UNBOUNDED_FORMS` から `redactReturnedText` までを写したもの（`redactReturnedText` を `legacyRedactReturnedTracked` に改名し、`./legacy-redact.ts` から読む点と、最後の呼び出しだけが違う）。
  * 違いは、固定点の反復を `legacyRedactTracked`（置換した範囲を入力の座標で記録しながら、`redactTextWithExtraRanges` と同じ処理）で行い、出力と範囲を返す点（名前も `legacyRedactReturnedTracked`）。
- * `dag-runner.ts` の `redactReturnedText` は、**base の返却境界の処理の出力に AO-027 の処理をかけ、全体を固定点まで反復**する（`redactComposed`）。このファイルは触らない。
+ * **AO-028（#62）で、出力を変えない最適化を加えた**（語の切り出しの 1 回化〔`collectWordRanges`〕・短い英数字だけの語の判定の省略・接尾辞の検査を、変わらないと確かめられるものに限って省く〔`lastSuffixToScan`〕など。
+ * 出力が元の処理と同じであることは、`redaction-perf-base.test.ts`・`redaction-perf-equivalence.test.ts`・`scripts/fuzz-redaction-vs-main.ts --same-as` で担保する。改変していない元の処理は `scripts/perf-base/`）。
+ * `dag-runner.ts` の `redactReturnedText` は、**base の返却境界の処理の出力に AO-027 の処理をかけ、全体を固定点まで反復**する（`redactComposed`）。
  */
 import { isRegexSpaceCode, isSensitiveKey, legacyRedactTracked, redactText } from './legacy-redact.ts';
 import type { LegacyTrackedRange, QuoteFacts } from './legacy-redact.ts';
@@ -81,7 +83,7 @@ const SUFFIX_TRIGGERS: readonly string[] = ['sk-', 'github_pat_', 'xox', 'aiza',
  * ホームパスの語（`/home` `/Users` `/root` `/mnt`。大文字小文字は区別しない）を含まなければ、その中から始まる接尾辞を、どれも変えない。`redactText` の規則は、次のどれかを要するため:
  * 区切りの記号（`:` `=` `@` `\` と引用符・`<` `[`）、値の前の空白・ゼロ幅の文字（認証スキーム・コマンドライン引数・PEM。語は空白を含まず、上の文字種はこれらを含まない）、
  * 上の接頭辞・語、UUID・16 進値（`hasEmbeddedSecret` が語全体の検査で先に判定する）。したがって、検査が要るのは、末尾側の記号・接頭辞・語（の開始位置）までに始まる接尾辞だけ。
- * 規則を足したときは、この判定を見直す（`redaction-returned-verdict.test.ts` が、無作為な語で、省いた結果と省かない結果の一致を確かめる）。
+ * 規則を足したときは、この判定を見直す（`redaction-perf-equivalence.test.ts` が、無作為な語で、省いた結果と省かない結果の一致を確かめる）。
  */
 export function lastSuffixToScan(word: string): number {
   // 末尾側の「英数字と / . - _ だけ」の部分の手前（それ以外の文字の最後の位置）

@@ -44,21 +44,29 @@ function ratioOf(text: string, current: (text: string) => string, base: (text: s
   return { ratio: currentMs / Math.max(baseMs, 1), currentMs, baseMs };
 }
 
-/** 伸びを見る下限（ミリ秒）。これより短い時間は、共有ランナーの揺れが伸びより大きい（2 乗なら、この大きさの入力で数秒かかる）。 */
-const GROWTH_NOISE_MS = 250;
+/** 伸びを測るときに確保する合計時間（ミリ秒）。これより短い 1 回の時間は、同じ入力を繰り返して合計をこの時間以上にし、1 回あたりの時間で比べる（短い時間でも、4 倍の伸びを判定から外さない）。 */
+const GROWTH_MIN_TOTAL_MS = 250;
+/** 1 つの入力の繰り返しの上限（1 回が極端に短い入力で、測定が終わらなくならないように）。 */
+const GROWTH_MAX_REPS = 200;
 
 /**
- * 半分の入力からの伸び。上限を超えたら、測り直して各サイズの最小値で判定する（CI の揺れで 1 回だけ遅い計測を、2 乗傾向としない）。
- * 全体の時間が `GROWTH_NOISE_MS` 以下なら、伸びは見ない（0 を返す）。
+ * 半分の入力からの伸び（全体 / 半分の 1 回あたりの時間）。すべての入力で伸びを判定する（時間が短いことを理由に省かない）。
+ * 半分の入力の 1 回が短いときは、合計が `GROWTH_MIN_TOTAL_MS` 以上になるまで同じ入力を繰り返し（半分・全体とも同じ回数）、1 回あたりの時間で比べる。
+ * 上限を超えたら、測り直して各サイズの最小値で判定する（CI の揺れで 1 回だけ遅い計測を、2 乗傾向としない）。
  */
 function growthOf(current: (text: string) => string, half: string, full: string): number {
-  let halfMs = minOf(2, () => current(half));
-  let fullMs = minOf(2, () => current(full));
-  for (let retry = 0; retry < 3 && fullMs > GROWTH_NOISE_MS && fullMs / Math.max(halfMs, 1) >= GROWTH_LIMIT; retry += 1) {
-    halfMs = Math.min(halfMs, minOf(3, () => current(half)));
-    fullMs = Math.min(fullMs, minOf(3, () => current(full)));
+  const reps = Math.min(GROWTH_MAX_REPS, Math.max(1, Math.ceil(GROWTH_MIN_TOTAL_MS / Math.max(timeOf(() => current(half)), 0.05))));
+  const perCall = (text: string): number =>
+    timeOf(() => {
+      for (let rep = 0; rep < reps; rep += 1) current(text);
+    }) / reps;
+  let halfMs = Math.min(perCall(half), perCall(half));
+  let fullMs = Math.min(perCall(full), perCall(full));
+  for (let retry = 0; retry < 3 && fullMs / Math.max(halfMs, 0.01) >= GROWTH_LIMIT; retry += 1) {
+    halfMs = Math.min(halfMs, perCall(half), perCall(half));
+    fullMs = Math.min(fullMs, perCall(full), perCall(full));
   }
-  return fullMs > GROWTH_NOISE_MS ? fullMs / Math.max(halfMs, 1) : 0;
+  return fullMs / Math.max(halfMs, 0.01);
 }
 
 const pad = (n: number): string => String(n).padStart(6, '0');

@@ -1,8 +1,11 @@
 /**
- * 【base の伏せ字処理（AO-027 独立レビュー R7 の親の裁定）】PR #60 マージ後の main（`0478823`）の `src/core/redaction/redact.ts` を、**改変せずに**写したもの
- * （この注釈を除く。`redactText` は固定点まで反復する base の伏せ字処理）。`redact.ts` の `redactText` は、**base の出力に AO-027 の処理をかけ、全体を固定点まで反復**する
+ * 【base の伏せ字処理（AO-027 独立レビュー R7 の親の裁定）】PR #60 マージ後の main（`0478823`）の `src/core/redaction/redact.ts` を写したもの（`redactText` は固定点まで反復する base の伏せ字処理）。
+ * AO-027 で置換した範囲を入力の座標で記録する処理（`legacyRedactTracked`）を足し、**AO-028（#62）で、出力を変えない最適化を加えた**
+ * （規則が要する文字がない入力での収集の省略・キー・値の走査の省略・割り当ての削減など。詳細は AO-004 §4.7「AO-028」。出力が `0478823` の元の処理と同じであることは、
+ * `tests/unit/redaction-perf-base.test.ts`〔`scripts/perf-base/` の写しとの比較〕・`redaction-perf-equivalence.test.ts`・`scripts/fuzz-redaction-vs-main.ts --same-as` で担保する）。
+ * 改変していない元の処理は `scripts/perf-base/` にある（性能の比較元）。`redact.ts` の `redactText` は、**base の出力に AO-027 の処理をかけ、全体を固定点まで反復**する
  * （`redactComposed`）。PR の出力は「base の最終出力を、さらに伏せたもの」になり、base に対する漏れは、固定点の反復を含めて構造上起きない。
- * このファイルは触らない（読みを直すときは `redact.ts` 側で直す）。
+ * 読みを直すときは `redact.ts` 側で直す（このファイルは base の挙動を保つ）。
  */
 
 /**

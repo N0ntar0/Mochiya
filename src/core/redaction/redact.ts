@@ -1177,7 +1177,7 @@ function isIfsCode(code: number): boolean {
 }
 
 /** 値を探すときに読み飛ばす空白（`GAP_CLASS` と同じ集合。LF・CR を含まない）。 */
-function isGapCode(code: number): boolean {
+export function isGapCode(code: number): boolean {
   if (code < 0x80) return code === 32 || code === 9 || code === 11 || code === 12;
   return (
     code === 0x85 ||
@@ -1335,9 +1335,10 @@ type WordReader = {
 const WORD_SCAN_BUDGET_FACTOR = 8;
 const WORD_SCAN_BUDGET_FLOOR = 4096;
 
-function createWordReader(text: string, facts: QuoteFacts): WordReader {
+function createWordReader(text: string, facts: QuoteFacts, initialBudget: number = WORD_SCAN_BUDGET_FACTOR * text.length + WORD_SCAN_BUDGET_FLOOR): WordReader {
   const n = text.length;
-  let budget = WORD_SCAN_BUDGET_FACTOR * n + WORD_SCAN_BUDGET_FLOOR;
+  // `initialBudget` は、費用の上限の境界の分岐を検査するための引数（既定は入力長の 8 倍 + 4096。公開の処理は既定のまま使う）
+  let budget = initialBudget;
   let enclosures: Int32Array | undefined;
   /** 位置 `pos` を囲む引用区画の閉じ引用符の位置（なければ -1）。 */
   const enclosureOf = (pos: number): number => (enclosures ??= quoteEnclosures(text))[pos] ?? -1;
@@ -1723,7 +1724,7 @@ function headerValueRange(text: string, nameStart: number, name: string, colonPa
 }
 
 /** 秘密キーの値の範囲を集める（値の終端から続ける走査と、値の先頭から続ける走査の両方）。 */
-function collectKeyValueRanges(text: string, ranges: SecretRange[], reader: WordReader, skipInertNested = true): void {
+function collectKeyValueRanges(text: string, ranges: SecretRange[], reader: WordReader, skipInertNested = true, report?: { replayed: boolean; charge: number; leftBefore: number }): void {
   // 同じキー名の判定（小文字化・正規化・部分一致）は、2 回の走査で使い回す。結果は呼出しの外に残さない
   const verdicts = new Map<string, boolean>();
   // 直前に判定した 2 つの語と同じ語（同じキーが並ぶ入力・`Basic` と `[REDACTED]` が交互に並ぶ入力）は、語を切り出さず、判定の表も引かない
@@ -1762,7 +1763,12 @@ function collectKeyValueRanges(text: string, ranges: SecretRange[], reader: Word
   if (!scanKeyValueRanges(text, ranges, reader, isSensitive, false, trace)) return;
   // 読んだ値のどれにも、値の先頭から続ける走査でだけ見つかる範囲がなく（`isInertValueRegion`）、読みの費用の上限（`reader` が走査の間で共有する）を使い切らない（読みの結果が変わらない）なら、
   // その走査は、同じ範囲を重ねて追加し、同じ位置の読みを同じ順に繰り返すだけ。走査せずに、同じ読みを呼んで（費用と読みの再利用の状態を同じにして）、同じ範囲（同じ順序・同じ内容の別のオブジェクト）を足す
+  if (report !== undefined) {
+    report.charge = trace.charge;
+    report.leftBefore = reader.budgetLeft();
+  }
   if (skipInertNested && trace.inert && reader.budgetLeft() > trace.charge) {
+    if (report !== undefined) report.replayed = true;
     for (const from of trace.reads) reader.read(from, 'key', 'end');
     const last = ranges.length;
     for (let k = first; k < last; k += 1) {
@@ -1776,12 +1782,22 @@ function collectKeyValueRanges(text: string, ranges: SecretRange[], reader: Word
 
 /**
  * 検査用（テストが使う）: キー・値の範囲を、`nested` の走査を省く最適化（`skipInertNested`）の有無で集める。省いても、範囲（同じ順序・同じ内容）と読みの費用の残りが変わらないことを確かめるために公開している。
+ * `initialBudget` は読みの費用の上限の初期値（境界の分岐の検査用。省略時は公開の処理と同じ）。`replayed` は、省く分岐を通ったか。`charge` / `leftBefore` は、その判定に使った値。
  */
-export function collectKeyValueRangesForCheck(text: string, skipInertNested: boolean): { ranges: Array<{ start: number; end: number; kind: string; closer: unknown; core: number | undefined; origin: number | undefined }>; budgetLeft: number } {
-  const reader = createWordReader(text, quoteFactsOf(text));
+export function collectKeyValueRangesForCheck(
+  text: string,
+  skipInertNested: boolean,
+  initialBudget?: number,
+): { ranges: Array<{ start: number; end: number; kind: string; closer: unknown; core: number | undefined; origin: number | undefined }>; budgetLeft: number; replayed: boolean; charge: number; leftBefore: number } {
+  const reader = createWordReader(text, quoteFactsOf(text), initialBudget);
   const ranges: SecretRange[] = [];
-  collectKeyValueRanges(text, ranges, reader, skipInertNested);
-  return { ranges: ranges.map((range) => ({ start: range.start, end: range.end, kind: range.kind, closer: range.closer, core: range.core, origin: range.origin })), budgetLeft: reader.budgetLeft() };
+  const report = { replayed: false, charge: 0, leftBefore: 0 };
+  collectKeyValueRanges(text, ranges, reader, skipInertNested, report);
+  return {
+    ranges: ranges.map((range) => ({ start: range.start, end: range.end, kind: range.kind, closer: range.closer, core: range.core, origin: range.origin })),
+    budgetLeft: reader.budgetLeft(),
+    ...report,
+  };
 }
 
 /** キーと値の区切り（`:` `=`）か。 */

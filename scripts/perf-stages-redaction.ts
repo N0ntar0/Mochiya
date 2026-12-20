@@ -8,13 +8,13 @@
  * - **AO-027 の収集（2 回目）**: `countAoRangesOutsideOriginLine(1 回目の出力)`（固定点の確認。1 回目の出力で再び走査する）
  * - **統合・置換**（二重に作られる範囲の統合、伏せ字の吸収、置換）: `redactTextPass(入力)` の時間から、base の全体（上の 2 つ）と AO-027 の収集（1 回目）を引いたもの
  * - **固定点の確認（2 回目以降の反復）**: `redactText(入力)` の時間から `redactTextPass(入力)` を引いたもの（base の出力と同じ文字列なら base は走らない）
- * - **接尾辞の検査**（返却境界）: 入力の語（空白で区切る。重複を除く）のうち 16 文字以上または記号を含むものに `hasEmbeddedSecret`（base の判定 + AO-027 の判定）を 1 回ずつ実行した時間（接尾辞を省かない場合も併記する）
+ * - **接尾辞の検査**（返却境界）: 入力の語（空白で区切る。重複を除く）のうち 16 文字以上または記号を含むものに `legacyHasEmbeddedSecret ∪ hasEmbeddedSecretBeyondBase`（base の判定 + AO-027 の判定）を 1 回ずつ実行した時間（接尾辞を省く判定の有無だけを切り替えた、同じ構成の 2 つを併記する）
  * 段階ごとの時間は互いに引き算で求めるので、小さい値は誤差を含む（合計は全体の時間とほぼ一致する）。
  *
  * 使い方: `node scripts/perf-stages-redaction.ts [--runs 5] [--only <名前に含まれる文字列>]`
  * 入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
  */
-import { hasEmbeddedSecret, hasEmbeddedSecretBeyondBase, redactReturnedText } from '../src/core/orchestrator/dag-runner.ts';
+import { hasEmbeddedSecretBeyondBase, redactReturnedText } from '../src/core/orchestrator/dag-runner.ts';
 import { legacyRedactTracked } from '../src/core/redaction/legacy-redact.ts';
 import { hasEmbeddedSecret as legacyHasEmbeddedSecret } from '../src/core/redaction/legacy-returned.ts';
 import { countAoRangesOutsideOriginLine, redactText, redactTextPass } from '../src/core/redaction/redact.ts';
@@ -73,12 +73,13 @@ for (const [name, text] of INPUTS) {
   const returnedMain = once(() => baseRedactReturnedText(text), slow);
   const returned = once(() => redactReturnedText(text), slow);
   const words = [...new Set(text.split(/\s+/))].filter((word) => word.length > 15 || /[^A-Za-z0-9]/.test(word));
-  const suffixMs = once(() => {
-    for (const word of words) legacyHasEmbeddedSecret(word) || hasEmbeddedSecretBeyondBase(word);
-  }, slow);
-  const suffixAllMs = once(() => {
-    for (const word of words) hasEmbeddedSecret(word, undefined, false);
-  }, slow);
+  // 接尾辞の検査の効果を分けて測る: 両方とも、同じ判定の構成（base の判定 ∪ AO-027 だけの判定）で、接尾辞を省く判定（`pruneInert`）の有無だけを切り替える
+  const verdictMs = (pruneInert: boolean): number =>
+    once(() => {
+      for (const word of words) legacyHasEmbeddedSecret(word, undefined, pruneInert) || hasEmbeddedSecretBeyondBase(word, pruneInert);
+    }, slow);
+  const suffixMs = verdictMs(true);
+  const suffixAllMs = verdictMs(false);
   console.log('redactReturnedText (base の元の処理 / 現行の全体):', fmt(returnedMain), '/', fmt(returned), 'ms');
   console.log(`  語の判定（接尾辞の検査を含む。${words.length} 語）  現行 ${fmt(suffixMs)} ms / 接尾辞をすべて検査する場合 ${fmt(suffixAllMs)} ms`);
 }

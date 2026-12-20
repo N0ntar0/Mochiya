@@ -19,7 +19,7 @@ import {
   unquotedAuthValueEnd,
 } from '../../src/core/redaction/legacy-redact.ts';
 import { hasEmbeddedSecret as legacyHasEmbeddedSecret, lastSuffixToScan } from '../../src/core/redaction/legacy-returned.ts';
-import { AUTH_SCHEME_WORD, collectKeyValueRangesForCheck, firstGreaterOrEqual, isSensitiveTextKey } from '../../src/core/redaction/redact.ts';
+import { AUTH_SCHEME_WORD, collectKeyValueRangesForCheck, firstGreaterOrEqual, isGapCode, isSensitiveTextKey } from '../../src/core/redaction/redact.ts';
 
 /** 再現できる乱数列（mulberry32）。 */
 function makeRng(seed: number): () => number {
@@ -70,13 +70,21 @@ describe('AO-028: 認証スキームの語の探索（schemeWordLengthAt）が�
     }
     return found;
   };
-  /** AO-027 の空白（`GAP_CLASS`）。正規表現と同じ集合であることを、この判定が確かめる。 */
-  const gapPattern = new RegExp(AUTH_SCHEME_WORD.source.slice(AUTH_SCHEME_WORD.source.indexOf(')(') + 2, -2));
-  const isAoGap = (code: number): boolean => gapPattern.test(String.fromCharCode(code));
+  /** AO-027 の空白の期待集合。`isGapCode`（本番の実装）とも `GAP_CLASS`（正規表現）とも別に、仕様の列挙から書いたもの: 半角スペース・タブ・垂直タブ・フォームフィード・U+0085・U+00A0・U+1680・U+180E・U+2000〜U+200D・U+2028・U+2029・U+202F・U+205F・U+2060・U+3000・U+FEFF。LF・CR は含まない。 */
+  const EXPECTED_GAP = new Set<number>([0x20, 0x09, 0x0b, 0x0c, 0x85, 0xa0, 0x1680, 0x180e, 0x2028, 0x2029, 0x202f, 0x205f, 0x2060, 0x3000, 0xfeff]);
+  for (let code = 0x2000; code <= 0x200d; code += 1) EXPECTED_GAP.add(code);
+  const isAoGap = isGapCode;
 
-  it('空白の判定（isGapCode 相当）は、全コード単位で GAP_CLASS と一致する', () => {
-    const gapFromRegex = new RegExp(`^${gapPattern.source}$`);
-    for (let code = 0; code <= 0xffff; code += 1) assert.equal(isAoGap(code), gapFromRegex.test(String.fromCharCode(code)), `U+${code.toString(16)}`);
+  it('空白の判定（本番の isGapCode）は、全 65,536 コード単位で、独立に書いた期待集合と一致する', () => {
+    for (let code = 0; code <= 0xffff; code += 1) assert.equal(isGapCode(code), EXPECTED_GAP.has(code), `U+${code.toString(16)}`);
+  });
+
+  it('空白の判定（本番の isGapCode）は、全 65,536 コード単位で、AUTH_SCHEME_WORD の空白の部分（GAP_CLASS）と一致する', () => {
+    // 正規表現の本体から、空白の文字クラス（`(bearer|basic|token)(` と `+)` の間）を取り出して、1 文字ずつ照合する
+    const source = AUTH_SCHEME_WORD.source;
+    const open = source.indexOf(')(') + 2;
+    const gapClass = new RegExp(`^${source.slice(open, source.lastIndexOf('+)'))}$`);
+    for (let code = 0; code <= 0xffff; code += 1) assert.equal(isGapCode(code), gapClass.test(String.fromCharCode(code)), `U+${code.toString(16)}`);
   });
 
   it('base の正規表現（空白は半角スペースとタブだけ）と、20 万件の無作為な入力で一致する', () => {
@@ -157,6 +165,9 @@ describe('AO-028: 秘密キーになりうる語の必要条件（mightBeSensiti
   });
 });
 
+/** 省く場合と省かない場合で一致を見る部分（範囲と読みの費用の残り。通った分岐の記録は除く）。 */
+const outcomeOf = (result: ReturnType<typeof collectKeyValueRangesForCheck>): { ranges: unknown; budgetLeft: number } => ({ ranges: result.ranges, budgetLeft: result.budgetLeft });
+
 describe('AO-028: キー・値の走査の「値の先頭から続ける走査」を省く最適化が、範囲を変えない', () => {
   const pieces = [
     'token', 'password', 'api_key', 'secret', 'Authorization', 'client_secret', 'x-token', 'pwd', 'tok', 'key', 'a', 'b', 'abc', '000123', 'value', 'null', '[REDACTED]',
@@ -185,7 +196,7 @@ describe('AO-028: キー・値の走査の「値の先頭から続ける走査�
       const full = collectKeyValueRangesForCheck(text, false);
       const skipped = collectKeyValueRangesForCheck(text, true);
       if (full.ranges.length > 0) skippable += 1;
-      assert.deepEqual(skipped, full, JSON.stringify(text));
+      assert.deepEqual(outcomeOf(skipped), outcomeOf(full), JSON.stringify(text));
     }
     assert.ok(skippable > 10_000, `範囲を持つ入力が十分にある（${skippable}）`);
   });
@@ -193,17 +204,44 @@ describe('AO-028: キー・値の走査の「値の先頭から続ける走査�
   it('値の中に秘密キーがある形（token=token=…）は、省かずに値の先頭から走査し直す', () => {
     for (const text of ['token=token=abc', 'token: password: abc', 'token="x" secret=abc', 'x=token=y']) {
       const full = collectKeyValueRangesForCheck(text, false);
-      assert.deepEqual(collectKeyValueRangesForCheck(text, true), full, text);
+      assert.deepEqual(outcomeOf(collectKeyValueRangesForCheck(text, true)), outcomeOf(full), text);
     }
     // 2 つ目のキーの値が、値の先頭から続ける走査でだけ見つかる
     assert.ok(collectKeyValueRangesForCheck('token=token=abc', true).ranges.length >= 2);
   });
 
-  it('読みの費用を使い切る入力では、省かずに同じ読みを行う（費用の残りが一致する）', () => {
-    // 引用区画を大量に読む入力。費用の上限（入力長の 8 倍 + 4096）に近づいても、省いた場合と省かない場合で結果が同じ
-    for (const text of ['password="' + 'a'.repeat(2000) + '" '.repeat(3000), 'pwd="a" '.repeat(5000), 'token=a\\"b '.repeat(3000)]) {
-      assert.deepEqual(collectKeyValueRangesForCheck(text, true), collectKeyValueRangesForCheck(text, false), text.slice(0, 40));
+  it('読みの費用の上限の境界（残りが、読みの費用の合計を下回る・同じ・上回る）で、通った分岐（省く / 省かない）と出力が、省かない場合（最適化の前）と一致する', () => {
+    const texts = [
+      'token=abcdef\n'.repeat(50),
+      'password="hello world" token=a\nsecret: xyz\n',
+      'pwd=a1 pwd=b2 pwd=c3 api_key=zz9',
+      'token="a b" tail\n'.repeat(20),
+    ];
+    let fallbackDiffers = 0;
+    for (const text of texts) {
+      // 既定の費用の上限での 1 回目の走査の消費と、読みの費用の合計（`charge`）を求める
+      const probe = collectKeyValueRangesForCheck(text, true);
+      assert.equal(probe.replayed, true, `既定の上限では省く分岐を通る: ${text.slice(0, 30)}`);
+      assert.ok(probe.charge > 0);
+      const defaultInitial = 8 * text.length + 4096;
+      const consumed = defaultInitial - probe.leftBefore;
+      // 1 回目の走査の後の残りを `left` にする初期値（1 回目の走査の消費は、上限に依らない）
+      for (const left of [1, Math.floor(probe.charge / 2), probe.charge - 1, probe.charge, probe.charge + 1, probe.charge + 2, probe.charge * 10]) {
+        const initial = consumed + left;
+        const skipped = collectKeyValueRangesForCheck(text, true, initial);
+        const full = collectKeyValueRangesForCheck(text, false, initial);
+        const label = `${JSON.stringify(text.slice(0, 30))} left=${left} charge=${probe.charge}`;
+        assert.equal(skipped.leftBefore, left, label);
+        // 残りが読みの費用の合計を上回るときだけ省く（同じ・下回るときは、省かずに走査する）
+        assert.equal(skipped.replayed, left > probe.charge, label);
+        assert.equal(full.replayed, false, label);
+        assert.deepEqual(skipped.ranges, full.ranges, label);
+        assert.equal(skipped.budgetLeft, full.budgetLeft, label);
+        // 費用の上限を使い切る側の分岐が実際に結果を変える（検査が空振りでない）
+        if (left <= probe.charge && JSON.stringify(full.ranges) !== JSON.stringify(probe.ranges)) fallbackDiffers += 1;
+      }
     }
+    assert.ok(fallbackDiffers > 0, '費用の上限を使い切る分岐が、範囲を変える入力が少なくとも 1 つある');
   });
 });
 

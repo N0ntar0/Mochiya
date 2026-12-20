@@ -24,7 +24,8 @@
 import { createHash } from 'node:crypto';
 import { formatSafeConfigIssues, safeConfigIssuesOf } from '../config/config-error.ts';
 import { isKnownZodIssueCode, safeIssuePath } from '../config/issue-path.ts';
-import { collectLegacyRanges } from './legacy-ranges.ts';
+import { legacyRedactTracked } from './legacy-redact.ts';
+import type { LegacyTrackedRange } from './legacy-redact.ts';
 
 const REDACTED = '[REDACTED]';
 
@@ -111,7 +112,7 @@ const GAP_CLASS = '[ \\t\\v\\f\\u0085\\u00a0\\u1680\\u180e\\u2000-\\u200d\\u2028
 const AUTH_SCHEME_WORD = new RegExp(`(bearer|basic|token)(${GAP_CLASS}+)`, 'gi');
 /**
  * 未引用の値が、改行で折り返された継続トークン（行末まで）を伴う場合の続き。スキーム・秘密キーの未引用の値に使う。
- * **独立した `key=value` の代入の行（`    name=KEEP`）は、継続行としない**（AO-027 独立レビュー R6。base main〔`legacy-ranges.ts`〕は取り込むが、この実装が base より長く読んだ値の後ろの行を、base より多く伏せない）。
+ * **独立した `key=value` の代入の行（`    name=KEEP`）は、継続行としない**（AO-027 独立レビュー R6。base main〔`legacy-redact.ts`〕は取り込むが、この実装が base より長く読んだ値の後ろの行を、base より多く伏せない）。
  * `dGVzdA==` のような折り返された base64 の末尾（`=` の直後が `=`）は、代入ではなく継続行。
  */
 const VALUE_CONTINUATION = /(?:\r?\n[ \t]+(?![A-Za-z_][A-Za-z0-9_.-]*=[^=\s])[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*/y;
@@ -618,6 +619,11 @@ function startsEscapeLetterKey(text: string, i: number, escEnd: number): boolean
 
 /** 範囲を追加する。値全体がすでに `[REDACTED]` なら（置換しても変わらないため）追加しない。 */
 function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core' | 'cont'>): void {
+  // 引用符で始まらない値の末尾の空の引用（`abc""` の `""`）は、秘密を含まないので伏せない（伏せ字の直後に空の引用が残る。`[REDACTED]` + 改行 + 語の行を、2 回目の適用が継続行として伏せない。R7 の M1）
+  const first = text.charCodeAt(start);
+  if (!plain && first !== 34 && first !== 39 && first !== 92) {
+    while (end - 2 > start && (text.charCodeAt(end - 1) === 34 || text.charCodeAt(end - 1) === 39) && text.charCodeAt(end - 2) === text.charCodeAt(end - 1) && text.charCodeAt(end - 3) !== 92) end -= 2;
+  }
   if (end < start || isFullyRedactedRange(text, start, end)) return;
   // 形の同じオブジェクトを作る（スプレッドで形が分かれると、数百万の範囲で遅い）
   ranges.push({ start, end, kind: plain ? 'plain' : 'mask', closer: extra?.closer, core: extra?.core, cont: extra?.cont });
@@ -816,60 +822,38 @@ function startsQuotedValue(text: string, start: number): boolean {
 }
 
 /**
- * 値 `text[start, end)` が、閉じた空でない引用区画（`abc"z"`・`"a"b`・`\"a\"`）を含まないか。折り返し継続行を取り込んでよい値の条件（AO-027 独立レビュー R6）。
- * 閉じた空でない引用区画を含む値は、base main が継続行を取り込まない（値の終端が引用符で終わる）ので、継続行を取り込まない（次の行を base main より多く伏せない）。
- * `secret":bearer token:""`（未引用の語に空の引用が続く）と、閉じない引用符（`ab"c`）を含む値は、継続行を取り込む（R1 の裁定）。線形時間（同じ種類の引用符は、次の 1 つまでを探す）。
+ * 値 `text[start, end)` が、この実装自身の折り返し継続行の延長（`createValueExtender` / `extendMergedContinuation`）の対象か（AO-027 独立レビュー R6・R7）。
+ * 継続行は、base main（`legacy-redact.ts`。範囲に常に含まれる）が、自分が読んだ値の後ろで取り込む。この実装が足すのは、**引用符を消費する形**の値の後ろだけ:
+ * - 閉じない引用符を含む値（`ab"c`。R1 の裁定）
+ * - `relaxed`（スキームの値が、秘密キーの値の中にあるとき。`secret":bearer token:""`。R1 の裁定）なら、空の引用（`token:""`）を含む値も
+ * 次のどれかの値には足さない（次の行を base main より多く伏せない）: 引用符のない値（`abc\ def`・`aa`）、空の引用だけの値（`abc""`。キーの外のスキーム・キーの値。R7 の M1）、
+ * 閉じた空でない引用区画を含む値（`abc"z"`・`"a"b`・`abc\"xy\"`）。256 文字を超える値には足さない（線形時間で答えるため）。
  */
-function hasOnlyEmptyQuotes(text: string, start: number, end: number): boolean {
-  let i = start;
-  while (i < end) {
-    const code = text.charCodeAt(i);
-    if (code !== 34 && code !== 39 && code !== 92) {
-      i += 1;
-      continue;
-    }
-    const bs = backslashRunEnd(text, i);
-    const quote = text.charCodeAt(bs);
-    if ((quote !== 34 && quote !== 39) || bs >= end) {
-      i = bs === i ? i + 1 : bs;
-      continue;
-    }
-    const open = text.slice(i, bs + 1);
-    const close = text.indexOf(open, bs + 1);
-    if (close === -1 || close + open.length > end) {
-      i = bs + 1;
-      continue;
-    }
-    if (close !== bs + 1) return false;
-    i = close + open.length;
-  }
-  return true;
-}
-
-/**
- * 値 `text[start, end)` が、この実装自身の折り返し継続行の延長（`createValueExtender` / `extendMergedContinuation`）の対象か（AO-027 独立レビュー R6）。
- * 継続行は、base main（`legacy-ranges.ts`。範囲に常に含まれる）が、自分が読んだ値の後ろで取り込む。この実装が足すのは、**引用符を消費する形**（`secret":bearer token:""` の
- * 未引用の語に空の引用が続く値・`ab"c` の閉じない引用符を含む値。R1 の裁定）の後ろだけで、次のどれかを含む値には足さない（次の行を base main より多く伏せない）:
- * - 引用符のない値（`abc\ def`・`aa`。base が自分の終端で取り込むか、取り込まない）
- * - 閉じた空でない引用区画（`abc"z"`・`"a"b`・`abc\"xy\"`。base は値が引用符で終わるので取り込まない）
- * 256 文字を超える値には足さない（線形時間で答えるため。base の範囲が取り込む）。
- */
-function allowsOwnContinuation(text: string, start: number, end: number): boolean {
+function allowsOwnContinuation(text: string, start: number, end: number, relaxed: boolean): boolean {
   if (end - start > DIRECT_SCAN_LIMIT) return false;
+  let doubles = 0;
+  let singles = 0;
   let lastDouble = -1;
   let lastSingle = -1;
-  let hasQuote = false;
   for (let i = start; i < end; i += 1) {
     const code = text.charCodeAt(i);
-    if (code !== 34 && code !== 39) continue;
-    hasQuote = true;
+    if ((code !== 34 && code !== 39) || (i > 0 && text.charCodeAt(i - 1) === 92)) continue;
+    if (code === 34) doubles += 1;
+    else singles += 1;
     const last = code === 34 ? lastDouble : lastSingle;
-    // 間が 1 文字以上の、同じ種類の引用符の隣り合う 2 つ（エスケープした引用符も数える）は、閉じた空でない引用区画
+    // 間が 1 文字以上の、同じ種類の引用符の隣り合う 2 つは、閉じた空でない引用区画
     if (last !== -1 && i - last > 1) return false;
     if (code === 34) lastDouble = i;
     else lastSingle = i;
   }
-  return hasQuote;
+  return doubles % 2 === 1 || singles % 2 === 1 || (relaxed && doubles + singles > 0);
+}
+
+/** スキームの語（`start`）の直前が、秘密キーの区切り（`:` `=`）か（空白を挟んでよい）。 */
+function followsKeySeparator(text: string, start: number): boolean {
+  let k = start - 1;
+  while (k >= 0 && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k -= 1;
+  return k >= 0 && isKeySeparator(text.charCodeAt(k));
 }
 
 /** 継続行の判定で、範囲の中を直接見る値の長さの上限（これを超える値には、この実装の継続行の延長を足さない）。 */
@@ -879,16 +863,16 @@ const DIRECT_SCAN_LIMIT = 256;
  * 値の範囲の `SecretRange.cont`。統合後の範囲の終端で継続行を取り込むのは、範囲が行末で終わるときだけなので、行末で終わらない範囲は判定しない（未指定）。
  * 引用符で始まる値と、閉じた空でない引用区画を含む値は、取り込まない（`false`）。
  */
-function continuationFlag(text: string, extend: ValueExtender, start: number, end: number): false | undefined {
+function continuationFlag(text: string, extend: ValueExtender, start: number, end: number, relaxed = false): false | undefined {
   const next = text.charCodeAt(end);
   if (next !== 10 && next !== 13) return undefined;
-  return startsQuotedValue(text, start) || !extend.allows(start, end) ? false : undefined;
+  return startsQuotedValue(text, start) || !extend.allows(start, end, relaxed) ? false : undefined;
 }
 
 /** 値 `[start, end)` を、伏せたあとに残る断片が出ない終端まで広げる関数（`createValueExtender`）。 */
-type ValueExtender = ((start: number, end: number) => number) & {
+type ValueExtender = ((start: number, end: number, relaxed?: boolean) => number) & {
   /** 値の範囲が、統合後の範囲の終端で折り返し継続行を取り込んでよいか（`SecretRange.cont`）。 */
-  allows: (start: number, end: number) => boolean;
+  allows: (start: number, end: number, relaxed?: boolean) => boolean;
 };
 
 
@@ -898,13 +882,13 @@ type ValueExtender = ((start: number, end: number) => number) & {
  * - 値が引用符（`"` / `'`）で始まり、同じ引用符で終わるとき: そのまま（引用符を保って伏せる）
  * - 引用符を消費する形の未引用の値（`secret":bearer token:""` の空の引用・`ab"c` の閉じない引用符。`allowsOwnContinuation`）: 折り返された継続行まで含める（AO-027 独立レビュー R1 の裁定）。
  *   継続行の連なりの途中の行末から読んでも終端は同じなので、同じ連なりを何度も読まない（継続行が長く続く入力で、キーごとに連なりの終わりまで読み直して 2 乗時間になるのを避ける）
- * - それ以外の値（引用符のない値・閉じた空でない引用区画を含む値・伏せ字だけの値）: 足さない。継続行は、base main の範囲（`legacy-ranges.ts`。範囲に常に含まれる）が、base の読みの終端で取り込む。
+ * - それ以外の値（引用符のない値・閉じた空でない引用区画を含む値・伏せ字だけの値）: 足さない。継続行は、base main の処理（`legacy-redact.ts`。その最終出力が伏せる範囲に常に含まれる）が、base の読みの終端で取り込む。
  *   独立した `key=value` の代入の行は、継続行としない（`VALUE_CONTINUATION`）
  */
 function createValueExtender(text: string): ValueExtender {
   let chainFrom = -1;
   let chainTo = -1;
-  const extend = (start: number, end: number): number => {
+  const extend = (start: number, end: number, relaxed = false): number => {
     const first = text.charCodeAt(start);
     // 引用符で始まり、同じ引用符で終わる値はそのまま。引用区画に未引用の語が続いて終わる値（`"a"x`）は、閉じた空でない引用区画を含むので、継続行を取り込まない（下の判定）
     if ((first === 34 || first === 39) && text.charCodeAt(end - 1) === first) return end;
@@ -913,7 +897,7 @@ function createValueExtender(text: string): ValueExtender {
     const next = text.charCodeAt(end);
     if ((next === 10 || next === 13) && end >= chainFrom && end <= chainTo) return chainTo;
     // 閉じた空でない引用区画を含む値は、継続行を取り込まない（base main と同じ。独立レビュー R6）。継続行が続く可能性があるときだけ判定する（線形）
-    if ((next === 10 || next === 13) && !allowsOwnContinuation(text, start, end)) return end;
+    if ((next === 10 || next === 13) && !allowsOwnContinuation(text, start, end, relaxed)) return end;
     const to = extendWithContinuation(text, end);
     if (to > end) {
       chainFrom = end;
@@ -921,7 +905,7 @@ function createValueExtender(text: string): ValueExtender {
     }
     return to;
   };
-  return Object.assign(extend, { allows: (start: number, end: number): boolean => allowsOwnContinuation(text, start, end) });
+  return Object.assign(extend, { allows: (start: number, end: number, relaxed = false): boolean => allowsOwnContinuation(text, start, end, relaxed) });
 }
 
 /**
@@ -943,6 +927,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
   /** 値 `[valueStart, valueEnd)` を範囲に追加し、走査を再開する位置を返す。 */
   const take = (valueStart: number, valueEnd: number): number => {
     tookAny = true;
+    // 継続行の延長（R1 の裁定）は、空白を含み引用符を消費する形の値（`secret":bearer token:""`）だけ（`allowsOwnContinuation`）。それ以外の継続行は、base の範囲が取り込む（R7 の M1）
     const end = extend(valueStart, valueEnd);
     pushRange(ranges, text, valueStart, end, false, { closer: leadingCloser(text, valueStart, startsQuotedValue(text, valueStart) ? leadingEndOfRead : -1), core: coreEndOfRead === -1 ? undefined : coreEndOfRead, cont: continuationFlag(text, extend, valueStart, end) });
     if (!nested) return end;
@@ -1405,6 +1390,19 @@ type WordReader = {
 const WORD_SCAN_BUDGET_FACTOR = 8;
 const WORD_SCAN_BUDGET_FLOOR = 4096;
 
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/** `[from, to)` に改行（LF・CR）があるか。 */
+function hasLineBreakBetween(text: string, from: number, to: number): boolean {
+  for (let i = from; i < to; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 10 || code === 13) return true;
+  }
+  return false;
+}
+
 function createWordReader(text: string, facts: QuoteFacts): WordReader {
   const n = text.length;
   let budget = WORD_SCAN_BUDGET_FACTOR * n + WORD_SCAN_BUDGET_FLOOR;
@@ -1501,6 +1499,8 @@ function createWordReader(text: string, facts: QuoteFacts): WordReader {
       // 値が引用区画の中から始まるとき（キー・スキーム・閉じ引用符の後ろの語）、確定した区画の閉じ引用符を越えて、次の行の引用符と対になる区画は読まない（`args="--password=don't"` + 改行 + `name='KEEP'`。先頭の区画を除く）
       // スキームの値は、区画と別の種類の引用符（`"` の中の `'`）だけを対象にする（同じ種類の引用符は、区画の閉じにも開きにも読める。`Cookie:"""Bearer\tZQ\""` + 改行 + `dZQ"` の PR #60 の持ち越しの入力を、従来どおり読む）
       if (quotedEnd > limit && limit !== -1 && !leading && (mode !== 'scheme' || text.charCodeAt(quoteAt) !== text.charCodeAt(limit))) quotedEnd = -1;
+      // 語の内部のアポストロフィ（`don't`・`it's`。英字 + `'` + 英字）が、行をまたぐ引用の開き（次の行の `'` と対になる）になる区画は読まない（次の行を値にしない。独立レビュー R7 の M2）
+      if (quotedEnd !== -1 && !leading && quoteAt === i && text.charCodeAt(quoteAt) === 39 && isAsciiLetter(text.charCodeAt(quoteAt - 1)) && isAsciiLetter(text.charCodeAt(quoteAt + 1)) && hasLineBreakBetween(text, quoteAt, quotedEnd)) quotedEnd = -1;
       if (quotedEnd !== -1) {
         result.segments = true;
         result.spans.push(spanStart, quotedEnd);
@@ -1878,7 +1878,7 @@ function collectAuthSchemeRanges(text: string, ranges: SecretRange[], extend: Va
       const end = reader.read(valueStart, 'scheme', 'end');
       leadingEnd = reader.leadingEnd;
       coreEnd = reader.coreEnd;
-      if (end > valueStart && (end - valueStart >= 3 || startsQuotedValue(text, valueStart) || hasWordChar(text, valueStart, end))) valueEnd = extend(valueStart, end);
+      if (end > valueStart && (end - valueStart >= 3 || startsQuotedValue(text, valueStart) || hasWordChar(text, valueStart, end))) valueEnd = extend(valueStart, end, followsKeySeparator(text, m.index));
     }
     const closer = valueEnd === -1 ? undefined : leadingCloser(text, valueStart, leadingEnd);
     matches.push({ index: m.index, valueStart, valueEnd, covered: false, closer, core: coreEnd === -1 ? undefined : coreEnd });
@@ -1889,7 +1889,7 @@ function collectAuthSchemeRanges(text: string, ranges: SecretRange[], extend: Va
     const next = matches[k + 1];
     const valueIsCoveredScheme = next !== undefined && next.index === cur.valueStart && next.covered;
     cur.covered = valueIsCoveredScheme || cur.valueEnd !== -1;
-    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer, core: cur.core, cont: continuationFlag(text, extend, cur.valueStart, cur.valueEnd) });
+    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer, core: cur.core, cont: continuationFlag(text, extend, cur.valueStart, cur.valueEnd, followsKeySeparator(text, cur.index)) });
   }
 }
 
@@ -2122,140 +2122,99 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
   return added.length === 0 ? base : [...base, ...added];
 }
 
-/** 継続行の判定で、範囲の終端から遡る長さの上限（長い範囲で、範囲ごとに先頭まで走査して 2 乗時間にならない）。 */
-const CONTINUATION_TAIL_WINDOW = 1024;
-/** 折り返された継続行の 1 行（先頭の空白 + 継続トークン）。 */
-const CONTINUATION_LINE = /^[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*\r?$/;
-/** 独立した `key=value` の代入の行（`    name=KEEP`）。 */
-const ASSIGNMENT_LINE = /^[ \t]+[A-Za-z_][A-Za-z0-9_.-]*=[^=\s]/;
-
-/**
- * base の値の範囲（`mask`。値が伏せ字だけのもの）の終端のうち、独立した `key=value` の代入の行を継続行として取り込んだ部分を除いた終端。base の継続行の延長は、`name=KEEP` のような別の代入も取り込むが、
- * この実装が base より長く伏せた値（`abc"z"` → `[REDACTED]`）の後ろの行を、2 回目の適用で base が取り込むのを防ぐため（AO-027 独立レビュー R6 の M1）、範囲の終端が継続行の連なりで終わるとき、最初の代入の行の手前で切る。
- * それ以外の範囲（ヘッダー・Cookie の折り返し等）と、継続行でない終端は、そのまま。
- */
-function legacyRangeEnd(text: string, start: number, end: number, kind: RangeKind): number {
-  // 値が伏せ字だけ（`[REDACTED]`）の範囲に限る: 前の適用の出力（この実装が base より長く伏せた値の跡）を、2 回目に base が継続行ごと伏せないため。値のある入力（`password=abc` + 改行 + `name=KEEP`）は、base と同じく取り込む
-  if (kind !== 'mask' || end <= start || !text.startsWith(REDACTED, start)) return end;
-  const lo = Math.max(start, end - CONTINUATION_TAIL_WINDOW);
-  // 終端から遡って、継続行の連なり（`\n` + 空白 + トークン）の先頭の改行を探す
-  let chainFirst = -1;
-  let lineEnd = end;
-  for (;;) {
-    let ls = lineEnd - 1;
-    while (ls >= lo && text.charCodeAt(ls) !== 10) ls -= 1;
-    if (ls < lo || !CONTINUATION_LINE.test(text.slice(ls + 1, lineEnd))) break;
-    chainFirst = ls;
-    lineEnd = text.charCodeAt(ls - 1) === 13 ? ls - 1 : ls;
-  }
-  if (chainFirst === -1) return end;
-  // 連なりを先頭から見て、最初の代入の行の手前（改行の手前）で切る
-  let cut = chainFirst;
-  while (cut < end) {
-    let next = cut + 1;
-    while (next < end && text.charCodeAt(next) !== 10) next += 1;
-    if (ASSIGNMENT_LINE.test(text.slice(cut + 1, next))) return text.charCodeAt(cut - 1) === 13 ? cut - 1 : cut;
-    cut = next;
-  }
-  return end;
-}
-
-/** この実装が base に足す JWT のヘッダー（JSON 空白を挟む `eyA` / `ewk` / `ewo` / `ew0`）の先頭。入力にこれがなければ、JWT は base の範囲だけで足りる。 */
+/** この実装が base に足す JWT のヘッダー（JSON 空白を挟む `eyA` / `ewk` / `ewo` / `ew0`）の先頭。入力にこれがなければ、JWT は base の処理だけで足りる。 */
 const JWT_WHITESPACE_PREFIX = /eyA|ew[ko0]/;
 
 /**
  * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
  * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
  */
-function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector): string {
+function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, baseRanges: readonly LegacyTrackedRange[] = []): string {
   const facts = quoteFactsOf(text);
   const ranges: SecretRange[] = [];
-  // base main と同じコードの規則（URL 認証情報・ヘッダー行・既知のトークン〔JWT を除く〕・メールアドレス・識別子）は、`legacy-ranges.ts` の範囲に常に含まれるので、ここでは集めない（二重に走査しない）
+  // base main と同じコードの規則（URL 認証情報・ヘッダー行・既知のトークン〔JWT を除く〕・メールアドレス・識別子）は、`legacy-redact.ts` の範囲に常に含まれるので、ここでは集めない（二重に走査しない）
   const extend = createValueExtender(text);
   const reader = createWordReader(text, facts);
   collectAuthHeaderRanges(text, facts, ranges);
   collectAuthSchemeRanges(text, ranges, extend, reader);
   const conditional: ConditionalRange[] = [];
   collectCookieRanges(text, facts, ranges, conditional);
-  // コマンドライン引数（`--key value`）の値の読みは、AO-029（#64）まで base main のまま（`legacy-ranges.ts` の範囲に含まれる）。`--key=value` は、秘密キーの `=` 代入として読む
+  // コマンドライン引数（`--key value`）の値の読みは、AO-029（#64）まで base main のまま（`legacy-redact.ts` の範囲に含まれる）。`--key=value` は、秘密キーの `=` 代入として読む
   collectKeyValueRanges(text, ranges, extend, reader);
   // 既知のトークンは JWT（ヘッダーの JSON 空白を AO-027 で足した）だけ。ほかの形式は base の範囲に含まれる
   if (JWT_WHITESPACE_PREFIX.test(text)) collectJwtRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts, reader);
   collectHomeRanges(text, settled);
-  // base main（`0478823`）の範囲を、常に含める（AO-027 独立レビュー R6 の親の裁定。構造的な後退防止）。base の範囲は、継続行の延長を足さない（base が自分の読みで決めた終端）
-  const legacy = collectLegacyRanges(text, facts);
-  // base の統合結果（返却境界の追加の範囲に渡す）は、末尾を調整する前に求める
-  const legacyCovered = collectExtra !== undefined ? legacy.covered() : [];
-  for (const range of legacy.ranges) {
-    const end = legacyRangeEnd(text, range.start, range.end, range.kind);
-    if (end <= range.start) continue;
-    range.end = end;
-    range.cont = false;
-    settled.push(range);
-  }
+  // base main が（固定点の反復を含めて）伏せる範囲（入力の座標）を、常に含める（`redactComposed`）
+  for (const range of baseRanges) settled.push({ start: range.start, end: range.end, kind: range.kind, cont: false });
   if (collectExtra !== undefined) {
-    // 呼び出し元が原文の上で決めた範囲は、ほかの範囲と同じく統合してから置換する（先に置換すると値の文法が変わる）。
-    // 追加の範囲は、この実装の範囲の統合結果に対するものと、base の範囲の統合結果に対するもの（base の返却境界が決める範囲）の和集合
+    // 呼び出し元が原文の上で決めた範囲は、ほかの範囲と同じく統合してから置換する（先に置換すると値の文法が変わる）
     const covered: number[] = [];
     for (const range of mergeSecretRanges(settled)) covered.push(range.start, range.end);
-    for (const coveredBy of [covered, legacyCovered]) {
-      const extra = collectExtra(text, coveredBy);
-      for (let k = 0; k + 1 < extra.length; k += 2) settled.push({ start: extra[k]!, end: extra[k + 1]!, kind: 'word' });
-    }
+    const extra = collectExtra(text, covered);
+    for (let k = 0; k + 1 < extra.length; k += 2) settled.push({ start: extra[k]!, end: extra[k + 1]!, kind: 'word' });
   }
   return applySecretRanges(text, settled);
 }
 
-/**
- * 1 回分の伏せ字化。範囲を原文から集めて統合するため、置換の結果が次の入力として別の文脈になる形（値を伏せたあとに残る引用符・コロン・同じ行の続き）では、
- * 出力に再適用すると変わることがある。通常は `redactText`（固定点まで繰り返す）を使う。固定点に達するまでの回数を測る検証用に公開している。
- */
-export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector): string {
-  let out = text;
+/** base の処理（固定点まで反復する）を、置換した範囲を入力の座標で記録しながら行う関数（`legacyRedactTracked` / `legacyRedactReturnedTracked`）。 */
+export type BaseTracker = (text: string) => { output: string; ranges: readonly LegacyTrackedRange[] };
 
-  out = out.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
-  out = redactSecretRanges(out, collectExtra);
-
-  return out;
-}
-
-/** 固定点に達するまで `redactTextPass` を変更ありで繰り返す回数の上限（実際の入力では 2〜3 回で収束する。上限は無限ループの保険）。 */
+/** 固定点に達するまで 1 回分の処理を、結果を変える適用で繰り返す回数の上限（実際の入力では 2〜3 回で収束する。上限は無限ループの保険）。 */
 const MAX_REDACTION_PASSES = 8;
 
 /**
- * 固定点（もう一度適用しても変わらない文字列）まで `redactTextPass` を繰り返す。結果を変える適用は `maxPasses` 回まで許し、その後の検査でも変わるなら、
- * 未収束の結果（後続の規則で分断された伏せ字・値の断片が残りうる）は返さず、全文を `[REDACTED]` にする（安全側。`[REDACTED]` 自体は固定点）。
- * 上限に達する分岐を検査するため、上限を引数にして公開している。通常は `redactText` を使う。
+ * AO-027 の規則による 1 回分の伏せ字化。`baseRanges` は、base の処理が（固定点の反復を含めて）伏せる範囲（`text` の座標）で、AO-027 の範囲と**統合してから**一括で置換する。
  */
-export function redactTextWithPassLimit(text: string, maxPasses: number, collectExtra?: ExtraRangeCollector): string {
+function composedPass(text: string, base: BaseTracker | undefined, baseKnownFixed: string | undefined, collectExtra: ExtraRangeCollector | undefined): { next: string; baseOutput: string | undefined } {
+  const withoutPem = text.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
+  // `withoutPem` が base の固定点そのもの（前の回の base の出力）なら、base は何も変えないので、再び実行しない
+  if (base === undefined || withoutPem === baseKnownFixed) return { next: redactSecretRanges(withoutPem, collectExtra), baseOutput: baseKnownFixed };
+  const tracked = base(withoutPem);
+  return { next: redactSecretRanges(withoutPem, collectExtra, tracked.ranges), baseOutput: tracked.output };
+}
+
+/**
+ * **base の処理が伏せる範囲（入力の座標。固定点の反復を含む）と AO-027 の範囲を統合して置換し、全体を固定点まで反復する**（AO-027 独立レビュー R7 の親の裁定）。
+ * `base` は、base main（`0478823`）の伏せ字処理（`legacy-redact.ts`）または base の返却境界の処理（`legacy-returned.ts`）。範囲は、base が固定点まで反復する間の各回の範囲を、入力の座標へ戻したもの。
+ * 結果は、base の最終出力が伏せる断片をすべて含むので、base が（固定点の反復を含めて）伏せる断片を、この実装が残す後退は、構造上起こらない。
+ * AO-027 の範囲は、base の出力ではなく**原文**から集める（base の部分的な伏せ字に、引用区画の対応づけを壊されない）。
+ * 結果を変える適用は `maxPasses` 回まで許し、その後の検査でも変わるなら（収束しないなら）、全文を `[REDACTED]` にする（安全側。`[REDACTED]` 自体は固定点）。
+ */
+export function redactComposed(text: string, base: BaseTracker, collectExtra?: ExtraRangeCollector, maxPasses: number = MAX_REDACTION_PASSES): string {
   let current = text;
+  let baseOutput: string | undefined;
   for (let changes = 0; ; changes += 1) {
-    const next = redactTextPass(current, collectExtra);
-    if (next === current) return current;
+    const pass = composedPass(current, base, baseOutput, collectExtra);
+    baseOutput = pass.baseOutput;
+    if (pass.next === current) return current;
     if (changes >= maxPasses) return REDACTED;
-    current = next;
+    current = pass.next;
   }
+}
+
+/** 1 回分（`redactText` はこれを固定点まで繰り返す）: base の範囲と AO-027 の範囲の統合による置換。 */
+export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector): string {
+  return redactComposedPass(text, (t) => legacyRedactTracked(t), collectExtra);
+}
+
+/** `redactComposed` の 1 回分（固定点まで反復しない）。 */
+export function redactComposedPass(text: string, base: BaseTracker, collectExtra?: ExtraRangeCollector): string {
+  return composedPass(text, base, undefined, collectExtra).next;
+}
+
+/** 上限（`maxPasses`）を引数にして公開している（上限に達する分岐の検査用）。通常は `redactText` を使う。 */
+export function redactTextWithPassLimit(text: string, maxPasses: number, collectExtra?: ExtraRangeCollector): string {
+  return redactComposed(text, (t) => legacyRedactTracked(t), collectExtra, maxPasses);
 }
 
 /**
  * 自由文から秘密値・個人情報を伏せる。冪等。
- * 範囲の統合で値の一部だけが残る形（引用符が消えて、直後のコロンや同じ行の続きが新たに値の一部になる等）でも、結果が固定点
- * （もう一度適用しても変わらない文字列）になるまで繰り返す。伏せる範囲は増える方向にしか変わらない。
- * 上限（`MAX_REDACTION_PASSES`）までに収束しない入力は、全文を `[REDACTED]` にする（`redactTextWithPassLimit`）。
+ * base main の伏せ字処理（固定点まで反復）が伏せる範囲と、AO-027 の処理（値の文法）の範囲を統合して置換し、全体を固定点（もう一度適用しても変わらない文字列）まで繰り返す（`redactComposed`）。
+ * 上限（`MAX_REDACTION_PASSES`）までに収束しない入力は、全文を `[REDACTED]` にする。
  */
 export function redactText(text: string): string {
   return redactTextWithPassLimit(text, MAX_REDACTION_PASSES);
-}
-
-/**
- * `redactText` に、呼び出し元が決める追加の範囲を加えたもの（返却境界が、語ごと伏せる語を指定するために使う。AO-026 R7-1）。
- * `collectExtra` は、各回の入力文字列を受け取り、その文字列の上で伏せる範囲を `[開始, 終了)` の組を平らに並べた配列（`[s0, e0, s1, e1, …]`）で返す。
- * 追加の範囲は共通の規則の範囲と同じ原文から集めて統合し、一括で置換する。共通の規則より先に語を置換してはいけない
- * （`token:` だけが先に伏せられて値の `one two` が残る等、値の文法が変わるため）。固定点の繰り返しと上限での全文伏せは `redactText` と同じ。
- */
-export function redactTextWithExtraRanges(text: string, collectExtra: ExtraRangeCollector): string {
-  return redactTextWithPassLimit(text, MAX_REDACTION_PASSES, collectExtra);
 }
 
 // ---------------------------------------------------------------------------

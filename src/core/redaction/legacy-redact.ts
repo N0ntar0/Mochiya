@@ -1,8 +1,8 @@
 /**
- * 【base の範囲収集（AO-027 独立レビュー R6 の親の裁定）】PR #60 マージ後の main（`0478823`）の `src/core/redaction/redact.ts` から、置換前に原文から範囲を集める部分
- * （値の規則・トークン・メール・URL 認証情報・ホームパス・識別子・`settleRanges` の後処理）を、**改変せずに**写したもの。
- * `redact.ts` の `redactTextPass` は、**base の範囲 ∪ AO-027 の範囲**を統合してから置換する。これにより、「base が 1 回目で伏せる断片を、AO-027 の読みが残す」後退は、構造上起こらない。
- * このファイルは、`collectLegacyRanges` を除き、`0478823` と同じ内容にしておく（読みを直すときは `redact.ts` 側で直す。ここは触らない）。
+ * 【base の伏せ字処理（AO-027 独立レビュー R7 の親の裁定）】PR #60 マージ後の main（`0478823`）の `src/core/redaction/redact.ts` を、**改変せずに**写したもの
+ * （この注釈を除く。`redactText` は固定点まで反復する base の伏せ字処理）。`redact.ts` の `redactText` は、**base の出力に AO-027 の処理をかけ、全体を固定点まで反復**する
+ * （`redactComposed`）。PR の出力は「base の最終出力を、さらに伏せたもの」になり、base に対する漏れは、固定点の反復を含めて構造上起きない。
+ * このファイルは触らない（読みを直すときは `redact.ts` 側で直す）。
  */
 
 /**
@@ -1461,16 +1461,12 @@ function settleRanges(text: string, base: SecretRange[], conditional: Conditiona
   return added.length === 0 ? base : [...base, ...added];
 }
 
-/** base の範囲（統合前）。`kind` は `redact.ts` の `RangeKind` と同じ。`cont` は `redact.ts` が加える印（継続行の延長を足さない）。 */
-export type LegacyRange = { start: number; end: number; kind: 'plain' | 'mask' | 'home' | 'jwt' | 'api-key' | 'email' | 'uuid' | 'hex' | 'word'; cont?: boolean };
-
 /**
- * base main の 1 回分の範囲収集（`redactSecretRanges` の置換の手前まで）。`ranges` は、`settleRanges` の後処理・メール・ホームパス・識別子の範囲を含む（呼び出し側が末尾を調整して使ってよい）。
- * `covered()` は、統合した範囲の `[開始, 終了)` を平らに並べたもの（返却境界の `collectExtra` に渡す。base の返却境界の追加の範囲を、base の `covered` で求めるため。必要なときだけ計算する）。
+ * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
+ * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
  */
-export function collectLegacyRanges(text: string, sharedFacts?: QuoteFacts): { ranges: LegacyRange[]; covered: () => number[] } {
-  // `sharedFacts` は、`redact.ts` の引用符の事実（`lastUnescapedDouble` / `lastUnescapedSingle` / `lastBackslashedQuote` は、このファイルの `quoteFactsOf` と同じ値。上位の型）。同じ入力を二重に走査しないために渡す
-  const facts = sharedFacts ?? quoteFactsOf(text);
+function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector): string {
+  const facts = quoteFactsOf(text);
   const ranges: SecretRange[] = [];
   const userinfoAts = new Set<number>();
   const extend = createValueExtender(text);
@@ -1487,10 +1483,331 @@ export function collectLegacyRanges(text: string, sharedFacts?: QuoteFacts): { r
   collectEmailRanges(text, settled, userinfoAts);
   collectHomeRanges(text, settled);
   collectIdentifierRanges(text, settled);
-  const covered = (): number[] => {
-    const flat: number[] = [];
-    for (const range of mergeSecretRanges(settled.map((r) => ({ ...r })))) flat.push(range.start, range.end);
-    return flat;
+  if (collectExtra !== undefined) {
+    // 呼び出し元が原文の上で決めた範囲は、ほかの範囲と同じく統合してから置換する（先に置換すると値の文法が変わる）
+    const covered: number[] = [];
+    for (const range of mergeSecretRanges(settled)) covered.push(range.start, range.end);
+    const extra = collectExtra(text, covered);
+    for (let k = 0; k + 1 < extra.length; k += 2) settled.push({ start: extra[k]!, end: extra[k + 1]!, kind: 'word' });
+  }
+  return applySecretRanges(text, settled);
+}
+
+/**
+ * 1 回分の伏せ字化。範囲を原文から集めて統合するため、置換の結果が次の入力として別の文脈になる形（値を伏せたあとに残る引用符・コロン・同じ行の続き）では、
+ * 出力に再適用すると変わることがある。通常は `redactText`（固定点まで繰り返す）を使う。固定点に達するまでの回数を測る検証用に公開している。
+ */
+export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector): string {
+  let out = text;
+
+  out = out.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
+  out = redactSecretRanges(out, collectExtra);
+
+  return out;
+}
+
+/** 固定点に達するまで `redactTextPass` を変更ありで繰り返す回数の上限（実際の入力では 2〜3 回で収束する。上限は無限ループの保険）。 */
+const MAX_REDACTION_PASSES = 8;
+
+/**
+ * 固定点（もう一度適用しても変わらない文字列）まで `redactTextPass` を繰り返す。結果を変える適用は `maxPasses` 回まで許し、その後の検査でも変わるなら、
+ * 未収束の結果（後続の規則で分断された伏せ字・値の断片が残りうる）は返さず、全文を `[REDACTED]` にする（安全側。`[REDACTED]` 自体は固定点）。
+ * 上限に達する分岐を検査するため、上限を引数にして公開している。通常は `redactText` を使う。
+ */
+export function redactTextWithPassLimit(text: string, maxPasses: number, collectExtra?: ExtraRangeCollector): string {
+  let current = text;
+  for (let changes = 0; ; changes += 1) {
+    const next = redactTextPass(current, collectExtra);
+    if (next === current) return current;
+    if (changes >= maxPasses) return REDACTED;
+    current = next;
+  }
+}
+
+/**
+ * 自由文から秘密値・個人情報を伏せる。冪等。
+ * 範囲の統合で値の一部だけが残る形（引用符が消えて、直後のコロンや同じ行の続きが新たに値の一部になる等）でも、結果が固定点
+ * （もう一度適用しても変わらない文字列）になるまで繰り返す。伏せる範囲は増える方向にしか変わらない。
+ * 上限（`MAX_REDACTION_PASSES`）までに収束しない入力は、全文を `[REDACTED]` にする（`redactTextWithPassLimit`）。
+ */
+export function redactText(text: string): string {
+  return redactTextWithPassLimit(text, MAX_REDACTION_PASSES);
+}
+
+/**
+ * `redactText` に、呼び出し元が決める追加の範囲を加えたもの（返却境界が、語ごと伏せる語を指定するために使う。AO-026 R7-1）。
+ * `collectExtra` は、各回の入力文字列を受け取り、その文字列の上で伏せる範囲を `[開始, 終了)` の組を平らに並べた配列（`[s0, e0, s1, e1, …]`）で返す。
+ * 追加の範囲は共通の規則の範囲と同じ原文から集めて統合し、一括で置換する。共通の規則より先に語を置換してはいけない
+ * （`token:` だけが先に伏せられて値の `one two` が残る等、値の文法が変わるため）。固定点の繰り返しと上限での全文伏せは `redactText` と同じ。
+ */
+export function redactTextWithExtraRanges(text: string, collectExtra: ExtraRangeCollector): string {
+  return redactTextWithPassLimit(text, MAX_REDACTION_PASSES, collectExtra);
+}
+
+// ---------------------------------------------------------------------------
+// 構造化データの伏せ字化
+// ---------------------------------------------------------------------------
+
+function redactInner(value: unknown, ancestors: Set<object>): unknown {
+  if (value === null || value === undefined) return value;
+  switch (typeof value) {
+    case 'string':
+      return redactText(value);
+    case 'number':
+    case 'boolean':
+    case 'bigint':
+      return value;
+    case 'function':
+    case 'symbol':
+      return undefined;
+    default:
+      break;
+  }
+
+  const obj = value as object;
+  if (ancestors.has(obj)) return '[Circular]';
+  if (obj instanceof Date) return Number.isNaN(obj.getTime()) ? null : obj.toISOString();
+
+  ancestors.add(obj);
+  try {
+    if (obj instanceof Error) {
+      // スタック・cause・独自プロパティは持ち込まない（生のエラーオブジェクトを永続化境界へ通さない）。
+      // `ZodError` の `message` は issue 一覧の JSON（利用者のキーを含む）なので、`summarizeError` に任せる
+      return summarizeError(obj);
+    }
+    if (Array.isArray(obj)) return obj.map((item) => redactInner(item, ancestors));
+    if (obj instanceof Set) return [...obj].map((item) => redactInner(item, ancestors));
+
+    const entries: [unknown, unknown][] = obj instanceof Map ? [...obj.entries()] : Object.entries(obj);
+    const result: Record<string, unknown> = {};
+    for (const [rawKey, rawValue] of entries) {
+      const key = typeof rawKey === 'string' ? rawKey : String(rawKey);
+      const safeKey = redactText(key);
+      const safeValue =
+        isSensitiveKey(key) && rawValue !== null && rawValue !== undefined ? REDACTED : redactInner(rawValue, ancestors);
+      // `__proto__` 等のキーでプロトタイプを書き換えないよう defineProperty を使う
+      Object.defineProperty(result, safeKey, { value: safeValue, enumerable: true, writable: true, configurable: true });
+    }
+    return result;
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
+/**
+ * 任意の値を再帰的に伏せ字化した新しい値を返す（入力は変更しない）。
+ * 秘密キーの値は全置換し、文字列は `redactText` を適用する。循環参照は `[Circular]` にする。
+ */
+export function redactValue(value: unknown): unknown {
+  return redactInner(value, new Set());
+}
+
+type ZodIssueLike = { path: ReadonlyArray<string | number>; code: string };
+
+/** issue が `path`（文字列 / 数値の配列）と `code`（文字列）を持つ形か。 */
+function isZodIssueLike(issue: unknown): issue is ZodIssueLike {
+  if (typeof issue !== 'object' || issue === null) return false;
+  const { path, code } = issue as { path?: unknown; code?: unknown };
+  return typeof code === 'string' && isKnownZodIssueCode(code) && Array.isArray(path) && path.every((segment) => typeof segment === 'string' || typeof segment === 'number');
+}
+
+/**
+ * `ZodError` と名乗るエラーの issue 一覧。`message` は issue 一覧の JSON で、パスに利用者のキー名を含みうる。
+ * 名前と配列だけで判定せず、全 issue の形まで検証する。`ZodError` でなければ `undefined`、
+ * `ZodError` だが issue の形が不正なら `null`（`message` を信用せず固定の文言にする）。
+ */
+function zodIssuesOf(error: unknown): ReadonlyArray<ZodIssueLike> | null | undefined {
+  if (!(error instanceof Error) || error.name !== 'ZodError') return undefined;
+  const issues = (error as { issues?: unknown }).issues;
+  return Array.isArray(issues) && issues.every(isZodIssueLike) ? issues : null;
+}
+
+/**
+ * エラーを永続化・表示してよい最小の形（名前と伏せ字化済みメッセージ）にする。
+ * `ZodError` は `message` を使わず、利用者のキーを含まない `パス:コード` の一覧にする（`safeIssuePath`）。
+ * ルートスキーマを知らない一般の `ZodError` は数値の添字以外を全て `<key>` にし、`ConfigValidationError` は安全化済みのパスをそのまま使う。
+ */
+export function summarizeError(error: unknown): { name: string; message: string } {
+  // 設定ローダーが投げる `ConfigValidationError` は、検証に使ったルートスキーマで安全化済みの `パス:コード` を持つ（固定のフィールド名は残る）
+  const safeIssues = safeConfigIssuesOf(error);
+  if (safeIssues !== undefined) return { name: 'ConfigValidationError', message: `schema validation failed (${formatSafeConfigIssues(safeIssues)})` };
+  const zodIssues = zodIssuesOf(error);
+  if (zodIssues === null) return { name: 'ZodError', message: 'schema validation failed' };
+  if (zodIssues !== undefined) {
+    return { name: 'ZodError', message: `schema validation failed (${zodIssues.slice(0, 8).map((i) => `${safeIssuePath(i.path)}:${i.code}`).join(', ')})` };
+  }
+  if (error instanceof Error) return { name: redactText(error.name), message: redactText(error.message) };
+  return { name: 'NonError', message: redactText(typeof error === 'string' ? error : String(error)) };
+}
+
+// ---------------------------------------------------------------------------
+// 冪等キー・ホワイトリスト
+// ---------------------------------------------------------------------------
+
+const IDEMPOTENCY_HASH = /^idk_[0-9a-f]{32}$/;
+
+/** 文字列が内部ハッシュ形式（`idk_<32 hex>`）であるか判定する。 */
+export function isIdempotencyKeyHash(value: string): boolean {
+  return IDEMPOTENCY_HASH.test(value);
+}
+
+/** 内部レイヤーが受け取るハッシュ形式を検証する（生キーの混入を拒否）。 */
+export function assertIdempotencyKeyHash(value: string): string {
+  if (!IDEMPOTENCY_HASH.test(value)) {
+    throw new Error('Invalid idempotencyKeyHash format (expected idk_<32 lowercase hex>)');
+  }
+  return value;
+}
+
+/**
+ * 呼び出し元の生の冪等キーを常に不可逆・決定的なハッシュ（`idk_<32 hex>`）にする。
+ * 生の文字列が `idk_<32 hex>` の形を装っていても例外なくハッシュ化し、生キーの永続化と衝突を防ぐ（H2）。
+ */
+export function hashIdempotencyKey(rawKey: string): string {
+  const digest = createHash('sha256').update(rawKey, 'utf8').digest('hex');
+  return `idk_${digest.slice(0, 32)}`;
+}
+
+/**
+ * 許可したキーだけを残し、各値に `redactValue` を適用する。
+ * 想定外のフィールド（生の stderr、任意のエラーオブジェクト等）は永続化境界へ到達しない。
+ */
+export function sanitizeWhitelistedRecord<T extends Record<string, unknown>>(
+  input: T,
+  allowedKeys: readonly (keyof T)[],
+): Partial<T> {
+  const out: Record<string, unknown> = {};
+  for (const key of allowedKeys) {
+    if (typeof key !== 'string' || !Object.hasOwn(input, key)) continue;
+    const value = input[key];
+    const safe = isSensitiveKey(key) && value !== null && value !== undefined ? REDACTED : redactValue(value);
+    Object.defineProperty(out, key, { value: safe, enumerable: true, writable: true, configurable: true });
+  }
+  return out as Partial<T>;
+}
+
+// ---------------------------------------------------------------------------
+// 以下は、base の処理（上の写し）を、置換した範囲を**入力の座標で記録しながら**実行する追加（AO-027 独立レビュー R7）。上の写しは改変していない。
+// ---------------------------------------------------------------------------
+
+/** base が（固定点の反復を含めて）伏せた範囲。入力の座標（`[start, end)`）。`kind` は base の範囲の種別。 */
+export type LegacyTrackedRange = { start: number; end: number; kind: RangeKind };
+
+/** 現在の文字列の区間と、入力の区間の対応。`replaced` は、置換で入った文字列（伏せ字）で、入力の区間 `[os, oe)` の全体に対応する。 */
+type TrackedSegment = { cs: number; ce: number; os: number; oe: number; replaced: boolean };
+
+/**
+ * `redactTextWithPassLimit`（`MAX_REDACTION_PASSES`、`collectExtra` つき）と同じ処理を、置換した範囲を入力の座標で記録しながら行う。
+ * `output` は `redactTextWithPassLimit` と同じ出力（固定点）。`ranges` は、各回に置換した範囲を、入力の座標へ戻したもの（伏せ字の途中から始まる範囲は、伏せ字の全体へ広げてある）。
+ * 収束しない入力は、`redactTextWithPassLimit` と同じく全文を `[REDACTED]` にし、`ranges` は全体の 1 範囲。
+ */
+export function legacyRedactTracked(text: string, collectExtra?: ExtraRangeCollector): { output: string; ranges: LegacyTrackedRange[] } {
+  const recorded: LegacyTrackedRange[] = [];
+  let current = text;
+  let segments: TrackedSegment[] = [{ cs: 0, ce: text.length, os: 0, oe: text.length, replaced: false }];
+
+  /** 現在の座標 `p` を、入力の座標へ（`end` が真なら、区間の終わりとして）。 */
+  const toOriginal = (p: number, end: boolean): number => {
+    // `end` なら cs < p <= ce の区間、そうでなければ cs <= p < ce の区間（区間は隙間なく並ぶ）。二分探索
+    let lo = 0;
+    let hi = segments.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const s = segments[mid]!;
+      if (end ? p <= s.ce : p < s.ce) hi = mid;
+      else lo = mid + 1;
+    }
+    const s = segments[lo]!;
+    if (s.replaced) return end ? s.oe : s.os;
+    return s.os + Math.min(p - s.cs, s.ce - s.cs);
   };
-  return { ranges: settled, covered };
+
+  /** 置換（現在の座標。開始位置の昇順・重ならない）を適用し、記録・区間の対応を更新する。 */
+  const apply = (replacements: ReadonlyArray<{ start: number; end: number; label: string; kind: RangeKind }>): void => {
+    if (replacements.length === 0) return;
+    scanFrom = 0;
+    let out = '';
+    let cursor = 0;
+    const next: TrackedSegment[] = [];
+    for (const r of replacements) {
+      const os = toOriginal(r.start, false);
+      const oe = toOriginal(r.end, true);
+      recorded.push({ start: os, end: oe, kind: r.kind });
+      // 置換の手前の、変わらない文字列の区間（現在の区間を分割して引き継ぐ）
+      pushUnchanged(next, cursor, r.start, out.length);
+      out += current.slice(cursor, r.start);
+      next.push({ cs: out.length, ce: out.length + r.label.length, os, oe, replaced: true });
+      out += r.label;
+      cursor = r.end;
+    }
+    pushUnchanged(next, cursor, current.length, out.length);
+    out += current.slice(cursor);
+    current = out;
+    segments = next;
+  };
+
+  /**
+   * 現在の区間 `[from, to)` を、変わらない文字列として、新しい座標 `newStart` から並べる（入力の座標は、含まれる区間の対応から求める）。
+   * 呼び出しは `from` の昇順なので、読み始める区間の位置 `scanFrom` は後ろへ進むだけ（置換ごとに先頭から探して 2 乗時間にならない）。
+   */
+  let scanFrom = 0;
+  const pushUnchanged = (target: TrackedSegment[], from: number, to: number, newStart: number): void => {
+    let pos = from;
+    let at = newStart;
+    while (scanFrom < segments.length && segments[scanFrom]!.ce <= pos) scanFrom += 1;
+    for (let k = scanFrom; k < segments.length; k += 1) {
+      const s = segments[k]!;
+      if (s.cs >= to) break;
+      const a = Math.max(pos, s.cs);
+      const b = Math.min(to, s.ce);
+      if (b <= a) continue;
+      if (s.replaced) target.push({ cs: at, ce: at + (b - a), os: s.os, oe: s.oe, replaced: true });
+      else target.push({ cs: at, ce: at + (b - a), os: s.os + (a - s.cs), oe: s.os + (b - s.cs), replaced: false });
+      at += b - a;
+      pos = b;
+    }
+  };
+
+  for (let changes = 0; ; changes += 1) {
+    const before = current;
+    // PEM のブロックの置換
+    const pem: Array<{ start: number; end: number; label: string; kind: RangeKind }> = [];
+    for (const match of current.matchAll(PEM_BLOCK)) pem.push({ start: match.index, end: match.index + match[0].length, label: '[REDACTED:PRIVATE_KEY]', kind: 'plain' });
+    apply(pem);
+    // 範囲の収集と置換（`redactSecretRanges` と `applySecretRanges` の手順）
+    const facts = quoteFactsOf(current);
+    const ranges: SecretRange[] = [];
+    const userinfoAts = new Set<number>();
+    const extend = createValueExtender(current);
+    collectUrlUserinfoRanges(current, ranges, userinfoAts);
+    collectAuthHeaderRanges(current, facts, ranges);
+    collectAuthSchemeRanges(current, facts, ranges, extend);
+    collectHeaderLineRanges(current, facts, ranges);
+    const conditional: ConditionalRange[] = [];
+    collectCookieRanges(current, facts, ranges, conditional);
+    collectCliFlagRanges(current, facts, ranges, extend);
+    collectKeyValueRanges(current, ranges, extend);
+    collectTokenRanges(current, ranges);
+    const settled = settleRanges(current, ranges, conditional, facts);
+    collectEmailRanges(current, settled, userinfoAts);
+    collectHomeRanges(current, settled);
+    collectIdentifierRanges(current, settled);
+    if (collectExtra !== undefined) {
+      const covered: number[] = [];
+      for (const range of mergeSecretRanges(settled)) covered.push(range.start, range.end);
+      const extra = collectExtra(current, covered);
+      for (let k = 0; k + 1 < extra.length; k += 2) settled.push({ start: extra[k]!, end: extra[k + 1]!, kind: 'word' });
+    }
+    const merged = absorbExistingMarkers(current, mergeSecretRanges(settled));
+    apply(
+      merged.map((range) => ({
+        start: range.start,
+        end: range.end,
+        label: range.kind === 'mask' ? maskValue(current.slice(range.start, range.end)) : RANGE_LABELS[range.kind],
+        kind: range.kind,
+      })),
+    );
+    if (current === before) return { output: current, ranges: recorded };
+    if (changes >= MAX_REDACTION_PASSES) return { output: REDACTED, ranges: [{ start: 0, end: text.length, kind: 'plain' }] };
+  }
 }

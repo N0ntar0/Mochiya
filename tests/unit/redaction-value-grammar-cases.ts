@@ -187,7 +187,7 @@ const ALL_GRAMMAR_CASES: readonly GrammarCase[] = [
   // --- 独立レビュー R6: 次の行を base main より多く伏せない変更（閉じた空でない引用区画を含む値は継続行を取り込まない）の副作用の確認。エスケープした引用符で始まる値は、内側の引用符の対にかかわらず継続行を取り込む（base main と同じ） ---
   { area: '独立レビュー R6', name: 'エスケープした引用符で始まる値（内側に引用符の対）の継続行', input: 'Password=\\""Q"\\"\n DEMO\n YbZQ', secrets: ['DEMO', 'YbZQ'] },
   { area: '独立レビュー R6', name: 'エスケープした引用符で始まる値（内側に単一引用符の対）の継続行', input: "token=\\\"'Q'\\\"\n DEMO\n\tYcZQ", secrets: ['DEMO', 'YcZQ'] },
-  // --- 独立レビュー R6（再実施）: base main の範囲を常に含める（legacy-ranges.ts）。main が 1 回目で伏せる断片を残さない ---
+  // --- 独立レビュー R6（再実施）: base main の範囲を常に含める（legacy-redact.ts）。main が 1 回目で伏せる断片を残さない ---
   { area: '独立レビュー R6', name: 'H1: 行継続の途中の行の末尾の空白（LF）', input: 'password=abc\\\n  abcd \n  CANARYZQ', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R6', name: 'H1: 同上（CRLF）', input: 'password=abc\\\r\n  abcd \r\n  CANARYZQ', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R6', name: 'H1: 同上（タブ）', input: 'password=abc\\\n  abcd\t\n  CANARYZQ', secrets: ['CANARYZQ'] },
@@ -199,6 +199,11 @@ const ALL_GRAMMAR_CASES: readonly GrammarCase[] = [
   { area: '独立レビュー R6', name: 'H3: 伏せ字だけの値 + 継続行（Bearer）', input: 'Bearer [REDACTED]\n  CANARYZQ', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R6', name: 'H3: 伏せ字だけの値 + 継続行（password=）', input: 'password=[REDACTED]\n  CANARYZQ', secrets: ['CANARYZQ'] },
   { area: '独立レビュー R6', name: 'H3: 伏せ字だけの値 + 継続行（--password=）', input: '--password=[REDACTED]\n  CANARYZQ', secrets: ['CANARYZQ'] },
+  // --- 独立レビュー R7: base の処理が伏せる範囲（固定点の反復を含む）を、構造上すべて含める（redactComposed） ---
+  { area: '独立レビュー R7', name: 'H1: 伏せ字に語が付いた値（`[REDACTED]x`）の後ろの代入の行と継続行（Bearer）', input: 'Bearer [REDACTED]x\n a=foo\n CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R7', name: 'H1: 同上（--password）', input: '--password [REDACTED]x\n a=CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R7', name: 'H2: 空の引用の値の後ろの代入の行と継続行（base は固定点の反復で伏せる）', input: 'Bearer token:""\n a=foo\n CANARYZQ', secrets: ['CANARYZQ'] },
+  { area: '独立レビュー R7', name: 'L1: 伏せ字だけの値の後ろの代入の行（返却境界で legacyCovered の追加の範囲が要る形）', input: 'password=[REDACTED]\n a=CANARYZQ', secrets: ['CANARYZQ'] },
   // 内容が末尾のバックスラッシュで終わる多重 JSON 文字列（段数 × 末尾のバックスラッシュの個数）
   ...[1, 2, 3, 4].flatMap((depth) =>
     [0, 1, 2, 3, 4].map((trailing): GrammarCase => ({ area: '独立レビュー R1', name: `H3: 多重 JSON（${depth + 1} 段）+ 末尾のバックスラッシュ ${trailing} 個`, input: NESTED(depth + 1, `one" two CANARYZQ${'\\'.repeat(trailing)}`), secrets: ['CANARYZQ', 'two'] })),
@@ -275,13 +280,11 @@ const ALL_GRAMMAR_KEEP_CASES: readonly KeepCase[] = [
   { name: "`args=\"--password=don't\"` の次の行を伏せない（内側の `'` は外側の閉じを越えない）", input: 'args="--password=don\'t"\nname=\'KEEP\'', keeps: ["\nname='KEEP'"], secrets: ['don'], boundaryKeeps: ["\nname='KEEP'"] },
   { name: '同じ行で曖昧なとき、行末まで伏せても、次の行は伏せない（`--password abc"…` + 改行 + 次の行）', input: 'cmd a":b" --password abc"one x" --foo d":d"\nKEEP line', keeps: ['\nKEEP line'], secrets: ['abc', 'one'], boundaryKeeps: ['\nKEEP line'] },
   { name: '前の行は伏せない（フラグの前方）', input: 'KEEP before\ncmd "--password=abc"\'one x\'', keeps: ['KEEP before\n'], secrets: ['abc', 'one'], boundaryKeeps: ['KEEP before\n'] },
-  // 次の行が base main より多く消えない（独立レビュー R6 の M1・M2）。独立した `key=value` の代入の行は、継続行として取り込まない
-  { name: 'M1: 空のエスケープ引用の後ろの代入の行', input: '--password=abc\\"\\"\n    name=KEEP', keeps: ['\n    name=KEEP'], secrets: ['abc'], boundaryKeeps: ['\n    name=KEEP'] },
-  { name: 'M1: エスケープ空白を含む値の後ろの代入の行', input: 'password=abc\\ def\n    name=KEEP', keeps: ['\n    name=KEEP'], secrets: ['abc'], boundaryKeeps: ['\n    name=KEEP'] },
-  { name: 'M1: エスケープ引用を含む値の後ろの代入の行', input: 'password=abc\\"xy\\"\n    name=KEEP', keeps: ['\n    name=KEEP'], secrets: ['abc'], boundaryKeeps: ['\n    name=KEEP'] },
-  { name: 'M1: 短いスキーム値の後ろの代入の行', input: 'Bearer aa\n    name=KEEP', keeps: ['\n    name=KEEP'], secrets: [], boundaryKeeps: ['\n    name=KEEP'] },
+  // 次の行が base main より多く消えない（独立レビュー R6・R7 の M1・M2）。独立した `key=value` の代入の行は、base の範囲が継続行として取り込む（R7 の H1 で、base の範囲を削る処理を廃止した。次の行の網羅テストの conflict 系統）
   ...['Bearer', 'Basic', 'Token'].map((scheme) => ({ name: `M2: ${scheme} の値の中の \`'\` は、外側の閉じを越えて次の行と対にならない`, input: `args="${scheme} don't"\nname='KEEP'`, keeps: ["\nname='KEEP'"], secrets: [], boundaryKeeps: ["\nname='KEEP'"] })),
-  { name: 'M1: `secret":bearer token:""` の後ろの代入の行は継続行として取り込まない（独立した代入。R1 の継続行の保護は代入でない行に限る）', input: 'secret":bearer token:""\n    name=KEEP', keeps: ['\n    name=KEEP'], secrets: [], boundaryKeeps: ['\n    name=KEEP'] },
+  { name: 'R7 M1: 単純な空の引用の連結（`abc""`）の後ろの語の行は取り込まない', input: 'password=abc""\n\tKEEP', keeps: ['\n\tKEEP'], secrets: ['abc'], boundaryKeeps: ['\n\tKEEP'] },
+  { name: "R7 M2: 語の内部のアポストロフィ（`don't`）は、次の行の引用符と対にならない", input: "password=don't\nname='KEEP'", keeps: ["\nname='KEEP'"], secrets: [], boundaryKeeps: ["\nname='KEEP'"] },
+  { name: "R7 M2: 同上（`it's`）", input: "password=it's\nname='KEEP'", keeps: ["\nname='KEEP'"], secrets: [], boundaryKeeps: ["\nname='KEEP'"] },
   { name: '通常の文章は伏せない', input: 'Basic usage: run the tests and review the results', keeps: ['run the tests'], secrets: [] },
 ];
 

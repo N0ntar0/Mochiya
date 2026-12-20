@@ -1284,7 +1284,8 @@ describe('AO-026 R5-4: 固定点の上限に達しても、未収束の結果を
     }
   }
 
-  const MULTI_PASS = 'Bearer password="password": CANARYZQ';
+  // 1 回目の出力 `password=[REDACTED]` + 改行 + 継続行を、2 回目（base の範囲）が伏せる、複数回の適用が必要な入力（AO-027 独立レビュー R7 で、合成の構造に合わせて差し替え）
+  const MULTI_PASS = 'password=abc"z"\n\tCANARYZQ';
 
   it('上限以内で収束する入力は、redactText と同じ結果を返す', () => {
     const needed = changingPasses(MULTI_PASS);

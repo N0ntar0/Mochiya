@@ -41,7 +41,8 @@ import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
-import { isSensitiveKey, redactText, redactTextWithExtraRanges, summarizeError } from '../redaction/redact.ts';
+import { isSensitiveKey, redactComposed, redactComposedPass, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
+import { legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -318,8 +319,18 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
  * 同じ語の判定は 1 回の呼出しの中（各回の入力をまたいで）で使い回す。判定結果は呼出しの外に残さない。
  */
 export function redactReturnedText(text: string): string {
+  return redactComposed(text, legacyRedactReturnedTracked, createReturnedWordCollector());
+}
+
+/** 返却境界の 1 回分の処理（固定点まで反復しない）。次の行の保護の検査が、境界自身の 1 回目の出力を基準にするために公開している。通常は `redactReturnedText` を使う。 */
+export function redactReturnedTextPass(text: string): string {
+  return redactComposedPass(text, legacyRedactReturnedTracked, createReturnedWordCollector());
+}
+
+/** 語として伏せるべき語（`hasEmbeddedSecret`）の範囲を集める関数。判定結果は、この関数の寿命（1 回の呼出し）の中だけで使い回す。 */
+function createReturnedWordCollector(): ExtraRangeCollector {
   const verdicts = new Map<string, boolean>();
-  return redactTextWithExtraRanges(text, (current, covered) => {
+  return (current, covered) => {
     const ranges: number[] = [];
     let wordStart = -1;
     let wordEnd = -1;
@@ -350,7 +361,7 @@ export function redactReturnedText(text: string): string {
     }
     flush();
     return ranges;
-  });
+  };
 }
 const NON_SPACE_WORD = /\S+/g;
 

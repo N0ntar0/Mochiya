@@ -4,7 +4,7 @@
  * 違いは、固定点の反復を `legacyRedactTracked`（置換した範囲を入力の座標で記録しながら、`redactTextWithExtraRanges` と同じ処理）で行い、出力と範囲を返す点（名前も `legacyRedactReturnedTracked`）。
  * `dag-runner.ts` の `redactReturnedText` は、**base の返却境界の処理の出力に AO-027 の処理をかけ、全体を固定点まで反復**する（`redactComposed`）。このファイルは触らない。
  */
-import { isSensitiveKey, legacyRedactTracked, redactText } from './legacy-redact.ts';
+import { isRegexSpaceCode, isSensitiveKey, legacyRedactTracked, redactText } from './legacy-redact.ts';
 import type { LegacyTrackedRange } from './legacy-redact.ts';
 
 const UNBOUNDED_FORMS: readonly RegExp[] = [
@@ -55,7 +55,7 @@ function hasSensitiveKeyBeforeSeparator(word: string): boolean {
  * 前後条件を外した形式・正規化したキー名の検査は、全体の検査より先に安く判定するために行う。
  * `maxSuffixScan` を超える記号入りの語は秘密値とみなす。過剰な検出（`task-implementation` が単独の `sk-…` に見える等）は許容し、取りこぼしを許容しない。
  */
-export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
+export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN, pruneInert: boolean = true): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
   if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
@@ -63,11 +63,44 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
   // 記号を含まない英数字だけの語で `redactText` が変える形式（AKIA・AIza は前後を問わず検出し、16 進は前後条件を外した形式で検査済み）
   if (!SCAN_RELEVANT_CHAR.test(word)) return false;
   if (word.length > maxSuffixScan) return true;
-  for (let i = 1; i < word.length; i += 1) {
+  // `redactText` が変えない接尾辞（`lastSuffixToScan` より後ろから始まるもの）は検査しない（`pruneInert` を偽にすると、すべての接尾辞を検査する。検査用）
+  const lastSuffix = pruneInert ? Math.min(lastSuffixToScan(word), word.length - 1) : word.length - 1;
+  for (let i = 1; i <= lastSuffix; i += 1) {
     const suffix = word.slice(i);
     if (redactText(suffix) !== suffix) return true;
   }
   return false;
+}
+
+/** `lastSuffixToScan` が、接尾辞の検査を省けない形式として探す語（小文字）: 既知のトークンの接頭辞・JWT のヘッダー・ホームパスの語。 */
+const SUFFIX_TRIGGERS: readonly string[] = ['sk-', 'github_pat_', 'xox', 'aiza', 'akia', 'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'ey', 'ew', '/home', '/users', '/root', '/mnt'];
+
+/**
+ * 語の接尾辞（`word.slice(i)`、`i >= 1`）のうち、`redactText`（base・AO-027 の規則）が変えうるものの開始位置の最大値。これより後ろから始まる接尾辞は、どれも変えないと確かめられる（なければ -1）。
+ * 語の末尾側の、英数字と `/` `.` `-` `_` だけでできた部分（ファイル名・パス）は、既知のトークンの接頭辞（`sk-` `github_pat_` `xox` `AIza` `AKIA` `gh?_`）・JWT のヘッダー（`ey` `ew`）・
+ * ホームパスの語（`/home` `/Users` `/root` `/mnt`。大文字小文字は区別しない）を含まなければ、その中から始まる接尾辞を、どれも変えない。`redactText` の規則は、次のどれかを要するため:
+ * 区切りの記号（`:` `=` `@` `\` と引用符・`<` `[`）、値の前の空白・ゼロ幅の文字（認証スキーム・コマンドライン引数・PEM。語は空白を含まず、上の文字種はこれらを含まない）、
+ * 上の接頭辞・語、UUID・16 進値（`hasEmbeddedSecret` が語全体の検査で先に判定する）。したがって、検査が要るのは、末尾側の記号・接頭辞・語（の開始位置）までに始まる接尾辞だけ。
+ * 規則を足したときは、この判定を見直す（`redaction-returned-verdict.test.ts` が、無作為な語で、省いた結果と省かない結果の一致を確かめる）。
+ */
+export function lastSuffixToScan(word: string): number {
+  // 末尾側の「英数字と / . - _ だけ」の部分の手前（それ以外の文字の最後の位置）
+  let lastOther = -1;
+  for (let i = word.length - 1; i >= 0; i -= 1) {
+    const code = word.charCodeAt(i);
+    if (!((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 47 || code === 46 || code === 45 || code === 95)) {
+      lastOther = i;
+      break;
+    }
+  }
+  // その部分（ASCII だけなので、小文字にしても位置が変わらない）に含まれる接頭辞・語の、最後の開始位置
+  const tail = (lastOther === -1 ? word : word.slice(lastOther + 1)).toLowerCase();
+  let lastTrigger = -1;
+  for (const trigger of SUFFIX_TRIGGERS) {
+    const at = tail.lastIndexOf(trigger);
+    if (at > lastTrigger) lastTrigger = at;
+  }
+  return lastTrigger === -1 ? lastOther : lastOther + 1 + lastTrigger;
 }
 
 /**
@@ -83,11 +116,8 @@ export function isShortAlnumWord(text: string, start: number, end: number): bool
   return true;
 }
 
-/** 正規表現の `\s` に一致する文字か（ECMAScript の WhiteSpace と LineTerminator）。語の切り出しを、一致オブジェクトを作らずに行うために使う。 */
-export function isRegexSpaceCode(code: number): boolean {
-  if (code < 0x80) return code === 32 || (code >= 9 && code <= 13);
-  return code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
-}
+/** 正規表現の `\s` に一致する文字か（`legacy-redact.ts` の定義。語の切り出しを、一致オブジェクトを作らずに行うために使う）。 */
+export { isRegexSpaceCode };
 
 /**
  * 自由文の伏せ字化（返却境界用。共通の `redactText` は変えない）。既知形式が埋め込まれた語（`hasEmbeddedSecret`）は、語ごと伏せる。
@@ -105,15 +135,25 @@ export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, 
     let wordStart = -1;
     let wordEnd = -1;
     let cover = 0;
+    // 直前に判定した語と同じ語（`[REDACTED]` が並ぶ入力など）は、語を切り出さず、判定の表も引かない
+    let lastWord = '';
+    let lastSecret = false;
     const flush = (): void => {
       if (wordStart === -1) return;
       // 短い英数字だけの語は、秘密値にならない（既知の形式・キー名はすべて、記号か 16 文字以上を要する）。語を切り出さず、判定の表も引かない（AO-027 独立レビュー R12 の M2）
       if (isShortAlnumWord(current, wordStart, wordEnd)) return;
-      const word = current.slice(wordStart, wordEnd);
-      let secret = verdicts.get(word);
-      if (secret === undefined) {
-        secret = hasEmbeddedSecret(word);
-        verdicts.set(word, secret);
+      let secret: boolean | undefined;
+      if (wordEnd - wordStart === lastWord.length && current.startsWith(lastWord, wordStart)) {
+        secret = lastSecret;
+      } else {
+        const word = current.slice(wordStart, wordEnd);
+        secret = verdicts.get(word);
+        if (secret === undefined) {
+          secret = hasEmbeddedSecret(word);
+          verdicts.set(word, secret);
+        }
+        lastWord = word;
+        lastSecret = secret;
       }
       if (secret) ranges.push(wordStart, wordEnd);
     };
@@ -123,7 +163,9 @@ export function legacyRedactReturnedTracked(text: string, verdicts: Map<string, 
       while (at < length && isRegexSpaceCode(current.charCodeAt(at))) at += 1;
       if (at >= length) break;
       const start = at;
-      while (at < length && !isRegexSpaceCode(current.charCodeAt(at))) at += 1;
+      // ASCII の印字文字（33〜126）は空白でないので、関数を呼ばずに進む
+      let code = current.charCodeAt(at);
+      while (at < length && ((code > 32 && code < 127) || !isRegexSpaceCode(code))) code = current.charCodeAt(++at);
       if (wordStart !== -1) {
         // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
         while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;

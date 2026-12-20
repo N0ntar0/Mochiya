@@ -105,12 +105,25 @@ const QUOTED_INLINE_COOKIE = /(["'`])((?:set-)?cookie)([ \t]*:[ \t]*)([^\r\n]*?)
 const INLINE_COOKIE_PREFIX = /((?:set-)?cookie)([ \t]*:[ \t]*)()/gi;
 
 /**
- * `Bearer` / `Basic` / `Token` スキームの語（大文字小文字不問）と直後の空白。値は `collectAuthSchemeRanges` が読む。
- * 直前に英数字が付いた形（`buildBearer demo`）も対象にするため語境界は要求しない（過剰な伏せ字化は許容する）。
+ * スキームの直後の未引用の値（空白・引用符・区切りを含まない 3 文字以上。正規表現 `/[^\s"'`,;()<>]{3,}/y` と同じ）の終端。3 文字に満たなければ -1。
+ * 正規表現の一致オブジェクトを作らずに読む（短い値が密に並ぶ入力の割り当てを減らす）。
  */
-const AUTH_SCHEME_WORD = /(bearer|basic|token)([ \t]+)/gi;
-/** スキームの直後の未引用の値（空白・引用符・区切りを含まない 3 文字以上）。 */
-const AUTH_UNQUOTED_VALUE = /[^\s"'`,;()<>]{3,}/y;
+export function unquotedAuthValueEnd(text: string, from: number): number {
+  const n = text.length;
+  let i = from;
+  while (i < n) {
+    const code = text.charCodeAt(i);
+    if (code === 34 || code === 39 || code === 96 || code === 44 || code === 59 || code === 40 || code === 41 || code === 60 || code === 62 || isRegexSpaceCode(code)) break;
+    i += 1;
+  }
+  return i - from >= 3 ? i : -1;
+}
+
+/** 正規表現の `\s` に一致する文字か（ECMAScript の WhiteSpace と LineTerminator）。 */
+export function isRegexSpaceCode(code: number): boolean {
+  if (code < 0x80) return code === 32 || (code >= 9 && code <= 13);
+  return code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a) || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+}
 /** 未引用の値が、改行で折り返された継続トークン（行末まで）を伴う場合の続き。スキーム・秘密キー・コマンドライン引数の未引用の値に共通して使う。 */
 const VALUE_CONTINUATION = /(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]{4,}[ \t]*(?=\r?\n|$))*/y;
 
@@ -269,6 +282,9 @@ function isJwtHeader(text: string, start: number, end: number): boolean {
   return isJwtHeaderPrefix(Buffer.from(probe, 'base64url'), truncated);
 }
 
+/** JWT のヘッダーの先頭（`{"` の base64url）。入力にこの並びがなければ、JWT の範囲は集まらない。 */
+const JWT_HEADER_ANY = /ey[IJKL]/;
+
 /**
  * JWT（`ヘッダー.ペイロード.署名`）の範囲を線形時間で `ranges` へ集める（可変長引数の展開は、大量の JWT でスタックを使い切るため使わない。AO-026 R6-2）。ヘッダーは base64url の区画（直前に英数字が付いていてもよい）の
  * 末尾側にある `ey[IJKL]`（`{"` の base64url）から始まる部分で、`isJwtHeader` を満たすものに限る（`keyJsonParser.test.ts` のような名前を JWT とみなさない）。
@@ -277,6 +293,8 @@ function isJwtHeader(text: string, start: number, end: number): boolean {
  * 重なる候補は、呼び出し側が範囲統合で 1 つにまとめる。
  */
 function collectJwtRanges(text: string, ranges: TokenRange[]): void {
+  // ヘッダーは `ey[IJKL]` で始まるので、入力にこの並びがなければ、範囲は 1 つも作られない（区画の走査を省く）
+  if (!JWT_HEADER_ANY.test(text)) return;
   const n = text.length;
   const segmentEnd = (from: number): number => {
     let i = from;
@@ -705,7 +723,7 @@ function readValueEnd(text: string, pos: number): number {
 /** 範囲を追加する。値全体がすでに `[REDACTED]` なら（置換しても変わらないため）追加しない。 */
 function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer'>): void {
   if (end < start || isFullyRedactedValue(text.slice(start, end))) return;
-  ranges.push({ start, end, kind: plain ? 'plain' : 'mask', ...extra });
+  ranges.push({ start, end, kind: plain ? 'plain' : 'mask', closer: extra?.closer });
 }
 
 /** 引用符（`"` / `'` / `\"`）で始まり、同じ引用符で閉じた値 `[start, end)` の閉じ引用符。そうでなければ undefined。 */
@@ -748,8 +766,15 @@ function kindRank(kind: RangeKind): number {
  */
 function mergeSecretRanges(ranges: SecretRange[]): SecretRange[] {
   if (ranges.length === 0) return [];
-  const leadOrder = (r: SecretRange): number => (r.kind === 'word' ? 3 : r.kind === 'uuid' || r.kind === 'hex' ? 2 : r.kind === 'email' ? 1 : 0);
-  ranges.sort((a, b) => a.start - b.start || leadOrder(a) - leadOrder(b) || b.end - a.end || KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind));
+  // すでに整列している（同じ順序を決める比較で、隣り合う範囲が昇順）なら、整列し直さない（比較ごとに関数を呼ぶ整列より、手元の走査のほうが速い。結果は同じ）
+  let sorted = true;
+  for (let k = 1; k < ranges.length; k += 1) {
+    if (compareRanges(ranges[k - 1]!, ranges[k]!) > 0) {
+      sorted = false;
+      break;
+    }
+  }
+  if (!sorted) ranges.sort(compareRanges);
   const merged: SecretRange[] = [];
   let current = { ...ranges[0]! };
   let leadKind = current.kind;
@@ -758,7 +783,9 @@ function mergeSecretRanges(ranges: SecretRange[]): SecretRange[] {
     if (range.start <= current.end) {
       const rank = kindRank(range.kind);
       if (rank > kindRank(leadKind)) leadKind = range.kind;
-      current = { start: current.start, end: Math.max(current.end, range.end), kind: leadKind };
+      // `current` は `ranges` の範囲の複製（入力の範囲とは別のオブジェクト）なので、そのまま更新する（開始位置と、最も手前から始まる範囲の種別は変わらない）
+      if (range.end > current.end) current.end = range.end;
+      current.kind = leadKind;
       continue;
     }
     merged.push(current);
@@ -767,6 +794,16 @@ function mergeSecretRanges(ranges: SecretRange[]): SecretRange[] {
   }
   merged.push(current);
   return merged;
+}
+
+/** 範囲の整列の順序（開始位置、先頭の種別の優先、広い範囲、種別の順）。 */
+function compareRanges(a: SecretRange, b: SecretRange): number {
+  return a.start - b.start || leadOrderOf(a) - leadOrderOf(b) || b.end - a.end || KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind);
+}
+
+/** 同じ位置から始まる範囲を統合するときに、種別を先頭にする優先（小さいほど先）。 */
+function leadOrderOf(r: SecretRange): number {
+  return r.kind === 'word' ? 3 : r.kind === 'uuid' || r.kind === 'hex' ? 2 : r.kind === 'email' ? 1 : 0;
 }
 
 /** `mask` 以外の種別の置換後の文字列（`mask` は引用符を保つため `maskValue` が決める）。 */
@@ -782,7 +819,45 @@ const RANGE_LABELS: Record<Exclude<RangeKind, 'mask'>, string> = {
 };
 
 /** 原文にすでにある伏せ字（先に置換した PEM のマーカー・前の適用の出力・呼び出し元が持ち込んだもの）。 */
-const EXISTING_MARKER = /\[REDACTED(?::[A-Z_]+)?\]|<HOME>/g;
+export const EXISTING_MARKER = /\[REDACTED(?::[A-Z_]+)?\]|<HOME>/g;
+
+/**
+ * 原文にある伏せ字（`EXISTING_MARKER` の一致）の `[開始, 終了)` を、開始位置の昇順に平らに並べた配列（`[s0, e0, s1, e1, …]`）で返す。
+ * 正規表現の一致オブジェクト（伏せ字ごとに配列と文字列）を作らず、`indexOf` で候補を探す（伏せ字が密に並ぶ入力の割り当てを減らす）。一致は重ならない。
+ * 一致の規則は `EXISTING_MARKER` と同じ: `[REDACTED]`・`[REDACTED:` + 大文字と `_` の 1 文字以上 + `]`・`<HOME>`。候補が規則を満たさないときは、次の位置から探し直す。
+ */
+export function existingMarkerSpans(text: string): number[] {
+  const spans: number[] = [];
+  const n = text.length;
+  let redacted = text.indexOf('[REDACTED');
+  let home = text.indexOf('<HOME>');
+  while (redacted !== -1 || home !== -1) {
+    if (home === -1 || (redacted !== -1 && redacted < home)) {
+      let end = -1;
+      const at = redacted + 9;
+      if (text.charCodeAt(at) === 93) {
+        end = at + 1;
+      } else if (text.charCodeAt(at) === 58) {
+        let k = at + 1;
+        while (k < n && ((text.charCodeAt(k) >= 65 && text.charCodeAt(k) <= 90) || text.charCodeAt(k) === 95)) k += 1;
+        if (k > at + 1 && text.charCodeAt(k) === 93) end = k + 1;
+      }
+      if (end === -1) {
+        redacted = text.indexOf('[REDACTED', redacted + 1);
+      } else {
+        spans.push(redacted, end);
+        redacted = text.indexOf('[REDACTED', end);
+        if (home !== -1 && home < end) home = text.indexOf('<HOME>', end);
+      }
+    } else {
+      const end = home + 6;
+      spans.push(home, end);
+      home = text.indexOf('<HOME>', end);
+      if (redacted !== -1 && redacted < end) redacted = text.indexOf('[REDACTED', end);
+    }
+  }
+  return spans;
+}
 
 /**
  * 範囲の境界が原文の伏せ字の途中に入るとき、その範囲を伏せ字の全体へ広げる（統合した範囲を返す）。
@@ -790,20 +865,19 @@ const EXISTING_MARKER = /\[REDACTED(?::[A-Z_]+)?\]|<HOME>/g;
  * 範囲は増える方向にしか変わらない。伏せ字の位置と範囲を線形の 2 ポインタで突き合わせる。
  */
 function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange[] {
-  const markers: Array<{ start: number; end: number }> = [];
-  for (const match of text.matchAll(EXISTING_MARKER)) markers.push({ start: match.index, end: match.index + match[0].length });
+  const markers = existingMarkerSpans(text);
   if (markers.length === 0) return merged;
   let changed = false;
   let first = 0;
   for (const range of merged) {
-    while (first < markers.length && markers[first]!.end <= range.start) first += 1;
-    if (first < markers.length && markers[first]!.start < range.start) {
-      range.start = markers[first]!.start;
+    while (first < markers.length && markers[first + 1]! <= range.start) first += 2;
+    if (first < markers.length && markers[first]! < range.start) {
+      range.start = markers[first]!;
       changed = true;
     }
-    for (let k = first; k < markers.length && markers[k]!.start < range.end; k += 1) {
-      if (markers[k]!.end > range.end) {
-        range.end = markers[k]!.end;
+    for (let k = first; k < markers.length && markers[k]! < range.end; k += 2) {
+      if (markers[k + 1]! > range.end) {
+        range.end = markers[k + 1]!;
         changed = true;
       }
     }
@@ -827,6 +901,12 @@ function applySecretRanges(text: string, ranges: SecretRange[]): string {
 
 /** 未引用の値の終端 `end` の後ろに、折り返された継続トークンの行が続くなら、その終端まで広げる。 */
 function extendWithContinuation(text: string, end: number): number {
+  // 継続行は `\r?\n[ \t]+` で始まる。値の直後がそうでなければ（多くの値は行末のすぐ後に次の行が始まる）、正規表現を使わずに 0 を返す
+  let next = end;
+  if (text.charCodeAt(next) === 13) next += 1;
+  if (text.charCodeAt(next) !== 10) return end;
+  const lead = text.charCodeAt(next + 1);
+  if (lead !== 32 && lead !== 9) return end;
   VALUE_CONTINUATION.lastIndex = end;
   return end + (VALUE_CONTINUATION.exec(text)?.[0].length ?? 0);
 }
@@ -881,6 +961,9 @@ function createValueExtender(text: string): ValueExtender {
   };
 }
 
+/** `nested` でない走査が、`nested` の走査を省けるかの判定のために記録する事実（`isInertValueRegion`）。 */
+type KeyValueTrace = { inert: boolean };
+
 /**
  * 線形時間 O(N) のキー・値スキャナ（R5-HIGH-1 / R5-LOW-1 / R5-LOW-2）。伏せる値の範囲を原文から集める。
  * - `key=value` / `key: value` / `"key"\n:\n"value"` / 多重 JSON 文字列化（`\"` / `\\\"` / `\n` / `\t` / `\u000a`）をすべて検出し、
@@ -891,7 +974,7 @@ function createValueExtender(text: string): ValueExtender {
  *   （`token: token: abc` の 2 つ目）なら、その値も範囲にする（値が次のキーを消費しない）。引用符の対応づけは開始位置で変わるため、
  *   `collectKeyValueRanges` は両方の走査の範囲を集める（どちらかが見つければ伏せる）。
  */
-function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueExtender, isSensitive: (key: string) => boolean, nested: boolean): boolean {
+function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueExtender, isSensitive: (start: number, end: number) => boolean, nested: boolean, trace?: KeyValueTrace): boolean {
   const n = text.length;
   let i = 0;
   let escapedBoundary = -1;
@@ -902,7 +985,10 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
     tookAny = true;
     const end = extend(valueStart, valueEnd);
     pushRange(ranges, text, valueStart, end, false, { closer: quotedCloser(text, valueStart, valueEnd) });
-    if (!nested) return end;
+    if (!nested) {
+      if (trace !== undefined && trace.inert && !isInertValueRegion(text, valueStart, end, isSensitive, false)) trace.inert = false;
+      return end;
+    }
     // 値の直前は区切り（`:` `=` 空白・エスケープ空白）なので、値の位置のキーは語の境界にある（`\\n` の直後の `Set-Cookie:` 等）
     escapedBoundary = valueStart;
     return valueStart;
@@ -935,7 +1021,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
         if (bs < n && isIdentStart(text.charCodeAt(bs))) {
           let keyEnd = bs + 1;
           while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
-          if (isSensitive(text.slice(bs, keyEnd))) {
+          if (isSensitive(bs, keyEnd)) {
             const sepPos = skipSpaceOrEscapedSpace(text, keyEnd);
             if (sepPos < n && isKeySeparator(text.charCodeAt(sepPos))) {
               const valueStart = skipSpaceOrEscapedSpace(text, sepPos + 1);
@@ -981,7 +1067,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
         i = keyStart;
         continue;
       }
-      if (!isSensitive(text.slice(keyStart, keyEnd))) {
+      if (!isSensitive(keyStart, keyEnd)) {
         // 閉じ引用符は、次の引用符付きのキーの開き引用符かもしれない（`"a"password":` の `"`）ため、そこから続ける
         i = keyEnd;
         continue;
@@ -1016,7 +1102,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
         continue;
       }
       const afterClose = closeAt + 1;
-      if (!isSensitive(text.slice(keyStart, keyEnd))) {
+      if (!isSensitive(keyStart, keyEnd)) {
         // 閉じ引用符は、次の引用符付きのキーの開き引用符かもしれない（`"a"password":` の `"`）ため、そこから続ける
         i = keyEnd;
         continue;
@@ -1041,7 +1127,7 @@ function scanKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueEx
         i = keyEnd;
         continue;
       }
-      if (!isSensitive(text.slice(i, keyEnd))) {
+      if (!mightBeSensitiveKey(text, i, keyEnd) || !isSensitive(i, keyEnd)) {
         i = keyEnd;
         continue;
       }
@@ -1191,24 +1277,100 @@ function headerValueRange(text: string, nameStart: number, name: string, colonPa
 }
 
 /** 秘密キーの値の範囲を集める（値の終端から続ける走査と、値の先頭から続ける走査の両方）。 */
-function collectKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueExtender): void {
+function collectKeyValueRanges(text: string, ranges: SecretRange[], extend: ValueExtender, skipInertNested = true): void {
   // 同じキー名の判定（小文字化・正規化・部分一致）は、2 回の走査で使い回す。結果は呼出しの外に残さない
   const verdicts = new Map<string, boolean>();
-  const isSensitive = (key: string): boolean => {
+  // 直前に判定した語と同じ語（同じキーが並ぶ入力）は、語を切り出さず、判定の表も引かない
+  let lastWord = '';
+  let lastVerdict = false;
+  const isSensitive = (start: number, end: number): boolean => {
+    if (end - start === lastWord.length && end > start && text.startsWith(lastWord, start)) return lastVerdict;
+    const key = text.slice(start, end);
     let verdict = verdicts.get(key);
     if (verdict === undefined) {
       verdict = isSensitiveTextKey(key);
       verdicts.set(key, verdict);
     }
+    lastWord = key;
+    lastVerdict = verdict;
     return verdict;
   };
   // 値を 1 つも読まなかったなら、値の先頭から続ける走査も同じ結果（範囲なし）になるため行わない
-  if (scanKeyValueRanges(text, ranges, extend, isSensitive, false)) scanKeyValueRanges(text, ranges, extend, isSensitive, true);
+  const first = ranges.length;
+  const trace: KeyValueTrace = { inert: true };
+  if (!scanKeyValueRanges(text, ranges, extend, isSensitive, false, trace)) return;
+  if (trace.inert && skipInertNested) {
+    // 読んだ値のどれにも、値の先頭から続ける走査でだけ見つかる範囲がない（`isInertValueRegion`）。その走査は、同じ範囲を重ねて追加するだけなので、走査せずに同じ範囲（同じ順序・同じ内容の別のオブジェクト）を足す
+    const last = ranges.length;
+    for (let k = first; k < last; k += 1) {
+      const range = ranges[k]!;
+      ranges.push({ start: range.start, end: range.end, kind: range.kind, closer: range.closer });
+    }
+    return;
+  }
+  scanKeyValueRanges(text, ranges, extend, isSensitive, true);
 }
 
 /** キーと値の区切り（`:` `=`）か。 */
 function isKeySeparator(code: number): boolean {
   return code === 58 || code === 61;
+}
+
+/**
+ * 識別子の語 `text[start, end)`（`[A-Za-z0-9_.-]` だけ）が、秘密キーになりうるか。必要条件だけを見る: `false` なら、`isSensitiveTextKey` も `false`
+ * （秘密キーの判定は、小文字化・英数字だけにした語が、英字だけの既知の語〔最短は `pwd`〕を含む・で終わることを要するので、英字が 3 文字未満の語は秘密キーにならない）。
+ * 数字だけの値・短い語で、語ごとの切り出しと判定の表の検索を省くために使う。
+ */
+export function mightBeSensitiveKey(text: string, start: number, end: number): boolean {
+  if (end - start < 3) return false;
+  let letters = 0;
+  for (let i = start; i < end; i += 1) {
+    const lower = text.charCodeAt(i) | 32;
+    if (lower >= 97 && lower <= 122 && ++letters === 3) return true;
+  }
+  return false;
+}
+
+/**
+ * キー・値の走査（`scanKeyValueRanges`）が、値の領域 `[start, end)`（走査の再開位置までの、値とその継続行）に、`nested` の走査でだけ見つかる範囲を持たないことの判定。
+ * `nested` の走査は、値の先頭から走査を続けるので、値の中の語が秘密キー（`token=token=abc`）なら、その値も範囲にする。領域にバックスラッシュがなく（エスケープの規則が読む）、
+ * 引用符で囲まれたキーの候補（`"ident"`）がなく、領域の語が秘密キーにならず（`isSensitive`）、領域の外へはみ出す語がなければ、`nested` の走査は、領域を読み飛ばして同じ位置から続けるだけで、同じ範囲を重ねて追加する。
+ * 走査の分岐（未引用キーの候補の語と、それ以外の 1 文字ずつの読み飛ばし）と同じ手順で領域を読む。`digitStart` は、数字で始まる語もキーの候補にするか（AO-027 の走査は真）。
+ */
+export function isInertValueRegion(text: string, start: number, end: number, isSensitive: (start: number, end: number) => boolean, digitStart: boolean): boolean {
+  const n = text.length;
+  let i = start;
+  while (i < end) {
+    const code = text.charCodeAt(i);
+    // バックスラッシュは、エスケープの規則が読むので、判定しない
+    if (code === 92) return false;
+    if (code === 34 || code === 39) {
+      // 引用符（通常引用符で囲まれたキーの候補: `"ident"`）。引用符の次が識別子の先頭でない・識別子のあとに同じ引用符が続かない（`"hello world"` の開き引用符）なら、候補ではなく 1 文字だけ進む
+      const next = text.charCodeAt(i + 1);
+      if (next === 92) return false;
+      if (isIdentStart(next)) {
+        let keyEnd = i + 2;
+        while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
+        let closeAt = keyEnd;
+        while (closeAt < n && text.charCodeAt(closeAt) === 92) closeAt += 1;
+        if (closeAt < n && text.charCodeAt(closeAt) === code) return false;
+      }
+      i += 1;
+      continue;
+    }
+    if (isIdentStart(code) || (digitStart && isDigitCode(code))) {
+      let keyEnd = i + 1;
+      while (keyEnd < n && isIdentChar(text.charCodeAt(keyEnd))) keyEnd += 1;
+      if (keyEnd > end) return false;
+      // 領域の先頭は、値の直前が区切りなので語の境界。それ以外は、直前の文字が語の文字でないときだけ境界
+      const atBoundary = i === start || !isWordChar(text.charCodeAt(i - 1));
+      if (atBoundary && mightBeSensitiveKey(text, i, keyEnd) && isSensitive(i, keyEnd)) return false;
+      i = keyEnd;
+    } else {
+      i += 1;
+    }
+  }
+  return true;
 }
 
 /** `Authorization:` / `Proxy-Authorization:` ヘッダーの値の範囲を集める（部分的に伏せ済みの値は再度伏せる。全体が伏せ済みなら対象外）。 */
@@ -1226,9 +1388,32 @@ function collectAuthHeaderRanges(text: string, facts: QuoteFacts, ranges: Secret
   }
 }
 
-/** 認証スキームの語のうち、小文字・混在（`basic` / `token` 等）は引用符付きの値だけを対象にする（英文との衝突を避ける）。 */
-function isUnquotedAuthScheme(word: string): boolean {
-  return /^bearer$/i.test(word) || word === 'Basic' || word === 'BASIC' || word === 'Token' || word === 'TOKEN';
+/**
+ * `Bearer` / `Basic` / `Token` スキームの語（大文字小文字不問）と直後の空白（`[ \t]+`）は、`collectAuthSchemeRanges` が `schemeWordLengthAt` で探す。値は `collectAuthSchemeRanges` が読む。
+ * 直前に英数字が付いた形（`buildBearer demo`）も対象にするため語境界は要求しない（過剰な伏せ字化は許容する）。
+ *
+ * `text[at..]` が認証スキームの語（`bearer` / `basic` / `token`。大文字小文字を区別しない）で始まるなら、その語の長さ。なければ 0。
+ * 正規表現 `/(bearer|basic|token)/i` と同じ一致を、一致オブジェクトを作らずに判定する（`| 32` は ASCII の英字の大文字小文字をそろえる。英字以外の文字は、目的の英字と一致しない）。
+ * 密に並ぶ入力で、一致のたびに配列を作る費用（GC）を避けるために使う。
+ */
+export function schemeWordLengthAt(text: string, at: number): number {
+  const first = text.charCodeAt(at) | 32;
+  const second = text.charCodeAt(at + 1) | 32;
+  if (first === 98) {
+    // b-e-a-r-e-r / b-a-s-i-c
+    if (second === 101) return (text.charCodeAt(at + 2) | 32) === 97 && (text.charCodeAt(at + 3) | 32) === 114 && (text.charCodeAt(at + 4) | 32) === 101 && (text.charCodeAt(at + 5) | 32) === 114 ? 6 : 0;
+    if (second === 97) return (text.charCodeAt(at + 2) | 32) === 115 && (text.charCodeAt(at + 3) | 32) === 105 && (text.charCodeAt(at + 4) | 32) === 99 ? 5 : 0;
+    return 0;
+  }
+  // t-o-k-e-n
+  if (first === 116 && second === 111) return (text.charCodeAt(at + 2) | 32) === 107 && (text.charCodeAt(at + 3) | 32) === 101 && (text.charCodeAt(at + 4) | 32) === 110 ? 5 : 0;
+  return 0;
+}
+
+/** 認証スキームの語（`text[at, at + length)`。`schemeWordLengthAt` が一致した語）のうち、小文字・混在（`basic` / `token` 等）は引用符付きの値だけを対象にする（英文との衝突を避ける）。 */
+export function isUnquotedAuthSchemeAt(text: string, at: number, length: number): boolean {
+  if (length === 6) return true;
+  return text.startsWith('Basic', at) || text.startsWith('BASIC', at) || text.startsWith('Token', at) || text.startsWith('TOKEN', at);
 }
 
 /**
@@ -1239,28 +1424,69 @@ function isUnquotedAuthScheme(word: string): boolean {
  */
 function collectAuthSchemeRanges(text: string, facts: QuoteFacts, ranges: SecretRange[], extend: ValueExtender): void {
   type SchemeMatch = { index: number; valueStart: number; valueEnd: number; covered: boolean; closer: QuoteCloser | undefined };
-  const matches: SchemeMatch[] = [];
-  AUTH_SCHEME_WORD.lastIndex = 0;
-  for (let m = AUTH_SCHEME_WORD.exec(text); m !== null; m = AUTH_SCHEME_WORD.exec(text)) {
-    const valueStart = m.index + m[0].length;
+  // 一致は順に求め、直前の一致だけを手元の変数に持つ。値の位置に次のスキームが続く（`Token Bearer abc`）連なりだけ、配列にして後ろから決める
+  // （一致ごとにオブジェクトを作らない。範囲は連なりごとに決めるので、範囲の追加順は変わるが、範囲は後で整列して統合するので結果は同じ）
+  let hasPrev = false;
+  let prevIndex = 0;
+  let prevValueStart = 0;
+  let prevValueEnd = -1;
+  let prevCloser: QuoteCloser | undefined;
+  let chain: SchemeMatch[] | undefined;
+  /** 直前の一致で連なりが終わる。連なりの語を後ろから見る: 値の位置のスキームが値を持つ（covered）なら、手前のスキームはその語を値にしない。 */
+  const closeChain = (): void => {
+    if (chain === undefined) {
+      if (prevValueEnd !== -1) pushRange(ranges, text, prevValueStart, prevValueEnd, false, { closer: prevCloser });
+      return;
+    }
+    chain.push({ index: prevIndex, valueStart: prevValueStart, valueEnd: prevValueEnd, covered: false, closer: prevCloser });
+    for (let k = chain.length - 1; k >= 0; k -= 1) {
+      const cur = chain[k]!;
+      const next = chain[k + 1];
+      const valueIsCoveredScheme = next !== undefined && next.index === cur.valueStart && next.covered;
+      cur.covered = valueIsCoveredScheme || cur.valueEnd !== -1;
+      if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer });
+    }
+    chain = undefined;
+  };
+  // `/(bearer|basic|token)([ \t]+)/gi` の一致を、一致オブジェクトを作らずに順に求める（`schemeWordLengthAt`。一致は重ならず、失敗した位置の次から続ける。正規表現と同じ）
+  const n = text.length;
+  for (let at = 0; at < n; ) {
+    const first = text.charCodeAt(at) | 32;
+    const length = first === 98 || first === 116 ? schemeWordLengthAt(text, at) : 0;
+    if (length === 0) {
+      at += 1;
+      continue;
+    }
+    let gapEnd = at + length;
+    while (gapEnd < n && (text.charCodeAt(gapEnd) === 32 || text.charCodeAt(gapEnd) === 9)) gapEnd += 1;
+    if (gapEnd === at + length) {
+      at += 1;
+      continue;
+    }
+    const valueStart = gapEnd;
     let valueEnd = matchQuotedAt(text, valueStart, facts);
     const closer = valueEnd === -1 ? undefined : quotedCloser(text, valueStart, valueEnd);
-    if (valueEnd === -1 && isUnquotedAuthScheme(m[1] ?? '')) {
-      AUTH_UNQUOTED_VALUE.lastIndex = valueStart;
-      const word = AUTH_UNQUOTED_VALUE.exec(text)?.[0];
-      if (word !== undefined) valueEnd = valueStart + word.length;
+    if (valueEnd === -1 && isUnquotedAuthSchemeAt(text, at, length)) {
+      const wordEnd = unquotedAuthValueEnd(text, valueStart);
+      if (wordEnd !== -1) valueEnd = wordEnd;
     }
     if (valueEnd !== -1) valueEnd = extend(valueStart, valueEnd);
-    matches.push({ index: m.index, valueStart, valueEnd, covered: false, closer });
+    if (hasPrev) {
+      if (at === prevValueStart) {
+        // この語は、直前の語の値の位置にある（連なりが続く）
+        (chain ??= []).push({ index: prevIndex, valueStart: prevValueStart, valueEnd: prevValueEnd, covered: false, closer: prevCloser });
+      } else {
+        closeChain();
+      }
+    }
+    hasPrev = true;
+    prevIndex = at;
+    prevValueStart = valueStart;
+    prevValueEnd = valueEnd;
+    prevCloser = closer;
+    at = gapEnd;
   }
-  // 後ろから見る: 値の位置のスキームが値を持つ（covered）なら、手前のスキームはその語を値にしない
-  for (let k = matches.length - 1; k >= 0; k -= 1) {
-    const cur = matches[k]!;
-    const next = matches[k + 1];
-    const valueIsCoveredScheme = next !== undefined && next.index === cur.valueStart && next.covered;
-    cur.covered = valueIsCoveredScheme || cur.valueEnd !== -1;
-    if (!valueIsCoveredScheme && cur.valueEnd !== -1) pushRange(ranges, text, cur.valueStart, cur.valueEnd, false, { closer: cur.closer });
-  }
+  if (hasPrev) closeChain();
 }
 
 /** 行頭の秘密ヘッダー（`Name: value`、名前が秘密キー）の値の範囲を集める（複数行引用値・折り返し継続行・部分伏せ字の再検査を含む）。 */
@@ -1810,4 +2036,13 @@ export function legacyRedactTracked(text: string, collectExtra?: ExtraRangeColle
     if (current === before) return { output: current, ranges: recorded };
     if (changes >= MAX_REDACTION_PASSES) return { output: REDACTED, ranges: [{ start: 0, end: text.length, kind: 'plain' }] };
   }
+}
+
+/**
+ * 検査用（テストが使う）: キー・値の範囲を、`nested` の走査を省く最適化（`skipInertNested`）の有無で集める。省いても、範囲（同じ順序・同じ内容）が変わらないことを確かめるために公開している。
+ */
+export function collectKeyValueRangesForCheck(text: string, skipInertNested: boolean): Array<{ start: number; end: number; kind: string; closer: unknown }> {
+  const ranges: SecretRange[] = [];
+  collectKeyValueRanges(text, ranges, createValueExtender(text), skipInertNested);
+  return ranges.map((range) => ({ start: range.start, end: range.end, kind: range.kind, closer: range.closer }));
 }

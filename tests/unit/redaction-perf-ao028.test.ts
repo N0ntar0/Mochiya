@@ -48,11 +48,15 @@ function ratioOf(text: string, current: (text: string) => string, base: (text: s
 const GROWTH_MIN_TOTAL_MS = 250;
 /** 1 つの入力の繰り返しの上限（1 回が極端に短い入力で、測定が終わらなくならないように）。 */
 const GROWTH_MAX_REPS = 200;
+/** 伸びの測定の回数（半分と全体を 1 組として、最小値を更新しながら測る）。最初の 2 組で上限未満なら終える。 */
+const GROWTH_MAX_ROUNDS = 12;
 
 /**
  * 半分の入力からの伸び（全体 / 半分の 1 回あたりの時間）。すべての入力で伸びを判定する（時間が短いことを理由に省かない）。
  * 半分の入力の 1 回が短いときは、合計が `GROWTH_MIN_TOTAL_MS` 以上になるまで同じ入力を繰り返し（半分・全体とも同じ回数）、1 回あたりの時間で比べる。
- * 上限を超えたら、測り直して各サイズの最小値で判定する（CI の揺れで 1 回だけ遅い計測を、2 乗傾向としない）。
+ * CI の共有ランナーでは、揺れの大きい時間帯に当たると、伸びが 1 組の測定だけで上限を超える。そこで、半分と全体を 1 組として最大 `GROWTH_MAX_ROUNDS` 回測り、
+ * 各サイズの最小値で伸びを求める（上限未満になった時点で終える）。2 乗なら、最小値でも伸びは約 4 倍のまま。
+ * 入力の大きさは、GC の閾値をまたいで 1 回の時間が飛ぶ大きさ（数 MB）を避け、0.2〜0.8 MB 程度にする。
  */
 function growthOf(current: (text: string) => string, half: string, full: string): number {
   const reps = Math.min(GROWTH_MAX_REPS, Math.max(1, Math.ceil(GROWTH_MIN_TOTAL_MS / Math.max(timeOf(() => current(half)), 0.05))));
@@ -60,11 +64,12 @@ function growthOf(current: (text: string) => string, half: string, full: string)
     timeOf(() => {
       for (let rep = 0; rep < reps; rep += 1) current(text);
     }) / reps;
-  let halfMs = Math.min(perCall(half), perCall(half));
-  let fullMs = Math.min(perCall(full), perCall(full));
-  for (let retry = 0; retry < 3 && fullMs / Math.max(halfMs, 0.01) >= GROWTH_LIMIT; retry += 1) {
-    halfMs = Math.min(halfMs, perCall(half), perCall(half));
-    fullMs = Math.min(fullMs, perCall(full), perCall(full));
+  let halfMs = Infinity;
+  let fullMs = Infinity;
+  for (let round = 0; round < GROWTH_MAX_ROUNDS; round += 1) {
+    halfMs = Math.min(halfMs, perCall(half));
+    fullMs = Math.min(fullMs, perCall(full));
+    if (round >= 1 && fullMs / Math.max(halfMs, 0.01) < GROWTH_LIMIT) break;
   }
   return fullMs / Math.max(halfMs, 0.01);
 }
@@ -90,12 +95,13 @@ describe('AO-028 R8-2: 異なるパスが密に並ぶ入力（返却境界の語
     assert.equal(redactReturnedText(big), big);
   });
 
-  it('`redactText` は、base の 3.5 倍以内で、伸びが線形（1.5 → 3 MB）', () => {
+  it('`redactText` は、base の 3.5 倍以内で、伸びが線形（0.4 → 0.8 MB）', () => {
     const half = paths(65_000);
-    const full = paths(130_000);
     const { ratio } = ratioOf(half, redactText, baseRedactText, 5);
     assert.ok(ratio < RATIO_LIMIT, `redactText の比 ${ratio.toFixed(2)}`);
-    for (const [label, current] of ROUTES) assert.ok(growthOf(current, half, full) < GROWTH_LIMIT, `${label}: 伸び`);
+    // 伸びは、0.4 → 0.8 MB（16,000 → 32,000 行）で見る（2 乗なら 4 倍）
+    const [small, large] = [paths(16_000), paths(32_000)];
+    for (const [label, current] of ROUTES) assert.ok(growthOf(current, small, large) < GROWTH_LIMIT, `${label}: 伸び`);
   });
 
   it('既知のトークン・JWT・ホームパスの語を含む語は、接尾辞の検査を省かない（語の途中から始まる形を伏せる）', () => {
@@ -114,11 +120,11 @@ describe('AO-028 R8-2: 異なるパスが密に並ぶ入力（返却境界の語
 describe('AO-028: 連番入りの JWT が密に並ぶ入力', () => {
   it('両経路で、base の 3.5 倍以内・伸びが線形で、署名の連番が残らない', () => {
     const half = jwtSerials(14_000);
-    const full = jwtSerials(28_000);
+    const [small, large] = [jwtSerials(7_000), half];
     for (const [label, current, base] of ROUTES) {
       const { ratio } = ratioOf(half, current, base, 3);
       assert.ok(ratio < RATIO_LIMIT, `${label} の比 ${ratio.toFixed(2)}`);
-      assert.ok(growthOf(current, half, full) < GROWTH_LIMIT, `${label}: 伸び`);
+      assert.ok(growthOf(current, small, large) < GROWTH_LIMIT, `${label}: 伸び`);
       assert.ok(!/SIG\d{8}/.test(current(half)), `${label}: 署名の連番が残る`);
     }
   });
@@ -133,11 +139,12 @@ describe('AO-028 R8-1: 秘密キーの代入が密に並ぶ入力（異なる代
   for (const [name, build, count] of shapes) {
     it(`${name}: 両経路で、base の 3.5 倍以内・伸びが線形で、すべての値が伏せられる`, () => {
       const half = build(count / 2);
-      const full = build(count);
+      const [small, large] = [build(count / 4), half];
       for (const [label, current, base] of ROUTES) {
         const { ratio, currentMs, baseMs } = ratioOf(half, current, base, 3);
         assert.ok(ratio < RATIO_LIMIT, `${label} の比: 現行 ${currentMs.toFixed(0)} ms / base ${baseMs.toFixed(0)} ms = ${ratio.toFixed(2)}`);
-        assert.ok(growthOf(current, half, full) < GROWTH_LIMIT, `${label}: 伸び`);
+        const growth = growthOf(current, small, large);
+        assert.ok(growth < GROWTH_LIMIT, `${label}: 伸び ${growth.toFixed(2)}`);
       }
       // 出力は、すべての行の値が伏せ字（先頭・中ほど・末尾の行を確かめる）
       const lines = redactText(half).split('\n').filter((line) => line !== '');

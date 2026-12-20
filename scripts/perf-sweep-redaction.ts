@@ -8,7 +8,7 @@
  */
 import { redactReturnedText } from '../src/core/orchestrator/dag-runner.ts';
 import { redactText } from '../src/core/redaction/redact.ts';
-import { repeatTo, SWEEP_EMPTY_SEGMENTS, SWEEP_FULL, SWEEP_FRONT_TAIL, SWEEP_LONG_SEGMENTS, timeOf } from '../tests/unit/redaction-perf-sweep-units.ts';
+import { repeatTo, SWEEP_EMPTY_SEGMENTS, SWEEP_CHAINS, SWEEP_FULL, SWEEP_FRONT_TAIL, SWEEP_LONG_SEGMENTS, timeOf } from '../tests/unit/redaction-perf-sweep-units.ts';
 
 function argValue(name: string, fallback: number): number {
   const at = process.argv.indexOf(name);
@@ -45,7 +45,7 @@ for (const [label, fn] of targets) {
 const shapeSizes = [32, 64, 128];
 for (const [label, fn] of targets) {
   const entry = { units: 0, max64: 0, maxUnit: '', over: [] as string[], quadratic: [] as string[] };
-  for (const { name, build } of [...SWEEP_LONG_SEGMENTS, ...SWEEP_EMPTY_SEGMENTS, ...SWEEP_FRONT_TAIL]) {
+  for (const { name, build } of [...SWEEP_LONG_SEGMENTS, ...SWEEP_EMPTY_SEGMENTS, ...SWEEP_CHAINS, ...SWEEP_FRONT_TAIL]) {
     const [t32, t64, t128] = shapeSizes.map((kib) => timeOf(() => fn(build(kib * 1024)))) as [number, number, number];
     entry.units += 1;
     if (t128 > entry.max64) {

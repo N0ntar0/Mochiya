@@ -97,6 +97,23 @@ describe('AO-027 R2: 性能スイープの代表（スキーム語 × 空白 × 
     }
   });
 
+  it('R8: `pwd=` の連なり + 空の引用の反復（`pwd=` × N + `""` × M、`pwd=a""` × N、`pwd=""` × N）が 2 乗にならない（128 KiB で 1000 ms 未満）', () => {
+    const shapes: Array<[string, (size: number) => string]> = [
+      ['pwd= × N + "" × N', (size) => 'pwd='.repeat(size / 8) + '""'.repeat(size / 4)],
+      ['pwd=a"" × N', (size) => 'pwd=a""'.repeat(size / 7)],
+      ['pwd="" × N', (size) => 'pwd=""'.repeat(size / 6)],
+    ];
+    for (const [label, fn] of targets) {
+      for (const [name, build] of shapes) {
+        const text = build(128 * 1024);
+        const elapsed = timeOf(() => fn(text));
+        assert.ok(elapsed < LIMIT_MS, `${label} ${name}: ${elapsed.toFixed(0)} ms`);
+        const half = timeOf(() => fn(build(64 * 1024)));
+        assert.ok(!(elapsed > 100 && elapsed / Math.max(half, 1) > 3), `${label} ${name}: 64 KiB ${half.toFixed(0)} ms → 128 KiB ${elapsed.toFixed(0)} ms`);
+      }
+    }
+  });
+
   it('H3: 値が `:` や `\\` で始まるスキームの連続（64 KiB）が、両方で 1000 ms 未満', () => {
     for (const unit of ['Basic\u000b:', 'Bearer　:', 'Token　\\a', 'Bearer \\\\a']) {
       const text = repeatTo(unit, 65_534);

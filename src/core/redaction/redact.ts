@@ -617,12 +617,24 @@ function startsEscapeLetterKey(text: string, i: number, escEnd: number): boolean
  * `plain` は、引用符を残さず `[REDACTED]` にする範囲（ヘッダー・Cookie）。そうでなければ、引用符付きの値は引用符を保つ（`mask` = `maskValue`）。
  */
 
+/** 範囲の配列ごとの、終端 → 末尾に連なる空の引用の組（`""` / `''`）の数（`pushRange`）。 */
+const emptyQuotePairs = new WeakMap<SecretRange[], Map<number, number>>();
+
 /** 範囲を追加する。値全体がすでに `[REDACTED]` なら（置換しても変わらないため）追加しない。 */
 function pushRange(ranges: SecretRange[], text: string, start: number, end: number, plain: boolean, extra?: Pick<SecretRange, 'closer' | 'core' | 'cont'>): void {
   // 引用符で始まらない値の末尾の空の引用（`abc""` の `""`）は、秘密を含まないので伏せない（伏せ字の直後に空の引用が残る。`[REDACTED]` + 改行 + 語の行を、2 回目の適用が継続行として伏せない。R7 の M1）
   const first = text.charCodeAt(start);
   if (!plain && first !== 34 && first !== 39 && first !== 92) {
-    while (end - 2 > start && (text.charCodeAt(end - 1) === 34 || text.charCodeAt(end - 1) === 39) && text.charCodeAt(end - 2) === text.charCodeAt(end - 1) && text.charCodeAt(end - 3) !== 92) end -= 2;
+    // 同じ終端を持つ範囲（`pwd=` を連ねた入力の各キー）が、同じ末尾の走査を繰り返さないよう、終端ごとの空の引用の組の数を覚える（範囲の配列ごと。AO-027 R8）
+    let pairs = emptyQuotePairs.get(ranges);
+    if (pairs === undefined) emptyQuotePairs.set(ranges, (pairs = new Map()));
+    let run = pairs.get(end);
+    if (run === undefined) {
+      run = 0;
+      for (let at = end; at - 2 > 0 && (text.charCodeAt(at - 1) === 34 || text.charCodeAt(at - 1) === 39) && text.charCodeAt(at - 2) === text.charCodeAt(at - 1) && text.charCodeAt(at - 3) !== 92; at -= 2) run += 1;
+      pairs.set(end, run);
+    }
+    end -= 2 * Math.min(run, Math.max(0, Math.ceil((end - start) / 2) - 1));
   }
   if (end < start || isFullyRedactedRange(text, start, end)) return;
   // 形の同じオブジェクトを作る（スプレッドで形が分かれると、数百万の範囲で遅い）

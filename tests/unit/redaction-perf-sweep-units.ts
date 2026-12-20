@@ -62,10 +62,23 @@ export const SWEEP_LONG_SEGMENTS: readonly SweepShape[] = SHAPE_PREFIXES.flatMap
 );
 
 /** 空の区画の反復（`pwd=""` 等）。区切りは、なし・空白・`,`・改行。 */
-export const EMPTY_SEGMENTS: readonly string[] = ['pwd=""', 'password=""', "password=''", 'password=\\"\\"', '--password ""', '--password=""', 'Bearer ""', 'Basic ""', '"secret": ""', 'token:""', 'Cookie: ""', 'Authorization: ""'];
+export const EMPTY_SEGMENTS: readonly string[] = ['pwd=""', 'pwd=a""', 'pwd=a"" ', '--password a""', 'password=""""',  'password=""', "password=''", 'password=\\"\\"', '--password ""', '--password=""', 'Bearer ""', 'Basic ""', '"secret": ""', 'token:""', 'Cookie: ""', 'Authorization: ""'];
 export const EMPTY_JOINERS: readonly string[] = ['', ' ', ',', '\n'];
 export const SWEEP_EMPTY_SEGMENTS: readonly SweepShape[] = EMPTY_SEGMENTS.flatMap((segment) =>
   EMPTY_JOINERS.map((joiner) => ({ name: JSON.stringify(`${segment}${joiner}…`), build: (size: number) => repeatTo(`${segment}${joiner}`, size) })),
+);
+
+/**
+ * キーの連なり（`pwd=pwd=pwd=…`）+ 空・短い引用の反復（独立レビュー R8）。多数のキーが、同じ末尾（空の引用の並び）を終端として読み直す・trim し直す 2 乗時間を見る。
+ * `pushRange` の末尾の空の引用の除去が、範囲ごとに同じ末尾を走査して 2 乗になっていた（`pwd=` × N + `""` × M。128 KiB で 1.4 s）。
+ */
+export const CHAIN_FRONTS: readonly string[] = ['pwd=', 'password=', 'pwd=a', 'token:', 'Bearer ', '--password ', '--password=', '"secret": ', 'Cookie:'];
+export const CHAIN_TAILS: readonly string[] = ['""', "''", '"', "'", '\\"\\"', ' ""', '\n""', '"a"', '""x', '"" ', '\\'];
+export const SWEEP_CHAINS: readonly SweepShape[] = CHAIN_FRONTS.flatMap((front) =>
+  CHAIN_TAILS.map((tail) => ({
+    name: JSON.stringify(`${front}…${tail}…`),
+    build: (size: number) => front.repeat(Math.floor(size / 2 / front.length)) + tail.repeat(Math.ceil(size / 2 / tail.length)),
+  })),
 );
 
 /**
@@ -112,6 +125,7 @@ export const SWEEP_SHAPES_REPRESENTATIVE: readonly SweepShape[] = [
     ),
   ),
   ...SWEEP_EMPTY_SEGMENTS,
+  ...SWEEP_CHAINS.filter((shape, index) => index % 3 === 0),
   ...SWEEP_FRONT_TAIL.filter((shape, index) => index % 2 === 0),
   // 独立レビュー R4 の再現式そのもの
   { name: 'R4-H3', build: (size) => ('Cookie:"pwd="\n'.repeat(Math.floor(size / 28)) + '"' + '\\\n '.repeat(size)).slice(0, size) },

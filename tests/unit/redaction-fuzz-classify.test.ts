@@ -21,7 +21,7 @@ describe('AO-027 R12 M3: ファザーの分類の行境界（LF・CRLF・単独�
     assert.equal(followsSecretOnSameLine('x\rCANARYaZQ KEEPda', 'KEEPda', ['CANARYaZQ']), true);
   });
 
-  // base main は単独の CR を継続行の改行として扱わないので、単独の CR の後ろの次の行は消えない（許容する消失は LF・CRLF のみ）
+  // 条件 (a): base main は単独の CR を継続行の改行として扱わないので、(a) の消失は LF・CRLF のみ（条件 (c) の行の結合は単独の CR の後ろでも起きる）
   for (const eol of ['\n', '\r\n'] as const) {
     it(`許容する消失（1 回目に残り、base をかけると消える）は、語だけの行として分類する（改行 ${JSON.stringify(eol)}）`, () => {
       const input = `Bearer abc"z"${eol}    KEEPaa`;

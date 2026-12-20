@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { redactReturnedText as baseRedactReturnedText } from '../../scripts/perf-base/base-returned.ts';
 import { redactText as baseRedactText } from '../../scripts/perf-base/base-redact.ts';
-import { redactText as legacyRedactText } from '../../src/core/redaction/legacy-redact.ts';
+import { legacyRedactTracked, redactText as legacyRedactText } from '../../src/core/redaction/legacy-redact.ts';
 import { legacyRedactReturnedTracked } from '../../src/core/redaction/legacy-returned.ts';
 import { CLI_DEFERRED_CASES, GRAMMAR_CASES, GRAMMAR_KEEP_CASES, KEY_SCHEME_CONTINUATION_CASES, MULTILINE_DEFERRED_CASES } from './redaction-value-grammar-cases.ts';
 
@@ -33,6 +33,10 @@ const INPUTS: string[] = [
 describe('AO-027 R13: 性能の比較元（scripts/perf-base/）は、追跡版の base と同じ出力', () => {
   it('redactText: 比較元の出力が、追跡版（legacy-redact.ts）の出力と一致する', () => {
     for (const input of INPUTS) assert.equal(baseRedactText(input), legacyRedactText(input), JSON.stringify(input));
+  });
+
+  it('redactText: 比較元の出力が、範囲を記録する追跡関数（legacyRedactTracked）の出力とも一致する', () => {
+    for (const input of INPUTS) assert.equal(baseRedactText(input), legacyRedactTracked(input).output, JSON.stringify(input));
   });
 
   it('返却処理: 比較元の出力が、追跡版（legacyRedactReturnedTracked）の出力と一致する', () => {

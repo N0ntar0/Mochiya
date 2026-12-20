@@ -41,7 +41,8 @@ import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
-import { isSensitiveKey, redactText, redactTextWithExtraRanges, summarizeError } from '../redaction/redact.ts';
+import { isSensitiveKey, redactAoPass, redactComposed, redactComposedPass, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
+import { hasEmbeddedSecret as legacyHasEmbeddedSecret, isRegexSpaceCode, isShortAlnumWord, legacyRedactReturnedTracked } from '../redaction/legacy-returned.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -242,7 +243,7 @@ function normalizeReport(report: unknown, invalidReport: HandoffReport): Handoff
  * 前後に英数字・区切りが直接付くと共通の検出から外れる形（16 進・UUID・ホームパス等）を、語のどこにあっても検出する。
  * 既知のトークン形式（GitHub・AKIA・Slack・AIza・`sk-`）は共通の `redactText` が前後を問わず検出する（Issue #59）ため、ここには持たない。
  * JWT だけは、共通の `redactText` が厳密なヘッダー判定で誤検出を避ける（`keyJsonParser.test.ts` を伏せない）一方、返却する自由文では
- * 取りこぼしを避けるため、ヘッダーのデコードを見ない緩い形（`ey[IJKL]`（`{"` の base64url の接頭辞）+ 区画 2 つ。ペイロードは `e30` の 3 文字から）で検査する。
+ * 取りこぼしを避けるため、**ヘッダーをデコードしない**緩い形（`ey[IJKL]`（`{"` の base64url の接頭辞）+ 区画 2 つ。ペイロードは `e30` の 3 文字から）で検査する。`{` + JSON の空白 + `"` の形（`eyA` / `ew[ko0]`）も、デコードしない緩い形だが、普通のファイル名を伏せないよう、下の `hasWhitespaceJwtForm` で別に判定する（区画 3 つが続く語のうち、既知の拡張子で終わる語を除く）。
  * 正規表現は開始位置の重なりも含めて試すため、目印の重なりによる取りこぼしが起きず、検査量は語の長さにほぼ比例する。
  */
 const UNBOUNDED_FORMS: readonly RegExp[] = [
@@ -256,6 +257,20 @@ const UNBOUNDED_FORMS: readonly RegExp[] = [
   /\/mnt\/[A-Za-z]\/Users\/[^/\s"'`]+/i,
   /\/root(?=\/|$|["'`])/,
 ];
+
+/**
+ * JSON の空白を挟むヘッダー（`{ "alg":…}` の base64url。`eyA` / `ewk` / `ewo` / `ew0`）の緩い検査（AO-027。base main の `ey[IJKL]` の検査は上の `UNBOUNDED_FORMS` のまま）。
+ * 先頭の 3 文字（`ew` + `k` など）は、英単語の途中にも現れる（`renewkeyring.config.json` の `ewk`）ので、`ey[IJKL]` と違って、
+ * 区画 3 つ（ヘッダー・ペイロード・署名）が続く語のうち、**既知のファイルの拡張子（`.json`・`.ts` 等。語の末尾の句読点・引用符・`:行番号` を除いて判定）で終わる語は伏せない**（ヘッダーはデコードしない。前に文字が付く形・ヘッダーが JSON でなくても伏せる緩さは、`ey[IJKL]` と同じ。R9 の M3）。
+ */
+const WHITESPACE_JWT_FORM = /(?:eyA|ew[ko0])[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]/;
+const FILE_EXTENSION_END = /\.(?:json|jsonc|ts|tsx|mts|cts|js|jsx|mjs|cjs|md|mdx|ya?ml|toml|txt|log|py|rb|go|rs|java|kt|sh|bash|ps1|css|scss|html?|xml|csv|lock|conf|cfg|ini|env|sql|svg|png|jpe?g|gif|pdf|zip|gz|tgz|local|example|sample|template|tpl|bak|tmp|orig|dist|map|properties|gradle)$/i;
+/** 語の末尾の句読点・引用符・括弧（`"a.json",` の `",`）と、ファイルの位置（`:42` / `:42:7`）。拡張子の判定の前に除く（独立レビュー R10 の L1）。 */
+const TRAILING_DECORATION = /(?:[\s"'`,;:.!?)\]}>]+|:\d+(?::\d+)?(?![A-Za-z0-9_-]))+$/;
+function hasWhitespaceJwtForm(word: string): boolean {
+  if (!WHITESPACE_JWT_FORM.test(word)) return false;
+  return !FILE_EXTENSION_END.test(word.replace(TRAILING_DECORATION, ''));
+}
 /**
  * `redactText` の `key=value` / `key: value` 検出と同じく、キー名に使える文字の並び（区切り `:` `=` の直前）。
  * 共通処理と同じく、キーと区切りの間の JSON エスケープ空白（`\n` `\r` `\t` `\u0009` `\u000a` `\u000d` `\u0020`、多重 `\` 含む）は
@@ -296,7 +311,7 @@ function hasSensitiveKeyBeforeSeparator(word: string): boolean {
 export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_MAX_SUFFIX_SCAN): boolean {
   if (word.length > MAX_SCANNED_WORD) return true;
   if (redactText(word) !== word) return true;
-  if (UNBOUNDED_FORMS.some((form) => form.test(word))) return true;
+  if (UNBOUNDED_FORMS.some((form) => form.test(word)) || hasWhitespaceJwtForm(word)) return true;
   if (hasSensitiveKeyBeforeSeparator(word)) return true;
   // 記号を含まない英数字だけの語で `redactText` が変える形式（AKIA・AIza は前後を問わず検出し、16 進は前後条件を外した形式で検査済み）
   if (!SCAN_RELEVANT_CHAR.test(word)) return false;
@@ -309,8 +324,26 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
 }
 
 /**
+ * `hasEmbeddedSecret` のうち、base の判定（`legacyHasEmbeddedSecret`）が false の語に対して、AO-027 の規則が語を変えるかだけを調べる。
+ * `hasEmbeddedSecret(word) === legacyHasEmbeddedSecret(word) || hasEmbeddedSecretBeyondBase(word)`（`redactText` の変化は、base の変化または AO-027 の規則だけの変化と同じ。`redactAoPass`）。
+ * base が false のとき、base の長さの判定は通っているので、残るのは、語全体・既知の形式・キー名（この実装の規則）と、各接尾辞を AO-027 の規則が変えるか。
+ */
+export function hasEmbeddedSecretBeyondBase(word: string): boolean {
+  if (redactAoPass(word) !== word) return true;
+  // 既知の形式・キー名の判定は、この実装の規則（JWT のヘッダーの JSON 空白の形式・`isSensitiveKey`）が base より広い（安い判定なので、base の判定を使い回さない）
+  if (UNBOUNDED_FORMS.some((form) => form.test(word)) || hasWhitespaceJwtForm(word)) return true;
+  if (hasSensitiveKeyBeforeSeparator(word)) return true;
+  if (!SCAN_RELEVANT_CHAR.test(word)) return false;
+  for (let i = 1; i < word.length; i += 1) {
+    const suffix = word.slice(i);
+    if (redactAoPass(suffix) !== suffix) return true;
+  }
+  return false;
+}
+
+/**
  * 自由文の伏せ字化（返却境界用。共通の `redactText` は変えない）。既知形式が埋め込まれた語（`hasEmbeddedSecret`）は、語ごと伏せる。
- * 語の判定は**共通の規則の置換より前の原文**に対して行い、共通の規則の範囲と統合してから一括で置換する（`redactTextWithExtraRanges`。AO-026 R7-1）。
+ * 語の判定は**共通の規則の置換より前の原文**に対して行い、共通の規則の範囲と統合してから一括で置換する（`redactComposed` の `collectExtra`。AO-026 R7-1。名前は、base main の `redactTextWithExtraRanges` から変わった）。
  * 共通の規則で先に置換すると、埋め込まれたトークンがマーカーになって交差していた UUID・16 進値・外側の `sk-` が失われ、語全体を伏せる判定が成立しない
  * （`buildghp_…<UUID>` が `build[REDACTED:API_KEY]-…` のように断片を残す）。固定点の繰り返しと上限での全文伏せも共通の処理のままで、
  * 最後の回でも判定を行うため、結果に語として伏せるべき語は残らない。
@@ -318,41 +351,68 @@ export function hasEmbeddedSecret(word: string, maxSuffixScan: number = DEFAULT_
  * 同じ語の判定は 1 回の呼出しの中（各回の入力をまたいで）で使い回す。判定結果は呼出しの外に残さない。
  */
 export function redactReturnedText(text: string): string {
+  const legacyVerdicts = new Map<string, boolean>();
+  return redactComposed(text, (current) => legacyRedactReturnedTracked(current, legacyVerdicts), createReturnedWordCollector(legacyVerdicts));
+}
+
+/** 返却境界の 1 回分の処理（固定点まで反復しない）。次の行の保護の検査が、境界自身の 1 回目の出力を基準にするために公開している。通常は `redactReturnedText` を使う。 */
+export function redactReturnedTextPass(text: string): string {
+  const legacyVerdicts = new Map<string, boolean>();
+  return redactComposedPass(text, (current) => legacyRedactReturnedTracked(current, legacyVerdicts), createReturnedWordCollector(legacyVerdicts));
+}
+
+/**
+ * 語として伏せるべき語（`hasEmbeddedSecret`）の範囲を集める関数。判定結果は、この関数の寿命（1 回の呼出し）の中だけで使い回す。
+ * `legacyVerdicts` は、base の返却境界の処理（`legacyRedactReturnedTracked`）が同じ呼出しで求めた語の判定（語 → base の `hasEmbeddedSecret`）。
+ * 語の判定は、base の判定 ∪ AO-027 の規則だけの判定（`hasEmbeddedSecretBeyondBase`）として求め、base が検査済みの語（接尾辞ごとの `redactText`）を重ねて検査しない（R8 の M1）。
+ */
+function createReturnedWordCollector(legacyVerdicts: Map<string, boolean>): ExtraRangeCollector {
   const verdicts = new Map<string, boolean>();
-  return redactTextWithExtraRanges(text, (current, covered) => {
+  return (current, covered) => {
     const ranges: number[] = [];
     let wordStart = -1;
     let wordEnd = -1;
     let cover = 0;
     const flush = (): void => {
       if (wordStart === -1) return;
+      // 短い英数字だけの語は、秘密値にならない（`isShortAlnumWord`。R12 の M2）
+      if (isShortAlnumWord(current, wordStart, wordEnd)) return;
       const word = current.slice(wordStart, wordEnd);
       let secret = verdicts.get(word);
       if (secret === undefined) {
-        secret = hasEmbeddedSecret(word);
+        let legacy = legacyVerdicts.get(word);
+        if (legacy === undefined) {
+          legacy = legacyHasEmbeddedSecret(word);
+          legacyVerdicts.set(word, legacy);
+        }
+        secret = legacy || hasEmbeddedSecretBeyondBase(word);
         verdicts.set(word, secret);
       }
       if (secret) ranges.push(wordStart, wordEnd);
     };
-    for (const match of current.matchAll(NON_SPACE_WORD)) {
-      const start = match.index;
+    // 語（空白でない文字の連続。`/\S+/g` と同じ）を、一致オブジェクトを作らずに切り出す
+    const length = current.length;
+    for (let at = 0; at < length; ) {
+      while (at < length && isRegexSpaceCode(current.charCodeAt(at))) at += 1;
+      if (at >= length) break;
+      const start = at;
+      while (at < length && !isRegexSpaceCode(current.charCodeAt(at))) at += 1;
       if (wordStart !== -1) {
         // 直前の語との間の空白が、共通の規則の 1 つの範囲に収まるなら、同じ語につなぐ
         while (cover < covered.length && covered[cover + 1]! <= wordEnd) cover += 2;
         if (cover < covered.length && covered[cover]! <= wordEnd && covered[cover + 1]! >= start) {
-          wordEnd = start + match[0].length;
+          wordEnd = at;
           continue;
         }
         flush();
       }
       wordStart = start;
-      wordEnd = start + match[0].length;
+      wordEnd = at;
     }
     flush();
     return ranges;
-  });
+  };
 }
-const NON_SPACE_WORD = /\S+/g;
 
 /**
  * Handoff の自由文をすべて伏せ字化した複製を返す（返却値・再開時の引き継ぎに使う。入力は変更しない）。

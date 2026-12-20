@@ -44,15 +44,21 @@ function ratioOf(text: string, current: (text: string) => string, base: (text: s
   return { ratio: currentMs / Math.max(baseMs, 1), currentMs, baseMs };
 }
 
-/** 半分の入力からの伸び。上限を超えたら、測り直して各サイズの最小値で判定する（CI の揺れで 1 回だけ遅い計測を、2 乗傾向としない）。 */
+/** 伸びを見る下限（ミリ秒）。これより短い時間は、共有ランナーの揺れが伸びより大きい（2 乗なら、この大きさの入力で数秒かかる）。 */
+const GROWTH_NOISE_MS = 250;
+
+/**
+ * 半分の入力からの伸び。上限を超えたら、測り直して各サイズの最小値で判定する（CI の揺れで 1 回だけ遅い計測を、2 乗傾向としない）。
+ * 全体の時間が `GROWTH_NOISE_MS` 以下なら、伸びは見ない（0 を返す）。
+ */
 function growthOf(current: (text: string) => string, half: string, full: string): number {
   let halfMs = minOf(2, () => current(half));
   let fullMs = minOf(2, () => current(full));
-  for (let retry = 0; retry < 2 && fullMs / Math.max(halfMs, 1) >= GROWTH_LIMIT; retry += 1) {
+  for (let retry = 0; retry < 3 && fullMs > GROWTH_NOISE_MS && fullMs / Math.max(halfMs, 1) >= GROWTH_LIMIT; retry += 1) {
     halfMs = Math.min(halfMs, minOf(3, () => current(half)));
     fullMs = Math.min(fullMs, minOf(3, () => current(full)));
   }
-  return fullMs / Math.max(halfMs, 1);
+  return fullMs > GROWTH_NOISE_MS ? fullMs / Math.max(halfMs, 1) : 0;
 }
 
 const pad = (n: number): string => String(n).padStart(6, '0');

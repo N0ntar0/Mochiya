@@ -90,10 +90,42 @@ describe('AO-028 R5-L2: スクリプトの引数の検査', () => {
     }
   });
 
+  it('値付きオプションの重複指定は、後ろの値の欠落・不正値を見逃さず終了 2（#66 レビュー M1）', () => {
+    const cases: ReadonlyArray<readonly [string, string[]]> = [
+      ['fuzz-redaction-vs-main.ts', ['--same-as', 'HEAD', '--count', '1', '--seed', '1', '--seed']],
+      ['fuzz-redaction-vs-main.ts', ['--same-as', 'HEAD', '--count', '1', '--seed', '1', '--seed', '2']],
+      ['perf-ratio-redaction.ts', ['--runs', '1', '--runs', '0.5', '--only', 'no-such-shape']],
+      ['perf-stages-redaction.ts', ['--runs', '1', '--runs', '0.5', '--only', 'no-such-shape']],
+      ['perf-stages-redaction.ts', ['--only', 'a', '--only']],
+    ];
+    for (const [script, args] of cases) {
+      const result = run(script, args);
+      assert.equal(result.status, 2, `${script} ${args.join(' ')}: ${result.stdout.slice(0, 80)}`);
+      assert.equal(result.stdout, '');
+    }
+  });
+
+  it('fuzz-redaction-vs-main: --same-as でも、使わない既知の値付きオプションの欠落を拒否する（#66 レビュー M2）', () => {
+    const cases: string[][] = [
+      ['--same-as', 'HEAD', '--count', '1', '--show'],
+      ['--same-as', 'HEAD', '--count', '1', '--kind'],
+      ['--same-as', 'HEAD', '--count', '1', '--ref'],
+      ['--ref', '--same-as', 'HEAD', '--count', '1'],
+      ['--same-as', 'HEAD', '--count', '1', '--show', '--kind', 'leak'],
+    ];
+    for (const args of cases) {
+      const result = run('fuzz-redaction-vs-main.ts', args);
+      assert.equal(result.status, 2, `${args.join(' ')}: ${result.stdout.slice(0, 80)}`);
+      assert.match(result.stderr, /には値が必要/);
+      assert.equal(result.stdout, '');
+    }
+  });
+
   it('オプション自体の省略は既定値を使う（値の欠落とは区別する）', () => {
     // --seed を省略した --same-as は、既定の seed 1 で比較して成功する
     const ok = run('fuzz-redaction-vs-main.ts', ['--same-as', 'HEAD', '--count', '5']);
     assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /"seed":1\b/);
     // --runs を省略した perf-stages は、既定値で引数の検査を通り、対象 0 件で非 0（2 ではない）になる
     assert.equal(run('perf-stages-redaction.ts', ['--only', 'no-such-shape']).status, 1);
   });

@@ -43,7 +43,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyLostKeeps, followsSecretOnSameLine } from './fuzz-classify.ts';
-import { hasFlag, nonNegativeIntArg, positiveIntArg, stringArg } from './lib/cli-args.ts';
+import { hasFlag, nonNegativeIntArg, positiveIntArg, requireWellFormedOptions, stringArg } from './lib/cli-args.ts';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
@@ -922,6 +922,8 @@ async function runSameAs(ref: string, repoRoot: string, count: number, seed: num
 }
 
 async function main(): Promise<void> {
+  // モードの分岐の前に、全モードの値付きオプションの欠落・重複を拒否する（`--same-as` では使わない `--show` / `--ref` / `--kind` も）
+  requireWellFormedOptions(['--same-as', '--count', '--seed', '--ref', '--show', '--kind']);
   if (process.argv.includes('--same-as')) {
     await runSameAs(stringArg('--same-as', ''), resolve(import.meta.dirname, '..'), positiveIntArg('--count', 1_000_000), positiveIntArg('--seed', 1));
     return;

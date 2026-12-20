@@ -15,10 +15,14 @@ export function hasFlag(name: string, argv: readonly string[] = process.argv): b
   return argv.includes(name);
 }
 
-/** オプションの値（生の文字列）。省略なら `undefined`。指定されているのに値がない（末尾・次が別のオプション）ならエラー。 */
+/**
+ * オプションの値（生の文字列）。省略なら `undefined`。指定されているのに値がない（末尾・次が別のオプション）ならエラー。
+ * 同じオプションの重複指定もエラー（最初の出現だけを見て、後ろの値の欠落・不正値を見逃さない）。
+ */
 export function rawArg(name: string, argv: readonly string[] = process.argv): string | undefined {
   const at = argv.indexOf(name);
   if (at === -1) return undefined;
+  if (argv.indexOf(name, at + 1) !== -1) fail(`${name} は 1 回だけ指定する`);
   const value = argv[at + 1];
   if (value === undefined || value.startsWith('--')) fail(`${name} には値が必要: ${JSON.stringify(value ?? '')}`);
   return value;
@@ -54,4 +58,9 @@ export function positiveNumberArg(name: string, fallback: number, argv: readonly
   const value = Number(raw);
   if (raw.trim() === '' || !Number.isFinite(value) || value <= 0) fail(`${name} は正の数で指定する: ${JSON.stringify(raw)}`);
   return value;
+}
+
+/** 値を取るオプションの名前をまとめて検査する（モードによって使わないオプションの値の欠落・重複も、既定値に戻さず拒否する）。 */
+export function requireWellFormedOptions(names: readonly string[], argv: readonly string[] = process.argv): void {
+  for (const name of names) rawArg(name, argv);
 }

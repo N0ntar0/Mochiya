@@ -1,5 +1,6 @@
 /**
  * AO-028 独立レビュー R5 の L2: 検証・測定のスクリプトが、無効な引数・対象が 0 件のときに、成功（終了コード 0）で終わらない。
+ * AO-028 独立レビュー R6 の L1・L2（Issue #66）: 測定回数は正の整数のみ。値を取るオプションの値が欠けていたら、既定値に戻さず終了コード 2。
  *
  * 実行: node --test tests/unit/redaction-perf-scripts.test.ts
  */
@@ -45,5 +46,55 @@ describe('AO-028 R5-L2: スクリプトの引数の検査', () => {
   it('perf-stages-redaction: `--only` がどの入力にも当たらなければ非 0 で終わる', () => {
     assert.notEqual(run('perf-stages-redaction.ts', ['--only', 'no-such-shape']).status, 0);
     assert.equal(run('perf-stages-redaction.ts', ['--runs', '0']).status, 2);
+  });
+
+  it('perf-ratio-redaction: --runs は正の安全な整数のみ（0.5・1.5・桁区切り・巨大値は終了 2）。倍率系は小数のまま受け付ける（#66 R6-L1）', () => {
+    for (const runs of ['0.5', '1.5', '1_0', '9007199254740993', '-1']) {
+      const result = run('perf-ratio-redaction.ts', ['--runs', runs, '--only', 'no-such-shape']);
+      assert.equal(result.status, 2, `--runs ${runs}: ${result.stdout.slice(0, 80)}`);
+      assert.match(result.stderr, /--runs は 1 以上の整数/);
+      assert.equal(result.stdout, '');
+    }
+    // 倍率の引数は小数を許容する（引数の検査は通り、対象 0 件で非 0 になるが、終了コード 2 ではない）
+    const ok = run('perf-ratio-redaction.ts', ['--normal', '2.5', '--dense', '1.5', '--assign', '3.25', '--only', 'no-such-shape']);
+    assert.equal(ok.status, 1, ok.stderr);
+    assert.equal(run('perf-ratio-redaction.ts', ['--normal', '0', '--only', 'no-such-shape']).status, 2);
+  });
+
+  it('perf-stages-redaction: --runs の小数は終了 2（#66 R6-L1）', () => {
+    for (const runs of ['0.5', '1.5']) assert.equal(run('perf-stages-redaction.ts', ['--runs', runs, '--only', 'no-such-shape']).status, 2, `--runs ${runs}`);
+  });
+
+  it('値を取るオプションが末尾にあって値が欠けていれば、既定値に戻さず終了 2（#66 R6-L2）', () => {
+    const cases: ReadonlyArray<readonly [string, string[], RegExp]> = [
+      ['fuzz-redaction-vs-main.ts', ['--same-as', '3771d77', '--count', '1', '--seed'], /--seed には値が必要/],
+      ['fuzz-redaction-vs-main.ts', ['--same-as', '3771d77', '--seed', '1', '--count'], /--count には値が必要/],
+      ['fuzz-redaction-vs-main.ts', ['--count'], /--count には値が必要/],
+      ['fuzz-redaction-vs-main.ts', ['--count', '1', '--ref'], /--ref には値が必要/],
+      ['fuzz-redaction-vs-main.ts', ['--count', '1', '--show'], /--show には値が必要/],
+      ['fuzz-redaction-vs-main.ts', ['--count', '1', '--kind'], /--kind には値が必要/],
+      ['fuzz-redaction-vs-main.ts', ['--same-as'], /--same-as には値が必要/],
+      ['perf-ratio-redaction.ts', ['--only', '1k lines', '--runs'], /--runs には値が必要/],
+      ['perf-ratio-redaction.ts', ['--runs', '1', '--only'], /--only には値が必要/],
+      ['perf-ratio-redaction.ts', ['--only', 'no-such-shape', '--normal'], /--normal には値が必要/],
+      ['perf-stages-redaction.ts', ['--only', '1k lines', '--runs'], /--runs には値が必要/],
+      ['perf-stages-redaction.ts', ['--runs', '1', '--only'], /--only には値が必要/],
+      // 値の位置に別のオプションが来た場合も、欠落として扱う
+      ['perf-ratio-redaction.ts', ['--runs', '--only', 'no-such-shape'], /--runs には値が必要/],
+    ];
+    for (const [script, args, message] of cases) {
+      const result = run(script, args);
+      assert.equal(result.status, 2, `${script} ${args.join(' ')}: ${result.stdout.slice(0, 80)}`);
+      assert.match(result.stderr, message);
+      assert.equal(result.stdout, '');
+    }
+  });
+
+  it('オプション自体の省略は既定値を使う（値の欠落とは区別する）', () => {
+    // --seed を省略した --same-as は、既定の seed 1 で比較して成功する
+    const ok = run('fuzz-redaction-vs-main.ts', ['--same-as', 'HEAD', '--count', '5']);
+    assert.equal(ok.status, 0, ok.stderr);
+    // --runs を省略した perf-stages は、既定値で引数の検査を通り、対象 0 件で非 0（2 ではない）になる
+    assert.equal(run('perf-stages-redaction.ts', ['--only', 'no-such-shape']).status, 1);
   });
 });

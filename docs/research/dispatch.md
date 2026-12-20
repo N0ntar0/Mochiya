@@ -1868,3 +1868,12 @@ R1 以降に AO-027 が行をまたいで伏せていた入力。いまは、**�
 - `npm test` 全件 PASS（単体 2486 / 統合 597 / PoC ゲート 55）。`tsc` も通る。
 - `node scripts/fuzz-redaction-vs-main.ts --same-as 3771d77`（seed 901〜912 × 10 万件 = 120 万件、両経路）: 差 0。
 - `scripts/perf-ratio-redaction.ts`（9 回の中央値。異なるファイル名 4.5 MB だけ 3 回の中央値。終了コード 0。`failed: 0`）: 密な代入 1.70 / 1.68 / 1.43 倍（`redactText`）・0.89 / 1.51 / 0.77（返却境界）、異なるファイル名 4.5 MB の返却境界 10.5 秒 → 1.37 秒（0.13 倍）、base が検出しない形式は `redactText` 307 / 269 / 305 ms・返却境界 473 / 415 / 471 ms（3 MB あたり。いずれも 600 ms 未満）、混在 1.91 / 1.67 倍。
+
+### 追跡 Issue #66（R6 の LOW 2 件。検証スクリプトの引数検証）
+
+PR #65 の独立レビュー R6 の LOW 2 件。`src/` は変更しない。
+
+- **R6-L1**（`--runs 0.5` が `growth xNaN`・終了 0）: `--runs` を正の安全な整数に限定した（`0.5`・`1.5`・桁区切り・巨大値は終了 2）。倍率系（`--normal` / `--dense` / `--assign`）は小数許容のまま。
+- **R6-L2**（末尾の `--seed` / `--runs` / `--count` が既定値に戻る）: オプションの省略（既定値）と、指定済みで値がない場合（末尾、または次が別の `--` オプション）を区別し、後者は終了 2 にした。`--only` / `--ref` / `--show` / `--kind` / `--same-as` / `--normal` 等も同じ。
+- 3 スクリプトで重複していた引数の解析を `scripts/lib/cli-args.ts` に集約した。
+- 回帰テスト: `tests/unit/redaction-perf-scripts.test.ts` に Issue の再現例すべて（`--runs 0.5` / `1.5`、`--same-as 3771d77 --count 1 --seed`、`--only '1k lines' --runs`、末尾の `--count`）と、省略時の既定値の確認を追加。

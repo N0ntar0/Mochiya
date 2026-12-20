@@ -21,18 +21,10 @@ import { hasEmbeddedSecret as legacyHasEmbeddedSecret, hasEmbeddedSecretUnpruned
 import { countAoRangesOutsideOriginLine, redactText, redactTextPass } from '../src/core/redaction/redact.ts';
 import { redactText as baseRedactText } from './perf-base/base-redact.ts';
 import { redactReturnedText as baseRedactReturnedText } from './perf-base/base-returned.ts';
+import { positiveIntArg, rawArg } from './lib/cli-args.ts';
 
-function argValue(name: string, fallback: string): string {
-  const at = process.argv.indexOf(name);
-  return at !== -1 && process.argv[at + 1] !== undefined ? (process.argv[at + 1] as string) : fallback;
-}
-
-const runs = Number(argValue('--runs', '5'));
-if (!Number.isInteger(runs) || runs < 1) {
-  console.error(`--runs は 1 以上の整数で指定する: ${argValue('--runs', '5')}`);
-  process.exit(2);
-}
-const only = process.argv.includes('--only') ? argValue('--only', '') : undefined;
+const runs = positiveIntArg('--runs', 5);
+const only = rawArg('--only');
 
 const pad = (n: number): string => String(n).padStart(6, '0');
 const INPUTS: ReadonlyArray<readonly [name: string, text: string]> = [

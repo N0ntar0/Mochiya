@@ -438,7 +438,10 @@ class ConfigFileMissingError extends Error {}
  */
 function resolveConfigPaths(args: ParsedArgs, deps: CliDeps): CliConfigPaths {
   const paths = resolveCliConfigPaths(args, deps.cwd ?? process.cwd(), deps.toolRoot);
-  for (const [option, explicit, path] of [['--policy', args.policy, paths.policyPath], ['--models', args.models, paths.modelsPath]] as const) {
+  // 読み取り専用の `stats` はモデル設定を読まない（`--models` も受け付けない）ので、ポリシーだけを確認する
+  const required: { option: string; explicit: string | null; path: string }[] = [{ option: '--policy', explicit: args.policy, path: paths.policyPath }];
+  if (args.command !== 'stats') required.push({ option: '--models', explicit: args.models, path: paths.modelsPath });
+  for (const { option, explicit, path } of required) {
     if (explicit === null && !existsSync(path)) throw new ConfigFileMissingError(`config file not found: ${path} (specify ${option} <file>, or --repo <dir> containing config/)`);
   }
   return paths;
@@ -974,7 +977,8 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
     }
   } catch (error) {
     if (error instanceof ConfigFileMissingError) {
-      err.write(`mochiya: ${redactText(error.message)}\n`);
+      // パスに改行が入っても 1 行に収める
+      err.write(`mochiya: ${redactText(error.message).replace(/\r/g, '\\r').replace(/\n/g, '\\n')}\n`);
       return EXIT.usage;
     }
     if (error instanceof TaskInputError) {

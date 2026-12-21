@@ -110,4 +110,36 @@ describe('runCli の設定解決', () => {
     assert.equal(lines.length, 1);
     assert.match(lines[0] as string, /^mochiya: config file not found: .*policies\.yaml \(specify --policy <file>, or --repo <dir> containing config\/\)$/);
   });
+
+  it('stats はモデル設定が無くても既定の存在確認で止まらない（ポリシーだけを確認する）', async () => {
+    const cwd = mkdtempSync(join(tempRoot, 'stats-'));
+    const toolRoot = mkdtempSync(join(tempRoot, 'policy-only-tool-'));
+    mkdirSync(join(toolRoot, 'config'));
+    writeFileSync(join(toolRoot, 'config', 'policies.yaml'), '');
+    let captured: CliRuntimeOptions | null = null;
+    const stderr = new Capture();
+    const code = await runCli(['stats', '--json', '--db', ':memory:'], {
+      cwd,
+      toolRoot,
+      stderr,
+      stdout: new Capture(),
+      createRuntime: (options) => {
+        captured = options;
+        throw new Error('stop-after-capture');
+      },
+    });
+    assert.equal(code, 1, stderr.text);
+    assert.doesNotMatch(stderr.text, /config file not found/);
+    assert.equal((captured as CliRuntimeOptions | null)?.readOnly, true);
+  });
+
+  it('見つからないパスに改行が入っていても、stderr は 1 行に収まる', async () => {
+    const cwd = mkdtempSync(join(tempRoot, 'newline-'));
+    const toolRoot = join(mkdtempSync(join(tempRoot, 'nl-')), 'a\nb');
+    const stderr = new Capture();
+    const code = await runCli(['mcp'], { cwd, toolRoot, stderr, stdout: new Capture() });
+    assert.equal(code, 2);
+    assert.equal(stderr.text.split('\n').filter((line) => line !== '').length, 1);
+    assert.match(stderr.text, /a\\nb/);
+  });
 });

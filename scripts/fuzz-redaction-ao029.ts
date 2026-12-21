@@ -15,7 +15,7 @@
  */
 import { redactText as legacyRedactText } from '../src/core/redaction/legacy-redact.ts';
 import { legacyRedactReturnedTracked } from '../src/core/redaction/legacy-returned.ts';
-import { improvementFailures, improvementPairs } from './lib/cli-improvements.ts';
+import { addedRowPairs, improvementFailures, improvementPairs, revertAddedRows } from './lib/cli-improvements.ts';
 import { positiveIntArg, requireWellFormedOptions } from './lib/cli-args.ts';
 import { redactText, redactTextPass, withoutCliValueGrammar } from '../src/core/redaction/redact.ts';
 import { redactReturnedText, redactReturnedTextPass } from '../src/core/orchestrator/dag-runner.ts';
@@ -39,6 +39,8 @@ if (process.argv.includes('--self-check')) {
   check(improvementFailures(redactText, redactReturnedText).length === 0, '実装が、固定した改善を保たない');
   check(improvementFailures((t) => withoutCliValueGrammar(() => redactText(t)), (t) => withoutCliValueGrammar(() => redactReturnedText(t))).length === pairs, 'B を返す関数が、固定した改善のすべてで失敗しない');
   check(improvementFailures(identity, identity).length === pairs, '入力をそのまま返す関数が、固定した改善のすべてで失敗しない');
+  const reverted = revertAddedRows({ unit: redactText, boundary: redactReturnedText }, { unit: (t) => withoutCliValueGrammar(() => redactText(t)), boundary: (t) => withoutCliValueGrammar(() => redactReturnedText(t)) });
+  check(improvementFailures(reverted.unit, reverted.boundary).length === addedRowPairs() && addedRowPairs() === 8, '追加した 4 行だけを B に戻した模擬関数が、その 4 行で失敗しない');
   console.log(`self-check PASS (${asserted} assertions, 改善 ${pairs} 組)`);
   process.exit(0);
 }

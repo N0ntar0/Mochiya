@@ -2,7 +2,8 @@
  * AO-029 の「改善」を固定した入力の集合（独立再レビュー R18 の裁定。Issue #64 のコメント「受入条件の変更」）。
  * 各入力で、同じ経路の B（AO-029 なしの現行 main 相当）が残す秘密値の断片を、AO-029 ありの出力は**残してはならない**。
  * `unit` は `redactText`、`boundary` は `redactReturnedText` で、AO-029 が伏せなければならない断片（B の出力には残る）。空の経路は、その経路に改善がない。
- * 中身: 期待表（`tests/unit/redaction-cli-grammar-cases.ts`）のうち、B が `CANARY` を残し AO-029 が残さない 15 行（実測。`redactText` 15・返却境界 14）と、
+ * 中身: 期待表（`tests/unit/redaction-cli-grammar-cases.ts`）のうち、B が秘密値の断片を残し AO-029 が残さない **19 行**（`CANARY` だけでなく、行ごとの断片を数える: 行 4 の `y C`・行 13 の `"C"`・
+ * 行 23・24 の `x` の連なり。R18 では `CANARY` だけを数えて 15 行と誤った。R19 で 19 行に直した）と、
  * 差分ファジング（seed 16）で見つかった改善例 40 件（`"--password "a\" CANARYaZQ"`〔14790 番〕を含む。形ごとに 1 件ずつ選んだ）。
  * 自己検査（`--self-check`）と単体テストが使う。B を返す関数（改善が消える）と、入力をそのまま返す関数は、この集合で必ず失敗する。
  * すべて合成値。実 LLM・認証は使わない。
@@ -20,11 +21,13 @@ export interface ImprovementCase {
 export const CLI_IMPROVEMENTS: readonly ImprovementCase[] = [
   { source: "期待表 2 行", input: "--password abc\\\"def\"one CANARY\"", unit: ["CANARY"], boundary: ["CANARY"] },
   { source: "期待表 3 行", input: "cmd \"--password=abc\"'one CANARY'", unit: ["CANARY"], boundary: ["CANARY"] },
+  { source: "期待表 4 行", input: "cmd \"--password=abc\"\"x y C\"", unit: ["y C"], boundary: ["y C"] },
   { source: "期待表 5 行", input: "--password=abc,\"one CANARY\"", unit: ["CANARY"], boundary: ["CANARY"] },
   { source: "期待表 6 行", input: "--password=abc,one\\ CANARY", unit: ["CANARY"], boundary: ["CANARY"] },
   { source: "期待表 7 行", input: "\"run\\u0020--password CANARY\"", unit: ["CANARY"], boundary: ["CANARY"] },
   { source: "期待表 8 行", input: "\"run\\n--password CANARY\"", unit: ["CANARY"], boundary: ["CANARY"] },
   { source: "期待表 9 行", input: "cmd \"--password=abc CANARY\"", unit: ["CANARY"], boundary: ["CANARY"] },
+  { source: "期待表 13 行", input: "[\"--password\", \"C\"]", unit: ["\"C\""], boundary: ["\"C\""] },
   { source: "期待表 14 行", input: "{\"args\":[\"--token\",\"CANARY\"]}", unit: ["CANARY"], boundary: ["CANARY"] },
   { source: "期待表 15 行", input: "--password abc\\ CANARY", unit: ["CANARY"], boundary: ["CANARY"] },
   { source: "期待表 16 行", input: "--password　CANARY", unit: ["CANARY"], boundary: ["CANARY"] },
@@ -33,6 +36,8 @@ export const CLI_IMPROVEMENTS: readonly ImprovementCase[] = [
   { source: "期待表 19 行", input: "\"--password=abc,one\\\\\\ntwoCANARY KEEP\"", unit: ["CANARY"], boundary: [] },
   { source: "期待表 21 行", input: "--password -one\\twoCANARY KEEP", unit: ["CANARY"], boundary: ["CANARY"] },
   { source: "期待表 22 行", input: "[\"--password\", \"CANARY\", \"--verbose\"]", unit: ["CANARY"], boundary: ["CANARY"] },
+  { source: "期待表 23 行", input: "[\"--password\", \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"]", unit: ["xxxxxxxxxxxxxxxxxxxxxxxx"], boundary: ["xxxxxxxxxxxxxxxxxxxxxxxx"] },
+  { source: "期待表 24 行", input: "KEEP[\"--password\",\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"]", unit: ["xxxxxxxxxxxxxxxxxxxxxxxx"], boundary: ["xxxxxxxxxxxxxxxxxxxxxxxx"] },
   { source: "ファジング seed 16 の 14790 番", input: "\"--password \"a\\\" CANARYaZQ\"", unit: ["CANARYa"], boundary: ["CANARYa"] },
   { source: "ファジング seed 16", input: "'--Password CANARYaZQ' CANARYbZQ'", unit: ["CANARYa", "CANARYb"], boundary: ["CANARYa", "CANARYb"] },
   { source: "ファジング seed 16", input: "sudo --secret=ab,,\\\"q CANARYaZQ\\\"", unit: ["CANARYa"], boundary: ["CANARYa"] },
@@ -95,5 +100,29 @@ export function improvementFailures(unit: (input: string) => string, boundary: (
 export function improvementPairs(): number {
   let n = 0;
   for (const c of CLI_IMPROVEMENTS) n += c.unit.length + c.boundary.length;
+  return n;
+}
+
+/**
+ * R18 で `CANARY` だけを数えて集合から抜けていた 4 行（期待表の 4・13・23・24 行。R19 の M2）。自己検査が、この 4 行だけを B に戻した模擬関数で、検査が失敗することを確かめる。
+ */
+export const IMPROVEMENT_ROWS_ADDED_IN_R19: readonly string[] = ['期待表 4 行', '期待表 13 行', '期待表 23 行', '期待表 24 行'];
+
+/** `IMPROVEMENT_ROWS_ADDED_IN_R19` の入力を、B の関数に戻し、それ以外は実装の関数のままにした模擬関数の組（`unit`・`boundary`）。 */
+export function revertAddedRows(
+  real: { unit: (input: string) => string; boundary: (input: string) => string },
+  baseline: { unit: (input: string) => string; boundary: (input: string) => string },
+): { unit: (input: string) => string; boundary: (input: string) => string } {
+  const reverted = new Set(CLI_IMPROVEMENTS.filter((c) => IMPROVEMENT_ROWS_ADDED_IN_R19.includes(c.source)).map((c) => c.input));
+  return {
+    unit: (input) => (reverted.has(input) ? baseline.unit(input) : real.unit(input)),
+    boundary: (input) => (reverted.has(input) ? baseline.boundary(input) : real.boundary(input)),
+  };
+}
+
+/** `IMPROVEMENT_ROWS_ADDED_IN_R19` の（経路, 断片）の組の数。 */
+export function addedRowPairs(): number {
+  let n = 0;
+  for (const c of CLI_IMPROVEMENTS) if (IMPROVEMENT_ROWS_ADDED_IN_R19.includes(c.source)) n += c.unit.length + c.boundary.length;
   return n;
 }

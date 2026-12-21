@@ -6,15 +6,15 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { redactReturnedText } from '../../src/core/orchestrator/dag-runner.ts';
 import { redactText, withoutCliValueGrammar } from '../../src/core/redaction/redact.ts';
-import { CLI_IMPROVEMENTS, improvementFailures, improvementPairs } from '../../scripts/lib/cli-improvements.ts';
+import { addedRowPairs, CLI_IMPROVEMENTS, improvementFailures, improvementPairs, revertAddedRows } from '../../scripts/lib/cli-improvements.ts';
 
 const baselineText = (input: string): string => withoutCliValueGrammar(() => redactText(input));
 const baselineReturned = (input: string): string => withoutCliValueGrammar(() => redactReturnedText(input));
 
 describe('AO-029 の改善を固定した入力の集合', () => {
-  it('集合の大きさ: 期待表の 15 行と、ファジングで見つかった 40 件（seed 16 の 14790 番を含む）', () => {
-    assert.equal(CLI_IMPROVEMENTS.length, 55);
-    assert.equal(CLI_IMPROVEMENTS.filter((c) => c.source.startsWith('期待表')).length, 15);
+  it('集合の大きさ: 期待表の 19 行（CANARY 以外の断片も数える）と、ファジングで見つかった 40 件（seed 16 の 14790 番を含む）', () => {
+    assert.equal(CLI_IMPROVEMENTS.length, 59);
+    assert.equal(CLI_IMPROVEMENTS.filter((c) => c.source.startsWith('期待表')).length, 19);
     assert.ok(CLI_IMPROVEMENTS.some((c) => c.source.includes('14790') && c.input === '"--password "a\\" CANARYaZQ"'));
   });
 
@@ -33,9 +33,15 @@ describe('AO-029 の改善を固定した入力の集合', () => {
 
   it('改善の維持の検査: 実装は 0 件、B を返す関数と入力をそのまま返す関数は、すべての組で失敗する', () => {
     const pairs = improvementPairs();
-    assert.ok(pairs >= 100, `組の数: ${pairs}`);
+    assert.equal(pairs, 126);
     assert.deepEqual(improvementFailures(redactText, redactReturnedText), []);
     assert.equal(improvementFailures(baselineText, baselineReturned).length, pairs);
     assert.equal(improvementFailures((input) => input, (input) => input).length, pairs);
+  });
+
+  it('R19 の M2: 抜けていた 4 行（期待表の 4・13・23・24 行）だけを B に戻した模擬関数は、その 4 行（8 組）で失敗する', () => {
+    const reverted = revertAddedRows({ unit: redactText, boundary: redactReturnedText }, { unit: baselineText, boundary: baselineReturned });
+    assert.equal(addedRowPairs(), 8);
+    assert.equal(improvementFailures(reverted.unit, reverted.boundary).length, 8);
   });
 });

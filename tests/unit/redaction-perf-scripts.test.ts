@@ -35,6 +35,14 @@ describe('AO-028 R5-L2: スクリプトの引数の検査', () => {
     assert.match(ok.stdout, /"checked":40,"differ":0/);
   });
 
+  it('fuzz-redaction-ao029（AO-029 の自己検査）: 無効な件数・種は終了 2。有効な件数なら、失敗・冪等性の破れ・後退が 0 件で成功する', () => {
+    for (const count of ['0', '1.5', 'abc', '50_000']) assert.equal(run('fuzz-redaction-ao029.ts', ['--count', count]).status, 2, `--count ${count}`);
+    assert.equal(run('fuzz-redaction-ao029.ts', ['--seed', '0']).status, 2);
+    const ok = run('fuzz-redaction-ao029.ts', ['--count', '300', '--seed', '3']);
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /"fails":0,"idemFails":0,"passFixedFails":0,"slReg":0/);
+  });
+
   it('perf-ratio-redaction: `--only` がどの入力にも当たらなければ、測定 0 件のまま成功にせず、非 0 で終わる。無効な `--runs` もエラー', () => {
     const none = run('perf-ratio-redaction.ts', ['--only', 'no-such-shape']);
     assert.notEqual(none.status, 0);

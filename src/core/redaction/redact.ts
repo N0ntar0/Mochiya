@@ -26,6 +26,7 @@ import { formatSafeConfigIssues, safeConfigIssuesOf } from '../config/config-err
 import { isKnownZodIssueCode, safeIssuePath } from '../config/issue-path.ts';
 import { existingMarkerSpans, isInertValueRegion, isUnquotedAuthSchemeAt, legacyRedactTrackedWithFacts, mightBeSensitiveKey, quoteFactsOf, schemeWordLengthAt } from './legacy-redact.ts';
 import type { LegacyTrackedRange, QuoteFacts } from './legacy-redact.ts';
+import { collectCliValueRanges, type CliValueDeps } from './cli-value.ts';
 
 const REDACTED = '[REDACTED]';
 
@@ -2259,6 +2260,57 @@ export function firstGreaterOrEqual(values: readonly number[], bound: number, fr
   return lo;
 }
 
+// ---------------------------------------------------------------------------
+// コマンドライン引数の値の文法（AO-029、Issue #64）の適用条件
+// ---------------------------------------------------------------------------
+
+/** `cli-value.ts` に渡す依存（循環した import を避けるため、引数で渡す）。 */
+const CLI_VALUE_DEPS: CliValueDeps = { isSensitiveKey: (key) => isSensitiveTextKey(key), isGapCode: (code) => isGapCode(code) };
+
+/** AO-029 の範囲を、この呼び出しで足すか（公開関数の入口で決め、内部の各パスはこれに従う）。 */
+let cliValueApplies = true;
+/** 検査用: true の間は、入力にかかわらず AO-029 を適用しない（AO-029 なしの出力 `B` を求める）。 */
+let cliValueDisabled = false;
+/** 語を単独で検査する経路（`redactAoPass`）の間は true。AO-029 の規則を呼ばない。 */
+let wordJudgeActive = false;
+
+/** 既存の完全な伏せ字（`existingMarkerSpans` と同じ判定）を含むか。含まなければ、候補の文字列の検索だけで終わる。 */
+function hasExistingMarker(text: string): boolean {
+  if (text.indexOf('[REDACTED') === -1 && text.indexOf('<HOME>') === -1) return false;
+  return existingMarkerSpans(text).length > 0;
+}
+
+/**
+ * AO-029 の適用条件（AO-004 §4.7 の R9）: 公開関数の入力全体が、(a) 物理改行（LF・CRLF・CR）を含まず、(b) 既存の完全な伏せ字を含まないときだけ、AO-029 の範囲を足す。
+ * どちらかに当たる入力は、入力全体で AO-029 なし（base main と AO-027 だけの現行の出力 `B`）。
+ * 根拠: (a)・(b) を満たす入力には、次の物理行が存在しない。base と返却境界の置換は、必ず範囲を伏せ字に置き換えるので、`B(x)` は、改行が残るか伏せ字を含み、`B` の出力に再適用しても AO-029 は働かない（冪等）。
+ */
+function withCliValueCondition<T>(text: string, run: () => T): T {
+  const prev = cliValueApplies;
+  cliValueApplies = !cliValueDisabled && !/[\n\r]/.test(text) && !hasExistingMarker(text);
+  try {
+    return run();
+  } finally {
+    cliValueApplies = prev;
+  }
+}
+
+/** 公開関数（`redactText`・`redactReturnedText` と、公開の 1 回分の関数）の入口で、AO-029 の適用条件を判定して `run` を実行する。返却境界（`dag-runner.ts`）も使う。 */
+export function withCliValueGrammar<T>(text: string, run: () => T): T {
+  return withCliValueCondition(text, run);
+}
+
+/** 検査用: `run` の間、AO-029 を適用しない。AO-029 なしの出力 `B`（自己検査・差分ファジングの比較元）を求める。 */
+export function withoutCliValueGrammar<T>(run: () => T): T {
+  const prev = cliValueDisabled;
+  cliValueDisabled = true;
+  try {
+    return run();
+  } finally {
+    cliValueDisabled = prev;
+  }
+}
+
 /**
  * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
  * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
@@ -2273,8 +2325,10 @@ function collectAoRanges(text: string, facts: QuoteFacts = quoteFactsOf(text)): 
   collectAuthSchemeRanges(text, ranges, reader);
   const conditional: ConditionalRange[] = [];
   if (hasColon) collectCookieRanges(text, facts, ranges, conditional);
-  // コマンドライン引数（`--key value`）の値の読みは、AO-029（#64）まで base main のまま（`legacy-redact.ts` の範囲に含まれる）。`--key=value` は、秘密キーの `=` 代入として読む
+  // コマンドライン引数（`--key value`）の値の読み（AO-029、#64）。適用条件（入力全体が物理改行なし・既存の伏せ字なし）を満たすときだけ、同じ物理行の範囲を足す。
+  // 満たさない入力は、base main と同じ（`legacy-redact.ts` の範囲に含まれる）。`--key=value` は、秘密キーの `=` 代入として読む
   if (hasColon || text.includes('=')) collectKeyValueRanges(text, ranges, reader);
+  if (cliValueApplies && !wordJudgeActive) for (const [a, b] of collectCliValueRanges(text, CLI_VALUE_DEPS)) pushRange(ranges, text, a, b, false, { origin: a });
   // 既知のトークンは JWT（ヘッダーの JSON 空白を AO-027 で足した）だけ。ほかの形式は base の範囲に含まれる
   if (JWT_WHITESPACE_PREFIX.test(text)) collectWhitespaceJwtRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts, reader);
@@ -2359,6 +2413,10 @@ export function redactComposed(text: string, base: BaseTracker, collectExtra?: E
 
 /** `redactComposed` の本体。base の処理に、同じ入力の引用符の位置の事実を渡す（内部用。`redactText` と返却境界の処理が使う）。 */
 export function redactComposedShared(text: string, base: SharedFactsBaseTracker | undefined, collectExtra?: ExtraRangeCollector, maxPasses: number = MAX_REDACTION_PASSES): string {
+  return withCliValueCondition(text, () => redactComposedFixedPoint(text, base, collectExtra, maxPasses));
+}
+
+function redactComposedFixedPoint(text: string, base: SharedFactsBaseTracker | undefined, collectExtra: ExtraRangeCollector | undefined, maxPasses: number): string {
   let current = text;
   let baseOutput: string | undefined;
   for (let changes = 0; ; changes += 1) {
@@ -2372,7 +2430,8 @@ export function redactComposedShared(text: string, base: SharedFactsBaseTracker 
 
 /** 1 回分（`redactText` はこれを固定点まで繰り返す）: base の範囲と AO-027 の範囲の統合による置換。 */
 export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector): string {
-  return redactComposedPassShared(text, (t, facts) => legacyRedactTrackedWithFacts(t, undefined, facts), collectExtra);
+  // 公開の 1 回分の関数も、自分の入力に AO-029 の適用条件を適用する（公開関数と入口の判定を共有する）
+  return withCliValueCondition(text, () => redactComposedPassShared(text, (t, facts) => legacyRedactTrackedWithFacts(t, undefined, facts), collectExtra));
 }
 
 /**
@@ -2381,7 +2440,14 @@ export function redactTextPass(text: string, collectExtra?: ExtraRangeCollector)
  * と同じ（どちらも変えないなら、合成の 1 回目が何も変えず、固定点）。
  */
 export function redactAoPass(text: string): string {
-  return composedPass(text, undefined, undefined, undefined).next;
+  // 語を単独で検査する経路には、AO-029 の規則を含めない（文脈のない語にフラグの規則を当てない。AO-004 §2 の返却境界の契約 (3)）
+  const prev = wordJudgeActive;
+  wordJudgeActive = true;
+  try {
+    return composedPass(text, undefined, undefined, undefined).next;
+  } finally {
+    wordJudgeActive = prev;
+  }
 }
 
 /** `redactComposed` の 1 回分（固定点まで反復しない）。 */
@@ -2391,12 +2457,12 @@ export function redactComposedPass(text: string, base: BaseTracker, collectExtra
 
 /** `redactComposedPass` の本体（引用符の位置の事実を base に渡す内部用。`redactComposedShared` と対）。 */
 export function redactComposedPassShared(text: string, base: SharedFactsBaseTracker | undefined, collectExtra?: ExtraRangeCollector): string {
-  return composedPass(text, base, undefined, collectExtra).next;
+  return withCliValueCondition(text, () => composedPass(text, base, undefined, collectExtra).next);
 }
 
 /** 上限（`maxPasses`）を引数にして公開している（上限に達する分岐の検査用）。通常は `redactText` を使う。 */
 export function redactTextWithPassLimit(text: string, maxPasses: number, collectExtra?: ExtraRangeCollector): string {
-  return redactComposedShared(text, (t, facts) => legacyRedactTrackedWithFacts(t, undefined, facts), collectExtra, maxPasses);
+  return withCliValueCondition(text, () => redactComposedShared(text, (t, facts) => legacyRedactTrackedWithFacts(t, undefined, facts), collectExtra, maxPasses));
 }
 
 /**

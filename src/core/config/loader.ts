@@ -17,6 +17,7 @@ import {
   TaskPacketTemplateSchema,
 } from '../contracts/schemas.ts';
 import type { ModelsConfig, PolicyConfig, ReasoningEffort, TaskPacketTemplate } from '../contracts/schemas.ts';
+import { maxReviewRounds } from '../review/convergence.ts';
 import { parseConfig } from './config-error.ts';
 
 /** 型を再帰的に任意項目にする（配列は丸ごと置換するため再帰しない）。 */
@@ -194,6 +195,11 @@ function findRelaxations(current: PolicyConfig, override: unknown): string[] {
     if (readPath(override, ['permissions', flag]) === true && current.permissions[flag] === false) {
       violations.push(`permissions.${flag}: false -> true is forbidden`);
     }
+  }
+
+  const reviewRounds = num(['review', 'maxRounds']);
+  if (reviewRounds !== undefined && reviewRounds > maxReviewRounds(current)) {
+    violations.push(`review.maxRounds: ${reviewRounds} exceeds ${maxReviewRounds(current)}`);
   }
 
   const independentFor = readPath(override, ['review', 'independentFor']);

@@ -9,9 +9,10 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { Storage } from '../contracts/ports.ts';
-import type { ApprovalGateId, ApprovalRecord, CheckpointRecord, RiskLevel } from '../contracts/schemas.ts';
+import type { ApprovalGateId, ApprovalRecord, CheckpointRecord, ReviewFinding, RiskLevel } from '../contracts/schemas.ts';
 import type { ControllerCore } from '../controller.ts';
 import { redactText } from '../redaction/redact.ts';
+import { isBlockingFinding } from '../review/convergence.ts';
 import { canTransitionRun } from '../state-machine/state-machine.ts';
 
 // ---------------------------------------------------------------------------
@@ -42,8 +43,10 @@ export interface ReviewEvidence {
   reviewer: ModelIdentity;
   /** レビューを完了したか。 */
   completed: boolean;
-  /** 未解決の重大指摘（HIGH）の件数。1 件以上なら不合格。 */
+  /** 未解決の止める指摘の件数。1 件以上なら不合格。`findings` を渡した場合は使わない。 */
   blockingFindings?: number;
+  /** 未解決の指摘の分類。渡した場合は、止める指摘だけを数える（AO-031）。 */
+  findings?: readonly ReviewFinding[];
 }
 
 export type ReviewIndependence = 'independent' | 'non-independent' | 'unreviewed';
@@ -263,8 +266,9 @@ export function evaluateQualityGate(input: QualityGateInput): QualityGateResult 
       failures.push({ code: 'REVIEW_NOT_INDEPENDENT', detail: 'reviewer is not independent from implementer/designer models' });
     }
   }
-  if (input.review?.completed === true && (input.review.blockingFindings ?? 0) > 0) {
-    failures.push({ code: 'REVIEW_BLOCKING_FINDINGS', detail: `${input.review.blockingFindings} unresolved blocking review finding(s)` });
+  const blockingFindings = input.review?.findings?.filter(isBlockingFinding).length ?? input.review?.blockingFindings ?? 0;
+  if (input.review?.completed === true && blockingFindings > 0) {
+    failures.push({ code: 'REVIEW_BLOCKING_FINDINGS', detail: `${blockingFindings} unresolved blocking review finding(s)` });
   }
 
   // 承認ゲート（high / critical は requiredApprovalGates が空配列で渡されても既定の必須ゲートを省略できない: AO-004 I9）

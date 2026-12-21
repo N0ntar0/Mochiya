@@ -507,6 +507,7 @@ describe('mergePolicies（global → project → run）', () => {
     ['allowDestructive true', { permissions: { allowDestructive: true } }],
     ['independentFor drops critical', { review: { independentFor: ['high'] } }],
     ['independentFor emptied', { review: { independentFor: [] } }],
+    ['review.maxRounds raised', { review: { maxRounds: 3 } }],
   ];
   for (const [label, override] of relaxations) {
     it(`緩和を拒否する: ${label}`, () => {

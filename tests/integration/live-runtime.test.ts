@@ -677,7 +677,7 @@ describe('既定（--live なし）: 外部起動ゼロ・動作不変', () => {
     await withMcp(world, { live: false }, async (s) => {
       const list = await s.client.request('tools/list');
       const names = (list.result?.tools as Array<{ name: string }>).map((t) => t.name);
-      assert.equal(names.length, 9);
+      assert.equal(names.length, 10);
       assert.ok(!names.includes('submit_catalog_snapshot'));
       const refused = await s.submit();
       assert.equal(refused.isError, true);
@@ -711,7 +711,7 @@ describe('--live: スナップショット × 課金 × 使用量を満たすル
     await withMcp(world, { live: true }, async (s) => {
       const list = await s.client.request('tools/list');
       const names = (list.result?.tools as Array<{ name: string }>).map((t) => t.name);
-      assert.equal(names.length, 10);
+      assert.equal(names.length, 11);
       assert.ok(names.includes('submit_catalog_snapshot'));
 
       // 1) スナップショット未提出: 全ルート catalog-missing（エラーではなく安全停止）。プローブも起動しない

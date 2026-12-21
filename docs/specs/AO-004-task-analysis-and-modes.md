@@ -546,6 +546,31 @@ Skill は `$mochiya`（またはプロバイダー固有の同等の明示起動
 - 独立レビュアーを用意できない場合は `PASS` とせず、`reviewStatus: unreviewed`（または `non-independent`）を理由付きで報告し、`high`/`critical` では結果採用（承認ゲート G-RESULT）へ進めない。ユーザーが人手で判断する場合も、Mochiya の記録上は「独立レビュー済み」にならない。
 - レビュー結果は重大度順の指摘（根拠となる差分・テスト証拠付き）と `reviewIndependence` を含める。レビュアーはファイルを編集しない（権限と指示で制限。強制範囲は §8）。
 
+### 6.4 レビューの収束規則（AO-031）
+
+再レビューが終わらなくなることを防ぐため、指摘を「止める指摘」と「記録だけの指摘」に仕分け、回数に上限を設ける。独立レビューの要否（I9）・承認ゲート・課金の規則は変えない。
+
+指摘は `severity`（HIGH / MEDIUM / LOW）・`subject`（`product` / `verification` / `documentation`）・`impact`・`preExisting` で分類し、次の表を**上から順に**当てはめる。
+
+| 条件 | 扱い |
+|---|---|
+| `impact: ci-failure` | 止める（対象・重大度を問わない） |
+| `subject` が `product` 以外 | 記録だけ |
+| `impact: other` | 記録だけ。`product` の `HIGH` は `reclassify` に載せ、分類を見直す |
+| `severity: LOW` | 記録だけ |
+| `preExisting: true` かつ `impact` が `acceptance-unmet` 以外 | 記録だけ（別 Issue）。`safety-violation` は必ずユーザーに報告する |
+| 上記以外（製品の `regression` / `safety-violation` / `data-corruption` / `acceptance-unmet`） | 止める |
+
+| 止める指摘 | 回数 | 判定 | 次の行動 |
+|---|---|---|---|
+| なし | — | `accept` | 記録だけの指摘を残して先へ進む |
+| あり | `round < maxRounds` | `fix-and-rereview` | 止める指摘だけを直し、**修正差分だけ**を再レビューする |
+| あり | `round ≥ maxRounds` | `escalate` | 自動で続けない。範囲の縮小・中止・受容をユーザーに確認する |
+
+- 上限は `policies.yaml` の `review.maxRounds`（1〜5。省略時 2）。上書き層は減らす方向だけ許可する。
+- 回数は変更（PR）単位の通算で、レビュアー・モデル・スレッドを替えても戻さない。
+- 判定は `src/core/review/convergence.ts` の純関数で、MCP ツール `assess_review`（読み取り専用・保存なし）と品質ゲートの止める指摘の数え方が使う。指摘の分類と `round` は呼出し側の申告で、プログラムでは検証・強制できない（助言）。
+
 ---
 
 ## 7. Task Analysis・実行モード決定・Task Packet スキーマ

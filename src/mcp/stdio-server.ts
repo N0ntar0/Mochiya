@@ -8,7 +8,7 @@
  *   結果は MCP の `content: [{ type: 'text' }]` と `structuredContent` の両方で返し、例外は `isError: true` と
  *   伏せ字化済みメッセージだけを返す（生のエラーオブジェクト・stderr を返さない）。
  * - `submit_catalog_snapshot`（AO-016）は `--live` 起動時（`catalogSubmission` 注入時）だけ `tools/list` に載せる。
- *   それ以外で呼ばれた場合は、構造化された拒否 `live-mode-required` を返す（既定の 9 ツールは変わらない）。
+ *   それ以外で呼ばれた場合は、構造化された拒否 `live-mode-required` を返す（既定の 10 ツールは変わらない）。
  */
 import type { Readable, Writable } from 'node:stream';
 import { redactText, redactValue, summarizeError } from '../core/redaction/redact.ts';
@@ -96,7 +96,7 @@ const routeKey = {
   },
 } as const;
 
-/** `--live` 起動時だけ有効なツール。`MOCHIYA_TOOL_NAMES`（既定の 9 ツール）には含めない。 */
+/** `--live` 起動時だけ有効なツール。`MOCHIYA_TOOL_NAMES`（既定の 10 ツール）には含めない。 */
 export const SUBMIT_CATALOG_SNAPSHOT_TOOL_NAME = 'submit_catalog_snapshot';
 
 export interface McpToolDefinition {
@@ -252,6 +252,38 @@ export const MOCHIYA_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
         kind: { type: 'string', enum: ['research', 'documentation', 'ui', 'feature', 'bugfix', 'refactor', 'migration', 'review', 'ops'] },
         routeId: { type: 'string', minLength: 1, maxLength: 400 },
         includePolicyHistory: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'assess_review',
+    description: `独立レビューの指摘を「止める指摘」と「記録だけの指摘」に仕分け、accept / fix-and-rereview（修正差分だけ）/ escalate（上限到達。ユーザーに確認）を返す。レビューが終わるたびに、修正や再レビューの前に呼ぶ。round は変更（PR）単位の通算で、レビュアーやスレッドを替えても戻さない。保存・起動はしない。${OUTSIDE}`,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['round', 'findings'],
+      properties: {
+        round: { type: 'integer', minimum: 1, maximum: 1000 },
+        findings: {
+          type: 'array',
+          maxItems: 200,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id', 'severity', 'subject', 'impact'],
+            properties: {
+              id: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', description: '指摘の番号（例: R1-H1）。本文は渡さない' },
+              severity: { type: 'string', enum: ['HIGH', 'MEDIUM', 'LOW'] },
+              subject: { type: 'string', enum: ['product', 'verification', 'documentation'], description: 'verification はテスト・ファザーなどの検査側' },
+              impact: {
+                type: 'string',
+                enum: ['regression', 'safety-violation', 'data-corruption', 'acceptance-unmet', 'ci-failure', 'other'],
+                description: 'safety-violation は秘密値の漏れ、認証・課金・承認の迂回',
+              },
+              preExisting: { type: 'boolean', description: '変更前（基準コミット）からある問題か' },
+            },
+          },
+        },
       },
     },
   },

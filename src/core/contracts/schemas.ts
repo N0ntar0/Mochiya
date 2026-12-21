@@ -321,6 +321,23 @@ export type ModeCandidate = z.infer<typeof ModeCandidateSchema>;
 const ReviewRequirementSchema = z.enum(['none', 'self', 'independent']);
 export type ReviewRequirement = z.infer<typeof ReviewRequirementSchema>;
 
+/** 独立レビューの指摘の対象（AO-031）。`verification` はテスト・ファザーなどの検査側。 */
+export const ReviewSubjectSchema = z.enum(['product', 'verification', 'documentation']);
+/** 指摘の影響（AO-031）。`safety-violation` は秘密値の漏れ、認証・課金・承認の迂回。`other` は止めない。 */
+export const ReviewImpactSchema = z.enum(['regression', 'safety-violation', 'data-corruption', 'acceptance-unmet', 'ci-failure', 'other']);
+/** 独立レビューの指摘 1 件の分類（AO-031）。本文は持たない。 */
+export const ReviewFindingSchema = z
+  .object({
+    id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+    severity: z.enum(['HIGH', 'MEDIUM', 'LOW']),
+    subject: ReviewSubjectSchema,
+    impact: ReviewImpactSchema,
+    /** 変更前（基準コミット）から存在する問題か。 */
+    preExisting: z.boolean().optional(),
+  })
+  .strict();
+export type ReviewFinding = z.infer<typeof ReviewFindingSchema>;
+
 /**
  * リポジトリ相対パスを正規化する（`..` の解決・`\`→`/`）。
  * 空・NUL 文字・絶対パス・ドライブレター付き・POSIX/Windows 間で解釈が割れる `\` と `..` の混在・
@@ -1001,7 +1018,13 @@ export const PolicyConfigBaseSchema = z
         costMultipliers: CostMultipliersSchema.optional(),
       })
       .strict(),
-    review: z.object({ independentFor: z.array(RiskLevelSchema) }).strict(),
+    review: z
+      .object({
+        independentFor: z.array(RiskLevelSchema),
+        /** 変更単位のレビュー回数の上限（AO-031）。省略時は既定 2。 */
+        maxRounds: z.number().int().min(1).max(5).optional(),
+      })
+      .strict(),
     permissions: z
       .object({ allowPush: z.boolean(), allowDeploy: z.boolean(), allowDestructive: z.boolean() })
       .strict(),

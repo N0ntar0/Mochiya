@@ -1,7 +1,7 @@
 /**
  * AO-009 Wave 1B 統合テスト: ローカル stdio MCP サーバー・Orchestrator Service・`mochiya` CLI。
  *
- * - stdio MCP プロトコル（NDJSON / Content-Length の両形式）で initialize → tools/list → 全 9 ツールの実往復
+ * - stdio MCP プロトコル（NDJSON / Content-Length の両形式）で initialize → tools/list → 全 10 ツールの実往復
  * - `dispatch_task` 単一入口の構造的強制（Issue #9 受入条件）: 未承認計画の拒否・冪等・応答喪失時の保持と再起動照合・
  *   実行先不一致での Run 停止・秘密値の非残留（DB / WAL / MCP 応答）
  * - `mochiya doctor`（Linux / Windows / macOS のモック環境 + 空白入りパス）、`mochiya plan --dry-run` / `mochiya run`
@@ -411,7 +411,7 @@ function startServer(service: MochiyaOrchestratorService, framing: Framing, maxM
 
 for (const framing of ['ndjson', 'content-length'] as const) {
   describe(`stdio MCP プロトコル統合（${framing}）`, () => {
-    it('initialize → notifications/initialized → tools/list（9 ツール + 強制範囲外明示）→ 全 9 ツールの実往復', async () => {
+    it('initialize → notifications/initialized → tools/list（10 ツール + 強制範囲外明示）→ 全 10 ツールの実往復', async () => {
       const h = harness({ ingest: false });
       const { client, done } = startServer(h.service, framing);
 
@@ -530,6 +530,14 @@ for (const framing of ['ndjson', 'content-length'] as const) {
       assert.equal(row.failures, 1);
       assert.equal(row.sampleSize, 2);
       assert.equal(row.lowConfidence, true, 'small samples are flagged low-confidence');
+
+      // 10. assess_review（回数の上限はポリシーから取り、上限到達後は再レビューを返さない）
+      const finding = { id: 'R1-H1', severity: 'HIGH', subject: 'product', impact: 'regression' };
+      const first = await client.call('assess_review', { round: 1, findings: [finding] });
+      assert.equal(first.structured.decision, 'fix-and-rereview');
+      assert.equal((await client.call('assess_review', { round: 2, findings: [finding] })).structured.decision, 'escalate');
+      const duplicated = await client.request('tools/call', { name: 'assess_review', arguments: { round: 1, findings: [finding, finding] } });
+      assert.equal(duplicated.error?.code, -32602);
 
       // 安全エラー: 未知ツール・不正引数・未知メソッド
       const unknown = await client.request('tools/call', { name: 'launch_t3_directly', arguments: {} });
@@ -1153,7 +1161,7 @@ describe('mochiya plan --dry-run / run / mcp', () => {
     const init = await client.request('initialize', {});
     assert.equal(rec(init.result?.serverInfo).name, 'mochiya');
     const list = await client.request('tools/list');
-    assert.equal((list.result?.tools as unknown[]).length, 9);
+    assert.equal((list.result?.tools as unknown[]).length, 10);
     client.input.end();
     assert.equal(await finished, 0);
     h.storage.close();

@@ -158,18 +158,18 @@ describe('AO-027: 性能（64 KiB の敵対的入力が 1000ms 未満で終わ�
   }
 });
 
-describe('AO-027: コマンドライン引数の値の文法は #64（AO-029）で扱う。この PR では base main と同じ出力（既知の取りこぼしを現状に固定する。漏れが正しいという主張ではない）', () => {
+describe('AO-029: コマンドライン引数の値の文法（単一の物理行で、既存の伏せ字を含まない入力に適用する）。出力を固定する（値の断片が残る既知の取りこぼしは、残る断片そのものを固定する。漏れを正しいとするものではない）', () => {
   for (const c of CLI_DEFERRED_CASES) {
-    it(`#64: ${c.name}`, () => {
+    it(`AO-029: ${c.name}`, () => {
       assert.equal(redactText(c.input), c.unit, `redactText: ${JSON.stringify(c.input)}`);
       assert.equal(redactReturnedText(c.input), c.boundary, `返却境界: ${JSON.stringify(c.input)}`);
     });
   }
 });
 
-describe('AO-027 R10: 行をまたぐ値は #64（AO-029）で扱う。AO-027 の範囲は行末を越えないので、次の行以降は base main と同じ出力（既知の取りこぼしを現状に固定する。漏れが正しいという主張ではない）。同じ行は、43 件が base main と同じ出力、49 件が base main より多く伏せる（固定値はその出力）', () => {
+describe('AO-027 R10: 行をまたぐ値は、AO-029 も適用しない（物理改行を含む入力は、入力全体で AO-029 なし。K11・K13）。出力は base main と同じ（既知の取りこぼしを現状に固定する。漏れを正しいとするものではない）。同じ行は、43 件が base main と同じ出力、49 件が base main より多く伏せる（固定値はその出力）', () => {
   for (const c of MULTILINE_DEFERRED_CASES) {
-    it(`#64: ${c.name}`, () => {
+    it(`AO-029: ${c.name}`, () => {
       assert.equal(redactText(c.input), c.unit, `redactText: ${JSON.stringify(c.input)}`);
       assert.equal(redactReturnedText(c.input), c.boundary, `返却境界: ${JSON.stringify(c.input)}`);
     });

@@ -2,8 +2,9 @@
  * `redactText` の main との差分ファジング（AO-026 独立レビュー R4）。
  *
  * 構造化した合成入力（接頭辞・スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie・メール・URL 認証情報・既知トークン・JWT・
- * 引用符の種類・エスケープの深さ・改行と継続行）を無作為に連結し、各部品の値の位置に固有のカナリアを埋めて、次の 2 種類を数える。
- * - leak: 比較元（既定は `origin/main`）ではカナリアが消えるのに、作業ツリーの実装では残る入力
+ * 引用符の種類・エスケープの深さ・改行と継続行）を無作為に連結し、各部品の値の位置に固有のカナリアを埋めて、次の判定を行う。
+ * - baselineLeak: AO-029 なしの現行 B が伏せる断片が残る入力。各経路の現在の実装を AO-029 無効で呼ぶ。
+ * - leak: 比較元（既定は `0478823`）ではカナリアが消えるのに、作業ツリーの実装では残る入力
  * - leakMainMarker: leak のうち、比較元の出力自体で伏せ字が分断されている入力（`<HOME>:EMAIL]` 等）。比較元がカナリアを消したのは、分断された伏せ字の連鎖による偶発で、
  *   意図した検出ではない（作業ツリーの実装は分断を起こさない）。個別に最小化して確認する
  * - leakMainHome: leak のうち、ホームパスの語（`Users` / `home` / `/root`）を無害な語に置き換えても比較元がカナリアを残す入力。比較元がカナリアを消したのは、
@@ -13,7 +14,7 @@
  * - marker: 作業ツリーの実装の出力で、伏せ字（`[REDACTED...]` / `<HOME>`）が後続の規則で分断されて断片が残った入力（比較元との比較ではなく絶対判定。AO-026 R5）
  * - **leak に、例外の別枠はない**（R7 の裁定。`leakMainLaterPass` は廃止。比較元の固定点の反復の偶発も、この実装は構造上〔`redactComposed`〕含めるので、0 件になる）
  * - cliDiff / cliEqDiff（件数のみ）: 部品を 1 つだけ置いた入力のうち、秘密キーの名前のコマンドライン引数（空白形 / `=` 形）を含み、この実装と比較元の出力が異なる件数。
- *   コマンドライン引数の空白形の読みは AO-029（#64）まで比較元と同じなので 0 が期待値。`=` 形は秘密キーの `=` 代入として読むため、差が出る（キーの値の文法の改良）。
+ *   コマンドライン引数の値の文法（AO-029、#64）は、入力全体が物理改行なし・既存の伏せ字なしのときだけ適用するので、その入力で差が出る（件数のみ。後退ではない）。`=` 形は秘密キーの `=` 代入として読むため、差が出る（キーの値の文法の改良）。
  * 各判定は独立に行い（1 つの入力が複数の種別に数えられる。最初の 1 件で打ち切らない。R6-4）、断片ごとの漏れも `leakFragments` に集計する。
  * UUID・16 進値は値として生成し（固有の断片を `CanaryBank.note` で登録する）、メールのドメインと値の先頭が一致する入力、JWT と PEM の交差も生成する（R6-4）。
  * いずれも 0 件であれば、比較元と比べた後退がない。入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
@@ -33,6 +34,7 @@
  * 構造化した入力（上の生成器）と、記号・キー名・スキームの語・改行・引用符・バックスラッシュを無作為に並べた入力（`noiseInput`）の出力を、文字列として比較する。1 件でも違えば終了コード 1。
  *
  * 使い方: `node scripts/fuzz-redaction-vs-main.ts [--count 200000] [--seed 1] [--ref 0478823] [--boundary]`
+ *        `node scripts/fuzz-redaction-vs-main.ts --self-check`
  *        `node scripts/fuzz-redaction-vs-main.ts --same-as <ref> [--count 1000000] [--seed 1]`
  * 比較元の実装は `git show <ref>:src/core/redaction/redact.ts` を一時ディレクトリへ置いて読み込む（リポジトリへは書かない）。
  * 終了コードは、後退が 1 件でもあれば 1。
@@ -42,12 +44,16 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { classifyLostKeeps, followsSecretOnSameLine } from './fuzz-classify.ts';
+import { classifyLostKeeps, followsCliFlagOnSameLine, followsSecretOnSameLine } from './fuzz-classify.ts';
 import { hasFlag, nonNegativeIntArg, positiveIntArg, requireWellFormedOptions, stringArg } from './lib/cli-args.ts';
+import assert from 'node:assert/strict';
+import { addedRowPairs, improvementFailures, improvementPairs, revertAddedRows } from './lib/cli-improvements.ts';
+import { isKnownCliMiss, isKnownCliMissK17, isKnownCliMissK2 } from './lib/known-cli-miss.ts';
+import { alignStatus, leaksMoreThanBaseline, remainingOf } from './lib/occurrences.ts';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
-type FailureKind = 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict' | 'overRedactAssign' | 'overRedactLineJoined' | 'aoCrossesLine';
+type FailureKind = 'baselineLeak' | 'leak' | 'leakMainMarker' | 'leakMainHome' | 'idem' | 'idemSub' | 'marker' | 'absLeak' | 'overRedact' | 'overRedactConflict' | 'overRedactAssign' | 'overRedactLineJoined' | 'aoCrossesLine';
 
 /** mulberry32: 再現できる乱数列。 */
 function makeRng(seed: number): Rng {
@@ -328,7 +334,17 @@ const jwtPemPart: PartFactory = (rng, bank) => {
 // ---------------------------------------------------------------------------
 
 /** 文法の部品。`abs` は、この部品が単独で現れたとき、出力に残ってはならない断片。`wrapSafe` は、JSON 文字列化（0〜2 段）で包んでも `abs` が成り立つか。 */
-/** `shell` は、AO-029（#64）へ移した、コマンドライン引数のシェル文法の部品（絶対判定の対象から外す。`--key=value` の `=` 代入や、`x-token=` のような名前は対象のまま）。 */
+/** AO-029 の適用条件（AO-004 §4.7 の R9）: 入力全体が、物理改行（LF・CRLF・CR）を含まず、既存の完全な伏せ字（`[REDACTED]`・`[REDACTED:…]`・`<HOME>`）を含まない。 */
+function cliValueGrammarApplies(input: string): boolean {
+  return !/[\r\n]/.test(input) && !/\[REDACTED(?::[A-Z_]+)?\]|<HOME>/.test(input);
+}
+
+/** B（同じ経路の AO-029 なしの現行）にも同じ断片が残る入力の件数（`baselineMiss`。件数のみ。失敗ではない。独立再レビュー R18 の裁定）。 */
+let baselineMisses = 0;
+/** B にも残る取りこぼしの、報告用の分類（入力ごと。複数の種類に当たる入力は、先に当たる種類。合否には使わない）。 */
+const baselineMissKinds = { K10: 0, K2: 0, K17: 0, other: 0 };
+
+/** `shell` は、AO-029（#64）の対象の、コマンドライン引数のシェル文法の部品（絶対判定は、AO-029 の適用条件を満たす入力でだけ行う）。`--key=value` の `=` 代入や、`x-token=` のような名前は対象のまま）。 */
 /**
  * 値の目印が、部品の先頭の行より後の行にあるか（行をまたぐ値）。AO-027 の範囲は行末を越えない（独立レビュー R10 の裁定）ので、行をまたぐ値は #64（AO-029）で扱い、
  * この実装が base main と同じ（`leak` で比べる）であればよい。絶対判定（`absLeak`）の対象から外す。
@@ -340,7 +356,8 @@ function valueOnLaterLine(piece: { text: string; abs: string[] }): boolean {
   });
 }
 
-type GrammarPiece = { text: string; abs: string[]; wrapSafe: boolean; keeps?: string[]; shell?: boolean };
+/** `knownMiss`・`knownMissK2`・`knownMissK17`: 既知の取りこぼし（K10・K2・K17）の部品が返す、値の断片（**報告用の分類のための情報**。合否には使わない。R18 の裁定）。`ownWrap`: 部品が JSON の包みの深さを自分で決めるので、標本の包みを重ねない。 */
+type GrammarPiece = { text: string; abs: string[]; wrapSafe: boolean; keeps?: string[]; shell?: boolean; knownMiss?: string[]; knownMissK2?: string[]; knownMissK17?: string[]; ownWrap?: boolean };
 type GrammarFactory = (rng: Rng, bank: CanaryBank) => GrammarPiece;
 
 const ESC_SPACES: readonly string[] = [' ', '\t', '\u00a0', '\u2003', '\u202f', '\u3000', '\u000b', '\f', '\n', '\r\n'];
@@ -404,10 +421,11 @@ const grammarValuePart: GrammarFactory = (rng, bank) => {
   const tag = bank.next();
   const v = canaryOf(tag);
   const { head, flag } = grammarHead(rng);
-  // 引用符で始まる語（`"--password …`）は、引用区画が先に閉じる値（`abc"one V"`）と組み合わせない（区画の閉じ引用符で値が終わる。独立レビュー R3 の方針）
-  const value = head.startsWith('"') ? pick(rng, [v, `-${v}`, `abc\\ ${v}`, `--${v}`]) : grammarValue(rng, v);
+  // 引用符で始まる語（`"--password …`）も、値の形を制限せずに組み合わせる（区画の閉じ引用符で値が終わる形は K2。生成段階では除外しない。残った断片は、B にも残るものだけが `baselineMiss`、それ以外は失敗）
+  const value = grammarValue(rng, v);
   const text = `${head}${value}`;
-  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: !needsEscapeInJson(text), shell: flag };
+  const abs = [`CANARY${tag}`, `${tag}ZQ`];
+  return { text, abs, wrapSafe: !needsEscapeInJson(text), shell: flag, knownMissK2: abs.filter((fragment) => isKnownCliMissK2(text, fragment)) };
 };
 
 /** `JSON.stringify(JSON.stringify({ password: 'one" two V' }))` のような、多重 JSON 文字列化（深さ 1〜3）。 */
@@ -555,6 +573,7 @@ const heteroQuotePart: GrammarFactory = (rng, bank) => {
   const tag = bank.next();
   const v = canaryOf(tag);
   const other = pick(rng, [`--quote '"'`, `--quote "'"`, `-q '"'`, `--q="'"`]);
+  let knownMiss: string[] | undefined;
   const cliCred = pick(rng, [`--password abc"${pick(rng, [',', ';', ' ', ' x '])}${v}"`, `--token=abc,"one ${v}"`]);
   const cred = pick(rng, [cliCred, `password=abc"${pick(rng, [',', ';'])} ${v}"`, `Bearer abc"${pick(rng, [',', ' '])}${v}"`]);
   // 区画の閉じと引用の開きが曖昧な形（独立レビュー R4）: 語の直後・`:` の直前の引用符、引用内の改行・行継続、引数全体を囲む引用符 + 別の種類の引用連結、`\\"` のリテラル
@@ -566,12 +585,119 @@ const heteroQuotePart: GrammarFactory = (rng, bank) => {
     () => `cmd --arg "a\nb" ${cliCred}`,
     () => `cmd "--password=abc"'one ${v}'`,
     () => `cmd "--password=abc""x y ${v}"`,
-    () => `{"cmd":"--password abc\\" ${v}"}`,
+    () => { knownMiss = [`CANARY${tag}`, `${tag}ZQ`]; return `{"cmd":"--password abc\\" ${v}"}`; },
     () => `cmd --password abc\\"def"one ${v}"`,
     () => `run${pick(rng, ['.', '.', ':'])}-password=abc,"one ${v}"`,
     () => `"run\\${pick(rng, ['u', 'U'])}${pick(rng, ['0020', '0009', '000a', '000d'])}--password ${v}"`,
   ])();
-  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, shell: /--?(?:password|token)/.test(text) };
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, shell: /--?(?:password|token)/.test(text), knownMiss };
+};
+
+/** JSON 文字列化を `depth` 回重ねる（外側の引用符は除く）。 */
+function wrapJsonDepth(text: string, depth: number): string {
+  let x = text;
+  for (let k = 0; k < depth; k += 1) x = JSON.stringify(x).slice(1, -1);
+  return x;
+}
+
+/**
+ * 同じ物理行の引数の配列（`["--password", "V"]`。AO-029 の R5）と、JSON の文字列に包んだ深さ 0〜3（深さ 1 以上は `{"cmd":"…"}` の文字列の中）。
+ * 値の位置のカナリアは、AO-029 の適用条件（物理改行なし・既存の伏せ字なし）を満たす入力で、必ず伏せられる（絶対判定 `absLeak`）。
+ * 引用符は、二重・単一（シェルの引数の配列の表記）。値は、そのままの語・空白を含む語・語の後ろに文字が続く語。
+ */
+const argvLinePart: GrammarFactory = (rng, bank) => {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const name = pick(rng, ['--password', '--api_key', '--token', '-client-secret', '--secret', '--access-token']);
+  const q = pick(rng, ['"', '"', "'"]);
+  const value = pick(rng, [v, `one ${v} two`, `${v}x`, `x${v}`]);
+  const arr = pick(rng, [
+    () => `[${q}${name}${q}, ${q}${value}${q}]`,
+    () => `[${q}${name}${q},${q}${value}${q},${q}--verbose${q}]`,
+    () => `[${q}run${q}, ${q}${name}${q}, ${q}${value}${q}, ${q}KEEPARG${q}]`,
+    () => `{"args": [${q}${name}${q}, ${q}${value}${q}]}`,
+    () => `cmd [${q}${name}${q}, ${q}${value}${q}] tail`,
+  ])();
+  const depth = pick(rng, [0, 0, 1, 2, 3]);
+  const text = depth === 0 ? arr : `{"cmd":"${wrapJsonDepth(arr, depth)}"}`;
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, shell: true, ownWrap: true };
+};
+
+/**
+ * 同じ物理行のコマンドライン（空白形・`=` 形・引用・エスケープ空白）と、JSON の文字列に包んだ深さ 0〜3。
+ * 値の位置のカナリアが、適用条件を満たす入力で必ず伏せられる（絶対判定）。
+ */
+const shellLinePart: GrammarFactory = (rng, bank) => {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const name = pick(rng, ['--password', '--api_key', '--token', '-client-secret']);
+  const B = '\\';
+  const shell = pick(rng, [
+    () => `run ${name} ${v} KEEP`,
+    () => `run ${name} "one ${v} two" KEEP`,
+    () => `run ${name} 'one ${v} two' KEEP`,
+    () => `run ${name} one${B} ${v}${B} two KEEP`,
+    () => `run ${name}="one ${v}" KEEP`,
+    () => `run ${name}=${v} KEEP`,
+    () => `run ${name} one"two ${v}"three KEEP`,
+    () => `run ${name} ${B}"one ${v}${B}" KEEP`,
+  ])();
+  const depth = pick(rng, [0, 1, 2, 3]);
+  const text = depth === 0 ? shell : `{"cmd":"${wrapJsonDepth(shell, depth)}"}`;
+  return { text, abs: [`CANARY${tag}`, `${tag}ZQ`], wrapSafe: false, shell: true, ownWrap: true };
+};
+
+/**
+ * 敵対的な前置き（独立再レビュー R15 の M1。AO-004 §5 の K2）: フラグより前に、閉じる引用符の開きがある形（前置き 15 種）× フラグ名 × 後置き 11 種（値の中に引用符・エスケープ・区切りを含む）。
+ * `=` 形と空白形を生成する。値の位置と、後ろの語のカナリアは、すべて絶対判定の対象（保守的に、すべて秘密値とみなす）。閉じが値の中の引用符に当たり、その後ろに残った断片は、
+ * 残った断片は、同じ経路の B にも残るものだけが `baselineMiss`（失敗ではない）で、それ以外は失敗（R18 の裁定）。K2 の構造の判定（`isKnownCliMissK2`）は、報告用の分類にだけ使う。生成段階では、この系統を除外しない。
+ */
+const K2_PREFIXES: readonly string[] = ['"', ' "', "'", " '", '\\"', '\\\\\\"', '["', '[ "', "['", '{"k":"', '{"args":["', '("', 'x "', '"a" "', '[\\"'];
+const k2AdversarialPart: GrammarFactory = (rng, bank) => {
+  const tags = [bank.next(), bank.next(), bank.next(), bank.next()];
+  const v = tags.map(canaryOf);
+  const B = '\\';
+  const prefix = pick(rng, K2_PREFIXES);
+  const flag = pick(rng, ['--password', '--api_key', '--access.token', '-token', '--Password', '--secret']);
+  const sep = pick(rng, ['=', '=', '=', ' ']);
+  const suffixes: Array<() => string> = [
+    () => `${v[0]}" ${v[1]} ${v[2]}"`,
+    () => `${v[0]}' ${v[1]}'`,
+    () => `${v[0]}" , ${v[1]}" tail`,
+    () => `'${v[0]}'" ${v[1]} ''${v[2]}' '`,
+    () => `${v[0]}${B} ," ${v[1]}'${v[2]}"]`,
+    () => `${v[0]}" ${v[1]} ${v[2]}"=${v[3]} --verbose`,
+    () => `${v[0]}" ${v[1]}"]`,
+    () => `''${B}"b ${v[0]}"`,
+    () => `'${v[0]}" ${v[1]}' ${v[2]}`,
+    () => `${v[0]},${v[1]}${B} ," ${v[2]}:${v[3]}""]`,
+    () => `${v[0]}" ${v[1]}"`,
+  ];
+  const text = `${prefix}${flag}${sep}${pick(rng, suffixes)()}`;
+  const abs = tags.flatMap((tag) => (text.includes(canaryOf(tag)) ? [`CANARY${tag}`, `${tag}ZQ`] : []));
+  return { text, abs, wrapSafe: false, shell: true, knownMissK2: abs.filter((fragment) => isKnownCliMissK2(text, fragment)) };
+};
+
+/**
+ * JSON エスケープ空白の扱い（独立再レビュー R15 の裁定。AO-004 §5 の K17。#72〔AO-030〕に引き継ぐ）: (1) フラグと値の間が AO-027 の空白の JSON エスケープ、(2) 頭の直前が同じ JSON エスケープ、
+ * (3) タブの JSON エスケープ + 引用符で囲んだ `=` 形のフラグ（JSON の包み 1〜3）、(4) 引数の配列の要素の間がタブの JSON エスケープ（JSON の包み 1〜3）。
+ * 残った断片は、同じ経路の B にも残るものだけが `baselineMiss`（失敗ではない）で、それ以外は失敗（R18 の裁定）。K17 の構造の判定（`isKnownCliMissK17`）は、報告用の分類にだけ使う。
+ */
+const k17EscapePart: GrammarFactory = (rng, bank) => {
+  const tag = bank.next();
+  const v = canaryOf(tag);
+  const B = '\\';
+  const esc = pick(rng, [`${B}f`, `${B}u000b`, `${B}u00a0`, `${B}u3000`, `${B}u2003`, `${B}ufeff`]);
+  const flag = pick(rng, ['--password', '--api_key', '--token']);
+  const form = Math.floor(rng() * 4);
+  const depth = 1 + Math.floor(rng() * 3);
+  let text: string;
+  if (form === 0) text = `run ${flag}${esc}${v} KEEP`;
+  else if (form === 1) text = `x${esc}${flag} ${v} KEEP`;
+  else if (form === 2) text = `{"cmd":"${wrapJsonDepth(`cmd\t"--password=abc ${v}" KEEP`, depth)}"}`;
+  else text = `{"cmd":"${wrapJsonDepth(`["--password",\t"${v}"]`, depth)}"}`;
+  const abs = [`CANARY${tag}`, `${tag}ZQ`];
+  return { text, abs, wrapSafe: false, shell: true, knownMissK17: abs, ownWrap: true };
 };
 
 const GRAMMAR_FACTORIES: ReadonlyArray<{ name: string; make: GrammarFactory }> = [
@@ -586,12 +712,16 @@ const GRAMMAR_FACTORIES: ReadonlyArray<{ name: string; make: GrammarFactory }> =
   { name: 'shortBearer', make: shortBearerPart },
   { name: 'innerWord', make: innerWordPart },
   { name: 'winHomeName', make: winHomeNameWordsPart },
+  { name: 'argvLine', make: argvLinePart },
+  { name: 'shellLine', make: shellLinePart },
+  { name: 'k2Adversarial', make: k2AdversarialPart },
+  { name: 'k17Escape', make: k17EscapePart },
 ];
 
 const fillerPart: PartFactory = (rng) =>
   pick(rng, ['alice', 'build', 'the token', 'Error:', 'see', '/ho' + 'me/alice/x', '[REDACTED]', '"', "'", '\\', ':', '=', '\\n', '\\"', 'a b', 'x-token', '--flag', 'foo=bar', '{"a":', '}', '@', 'https://example.org/', '\n', '  ', '123e4567-e89b-12d3-a456-426614174000', '0123456789abcdef0123456789abcdef', 'C:\\Us' + 'ers\\alice\\x', '/Us' + 'ers/alice/x', '-----BEGIN ' + 'PRIVATE KEY-----\nabc\n-----END ' + 'PRIVATE KEY-----']);
 
-const PART_FACTORIES: ReadonlyArray<{ weight: number; make: PartFactory; name?: string }> = [
+const PART_FACTORIES: ReadonlyArray<{ weight: number; make: PartFactory | GrammarFactory; name?: string }> = [
   { weight: 4, make: keyValuePart },
   { weight: 3, make: schemePart },
   { weight: 3, make: cliPart },
@@ -609,13 +739,13 @@ const PART_FACTORIES: ReadonlyArray<{ weight: number; make: PartFactory; name?: 
   { weight: 2, make: idTokenPart },
   { weight: 2, make: jwtPemPart },
   { weight: 3, make: fillerPart },
-  ...GRAMMAR_FACTORIES.map((f) => ({ weight: f.name === 'grammarValue' ? 6 : 2, make: ((rng, bank) => f.make(rng, bank).text) as PartFactory, name: f.name })),
+  ...GRAMMAR_FACTORIES.map((f) => ({ weight: f.name === 'grammarValue' ? 6 : 2, make: f.make, name: f.name })),
 ];
 const TOTAL_WEIGHT = PART_FACTORIES.reduce((sum, f) => sum + f.weight, 0);
 
 const JOINERS: readonly string[] = ['', '', '', ' ', ' ', '\n', '\r\n', '\t', ', ', '; ', ' & ', '"', "'", '\\', '\n  ', ':', '=', '@'];
 
-type Sample = { parts: string[]; joiners: string[]; wrap: number; tags: string[]; extraFragments: string[]; names: string[]; abs: string[]; keeps: string[] };
+type Sample = { parts: string[]; joiners: string[]; wrap: number; tags: string[]; extraFragments: string[]; names: string[]; abs: string[]; shellAbs: string[]; keeps: string[]; k10: string[]; k2: string[]; k17: string[]; comparisonAbs: string[] };
 
 function generate(rng: Rng): Sample {
   const bank = new CanaryBank();
@@ -623,11 +753,12 @@ function generate(rng: Rng): Sample {
   if (rng() < 0.25) {
     const factory = GRAMMAR_FACTORIES[Math.floor(rng() * GRAMMAR_FACTORIES.length)]!;
     const piece = factory.make(rng, bank);
-    const wrap = piece.wrapSafe && rng() < 0.3 ? 1 + Math.floor(rng() * 2) : 0;
+    // コマンドライン引数のシェル文法の部品は、標本全体も JSON 文字列に包む（深さ 1〜3。包みの深さは 0〜3 まで）。部品が自分で包みの深さを決める部品（`ownWrap`）は重ねない
+    const wrap = piece.wrapSafe && rng() < 0.3 ? 1 + Math.floor(rng() * 2) : piece.shell === true && piece.ownWrap !== true && !/[\t\v\f\u0085\u00a0\u1680\u180e\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]/.test(piece.text) && rng() < 0.4 ? 1 + Math.floor(rng() * 3) : 0;
     const prefix = pick(rng, ['', '', 'cmd ', '\n', '  ']);
     const suffix = pick(rng, ['', '', ' tail', '\nnext line']);
     const parts = [`${prefix}${piece.text}${suffix}`];
-    return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: piece.shell === true || valueOnLaterLine(piece) ? [] : piece.abs, keeps: piece.keeps ?? [] };
+    return { parts, joiners: [''], wrap, tags: bank.tags, extraFragments: bank.extraFragments, names: [factory.name], abs: piece.shell === true || valueOnLaterLine(piece) ? [] : piece.abs, shellAbs: piece.shell === true && !valueOnLaterLine(piece) ? piece.abs : [], keeps: piece.keeps ?? [], k10: piece.knownMiss ?? [], k2: piece.knownMissK2 ?? [], k17: piece.knownMissK17 ?? [], comparisonAbs: piece.abs };
   }
   // 5 件に 1 件は、文法の部品を 2〜4 個、行（改行）で区切って並べる。行をまたぐ引用符の対応づけは、同じ行の引用符の偶奇には影響しないので、各部品の `abs` は並べても成り立つ
   // （複合入力でも、秘密値と確定できる断片を絶対判定する。比較元と同じ漏れを、差分判定が見逃さない。独立レビュー R1 の M1）
@@ -643,14 +774,21 @@ function generate(rng: Rng): Sample {
       extraFragments: bank.extraFragments,
       names: pieces.map((f) => f.name),
       abs: made.flatMap((m) => (m.shell === true || valueOnLaterLine(m) ? [] : m.abs)),
+      shellAbs: made.flatMap((m) => (m.shell === true && !valueOnLaterLine(m) ? m.abs : [])),
       // 複合入力にも目印（`keeps`）を渡し、目印ごとの許容の判定（R10 の L2・R11 の L2）が実際に働くようにする。ほかの部品の値が後ろの目印を伏せる形は、比較元との比較（比較元が残し、この実装が消す）で判定する
       keeps: made.flatMap((m) => m.keeps ?? []),
+      k10: made.flatMap((m) => m.knownMiss ?? []),
+      k2: made.flatMap((m) => m.knownMissK2 ?? []),
+      k17: made.flatMap((m) => m.knownMissK17 ?? []),
+      comparisonAbs: made.flatMap((m) => m.abs),
     };
   }
   const count = 1 + Math.floor(rng() * 5);
   const parts: string[] = [];
   const joiners: string[] = [];
   const names: string[] = [];
+  // 任意の連結では文脈が変わるため、部品の絶対判定用の断片は B との比較に使う。
+  const grammar: GrammarPiece[] = [];
   for (let k = 0; k < count; k += 1) {
     let r = rng() * TOTAL_WEIGHT;
     let factory = PART_FACTORIES[0]!;
@@ -661,7 +799,9 @@ function generate(rng: Rng): Sample {
         break;
       }
     }
-    const made = factory.make(rng, bank);
+    const piece = factory.make(rng, bank);
+    if (typeof piece !== 'string') grammar.push(piece);
+    const made = typeof piece === 'string' ? piece : piece.text;
     parts.push(made);
     names.push(factory.name ?? 'base');
     // Windows のホームパスは、ユーザー名が空白を含みうるため、同じ行の続きを名前の候補として読む。比較元は行末まで名前とみなして、同じ行の別の部品の値を偶然に消していた。
@@ -670,7 +810,7 @@ function generate(rng: Rng): Sample {
   }
   // JSON 文字列化の段数（0〜2）。`\n` や引用符のエスケープの深さが変わる
   const wrap = rng() < 0.8 ? 0 : 1 + Math.floor(rng() * 2);
-  return { parts, joiners, wrap, tags: bank.tags, extraFragments: bank.extraFragments, names, abs: [], keeps: [] };
+  return { parts, joiners, wrap, tags: bank.tags, extraFragments: bank.extraFragments, names, abs: [], shellAbs: [], keeps: [], k10: [], k2: [], k17: [], comparisonAbs: grammar.flatMap((piece) => piece.abs) };
 }
 
 function render(parts: readonly string[], joiners: readonly string[], wrap: number): string {
@@ -723,9 +863,17 @@ let aoPass: RedactFn | undefined;
 /** AO-027 の範囲のうち、起点の行より後ろから始まるものの数（不変条件 `aoCrossesLine` の判定に使う）。 */
 let aoOutsideOrigin: ((text: string) => number) | undefined;
 
-function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' | 'abs' | 'keeps'>, reference: RedactFn, subject: RedactFn): { kinds: FailureKind[]; leakFragments: number; improvedFragments: number } {
+type Route = 'redactText' | 'redactReturnedText';
+
+// R16: K2 の補足も redactText で B を維持する。どちらの経路にも後退の許容はない。
+const baselineAllowlist: Record<Route, ReadonlyArray<{ input: string; fragment: string }>> = {
+  redactText: [],
+  redactReturnedText: [],
+};
+
+function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' | 'abs' | 'shellAbs' | 'keeps' | 'k10' | 'k2' | 'k17' | 'comparisonAbs'>, reference: RedactFn, subject: RedactFn, comparison?: { baseline: string; output: string; route: Route }): { kinds: FailureKind[]; leakFragments: number; improvedFragments: number; baselineLeaked: string[] } {
   const refOut = reference(input);
-  const subOut = subject(input);
+  const subOut = comparison?.output ?? subject(input);
   const kinds: FailureKind[] = [];
   let leakFragments = 0;
   let improvedFragments = 0;
@@ -749,13 +897,30 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   if (leak) kinds.push('leak');
   if (leakMainMarker) kinds.push('leakMainMarker');
   if (leakMainHome) kinds.push('leakMainHome');
-  if (reference(refOut) === refOut && subject(subOut) !== subOut) kinds.push('idem');
   // 比較元の冪等性に依存せず、この実装の出力が固定点であること（独立レビュー R1 の M1）
-  else if (subject(subOut) !== subOut) kinds.push('idemSub');
+  if (subject(subOut) !== subOut) kinds.push(reference(refOut) === refOut ? 'idem' : 'idemSub');
   if (hasBrokenMarker(subOut)) kinds.push('marker');
-  if (sample.abs.some((fragment) => subOut.includes(fragment))) kinds.push('absLeak');
+  // コマンドライン引数のシェル文法の部品（`shellAbs`）は、AO-029 の適用条件（入力全体が物理改行なし・既存の完全な伏せ字なし。R9）を満たす入力でだけ、絶対判定する
+  const absJudged = cliValueGrammarApplies(input) ? [...sample.abs, ...sample.shellAbs] : sample.abs;
+  const absLeaked = absJudged.filter((fragment) => subOut.includes(fragment));
+  // 絶対判定の免除（独立再レビュー R18 の裁定。Issue #64 のコメント「受入条件の変更」）: 断片が残っていても、**同じ経路の B（AO-029 なしの現行）の出力にも同じ断片が残る**ときだけ、
+  // 失敗から外す（`baselineMiss`。後退ではない）。B が伏せた断片が残る入力は、`baselineLeak` で失敗にする。B の出力がない呼出し（自己検査の模擬関数）は、免除しない。
+  // K2・K10・K17 の構造の判定（`scripts/lib/known-cli-miss.ts`）は、報告用の分類にだけ使い、合否には使わない（本体の文法の二重の実装になり、正確にできないため）
+  // 免除は、断片の**出現ごと**に判定する（`includes` ではなく、出力を入力に位置合わせして、B も同じ出現を残すかを見る。位置が決まらないときは、出現の個数。独立再レビュー R19 の M1）
+  const keptSubject = comparison === undefined ? null : alignStatus(input, subOut);
+  const keptBaseline = comparison === undefined ? null : alignStatus(input, comparison.baseline);
+  const unexcused = absLeaked.filter((fragment) => comparison === undefined || (comparison.baseline !== subOut && leaksMoreThanBaseline(remainingOf(input, subOut, keptSubject, fragment), remainingOf(input, comparison.baseline, keptBaseline, fragment))));
+  if (unexcused.length > 0) kinds.push('absLeak');
+  else if (absLeaked.length > 0) {
+    baselineMisses += 1;
+    const f = absLeaked[0]!;
+    if (isKnownCliMiss(input, f)) baselineMissKinds.K10 += 1;
+    else if (isKnownCliMissK2(input, f)) baselineMissKinds.K2 += 1;
+    else if (isKnownCliMissK17(input, f)) baselineMissKinds.K17 += 1;
+    else baselineMissKinds.other += 1;
+  }
   // 伏せすぎ: 秘密値ではない目印（コード・JSON の文字列のあとの次の引数・兄弟のキー・次の行）が、比較元では残るのに、この実装で消えた入力
-  const lostKeeps = sample.keeps.filter((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, sample.abs));
+  const lostKeeps = sample.keeps.filter((fragment) => refOut.includes(fragment) && !subOut.includes(fragment) && !followsSecretOnSameLine(input, fragment, [...sample.abs, ...sample.shellAbs]) && !(cliValueGrammarApplies(input) && followsCliFlagOnSameLine(input, fragment)));
   if (lostKeeps.length > 0) {
     // 両立しない系統（親の裁定。dispatch.md の R6・R7・R8・R10 節）: base main 自身が `K=[REDACTED]` + 改行 + 継続行を、行の形によらず伏せる。
     // 許容の定義は、形ではなく機械的な条件を**目印ごとに**判定する（R10 の L2）: **消えた次の行は、この実装の 1 回目の出力に残っていて、その 1 回目の出力に比較元（base main。返却境界では base の返却境界の処理）をかけると消える**。
@@ -771,13 +936,18 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
     // (1) 改行の数が変わらない、(2) AO-027 の範囲が、起点（キーの区切り・スキームの語）の行の外から始まらない（R11 の M1。値の開始位置が改行を越える形）
     if (breaks(aoPass(input)) !== breaks(input) || (aoOutsideOrigin?.(input) ?? 0) > 0) kinds.push('aoCrossesLine');
   }
-  return { kinds, leakFragments, improvedFragments };
+  const baselineLeaked = comparison === undefined || comparison.baseline === subOut ? [] : [...new Set([
+    ...fragmentsOf(sample.tags, sample.extraFragments), ...sample.abs, ...sample.shellAbs, ...sample.comparisonAbs,
+  ])].filter((fragment) => input.includes(fragment) && leaksMoreThanBaseline(remainingOf(input, subOut, keptSubject, fragment), remainingOf(input, comparison.baseline, keptBaseline, fragment)) &&
+    !baselineAllowlist[comparison.route].some((entry) => entry.input === input && entry.fragment === fragment));
+  if (baselineLeaked.length > 0) kinds.push('baselineLeak');
+  return { kinds, leakFragments, improvedFragments, baselineLeaked };
 }
 
 /** 失敗を保つ範囲で入力を縮める（部品の削除 → 文字の削除）。 */
 function shrink(sample: Sample, kind: FailureKind, reference: RedactFn, subject: RedactFn): string {
   // 絶対判定・伏せすぎの判定は、部品を削ると目印の断片だけが残る自明な入力へ縮むため、縮めずに元の入力を示す
-  if (kind === 'absLeak' || kind === 'overRedact') return render(sample.parts, sample.joiners, sample.wrap);
+  if (kind === 'baselineLeak' || kind === 'absLeak' || kind === 'overRedact') return render(sample.parts, sample.joiners, sample.wrap);
   // 長い入力は、文字ごとの縮小が 2 乗時間になるので、部品の削除だけにとどめる
   const charShrink = render(sample.parts, sample.joiners, sample.wrap).length <= 600;
   let parts = [...sample.parts];
@@ -921,9 +1091,84 @@ async function runSameAs(ref: string, repoRoot: string, count: number, seed: num
   }
 }
 
+async function selfCheck(): Promise<void> {
+  // アサーションの数は、実際に実行した数を数える（独立再レビュー R18 の L2。固定の文字列で表示しない）
+  let asserted = 0;
+  const check = (condition: boolean, message: string): void => {
+    asserted += 1;
+    assert.ok(condition, message);
+  };
+  const identity: RedactFn = (input) => input;
+  const redacted: RedactFn = () => '[REDACTED]';
+  const sample = { tags: ['a'], extraFragments: [], abs: ['CANARYa', 'aZQ'], shellAbs: [], keeps: [], k10: [], k2: ['CANARYa', 'aZQ'], k17: [], comparisonAbs: [] };
+  // 入力をそのまま返す関数で、K2 の構造に当たらない入力（独立再レビュー R17: seed 16 の 388 番・リテラルの `\\t` の後ろのフラグ）を判定すると、漏れを検出する
+  const B = '\\';
+  for (const input of [`"--password 'CANARYaZQ'" CANARYbZQ ''CANARYcZQ' '`, '"--password=abc" --token CANARYaZQ', `cmd '--access.token='CANARYaZQ" CANARYbZQ' CANARYcZQ tail`, `"--password=abc" --token${B}tCANARYaZQ"`]) {
+    check(classify(input, sample, redacted, identity).kinds.includes('leak'), `leak: ${input}`);
+    check(classify(input, sample, identity, identity).kinds.includes('absLeak'), `absLeak（免除なし）: ${input}`);
+    for (const route of ['redactText', 'redactReturnedText'] as const) {
+      check(classify(input, sample, identity, identity, { route, output: input, baseline: redacted(input) }).kinds.includes('baselineLeak'), `baselineLeak: ${input}`);
+      // B にも同じ断片が残る（B が入力をそのまま返す）なら、`absLeak` ではなく `baselineMiss`（免除）。B が伏せたなら、`absLeak` と `baselineLeak` の両方
+      const exempt = classify(input, sample, identity, identity, { route, output: input, baseline: input }).kinds;
+      check(!exempt.includes('absLeak') && !exempt.includes('baselineLeak'), `baselineMiss（免除）: ${input}`);
+    }
+  }
+  // 断片の出現ごとの比較（独立再レビュー R19 の M1）: 同じ断片が入力に複数回出るとき、`includes` では見逃す後退を、出現ごとに検出する
+  const occurrenceSample = { ...sample, tags: ['a'], abs: [], k2: [] };
+  // (1) B より多く残す: 入力 `CANARYaZQ '--password='a" b' Bearer abc"one CANARYaZQ"`。後半の `CANARYaZQ` は B が伏せるが、15b6f81 の出力は残す
+  const dup = `CANARYaZQ '--password='a" b' Bearer abc"one CANARYaZQ"`;
+  const dupBaseline = `CANARYaZQ '--password='[REDACTED]' Bearer [REDACTED]`;
+  const dupAt15b6f81 = `CANARYaZQ '--password=[REDACTED] CANARYaZQ"`;
+  for (const route of ['redactText', 'redactReturnedText'] as const) {
+    check(classify(dup, occurrenceSample, identity, identity, { route, output: dupAt15b6f81, baseline: dupBaseline }).kinds.includes('baselineLeak'), `B より多く残す（15b6f81 相当）: ${route}`);
+    check(!classify(dup, occurrenceSample, identity, identity, { route, output: dupBaseline, baseline: dupBaseline }).kinds.includes('baselineLeak'), `B と同じ出力は後退ではない: ${route}`);
+    // (2) 残る個数は同じで、残る位置だけが入れ替わる: B は後半を伏せ、AO-029 ありは前半を伏せて後半を残す
+    const swapped = `CANARYaZQ and CANARYaZQ`;
+    check(classify(swapped, occurrenceSample, identity, identity, { route, output: `[REDACTED] and CANARYaZQ`, baseline: `CANARYaZQ and [REDACTED]` }).kinds.includes('baselineLeak'), `残る位置が入れ替わる: ${route}`);
+    // (3) seed 1 の 915 番: 断片 `Qc` が `CANARYaZQcmd` の中にも、末尾の `Token　Qc` にも出る。B は末尾を伏せるが、末尾だけを残す出力は、`includes` では見逃す
+    const input915 = `"token CANARYaZQcmd -v 'password=CANARYbZQ' 'KEEPba'${B}Token　Qc`;
+    const baseline915 = `"token CANARYaZQcmd -v 'password=[REDACTED]'${B}Token　[REDACTED]`;
+    const tailKept = `"token CANARYaZQcmd -v 'password=[REDACTED]'${B}Token　Qc`;
+    const sample915 = { ...sample, tags: [], abs: [], k2: [], extraFragments: ['Qc'] };
+    check(classify(input915, sample915, identity, identity, { route, output: tailKept, baseline: baseline915 }).kinds.includes('baselineLeak'), `915 番の末尾だけを残す: ${route}`);
+    check(!classify(input915, sample915, identity, identity, { route, output: baseline915, baseline: baseline915 }).kinds.includes('baselineLeak'), `915 番: B と同じ出力は後退ではない: ${route}`);
+    // (4) R20 の例: 位置合わせが曖昧でも、保守的に失敗する（`baselineLeak` かつ `absLeak`）。無関係な曖昧さ（`x`）で、確定する位置（末尾の `Qc`）を失わない
+    const qcSample = { ...sample, tags: [], abs: ['Qc'], k2: [], extraFragments: ['Qc'] };
+    for (const [qcInput, qcOutput, qcBaseline] of [['Qc Qc Qc Qc', '[REDACTED] Qc [REDACTED]', 'Qc [REDACTED]'], ['Qc x x x x Qc', '[REDACTED] x [REDACTED] Qc', 'Qc [REDACTED]']] as const) {
+      const kinds = classify(qcInput, qcSample, identity, identity, { route, output: qcOutput, baseline: qcBaseline }).kinds;
+      check(kinds.includes('baselineLeak') && kinds.includes('absLeak'), `位置合わせが曖昧な後退（${qcInput}）: ${route}`);
+      check(!classify(qcInput, qcSample, identity, identity, { route, output: qcBaseline, baseline: qcBaseline }).kinds.some((k) => k === 'baselineLeak' || k === 'absLeak'), `B と同じ出力は後退ではない（${qcInput}）: ${route}`);
+    }
+  }
+  // B の比較は、混在入力の部品が返す個別の断片も比較する。
+  const mixed = { ...sample, tags: [], abs: [], comparisonAbs: ['SYNTHETIC'] };
+  assert.deepEqual(classify('prefix SYNTHETIC suffix', mixed, identity, identity, {
+    route: 'redactReturnedText', output: 'prefix SYNTHETIC suffix', baseline: 'prefix [REDACTED] suffix',
+  }).baselineLeaked, ['SYNTHETIC']);
+  asserted += 1;
+  // 改善の維持（独立再レビュー R18）: 固定した入力の集合で、AO-029 ありの実装は改善を保ち、B を返す関数と入力をそのまま返す関数は必ず失敗する
+  const redactMod = (await import(pathToFileURL(join(resolve(import.meta.dirname, '..'), 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn; withoutCliValueGrammar: <T>(run: () => T) => T };
+  const dagMod = (await import(pathToFileURL(join(resolve(import.meta.dirname, '..'), 'src/core/orchestrator/dag-runner.ts')).href)) as { redactReturnedText: RedactFn };
+  const pairs = improvementPairs();
+  check(pairs > 0, '改善を固定した入力の集合が空');
+  check(improvementFailures(redactMod.redactText, dagMod.redactReturnedText).length === 0, '実装が、固定した改善を保たない');
+  const baselineUnit: RedactFn = (input) => redactMod.withoutCliValueGrammar(() => redactMod.redactText(input));
+  const baselineBoundary: RedactFn = (input) => redactMod.withoutCliValueGrammar(() => dagMod.redactReturnedText(input));
+  check(improvementFailures(baselineUnit, baselineBoundary).length === pairs, 'B を返す関数が、固定した改善のすべてで失敗しない（改善が消えることを検出できない）');
+  check(improvementFailures(identity, identity).length === pairs, '入力をそのまま返す関数が、固定した改善のすべてで失敗しない');
+  // R19 の M2: R18 で抜けていた 4 行（期待表の 4・13・23・24 行）だけを B に戻した模擬関数も、検査が失敗する（改善の行の数え方を誤っても検知する）
+  const reverted = revertAddedRows({ unit: redactMod.redactText, boundary: dagMod.redactReturnedText }, { unit: baselineUnit, boundary: baselineBoundary });
+  check(improvementFailures(reverted.unit, reverted.boundary).length === addedRowPairs() && addedRowPairs() === 8, '追加した 4 行だけを B に戻した模擬関数が、その 4 行で失敗しない');
+  console.log(`self-check PASS (${asserted} assertions, 改善 ${pairs} 組)`);
+}
+
 async function main(): Promise<void> {
   // モードの分岐の前に、全モードの値付きオプションの欠落・重複を拒否する（`--same-as` では使わない `--show` / `--ref` / `--kind` も）
-  requireWellFormedOptions(['--same-as', '--count', '--seed', '--ref', '--show', '--kind']);
+  requireWellFormedOptions(['--same-as', '--count', '--seed', '--ref', '--show', '--kind', '--print-improved', '--print-sample']);
+  if (process.argv.includes('--self-check')) {
+    await selfCheck();
+    return;
+  }
   if (process.argv.includes('--same-as')) {
     await runSameAs(stringArg('--same-as', ''), resolve(import.meta.dirname, '..'), positiveIntArg('--count', 1_000_000), positiveIntArg('--seed', 1));
     return;
@@ -934,6 +1179,9 @@ async function main(): Promise<void> {
   const ref = stringArg('--ref', '0478823');
   const maxShown = nonNegativeIntArg('--show', 40);
   // 指定した種類の失敗だけを最小化して示す（`--kind leak`。件数は全種類を数える）
+  const printSample = hasFlag('--print-sample') ? nonNegativeIntArg('--print-sample', 0) : -1;
+  const printImproved = hasFlag('--print-improved') ? positiveIntArg('--print-improved', 0) : 0;
+  let printedImproved = 0;
   const onlyKind = hasFlag('--kind') ? (stringArg('--kind', '') as FailureKind) : undefined;
   const repoRoot = resolve(import.meta.dirname, '..');
   const loaded = boundary ? await loadReferenceBoundary(ref, repoRoot) : await loadReference(ref, repoRoot);
@@ -947,8 +1195,11 @@ async function main(): Promise<void> {
     : ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactText: RedactFn }).redactText;
   aoPass = ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { redactAoPass: RedactFn }).redactAoPass;
   aoOutsideOrigin = ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { countAoRangesOutsideOriginLine: (text: string) => number }).countAoRangesOutsideOriginLine;
+  const withoutCliValueGrammar = ((await import(pathToFileURL(join(repoRoot, 'src/core/redaction/redact.ts')).href)) as { withoutCliValueGrammar: <T>(run: () => T) => T }).withoutCliValueGrammar;
   const rng = makeRng(seed);
-  const counts: Record<FailureKind, number> = { leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0, overRedactAssign: 0, overRedactLineJoined: 0, aoCrossesLine: 0 };
+  const counts: Record<FailureKind, number> = { baselineLeak: 0, leak: 0, leakMainMarker: 0, leakMainHome: 0, idem: 0, idemSub: 0, marker: 0, absLeak: 0, overRedact: 0, overRedactConflict: 0, overRedactAssign: 0, overRedactLineJoined: 0, aoCrossesLine: 0 };
+  /** 伏せすぎの分類（`overRedact`・`overRedactConflict`・`overRedactAssign`・`overRedactLineJoined`）のうち、出力が AO-029 なしの出力 `B` と一致するもの（AO-026・AO-027 由来の既知の系統。R12 で承認済みの許容する形）。AO-029 が原因ではないので、別に数える。 */
+  const baselineOver = { overRedact: 0, overRedactConflict: 0, overRedactAssign: 0, overRedactLineJoined: 0 };
   let improved = 0;
   // コマンドライン引数（秘密キーの名前のフラグ）を含む入力のうち、この実装と比較元の出力が異なる件数（改善でも退行でもなく「差」。AO-029 まで、コマンドライン引数の読みは比較元と同じ）
   let cliDiff = 0;
@@ -967,10 +1218,16 @@ async function main(): Promise<void> {
     for (let n = 0; n < count; n += 1) {
       const sample = generate(rng);
       const input = render(sample.parts, sample.joiners, sample.wrap);
-      const { kinds, leakFragments: leaked, improvedFragments } = classify(input, sample, reference, subject);
+      const output = subject(input);
+      const baseline = withoutCliValueGrammar(() => subject(input));
+      const route = boundary ? 'redactReturnedText' : 'redactText';
+      const { kinds, leakFragments: leaked, improvedFragments, baselineLeaked } = classify(input, sample, reference, subject, { output, baseline, route });
       leakFragments += leaked;
+      if (baselineLeaked.length > 0 && process.argv.includes('--raw')) {
+        console.log(`raw\tbaselineLeak\t${n}\t${JSON.stringify(input)}\t${JSON.stringify(baselineLeaked)}`);
+      }
       // 部品を 1 つだけ置いた入力（複合入力では、ほかの部品の改良で出力が変わる）のうち、コマンドライン引数を含むもの
-      if (sample.names.length === 1 && sample.parts.length === 1 && reference(input) !== subject(input)) {
+      if (sample.names.length === 1 && sample.parts.length === 1 && reference(input) !== output) {
         if (hasCliSpaceFlag(input)) {
           cliDiff += 1;
           if (cliDiffExamples.length < 5) cliDiffExamples.push(input);
@@ -979,7 +1236,14 @@ async function main(): Promise<void> {
           if (cliEqExamples.length < 5) cliEqExamples.push(input);
         }
       }
-      if (sample.abs.length > 0) absChecked += 1;
+      if (sample.abs.length > 0 || (sample.shellAbs.length > 0 && cliValueGrammarApplies(input))) absChecked += 1;
+      // `--print-sample <n>`: n 番目（0 始まり）の入力と、同じ経路の B・AO-029 ありの出力を表示する（報告された番号の再現用）
+      if (printSample >= 0 && n === printSample) console.log(`sample\t${n}\t${JSON.stringify(input)}\tB=${JSON.stringify(baseline)}\tout=${JSON.stringify(output)}\tfragments=${JSON.stringify(fragmentsOf(sample.tags, sample.extraFragments))}`);
+      // `--print-improved <n>`: AO-029 が、同じ経路の B が残す断片を伏せる入力（改善例）を、部品が 1 つの入力から n 件まで表示する（改善を固定する入力の集合の候補。`scripts/lib/cli-improvements.ts`）
+      if (printImproved > 0 && printedImproved < printImproved && sample.parts.length === 1) {
+        const fixed = fragmentsOf(sample.tags, sample.extraFragments).filter((fragment) => input.includes(fragment) && baseline.includes(fragment) && !output.includes(fragment));
+        if (fixed.length > 0) { printedImproved += 1; console.log(`improved\t${n}\t${JSON.stringify(input)}\t${JSON.stringify(fixed)}`); }
+      }
       if (improvedFragments > 0) {
         improved += 1;
         for (const name of new Set(sample.names)) improvedByPart.set(name, (improvedByPart.get(name) ?? 0) + 1);
@@ -995,23 +1259,26 @@ async function main(): Promise<void> {
       }
       maxPasses = Math.max(maxPasses, passes);
       for (const kind of kinds) {
+        if (kind === 'overRedact' || kind === 'overRedactConflict' || kind === 'overRedactAssign' || kind === 'overRedactLineJoined') {
+          if (output === baseline) { baselineOver[kind] += 1; continue; }
+        }
         counts[kind] += 1;
-        if (process.argv.includes('--raw')) console.log(`raw\t${kind}\t${JSON.stringify(input)}`);
+        if (kind !== 'baselineLeak' && process.argv.includes('--raw')) console.log(`raw\t${kind}\t${JSON.stringify(input)}`);
         if (shown.size < maxShown && (onlyKind === undefined || kind === onlyKind)) {
           const minimized = shrink(sample, kind, reference, subject);
           shown.set(minimized, kind);
-          if (kind === 'absLeak') leakedAbs.set(minimized, sample.abs.filter((fragment) => subject(minimized).includes(fragment)));
+          if (kind === 'absLeak') leakedAbs.set(minimized, [...sample.abs, ...sample.shellAbs].filter((fragment) => subject(minimized).includes(fragment)));
         }
       }
     }
   } finally {
     cleanup();
   }
-  console.log(JSON.stringify({ ref, boundary, seed, count, leak: counts.leak, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedactAssign: counts.overRedactAssign, overRedactLineJoined: counts.overRedactLineJoined, aoCrossesLine: counts.aoCrossesLine, overRedact: counts.overRedact, absChecked, improved, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
+  console.log(JSON.stringify({ ref, boundary, seed, count, baselineLeak: counts.baselineLeak, leak: counts.leak, cliDiff, cliEqDiff, leakMainMarker: counts.leakMainMarker, leakMainHome: counts.leakMainHome, idem: counts.idem, idemSub: counts.idemSub, marker: counts.marker, absLeak: counts.absLeak, overRedactConflict: counts.overRedactConflict, overRedactAssign: counts.overRedactAssign, overRedactLineJoined: counts.overRedactLineJoined, baselineOver, aoCrossesLine: counts.aoCrossesLine, overRedact: counts.overRedact, absChecked, improved, baselineMiss: baselineMisses, baselineMissKinds, improvedByPart: Object.fromEntries(improvedByPart), leakFragments, idemSinglePass, maxPasses, ms: Date.now() - started }));
   for (const [input, kind] of shown) console.log(`${kind}\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}${kind === 'absLeak' ? `\tleaked=${JSON.stringify(leakedAbs.get(input))}\tcontext=${JSON.stringify(contextOf(input, leakedAbs.get(input)?.[0]))}` : ''}`);
   for (const input of cliEqExamples) console.log(`cliEqDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
   for (const input of cliDiffExamples) console.log(`cliDiffExample\t${JSON.stringify(input)}\tmain=${JSON.stringify(reference(input))}\tpr=${JSON.stringify(subject(input))}`);
-  process.exitCode = counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact + counts.aoCrossesLine === 0 ? 0 : 1;
+  process.exitCode = counts.baselineLeak + counts.leak + counts.leakMainMarker + counts.leakMainHome + counts.idem + counts.idemSub + counts.marker + counts.absLeak + counts.overRedact + counts.overRedactConflict + counts.overRedactAssign + counts.overRedactLineJoined + counts.aoCrossesLine === 0 ? 0 : 1;
 }
 
 await main();

@@ -1892,7 +1892,7 @@ PR #65 の独立レビュー R6 の LOW 2 件。`src/` は変更しない。
 
 | 作業 | 希望モデル・強度 | 実際の実行先・確認方法 | 課金元・共有枠 | 判定と制約 |
 |---|---|---|---|---|
-| 設計（仕様・試作・反例探索・実装計画）。独立レビュー R1〜R6 の反映と、ユーザー指示による範囲の縮小（R7）、縮小後の R8〜R11 の反映（個別の規則、出力比較ガードの順に試し、R11 の指摘で、適用条件「物理改行なし・既存の伏せ字なし」に縮小した） | `claudeAgent` / `claude-sonnet-5-5` | 親からの委譲（設計フェーズ。`src/` は変更しない）。仕様は AO-004 §4.7 に追記。試作は scratch で、`src/` に一時的に組み込んで実関数の出力・既存テスト・差分ファジングを測り、**すべて元に戻した（コミットしない）**。実 LLM・認証は使っていない | Claude Max | **範囲を同じ物理行に縮小して、R6 までの指摘のうち同じ行の範囲に残るものを反映**（再レビュー待ち。実装は設計の Go の後） |
+| 設計（仕様・試作・反例探索・実装計画）。独立レビュー R1〜R6 の反映と、ユーザー指示による範囲の縮小（R7）、縮小後の R8〜R11 の反映（個別の規則、出力比較ガードの順に試し、R11 の指摘で、適用条件「物理改行なし・既存の伏せ字なし」に縮小した） | `claudeAgent` / `claude-sonnet-5-5` | 親からの委譲（設計フェーズ。`src/` は変更しない）。仕様は AO-004 §4.7 に追記。試作は scratch で、`src/` に一時的に組み込んで実関数の出力・既存テスト・差分ファジングを測り、**すべて元に戻した（コミットしない）**。実 LLM・認証は使っていない | Claude Max | **範囲を同じ物理行に縮小して、R12 まで反映し、設計は Go（PR #68 マージ済み）。実装は「実装記録」の節（実装 PR。`Closes #64`）** |
 | 独立レビュー R1〜R6（PR #68。親が別途実施。`reviewIndependence: independent`。読み取り専用） | — | — | — | **すべて No-Go**（HIGH 3/2/… と MEDIUM・LOW。R1: HIGH 3 / MEDIUM 4 / LOW 3、R2: 4 / 3 / 2、R3: 2 / 4 / 3、R4: 1 / 4 / 2、R5: 2 / 4 / 2、R6: 2 / 3 / 4）。各ラウンドで全指摘に対応した。R7 は、ユーザー指示で範囲を縮小したため取り消し。**縮小後の R8（head `d43ae1a`）は No-Go（HIGH 2 / MEDIUM 2 / LOW 2）**で、方針は妥当と判断された。全件対応（「範囲縮小後の独立レビュー R8」の表）。**縮小後の R8〜R11 もすべて No-Go**（HIGH 2・3・2・2。個別の規則・出力比較ガードでは反例が尽きなかった）。R11 の裁定で、適用条件を「物理改行を含まず、既存の完全な伏せ字を含まない入力」に縮小した（「範囲縮小後の独立レビュー R8〜R11」の表）。**R12 を最終レビュー**とし、絶対条件に反する HIGH が出たら、#64 を K の記録だけで閉じる |
 
 - ブランチ `docs/ao-029-cli-value-grammar-design`（`7a30ae9` = PR #65 / #67 のマージ後の main から）。変更はドキュメントのみ（`docs/specs/AO-004-task-analysis-and-modes.md`・この節・`ISSUE_BACKLOG.md`）。
@@ -2026,10 +2026,10 @@ R1〜R6 の指摘ごとの対応表は、この節の履歴（git の履歴）�
 | `"\"--api_key=CANQ46Z\" , CANQ47Z\" tail\nKEEPNEXT line"` | 含む（`B` 固定） | `CANQ47Z` / `CANQ47Z` | `CANQ47Z` | `CANQ47Z` |
 | `" \"--access.token=CANV4AZ\\ ,\" CANV4BZ'CANV4CZ\"\"]"` | 含まない | `CANV4BZ`・`CANV4CZ` / `CANV4BZ`・`CANV4CZ` | `CANV4BZ`・`CANV4CZ` | `CANV4BZ`・`CANV4CZ` |
 | `"\\\"--access.token=\"CANVFZZ\\\"CAN\"\"VG0Z\\\"CANVG1Z CANVG2Z\"'"` | 含まない | `CANVG2Z` / `CANVG2Z` | `CANVG2Z` | `CANVG2Z` |
-| `"\\\"--password='CANVJB'\"Z\\\"CANVJCZ CANVJDZ\"\\'CANVJEZ --verbose"` | 含まない | なし / `CANVJDZ`・`CANVJEZ` | `CANVJDZ`・`CANVJEZ` | `CANVJDZ`・`CANVJEZ` |
+| `"\\\"--password='CANVJB'\"Z\\\"CANVJCZ CANVJDZ\"\\'CANVJEZ --verbose"` | 含まない | なし / `CANVJDZ`・`CANVJEZ` | なし（R16） | `CANVJDZ`・`CANVJEZ` |
 | `"\"--Password='CANW9FZ'\" , CANW9GZ\"\"]\nKEEPNEXT line"` | 含む（`B` 固定） | `CANW9GZ` / `CANW9GZ` | `CANW9GZ` | `CANW9GZ` |
 | `" \"--api_key=CANYJTZ'\"CANYJUZ ''CANYJVZ' '"` | 含まない | `CANYJUZ`・`CANYJVZ` / `CANYJVZ` | `CANYJVZ` | `CANYJVZ` |
-| `"\\\"--access.token='CAN12U'\"WZ'CAN12UXZ\\\"CAN12UYZ \"\"CAN12UZZ\""` | 含まない | なし / `CAN12UZZ` | `CAN12UZZ` | `CAN12UZZ` |
+| `"\\\"--access.token='CAN12U'\"WZ'CAN12UXZ\\\"CAN12UYZ \"\"CAN12UZZ\""` | 含まない | なし / `CAN12UZZ` | なし（R16） | `CAN12UZZ` |
 | `"'--secret=CAN136V\"Z'CAN136WZ CAN1\"36XZ\\ CAN136YZ, \"u\":\"v\"}"` | 含まない | `CAN136WZ`・`CAN136YZ` / `CAN136YZ` | `CAN136YZ` | `CAN136YZ` |
 | `"'--secret=CAN19QNZ\\ ,\\ CAN19QOZ\\ ', CAN19QPZ' '\nKEEPNEXT line"` | 含む（`B` 固定） | `CAN19QOZ`・`CAN19QPZ` / `CAN19QOZ`・`CAN19QPZ` | `CAN19QOZ`・`CAN19QPZ` | `CAN19QOZ`・`CAN19QPZ` |
 | `" \"--api_key=CAN1DLLZ,CAN1DLMZ\\ ,\" CAN1DLNZ:CAN1DLOZ\"\"]"` | 含まない | `CAN1DLMZ`・`CAN1DLNZ`・`CAN1DLOZ` / `CAN1DLNZ`・`CAN1DLOZ` | `CAN1DLNZ`・`CAN1DLOZ` | `CAN1DLNZ`・`CAN1DLOZ` |
@@ -2097,7 +2097,7 @@ R1〜R6 の指摘ごとの対応表は、この節の履歴（git の履歴）�
 
 **適用条件**（AO-004 §2 の R9。R11 の裁定で、出力比較ガードを置き換えた）: 公開関数の入力全体が、(a) 物理改行（LF・CRLF・CR）を含まず、(b) 既存の完全な伏せ字（`existingMarkerSpans` と同じ判定）を含まないときだけ、AO-029 の範囲を足す。どちらかに当たる入力は、入力全体で AO-029 なし。**費用**: 判定は入力長に対して線形（改行の有無の走査と、伏せ字の位置の収集を 1 回ずつ）。AO-029 を適用しない入力は、現行と同じ費用。**絶対条件の根拠**は、AO-004 §2 の R9 に書いた（次の行が存在しない・和集合・base の置換が必ず伏せ字を置く）。
 
-**計算量の根拠**（AO-004 §2 の R3 の「費用（予算）」・§4 の「性能」と同じ内容。実装の不変条件）: (1) 頭の収集は、1 回の走査（`-` がなければ省く）。名前の判定は、名前ごとに結果を覚える。(2) 頭の名前は最長一致で取り、次の探索は名前の終端から再開する（重なる頭を列挙しない）。(3) 行末の位置は、改行位置の配列（1 回だけ作る）と、昇順のフラグに対して前に進むだけの位置で求める（償却 O(1)）。(4) 語の読み・閉じの探索・argv の要素・読みの各通りの走査量を、1 つの予算（入力長の 8 倍 + 4096）に課金し、使い切ったら第 1 行の語は行末まで。(5) 区画の判定（R4 の (ii)）は、行ごとに 1 回だけ字句解析して覚える。(6) 伏せ字だけの値の判定は、値を切り出さず、位置から照合する。
+**計算量の根拠**（AO-004 §2 の R3 の「費用（予算）」・§4 の「性能」と同じ内容。実装の不変条件）: (1) 頭の収集は、1 回の走査（`-` がなければ省く）。名前の判定は、名前ごとに結果を覚える。(2) 頭の名前は最長一致で取り、次の探索は名前の終端から再開する（重なる頭を列挙しない）。(3) 行末の位置は、改行位置の配列（1 回だけ作る）の二分探索（O(log 行数)）で求める。(4) 語の読み・閉じの探索・argv の要素・読みの各通りの走査量を、1 つの予算（入力長の 8 倍 + 4096）に課金し、使い切ったら第 1 行の語は行末まで。(5) 区画の判定（R4 の (ii)）は、行ごとに 1 回だけ字句解析して覚える。(6) 伏せ字だけの値の判定は、既存の伏せ字の位置の表の二分探索（O(log 伏せ字数)）。(7) argv の閉じ引用符は、行ごとに 1 回作る引用符の表（種類ごと・開きの連なりごとの閉じの位置の昇順）の二分探索。**全体は O((入力長 + フラグ数) log 入力長)**（R14 の指摘で、「償却 O(1)」の記述を実装に合わせて訂正）。
 
 **テスト**
 
@@ -2128,6 +2128,295 @@ R1〜R6 の指摘ごとの対応表は、この節の履歴（git の履歴）�
 - **定数倍の抑制**（試作で、既存の性能スイープの 1 テストが、定数倍の増加で閾値に触れたため）: 名前ごとの判定の結果を覚える・範囲オブジェクトの割り当てを減らす。
 
 **実装の順序（推奨するコミット）**: (1) R8 の取り消し（R4 (ii) の行ローカルの区画だけ）と、アポストロフィの入力の回帰テスト。(2) 頭・区切り・値の語（空白形。J の読みだけ）と回帰テスト。(3) 5 通りの読み。(4) `=` 形（R4 の (i)・(ii)。行ローカルの区画）。(5) 同じ物理行の argv。(6) 固定の更新・ファザーの部品（`abs`）・次の行の保持判定。(7) 性能スイープ・perf-ratio の追加と、閾値の確認。
+
+### 実装記録（実装 PR。`Closes #64`。ブランチ `feat/ao-029-cli-value-grammar`）
+
+設計（PR #68。R1〜R12 の指摘を反映し、範囲を同じ物理行に縮小）のとおり、試作を `src/` に正式に実装した。範囲は R1〜R9 と、R9 の適用条件（入力全体が、物理改行を含まず、既存の完全な伏せ字を含まない）。実 LLM・認証は使っていない。
+
+**変更したファイル**
+
+| ファイル | 変更 |
+|---|---|
+| `src/core/redaction/cli-value.ts`（新規） | フラグの頭・区切り・値の語（J と D0〜D3 の 5 通りの読みの最長）・`=` 形の終端（R4 の (i)・(ii)。行ローカルの区画と R8 の取り消し）・同じ物理行の argv の要素（R5）を収集する純粋関数 `collectCliValueRanges`。依存（`isSensitiveTextKey`・`isGapCode`）は引数 `CliValueDeps` で受け取る（循環した import を避ける）。テスト口 `collectCliValueRangesObserved` が、頭ごとの残りの予算を返す。行末・行頭は、改行位置の配列（1 回だけ作る `Lines`）と二分探索 |
+| `src/core/redaction/redact.ts` | 適用条件（R9）の入口の判定 `withCliValueCondition`（物理改行の有無と、既存の完全な伏せ字の有無。伏せ字は、候補の文字列がなければ検索だけで終わる）。`collectAoRanges` が、条件を満たすときだけ収集関数を呼び、範囲を `pushRange`（`origin` は起点）で足す。**公開関数の入口**（`redactText`・`redactTextWithPassLimit`・`redactTextPass`・`redactComposedShared`・`redactComposedPassShared`）に判定を置き、内部の各パスは入口の判定に従う。`redactAoPass`（語を単独で検査する経路）は AO-029 を呼ばない。検査用に `withoutCliValueGrammar`（AO-029 なしの出力 `B` を求める）と `withCliValueGrammar` |
+| `src/core/orchestrator/dag-runner.ts` | `redactReturnedText`・`redactReturnedTextPass` の入口に、同じ判定を置く（返却境界の本体は変えない） |
+| `tests/unit/redaction-cli-grammar-cases.ts`・`redaction-cli-grammar.test.ts`（新規） | 期待表の 59 行（`redactText`・返却境界の出力と、経路別の許容する残留断片。物理改行を含む行は `B` と一致。冪等性・公開 `*Pass` の固定点）、R9 の適用条件（R9〜R12 の反例 17 入力が `B` と完全に一致・冪等）、内部パスの反復（`redactTextWithPassLimit`）と、公開 `*Pass` の反復が公開関数と一致しない場合の記録、語の単独検査、収集関数の直接の検査、予算枯渇（対象の頭の残りの予算が 0 以下を観測。単一行の正例・負例と、元の複数行の `B` 一致）。91 テスト |
+| `tests/unit/redaction-cli-deferred-fixtures.ts`・`redaction-value-grammar.test.ts` | 想定どおり変わる既存の固定の更新（下） |
+| `tests/unit/redaction-perf-sweep-units.ts`・`scripts/perf-ratio-redaction.ts` | 性能スイープの代表に、コマンドライン引数の単一行の形（短い単位の反復 14 種と、頭の名前が重なる入力）を追加。perf-ratio に、フラグが 1 行に密に並ぶ入力（4.5 MB 前後）を追加 |
+| `scripts/fuzz-redaction-ao029.ts`（新規） | AO-029 の自己検査: (i) 基準 `0478823` に対する秘密値の後退、(ii) 物理改行または既存の伏せ字を含む入力は公開関数の最終出力が `B` と完全に一致、(iii) 冪等性と公開 `*Pass` の固定点。終了コードは失敗があれば 1 |
+| `scripts/fuzz-redaction-vs-main.ts` | シェル文法の部品の絶対判定（`shellAbs`）を、適用条件を満たす入力でだけ有効にした。目印ごとの判定を、適用条件に合わせた（同じ物理行の同じ秘密値の後ろの目印の消失は許容、次の物理行以降は失敗）。既知の取りこぼし K10 の入力と断片の組だけを許容（`knownCliMisses`）。K の一括除外はしない |
+| `docs/specs/AO-004-task-analysis-and-modes.md`・`ISSUE_BACKLOG.md` | AO-029 を「実装済み」に。#57・#59・#61・#62 を Closed に直した |
+
+**想定どおり変わる既存テスト（試作で予告した 43 件）と、変更の理由**
+
+| 件数 | テスト | 理由・対応 |
+|---|---|---|
+| 41 | `redaction-value-grammar.test.ts` の `#64:`（コマンドライン引数・行継続の固定） | AO-027 までは、コマンドライン引数の読みを base main と同じに固定していた。AO-029 が、単一の物理行の入力で値を伏せるので、出力が変わる。**固定ファイル（46 入力）を、実装後の出力で再生成**（39 入力の出力が変わる。物理改行を含む 7 入力は `B` なので変わらない）。describe とテスト名を「AO-029」に直した |
+| 1 | `redaction-perf-scripts.test.ts` の `--same-as HEAD` | 作業ツリーが HEAD と違う間は差が出る（意図した変更）。コミット後は差 0 で PASS |
+| 1 | `redaction-perf-equivalence.test.ts` の「`base` が undefined でも 3771d77 と同じ」 | 公開の組み立て関数（`redactComposed`・`redactComposedPass`）の入口にも適用条件を置いたので、複数行の入力は AO-027 だけの出力のまま（PASS に戻った） |
+
+**試作との差**（実装で整理した点）
+
+- 試作の、次の物理行への継続の収集（C1・C2・代入の C1）と、予算枯渇後の C1 の判定は、設計の縮小（R7）で不要になったので、実装しない。
+- 実際の物理改行のない入力で、JSON の `\n`（シェルのバックスラッシュ付き）が現れる形は、**語の終端として `\n` までを値に含める**（仕様どおり）。試作は、継続先が有効なときだけ `\n` までを含め、無効なときは手前で終えていた。差分ファジング（試作と実装の公開関数の出力の比較。6 万件 × 両経路）で、出力が違うのは 455 件（0.4%）で、**漏れが増える入力は 0 件**・減る入力が 38 件・同数が 417 件（JSON のエスケープも伏せる形）。
+- 公開の `*Pass` は自分の入力に適用条件を適用する（実装が単純。AO-004 §2 の R9）。内部パスの反復の検査は、`redactTextWithPassLimit` で行う。
+
+**検証（実装後。実関数。独立レビュー R13 の修正前の測定。修正後の再検証は、次の「実装 PR #71 の独立レビュー（R13）」の節）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm test` | PASS（結果は PR 本文） |
+| 自己検査（`scripts/fuzz-redaction-ao029.ts`。seed 81〜84 × 2 万件。各件で両経路） | **(i)(ii)(iii) とも失敗 0 件**（後退・`B` との不一致・冪等性・公開 `*Pass` の固定点）。物理改行を含む入力は約 90,000 件がすべて `B` と一致。単一行で AO-029 の出力が `B` と違う入力が約 26,400 件 |
+| 差分ファジング（`fuzz-redaction-vs-main.ts`、比較元 `0478823`。`redactText`・`--boundary` が各 20 万件、seed 1） | `leak` 0 / `idem` 0 / `idemSub` 0 / `marker` 0 / `absLeak` 0 / `aoCrossesLine` 0 / `overRedact` 0 / `overRedactLineJoined` 0（終了コード 0）。`overRedactConflict` 11 / 2・`overRedactAssign` 16 / 2 は、AO-029 なしの基準と同じ。既知の取りこぼし（K10）の組は 252 件（失敗ではない）。`absChecked` は 56,443 件（シェル文法の部品を含む） |
+| 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない。追加した CLI の形（14 種 + 頭の名前が重なる入力）も、32 → 64 → 128 KiB で 2 乗傾向なし |
+| perf-ratio（フラグが 1 行に密に並ぶ入力。4.5 MB 前後） | 基準の 1.5〜1.8 倍（上限 2.5 倍）。引数の配列は、base が読まない新しい検出なので、3 MB あたり 278〜384 ms（上限 600 ms）・半分の長さからの伸び 2.1 倍以下（上限 3） |
+
+**未解決・残る取りこぼし**: AO-004 §5 の K1〜K16（特に K11: 次の物理行への継続、K12: 次の行の argv、K13: 物理改行を含む入力、K14: 既存の伏せ字を含む入力、K15: AO-027 の `quoteEnclosures`）。次の行への継続の設計は、「将来の Issue の候補」に要約した。GitHub Issue #64 の本文に、範囲の縮小（適用条件）を反映するかは、親の判断（正本は Issue）。
+
+
+### 実装 PR #71 の独立レビュー（R13）の指摘と対応
+
+実装 PR #71 の独立レビュー（head `56ffb9e`。No-Go。HIGH 2・MEDIUM 4・LOW 1）の指摘に対する、親の裁定（全件修正）と、修正・再検証の記録。
+
+| 指摘 | 内容 | 対応 |
+|---|---|---|
+| H1 | `isRedactedOnly` が `[REDACTED:` から `]` までの中身を検証せず、`--api_key [REDACTED:123]`・`["--api_key","[REDACTED:abc CANARY]"]` が伏せられない（両経路） | 判定を `existingMarkerSpans` と同じ定義の表（`MarkerTable`）に統一。中身が規則を満たさないものは伏せ字とせず、値として伏せる。両経路の回帰テスト・収集関数の直接テストを追加 |
+| H2 | 予算の枯渇後、各値の終端が行末になり、`isRedactedOnly` が開始位置ごとに行末まで再走査して 2 乗（収集関数で 32 KiB→17 ms・64→67 ms・128→263 ms） | 同じ表と二分探索（O(log 伏せ字数)）に変更。伏せ字の連なりの末尾を事前に求める。再現入力（深さの違う未閉鎖の引用 51 個で予算を使い切る前置き + `--password [REDACTED:a ` の反復）で、修正前は 32→64→128 KiB が 46→148→555 ms、修正後は 1→3→5 ms。この入力を性能スイープに追加（7 形） |
+| M1 | R3 の予算がバックスラッシュの連なりを文字数で課金していない。R5 が枯渇後も `findCloser` を呼ぶ（深さの違う未閉鎖の要素 128 個で予算が −2,586,752） | R3: 連なりの長さを課金（バックスラッシュ 100 個の値で消費 100 以上）。R5: 行ごとに 1 回作る引用符の表（`QuoteTable`。引用符の種類 × 開きの直前の連なり r ごとの閉じの位置の昇順の配列。閉じの規則から導く）を二分探索で引き、走査と共有予算への課金をなくした（深さの違う未閉鎖の要素 128 個で、予算は減らない）。ランダムな 6,000 行で、定義どおりの素朴な走査と同じ位置を返すことをテスト。dead code（閉じ記号の末尾の走査）も削除 |
+| M2 | `fuzz-redaction-vs-main.ts` の K10 の許容が広すぎる | 裁定済みの組だけにした: 部品 `{"cmd":"--password abc\" <値>"}` の、`\"` + 空白の直後の英数字 1 語と、その語の断片だけ。組にない漏れは `absLeak` |
+| M3 | `fuzz-redaction-ao029.ts` が返却境界でも `legacyRedactText` を比較元にし、`SLQZK` を含む出力を除外 | 返却境界は `legacyRedactReturnedTracked`（base の返却境界。`legacy-returned.ts`）を比較元にし、除外を削除 |
+| M4 | §7 の必須検証の不足 | 予算枯渇後の正例を `=` 形・argv に追加。JSON の包みの深さ 0〜3 × 引用符・エスケープの 10 形の回帰テスト（`redaction-cli-json-depth.test.ts`。40 件。出力の完全一致）を追加。自己検査の `PREFIX` を単一行に修正（旧版は末尾の改行で、前置きを含む入力が必ず R9 で無効だった）。差分ファジングの件数を計画に合わせた（下） |
+| L1 | argv の `origin` を頭にする・`cli-value.ts` 末尾の空行 | 収集関数が `[開始, 終了, 起点]` を返し、起点を範囲を作ったフラグの頭にした（`redact.ts` の `pushRange` へ渡す）。空行を削除（`git diff --check` クリーン） |
+
+**再検証（修正後）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm test` | PASS（単体 2,639・統合 597・PoC 55。失敗 0） |
+| 自己検査（`fuzz-redaction-ao029.ts`。seed 1〜4 × 2 万件。単一行の前置きを含む） | 全シード `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0（返却境界の比較元は base の返却境界。除外なし） |
+| 差分ファジング（比較元 `0478823`）`redactText` | **200 万件**（seed 1〜10 × 20 万）: `leak` 0 / `idem` 0 / `idemSub` 0 / `marker` 0 / `absLeak` 0 / `overRedact` 0 / `aoCrossesLine` 0、全プロセスの終了コード 0。既知の取りこぼし（K10）の組 2,710 件（失敗ではない）。`absChecked` 563,540 件 |
+| 差分ファジング `--boundary` | **60 万件**（seed 1〜6 × 10 万）: 同じく全項目 0、終了コード 0。K10 の組 797 件。`absChecked` 169,208 件 |
+| `overRedactConflict`・`overRedactAssign`・`overRedactLineJoined` | 200 万件で 152・194・2、60 万件で 14・19・0。いずれも物理改行を含む入力（`B` と一致。AO-029 なしの基準と同じ）の AO-026・AO-027 由来の既知の系統で、終了コードに影響しない。`overRedactLineJoined` の 2 件は、`B` と出力が一致することを確認した |
+| 性能スイープ（単独実行。7 形を追加） | 10 テスト PASS。閾値は緩めていない |
+| perf-ratio（`scripts/perf-ratio-redaction.ts`） | `failed` 0。密な入力は基準の 1.0〜2.0 倍（上限 2.5）。引数の配列は 318〜465 ms / 3 MB（上限 600）・伸び 2.0 倍以下（上限 3）。**測定のばらつき**: 機器の負荷が高い間に 2 回、引数の配列の絶対値が 600 ms を超えた（修正前の head `56ffb9e` の `cli-value.ts` に戻しても同じく超えた）。修正前後を同じ条件で交互に測ると差はなく（収集関数だけの測定で 177〜226 ms 同士）、負荷の低い測定で PASS。閾値は変えていない |
+
+### 実装 PR #71 の独立再レビュー（R14）の指摘と対応
+
+R13 の修正（head `9b92d6c`）の独立再レビュー（R14。No-Go。H1/H2/M3/L1 は解消済み。MEDIUM 4・LOW 1）の指摘に対する、親の裁定（全件修正）と、修正・再検証の記録。
+
+| 指摘 | 内容 | 対応 |
+|---|---|---|
+| M1（R13-M1 未解消） | R3 の予算が、二重引用符の中でバックスラッシュの次に飛ばす文字を計上していない（`'--password "' + '\\x'.repeat(100) + '" --password b'` の消費が 103。通常文字なら 203） | `findCloser` の J（r = 0 の二重引用符）で、飛ばした 1 文字も課金。語の読みでも、エスケープされた空白・任意の文字・引用符（飛ばす 1 文字）・JSON 空白の残りを課金。陽性テスト: `\x` × 100 の消費が 200 以上・通常の文字 200 個と同等以上、エスケープ空白・`\z`・`\'` の反復 × 100 で 200 以上 |
+| M2（R13-M2 未解消） | K10 の許容判定が広い（`run --password abc\" CANARYaZQ`・`run --password abc\" CANARYaZQ\"` まで許容） | 判定を `scripts/lib/known-cli-miss.ts` に分け、**JSON の文字列の中**（`{"cmd":"--password abc\" <値>"}`。包みの深さ 0〜3 のバックスラッシュの個数まで検証）の、`\"` + 空白の直後の値（英数字 1 語）の断片だけを許容。さらに、**生成した部品が返した断片（`knownMiss`）と入力の構造の両方が一致する組**だけを許容（`sample.k10`）。単体検査 `known-cli-miss.test.ts` に、指摘の 3 例（文脈の外・閉じ引用符の有無）と、別の語の断片・別の深さの個数を入れた |
+| M3（新規） | argv の引用符の表のキー `kind * 1_000_003 + r` が (種類, 連なり) を一意にしない（`r` が約 500 万で、二重引用符と単一引用符のキーが衝突） | 引用符の種類ごとに独立した `Map`（キーは `r` のみ）にした。回帰テスト: 二重引用符の直前のバックスラッシュが 5,000,015 個ある行で、単一引用符の要素が正しい閉じ（`'`）まで伏せられる（旧実装のキーに戻すと失敗することを確認） |
+| M4（R13-M4 一部未解消） | ファジングの生成範囲: CLI 部品の JSON 包みが深さ 0〜3 でない・同じ物理行の argv の専用生成器がない | `fuzz-redaction-vs-main.ts`: 絶対判定に、同一行の argv の専用生成器（`argvLine`。引用符・配列の形・`{"cmd":"…"}` に包んだ深さ 0〜3）と、シェルの行の生成器（`shellLine`。空白形・`=` 形・二重/単一引用符・エスケープ空白・引用連結・エスケープした引用符 × 深さ 0〜3）を追加。既存のシェル文法の部品は、標本全体を深さ 1〜3 で包む。`fuzz-redaction-ao029.ts`: 包みの深さを 1〜3 にし、同じ物理行の絶対判定（空白形・`=` 形・引用・エスケープ空白・argv × 深さ 0〜3 × 前置きの有無）を追加（`absLeak`） |
+| M4 の付記（`overRedactLineJoined` 2 件と受入条件 0 件の不一致） | 200 万件で 2 件（`B` と一致）があり、AO-004 §4.7 の「0 件」と合わない | **出力が AO-029 なしの出力 `B` と一致する入力は、AO-029 が原因ではない**（AO-026・AO-027 由来の既知の系統。R12 で承認済みの許容する形）ので、ファザーが `baselineOver` に別に数える（失敗にしない）。AO-029 が原因（出力が `B` と異なる）のものは 0 件でなければならず、終了コードに入れた。AO-004 §4.7 の受入条件を、この定義に同期した |
+| L5 | 計算量の記述が実装と合わない（閉じ位置・行末は二分探索。「償却 O(1)」ではない） | 実装は変えず、記述を **O((入力長 + フラグ数) log 入力長)** に正した（AO-004 §4.7 の R3 の行・性能の根拠・dispatch.md の計算量の根拠。R5 の表の説明を実装に合わせて更新） |
+
+**ファジングで見つかった未対応の入力（R14 の M4 の対応中）**: JSON でエスケープされた AO-027 の空白（`\f`・`\u000b`・`\u00a0`・`\u3000` など）が、フラグと値の区切り・頭の直前の区切りになる形（`--api_key\u000b--CANARY…`）は、値が残っていた（`absLeak` 3 件 / 3 万件）。`escSpace`（区切り）と頭の先読み（`HEAD`）が、`n` `r` `t` `u0020` `u0009` `u000a` `u000d` だけを JSON エスケープ空白として扱っていたため。**区切り・頭の直前に限り**、`f` と AO-027 の空白の `uXXXX` も JSON エスケープ空白として読むようにした（語の中の読みは変えない。AO-004 §4.7 の R2 の行に反映）。回帰テストを 24 件追加（12 形 × 区切り・頭の直前）と、区切りにしない文字（`\q`・桁の足りない `\u00a`・`\u0041`）の負例。
+
+**分類の補正（ファザー）**: 生成器の拡張で、複数行の部品が JSON 包みで 1 行に結合されるようになり、次の行の目印が同じ物理行に載った。(1) 同じ物理行の秘密キーのフラグの後ろで消えた目印は、AO-004 §4.7 の許容（同じ行の伏せすぎ）に当たるので、`followsCliFlagOnSameLine` で許容（`fuzz-classify.ts`。単体検査を追加）。(2) 出力が `B` と一致する伏せすぎ（`Bearer` の JSON 包みなど。AO-027 の挙動で、AO-029 が原因ではない）は、`baselineOver.overRedact` に別に数える（200 万件で 5 件）。
+
+**再検証（修正後。head は PR に記載）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS・クリーン |
+| `npm test` | PASS（単体 2,673・統合 597・PoC 55。失敗 0） |
+| 自己検査（`fuzz-redaction-ao029.ts`。seed 1〜4 × 2 万件。絶対判定を各 1 万件追加） | 全シード `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`absLeak` 0（`absChecked` 計 4 万件） |
+| 差分ファジング（比較元 `0478823`）`redactText` | **200 万件**（seed 1〜10 × 20 万）: `leak` 0 / `idem` 0 / `idemSub` 0 / `marker` 0 / `absLeak` 0 / `overRedact` 0 / `overRedactConflict` 0 / `overRedactAssign` 0 / `overRedactLineJoined` 0 / `aoCrossesLine` 0、全プロセス終了コード 0。K10 の組 2,966 件（部品の断片と構造の両方が一致するものだけ）。`absChecked` 555,580 件。`baselineOver`（出力が `B` と一致。AO-029 が原因ではない）: `overRedact` 5・`overRedactConflict` 125・`overRedactAssign` 166・`overRedactLineJoined` 2 |
+| 差分ファジング `--boundary` | **60 万件**（seed 1〜6 × 10 万）: 同じく全項目 0、終了コード 0。K10 の組 877 件。`absChecked` 166,481 件。`baselineOver`: `overRedactConflict` 13・`overRedactAssign` 12 |
+| 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
+| perf-ratio | `failed` 0（全出力を保存して確認）。引数の配列は 305〜445 ms / 3 MB（上限 600）・伸び 2.0 倍以下（上限 3）。**測定のばらつき**: 同じ作業ツリーで 3 回測り、2 回が `failed` 0、1 回が `failed` 3（末尾 16 行に FAIL がなく、AO-029 の行ではない。出力を保存しておらず、どの行かは特定できなかった。機器の負荷による既知のばらつき）。閾値は変えていない |
+
+### 実装 PR #71 の独立再レビュー（R15）の指摘と、親の裁定・対応
+
+R14 の修正（head `7a9e48b`）の独立再レビュー（R15。No-Go。R14 の M1〜M3 は解消済み）の指摘と、親の裁定（**範囲を広げずに進めるため、JSON エスケープ空白を区切りとして読む扱いは、新 Issue #72（AO-030）に切り出した**）・修正の記録。
+
+| 指摘 | 内容 | 裁定・対応 |
+|---|---|---|
+| HIGH 1（7a9e48b による後退） | 7a9e48b で足した「フラグと値の間・頭の直前で JSON エスケープ空白を区切りとして読む」処理が、値がバックスラッシュで始まる入力で値を消費する（`--api_key \foo KEEP`・`--api_key \f KEEP`・`--api_key 　`）。9b92d6c は `[REDACTED]` に伏せていた | **取り除き、9b92d6c の挙動に戻した**（`escSpace` と頭の先読み `HEAD` を 9b92d6c と同一に。差分なしを確認）。回帰テスト（`redaction-cli-grammar.test.ts`）: `--api_key \foo KEEP`・`\f`・`\u000b`・`\u3000x` を、JSON の包み 0〜2 段、両経路で `[REDACTED]` に伏せることを固定（9b92d6c の出力と一致。`--api_key 　x KEEP` は区切りの全角空白を残して `　[REDACTED] KEEP`。`--api_key 　`〔値なし〕は範囲を作らず、9b92d6c と同じ）。R14 で足した「エスケープ空白を区切りとして伏せる」24 件の期待は外した。区切りにしない負例（`\q`・`\u00a`・`\u0041`）は残した。K17 の現状（値が残る）は、解消されたら検知できる形で 1 件固定 |
+| HIGH 2（B から残っていたもの） | タブ区切りの引用フラグ・argv を JSON に包んだ形が残る（`JSON.stringify({cmd: 'cmd\t"--password=abc CANARY" KEEP'})`・`JSON.stringify({cmd: '["--password",\t"CANARY"]'})`） | **修正しない**。K17 に含めて記録（#72 の対象）。ファザーの許容は、生成部品と断片の組に限る（下） |
+| MEDIUM 1 | K2 の個別照合が未実装: 敵対的な前置きの生成と、K2 の入力・残留断片の照合。引用符から始まる組み合わせを生成段階で制限している。`\"--password=''\"b CANARY"` が `B` と違う | **実装した**。(1) 生成: 敵対的な前置き 15 種 × フラグ 6 種 × 区切り（`=`・空白）× 後置き 11 種（`k2Adversarial`）。(2) 生成段階の制限（`grammarValuePart` の、引用符で始まる語に値の形を制限していた箇所）を外した。(3) 照合: `isKnownCliMissK2`（`scripts/lib/known-cli-miss.ts`）の**構造の定義**（フラグの前の同じ行に開き引用符があり、残留断片がフラグの後ろの最初の引用符より後ろにある）と、**生成した部品が返した断片**の両方が一致する組だけ許容。閉じより前の断片・開き引用符のない入力・閉じのない入力は失敗にする。(4) 単体検査: 上の **dispatch.md の裁定済みの表（19 入力）の単一行 12 入力の全残留断片が、構造の定義に当たる**ことと、残留断片がこの実装の出力に実際に残ることを、表を読み取って確かめる。**未裁定の組は失敗として検出される**（反例の単体検査あり）。(5) `\"--password=''\"b CANARY"` の裁定: 下 |
+| LOW 1 | AO-004:332 の「入力長に対して線形時間で読む」 | **O((入力長 + フラグ数) log 入力長)** に統一した |
+| 追記 | AO-004 §4.7 と ISSUE_BACKLOG.md に #72（AO-030）を追記 | AO-004 §4.7 の状態の注記・§5 の K17 の行・ISSUE_BACKLOG.md（一覧と依存関係の流れ）に追記した |
+
+**`\"--password=''\"b CANARY"` の裁定（R16 で更新）**。R15 ではこの系統を K2 の補足として許容した。実測では `redactText` の B は `collectKeyValueRanges` で、初回に [13,16)、2 回目に [13,33) を集める（各回の入力上の位置）。AO-029 ありの候補は初回に [13,18) を伏せ、2 回目に範囲を作らない。この差で候補に ` CANARY"` が残る。返却境界は B でも同じ断片を残す。R16 では不変条件で `redactText` の後退も修正した。返却境界の既知の残留は回帰テストに固定した。
+
+**再検証（修正後）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS・クリーン |
+| 差分ファジング（比較元 `0478823`）`redactText` | **200 万件**（seed 1〜10 × 20 万）: `leak` 0 / `idem` 0 / `idemSub` 0 / `marker` 0 / `absLeak` 0 / `overRedact` 0 / `overRedactConflict` 0 / `overRedactAssign` 0 / `overRedactLineJoined` 0 / `aoCrossesLine` 0、全プロセス終了コード 0。許容した取りこぼし 31,269 件（K10 2,563・K2 8,718・K17 19,988。すべて、生成した部品の断片と入力の構造の両方が一致する組）。`absChecked` 535,969 件。`baselineOver`（出力が `B` と一致。AO-029 が原因ではない）: `overRedact` 2・`overRedactConflict` 103・`overRedactAssign` 145 |
+| 差分ファジング `--boundary` | **60 万件**（seed 1〜6 × 10 万）: 同じく全項目 0、終了コード 0。許容した取りこぼし 10,575 件（K10 767・K2 3,711・K17 6,097）。`absChecked` 161,072 件。`baselineOver`: `overRedactConflict` 7・`overRedactAssign` 11 |
+| 自己検査（seed 1〜4 × 2 万件。絶対判定 各 1 万件） | `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`absLeak` 0（K17 の形〔AO-027 の空白の JSON エスケープ〕は生成しない） |
+| 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
+| perf-ratio（全出力を保存して確認） | `failed` 0・FAIL 行 0。引数の配列は 320〜465 ms / 3 MB（上限 600）・伸び 2.1 倍以下（上限 3）。密な入力は基準の 2.5 倍以内 |
+
+### AO-029 独立再レビュー R16 と親の裁定
+
+R16 は head `15b6f81` に対して No-Go。修正後の独立再レビューは未実施。
+
+| 指摘 | 裁定・修正 |
+|---|---|
+| HIGH 1 | `'--password='a" b' Bearer abc"one CANARY"` では、AO-029 の初回の置換が Bearer の先頭を消費し、後続パスで値が残った。両経路で AO-029 ありと B をそれぞれ固定点まで実行し、置換の座標を原文に戻して比較する。B が伏せた位置を候補が残すときは B を返す。AO-029 の範囲を採らなかった経路は比較を省く。両経路の出力の回帰テストと、同じカナリアが秘密値の外にも登場するテストを追加した。 |
+| MEDIUM 1 | K2 の許容を同じ引用符とバックスラッシュ深さで閉じた箇所より後ろの断片に限定し、次のフラグを越えて探さない。生成部品は条件を満たす断片だけを K2 候補として渡す。内側の引用符で始まる値と後続 `--token` の値の負例を追加した。`--self-check` は入力をそのまま返す関数で `leak`・`absLeak`・`baselineLeak` が失敗になることを検査する。 |
+| MEDIUM 2 | `0478823` の比較に現行 B との比較を追加した。任意に組み合わせた入力でも、生成した部品の `abs` を B との断片比較に渡す。seed 16・2 万件で修正前は `redactText` 5 件（2941、5700、12009、14426、18246）、返却境界 2 件（3021、5700）。両経路の B に対する許容リストは空。 |
+| LOW 1 | K2 補足の原因は上の `collectKeyValueRanges` の実測に訂正した。例外を設けず、不変条件で `redactText` の後退も修正する。返却境界の残留は B と同じ。 |
+
+比較を加えた最初の版では、密な CLI 入力の測定が 2.5 倍の閾値を超えた。閉じ引用符や条件付き範囲に影響せず、すでに同等以上の範囲に覆われている CLI 範囲は追加しない。候補と B が同じ原文を走査する初回の引用符の位置・legacy の範囲を共有し、閉じ引用符や条件付き範囲がない場合は AO-027 の範囲も共有する。
+
+**R16 の再検証**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS |
+| 関連単体テスト・差分ファザーの `--self-check` | 173 件 PASS・9 アサーション PASS |
+| 差分ファジング（seed 16・2 万件ずつ） | `redactText` と返却境界ともに `baselineLeak` 0・`0478823` に対する `leak` 0・冪等性、伏せ字の分断、伏せすぎの後退 0。`absLeak` 各 9 件で終了コード 1。9 入力の全残留断片は両経路とも `15b6f81` と B に残ることを照合した。閉じの深さが異なる形や、対応する閉じがない形が含まれる。K2 の許容を広げず、絶対判定の失敗として残した。 |
+| `fuzz-redaction-ao029.ts`（seed 16） | 最終実装で 4,000 入力・絶対判定 2,000 入力。両経路の `fails`・`idemFails`・`passFixedFails`・`slReg`・`baselineLeak`・`absLeak` はすべて 0。初回走査の共有を追加する前に実施した 20,000 入力・絶対判定 10,000 入力でも全項目 0。 |
+| `npm test` | PASS。単体 2,675 件、統合 597 件、PoC ゲート 55 件。 |
+| perf-ratio（全項目、既定 9 回。paths は 3 回） | 25 入力 × 2 経路、`failed` 0。argv は `redactText` 311 ms/3 MB・伸び 1.94 倍、返却境界 476 ms/3 MB・伸び 1.97 倍。 |
+| perf-ratio（全項目、3 回） | 25 入力 × 2 経路、`failed` 1。短い Basic 値の返却境界が 604 ms/3 MB（上限 600 ms）。同ケースの 3 回の再測定では 737 ms と 452 ms、既定回数の全計測では 508 ms。argv は `redactText` 349 ms/3 MB・伸び 2.14 倍、返却境界 484 ms/3 MB・伸び 1.93 倍。閾値は変更していない。 |
+
+### AO-029 独立再レビュー R17 と親の裁定
+
+R17 は head `b3bb6f8`（R16 の対応。別の実装者が引き継いだ版）に対して No-Go。不変条件の実装と性能は妥当と判断された（59 行が一致し、改善の 19 行も維持、改行ありまたは既存マーカーありの入力は B との差がない）。以下を修正した。
+
+| 指摘 | 裁定・修正 |
+|---|---|
+| HIGH 1（絶対判定の失敗） | seed 16 の両経路で 9 件、seed 1 は先頭 560 件で `absLeak` 1 件（20,000 件で 17 件）。例: `x "--api_key ''\"b CANARYaZQ"` は、両経路で `x "--api_key [REDACTED] CANARYaZQ"`。`origin/main`（`ed902f6`）と `15b6f81` でも同じ断片が残るので後退ではない。**裁定**: 引用符の曖昧さ（`''` のあとに `\"` が続く形など）による取りこぼしで、K2 の補足と同じ系統。本 PR では直さない。**対応**: 下の表に、25 入力（seed 16 の 9 件と seed 1 の 17 件の重複を除く。いずれも `isKnownCliMissK2` が真）を個別に固定した。K2 を構造の定義（AO-004 §5 の K2 の R17 の補足）で狭く表現した。構造に当たらない入力は 0 件（許容を広げていない） |
+| MEDIUM 1 | K2 が、値の先頭の引用符を外側の閉じと誤認し、リテラルの `\t` の後ろのフラグを見落としていた。(a) 値の先頭を囲む引用符（`=`・空白の直後）は、閉じとしない。(b) フラグの前後の JSON エスケープ空白（リテラルのバックスラッシュ + `t` など）も、次のフラグの境界にする。単体テストの負例に、`cmd '--access.token='CANARYaZQ" CANARYbZQ' CANARYcZQ tail`（`CANARYa` は偽。`CANARYc` は真）と `"--password=abc" --token\tCANARYaZQ"`（偽）を入れた。自己検査（`fuzz-redaction-vs-main.ts --self-check`）に、この 2 入力を、入力をそのまま返す関数で判定すると `absLeak`・`baselineLeak`・`leak` を検出することを足した（15 アサーション）。`fuzz-redaction-ao029.ts` にも `--self-check`（12 アサーション）を足した |
+| LOW 1 | K17 の構造判定で、閉じ引用符が必須でなかった。(3)・(4) のパターンに閉じ引用符を必須にした。`isKnownCliMissK17('\t"--password=abc CANARYaZQ', 'CANARYa')` は偽。単体テストの負例に入れた |
+
+**25 入力の個別の記録**（型 P: 空の引用符 `''` + 開きと同じ種類の引用符 + `b` + 空白 + カナリア。型 Q: 値を単一引用符で囲み、その中に開きと同じ種類の引用符を含み、閉じの後ろにカナリアが続く形、または開きの閉じが値の中の引用符に当たる形。「残留」は `redactText` / 返却境界の順。`origin/main` は `ed902f6`）:
+
+| # | 型 | 入力 | 残留 | `redactText` の出力 | 返却境界の出力 | `origin/main` の `redactText` | `origin/main` の返却境界 | `origin/main` の残留 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | P | `"x \"--api_key ''\\\"b CANARYaZQ\""` | `CANARYa` / `CANARYa` | `"x \"--api_key [REDACTED] CANARYaZQ\""` | `"x \"--api_key [REDACTED] CANARYaZQ\""` | `"x \"--api_key ''\\\"b CANARYaZQ\""` | `"x \"--api_key ''\\\"b CANARYaZQ\""` | `CANARYa` / `CANARYa` |
+| 2 | P | `"[\\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `CANARYa` / `CANARYa` | `"[\\\"--secret [REDACTED] CANARYaZQ\\\""` | `"[\\\"--secret [REDACTED] CANARYaZQ\\\""` | `"[\\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `"[\\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `CANARYa` / `CANARYa` |
+| 3 | P | `"cmd  \"--secret ''\\\"b CANARYaZQ\""` | `CANARYa` / `CANARYa` | `"cmd  \"--secret [REDACTED] CANARYaZQ\""` | `"cmd  \"--secret [REDACTED] CANARYaZQ\""` | `"cmd  \"--secret ''\\\"b CANARYaZQ\""` | `"cmd  \"--secret ''\\\"b CANARYaZQ\""` | `CANARYa` / `CANARYa` |
+| 4 | P | `"cmd  \"--api_key ''\\\"b CANARYaZQ\""` | `CANARYa` / `CANARYa` | `"cmd  \"--api_key [REDACTED] CANARYaZQ\""` | `"cmd  \"--api_key [REDACTED] CANARYaZQ\""` | `"cmd  \"--api_key ''\\\"b CANARYaZQ\""` | `"cmd  \"--api_key ''\\\"b CANARYaZQ\""` | `CANARYa` / `CANARYa` |
+| 5 | P | `"  x \\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `CANARYa` / `CANARYa` | `"  x \\\"--secret [REDACTED] CANARYaZQ\\\""` | `"  x \\\"--secret [REDACTED] CANARYaZQ\\\""` | `"  x \\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `"  x \\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `CANARYa` / `CANARYa` |
+| 6 | P | `"  \\\\\\\\\\\\\\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `CANARYa` / `CANARYa` | `"  \\\\\\\\\\\\\\\"--secret [REDACTED] CANARYaZQ\\\""` | `"  \\\\\\\\\\\\\\\"--secret [REDACTED] CANARYaZQ\\\""` | `"  \\\\\\\\\\\\\\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `"  \\\\\\\\\\\\\\\"--secret ''\\\\\\\"b CANARYaZQ\\\""` | `CANARYa` / `CANARYa` |
+| 7 | Q | `"[\\\"--secret 'CANARYaZQ\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` | `"[\\\"--secret '[REDACTED]' CANARYcZQ"` | `"[\\\"--secret '[REDACTED]' CANARYcZQ"` | `"[\\\"--secret 'CANARYaZQ\" CANARYbZQ' CANARYcZQ"` | `"[\\\"--secret 'CANARYaZQ\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` |
+| 8 | Q | `"  \\\"--secret 'CANARYaZQ\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` | `"  \\\"--secret '[REDACTED]' CANARYcZQ"` | `"  \\\"--secret '[REDACTED]' CANARYcZQ"` | `"  \\\"--secret 'CANARYaZQ\" CANARYbZQ' CANARYcZQ"` | `"  \\\"--secret 'CANARYaZQ\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` |
+| 9 | P | `"  (\\\"--password ''\\\\\\\"b CANARYaZQ\\\"\\nnext line"` | `CANARYa` / `CANARYa` | `"  (\\\"--password [REDACTED] CANARYaZQ\\\"\\nnext line"` | `"  (\\\"--password [REDACTED] CANARYaZQ\\\"\\nnext line"` | `"  (\\\"--password ''\\\\\\\"b CANARYaZQ\\\"\\nnext line"` | `"  (\\\"--password ''\\\\\\\"b CANARYaZQ\\\"\\nnext line"` | `CANARYa` / `CANARYa` |
+| 10 | P | `"  \\\\\\\\\\\\\\\"--Password ''\\\\\\\"b CANARYaZQ\\\"\\nnext line"` | `CANARYa` / `CANARYa` | `"  \\\\\\\\\\\\\\\"--Password [REDACTED] CANARYaZQ\\\"\\nnext line"` | `"  \\\\\\\\\\\\\\\"--Password [REDACTED] CANARYaZQ\\\"\\nnext line"` | `"  \\\\\\\\\\\\\\\"--Password ''\\\\\\\"b CANARYaZQ\\\"\\nnext line"` | `"  \\\\\\\\\\\\\\\"--Password ''\\\\\\\"b CANARYaZQ\\\"\\nnext line"` | `CANARYa` / `CANARYa` |
+| 11 | Q | `"cmd \\\"--secret='CANARYaZQ'\" CANARYbZQ ''CANARYcZQ' '"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` | `"cmd \\\"--secret=[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `"cmd [REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `"cmd \\\"--secret='[REDACTED]'\" CANARYbZQ ''CANARYcZQ' '"` | `"cmd [REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` |
+| 12 | Q | `"  [\\\"--access.token='CANARYaZQ\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` | `"  [\\\"--access.token='[REDACTED]' CANARYcZQ"` | `"  [REDACTED] CANARYcZQ"` | `"  [\\\"--access.token='[REDACTED]' CANARYcZQ"` | `"  [REDACTED] CANARYcZQ"` | `CANARYc` / `CANARYc` |
+| 13 | Q | `"\\\\\\\"--password='CANARYaZQ'\\\" CANARYbZQ ''CANARYcZQ' '"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` | `"\\\\\\\"--password=[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `"[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `"\\\\\\\"--password=[REDACTED]\" CANARYbZQ ''CANARYcZQ' '"` | `"[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` |
+| 14 | Q | `"[\\\"--access.token='CANARYaZQ'\" CANARYbZQ ''CANARYcZQ' '"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` | `"[\\\"--access.token=[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `"[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `"[\\\"--access.token='[REDACTED]'\" CANARYbZQ ''CANARYcZQ' '"` | `"[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` |
+| 15 | Q | `"\\\\\\\"--api_key='CANARYaZQ'\" CANARYbZQ ''CANARYcZQ' ' tail"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` | `"\\\\\\\"--api_key=[REDACTED] CANARYbZQ ''CANARYcZQ' ' tail"` | `"[REDACTED] CANARYbZQ ''CANARYcZQ' ' tail"` | `"\\\\\\\"--api_key='[REDACTED]'\" CANARYbZQ ''CANARYcZQ' ' tail"` | `"[REDACTED] CANARYbZQ ''CANARYcZQ' ' tail"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` |
+| 16 | Q | `"\\n\\\"--access.token='CANARYaZQ'\\\" CANARYbZQ ''CANARYcZQ' '"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` | `"\\n\\\"--access.token=[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `"[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `"\\n\\\"--access.token=[REDACTED]\" CANARYbZQ ''CANARYcZQ' '"` | `"[REDACTED] CANARYbZQ ''CANARYcZQ' '"` | `CANARYb`・`CANARYc` / `CANARYb`・`CANARYc` |
+| 17 | Q | `"\\\\\\\\n\\\\\\\\\\\\\\\"--secret=CANARYaZQ\\\\\\\\\\\\\\\" CANARYbZQ\\\\\\\\\\\\\\\"]"` | `CANARYb` / `CANARYb` | `"\\\\\\\\n\\\\\\\\\\\\\\\"--secret=[REDACTED] CANARYbZQ\\\\\\\\\\\\\\\"]"` | `"[REDACTED] CANARYbZQ\\\\\\\\\\\\\\\"]"` | `"\\\\\\\\n\\\\\\\\\\\\\\\"--secret=[REDACTED]\" CANARYbZQ\\\\\\\\\\\\\\\"]"` | `"[REDACTED] CANARYbZQ\\\\\\\\\\\\\\\"]"` | `CANARYb` / `CANARYb` |
+| 18 | Q | `"cmd [\\\\\\\\\\\\\\\"--Password='CANARYaZQ\\\\\\\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` | `"cmd [\\\\\\\\\\\\\\\"--Password='[REDACTED]' CANARYcZQ"` | `"cmd [REDACTED] CANARYcZQ"` | `"cmd [\\\\\\\\\\\\\\\"--Password='[REDACTED]' CANARYcZQ"` | `"cmd [REDACTED] CANARYcZQ"` | `CANARYc` / `CANARYc` |
+| 19 | Q | `"  \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"-token='CANARYaZQ\\\\\\\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` | `"  \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"-token='[REDACTED]' CANARYcZQ"` | `"  [REDACTED] CANARYcZQ"` | `"  \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"-token='[REDACTED]' CANARYcZQ"` | `"  [REDACTED] CANARYcZQ"` | `CANARYc` / `CANARYc` |
+| 20 | P | `"cmd {\\\\\\\"args\\\\\\\":[\\\\\\\"--Password ''\\\\\\\\\\\\\\\"b CANARYaZQ\\\\\\\" tail"` | `CANARYa` / `CANARYa` | `"cmd {\\\\\\\"args\\\\\\\":[\\\\\\\"--Password [REDACTED] CANARYaZQ\\\\\\\" tail"` | `"cmd {\\\\\\\"args\\\\\\\":[\\\\\\\"--Password [REDACTED] CANARYaZQ\\\\\\\" tail"` | `"cmd {\\\\\\\"args\\\\\\\":[\\\\\\\"--Password ''\\\\\\\\\\\\\\\"b CANARYaZQ\\\\\\\" tail"` | `"cmd {\\\\\\\"args\\\\\\\":[\\\\\\\"--Password ''\\\\\\\\\\\\\\\"b CANARYaZQ\\\\\\\" tail"` | `CANARYa` / `CANARYa` |
+| 21 | Q | `"[\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"--secret='CANARYaZQ\\\\\\\\\\\\\\\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` | `"[\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"--secret='[REDACTED]' CANARYcZQ"` | `"[REDACTED] CANARYcZQ"` | `"[\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"--secret='[REDACTED]' CANARYcZQ"` | `"[REDACTED] CANARYcZQ"` | `CANARYc` / `CANARYc` |
+| 22 | P | `"\\\\\\\\n\\\\\\\\\\\\\\\"--access.token=''\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"b CANARYaZQ\\\\\\\\\\\\\\\""` | `CANARYa` / `CANARYa` | `"\\\\\\\\n\\\\\\\\\\\\\\\"--access.token=[REDACTED] CANARYaZQ\\\\\\\\\\\\\\\""` | `"[REDACTED] CANARYaZQ\\\\\\\\\\\\\\\""` | `"\\\\\\\\n\\\\\\\\\\\\\\\"--access.token=[REDACTED] CANARYaZQ\\\\\\\\\\\\\\\""` | `"[REDACTED] CANARYaZQ\\\\\\\\\\\\\\\""` | `CANARYa` / `CANARYa` |
+| 23 | Q | `"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"--access.token='CANARYaZQ\\\\\\\" CANARYbZQ' CANARYcZQ"` | `CANARYc` / `CANARYc` | `"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"--access.token='[REDACTED]' CANARYcZQ"` | `"[REDACTED] CANARYcZQ"` | `"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"--access.token='[REDACTED]' CANARYcZQ"` | `"[REDACTED] CANARYcZQ"` | `CANARYc` / `CANARYc` |
+| 24 | P | `"\\\\\\\\nx \\\\\\\\\\\\\\\"--password ''\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"b CANARYaZQ\\\\\\\\\\\\\\\" tail"` | `CANARYa` / `CANARYa` | `"\\\\\\\\nx \\\\\\\\\\\\\\\"--password [REDACTED] CANARYaZQ\\\\\\\\\\\\\\\" tail"` | `"\\\\\\\\nx \\\\\\\\\\\\\\\"--password [REDACTED] CANARYaZQ\\\\\\\\\\\\\\\" tail"` | `"\\\\\\\\nx \\\\\\\\\\\\\\\"--password ''\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"b CANARYaZQ\\\\\\\\\\\\\\\" tail"` | `"\\\\\\\\nx \\\\\\\\\\\\\\\"--password ''\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"b CANARYaZQ\\\\\\\\\\\\\\\" tail"` | `CANARYa` / `CANARYa` |
+| 25 | Q | `"  [\\\\\\\\\\\\\\\"--access.token='CANARYaZQ\\\\\\\" CANARYbZQ' CANARYcZQ\\\\nnext line"` | `CANARYc` / `CANARYc` | `"  [\\\\\\\\\\\\\\\"--access.token='[REDACTED]' CANARYcZQ\\\\nnext line"` | `"  [REDACTED] CANARYcZQ\\\\nnext line"` | `"  [\\\\\\\\\\\\\\\"--access.token='[REDACTED]' CANARYcZQ\\\\nnext line"` | `"  [REDACTED] CANARYcZQ\\\\nnext line"` | `CANARYc` / `CANARYc` |
+
+いずれも、入力は 1 行（物理改行なし）で、両経路で `absLeak` の対象（K2 の許容がなければ失敗）。`origin/main` は、同じ断片を、同じかより多く残す（「`origin/main` の残留」が、AO-029 の残留の上位集合）。
+
+**R17 の再検証（修正後。実測の結果は、PR 本文にも同じ値を記載）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS・クリーン |
+| `fuzz-redaction-vs-main.ts --self-check`・`fuzz-redaction-ao029.ts --self-check` | PASS（15 アサーション・12 アサーション）。終了コード 0 |
+| 関連単体（`known-cli-miss.test.ts` 9 件・`redaction-perf-scripts.test.ts` 12 件ほか） | PASS |
+| 差分ファジング（比較元 `0478823`、現行 `ed902f6` との `baselineLeak` 込み）`redactText` | seed 1・16 を各 **20 万件**、seed 2〜5 を各 20 万件（計 120 万件）。全 6 本で `baselineLeak` 0 / `leak` 0 / `idem` 0 / `idemSub` 0 / `marker` 0 / `absLeak` 0 / `overRedact`・`overRedactConflict`・`overRedactAssign`・`overRedactLineJoined` 0 / `aoCrossesLine` 0、**終了コード 0**。許容した取りこぼし（K10・K2・K17）は seed 1 で 3,192 件（K10 249・K2 943・K17 2,000）、seed 16 で 3,025 件（K10 241・K2 856・K17 1,928）。`absChecked` は seed 1 で 53,621 件・seed 16 で 53,481 件 |
+| 差分ファジング `--boundary` | seed 1・16 を各 **20 万件**、seed 2〜5 を各 10 万件（計 80 万件）。全 6 本で同じく全項目 0、**終了コード 0**。許容は seed 1 で 3,599 件（K10 249・K2 1,350・K17 2,000）、seed 16 で 3,386 件（K10 241・K2 1,217・K17 1,928）。`absChecked` は seed 1 で 53,621 件・seed 16 で 53,481 件 |
+| 修正前の失敗の再現と解消 | 修正前の判定（`b3bb6f8`）で seed 16・2 万件は両経路 `absLeak` 9 件、seed 1・2 万件は両経路 17 件。修正後は、両経路・両シードで 0 件・終了コード 0 |
+| AO-029 の自己検査（`fuzz-redaction-ao029.ts`。seed 1・2・3・16 × 2 万件。絶対判定は各 1 万件） | 全シードで `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`baselineLeak` 0・`absLeak` 0。終了コード 0 |
+| 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
+| perf-ratio（既定 9 回。全出力を保存して確認。負荷 1 分平均 2.9 → 1.1） | `failed` 0・FAIL 行 0。引数の配列は `redactText` 300 ms/3 MB・伸び 1.96 倍、返却境界 471 ms/3 MB・伸び 1.97 倍（上限 600 ms・3 倍） |
+| `npm test` | PASS（単体 2,676・統合 597・PoC 55。失敗 0） |
+
+### AO-029 独立再レビュー R18 と、方式変更の裁定
+
+R18 は head `3dea488` に対して No-Go。**本体の後退（HIGH）はない**: R16 の不変条件は保たれ、main との独自比較でも不一致は 0 件だった。残る指摘は、ファザーの許容判定が広すぎること（M1・M2・L1）、個別裁定と構造による許容の範囲が一致しないこと（M3）、自己検査のアサーション数の記録違い（L2。R18 の時点で 17 件）だった。
+
+**方式変更の裁定**（Issue #64 のコメント「受入条件の変更」。親の裁定）: R13〜R18 で、K2・K10・K17 の構造の判定（`scripts/lib/known-cli-miss.ts`）は、毎回、広すぎるか狭すぎるかの指摘を受けた。原因は、判定関数が本体のシェル文法をもう一度書き直したものになっていること。完全に狭くするには、本体と同じ文法を二重に実装するしかない。そこで、判定の合否の方式を変えた。
+
+| 項目 | 変更前（R13〜R17） | 変更後（R18） |
+|---|---|---|
+| 絶対判定（`absLeak`）の免除 | K2・K10・K17 の構造の判定と、生成した部品の断片が一致する組を許容 | **同じ経路の B（AO-029 なしの現行）の出力にも同じ断片が残る**場合だけ、`baselineMiss` として失敗から外す（件数を別に数える）。B が伏せた断片が残る入力は `baselineLeak`、B にない残留は `absLeak`。どちらも失敗 |
+| K2・K10・K17 の構造の判定 | 合否に使う | **報告用の分類にだけ使う**（`baselineMiss` の内訳）。合否には使わない。**分類の正確さは求めない**（コメントと AO-004 §4.7・§5 に明記）。分類の負例テストは残した |
+| 改善の維持 | ファザーの `leak`・期待表の固定 | 改善を固定した入力の集合（`scripts/lib/cli-improvements.ts`）を、単体テストと両 fuzz の `--self-check` で検査する |
+
+**改善を固定した入力の集合**（R18 の時点で 55 入力・118 組。**R19 の M2 で 59 入力・126 組に直した**。下の R19 の節）: (a) 期待表（59 行）のうち、B が秘密値の断片を残し AO-029 が残さない行。**R18 では `CANARY` だけを数えて 15 行（`redactText` 15・返却境界 14）としたが、誤り**（`CANARY` 以外の断片を持つ 4 行〔行 4・13・23・24〕が抜けた。仕様の「改善 19 行」が正しい。R18 で「設計時の見積もり」と書いたのは誤りで、R19 で撤回した）。(b) 差分ファジング（seed 16）で見つかった改善例 40 件（`--print-improved` で列挙。形ごとに 1 件ずつ選んだ。**seed 16 の 14790 番 `"--password "a\" CANARYaZQ"` を含む**）。各入力で、B が固定した断片を残し、AO-029 ありの出力は残さない。**B を返す模擬関数**（改善が消える）と**入力をそのまま返す模擬関数**は、すべての組で失敗することを、自己検査で確かめる。
+
+| 指摘 | 対応 |
+|---|---|
+| M1・M2・L1・M3（判定の広さ・個別裁定との範囲の不一致） | 上の方式変更で解消（構造の判定を合否に使わない）。`absLeak` の免除は B の出力だけで決まる。dispatch.md の R17 の 25 入力の個別記録は、そのまま残した（経緯の記録として。`origin/main` が同じ断片を残すので、新しい方式でも `baselineMiss`） |
+| L2（アサーション数の記録違い） | 両 fuzz の `--self-check` の表示を、**実行したアサーションの数**に変えた（固定の文字列をやめた）。現在の数: `fuzz-redaction-vs-main.ts` が 29（改善 118 組）、`fuzz-redaction-ao029.ts` が 16（改善 118 組）。R17 の記録の「15 アサーション・12 アサーション」は、実数と違った（R18 の時点の実数は 17）ので、この節の数に置き換える。単体テストが、表示が `PASS (N assertions, 改善 M 組)` の形で、N が 16 以上であることを確かめる |
+
+**R18 の再検証（head は PR に記載。実測の結果は、PR 本文にも同じ値を記載）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS・クリーン |
+| `fuzz-redaction-vs-main.ts --self-check`・`fuzz-redaction-ao029.ts --self-check` | PASS（29 アサーション・改善 118 組／16 アサーション・改善 118 組）。終了コード 0 |
+| 関連単体（`cli-improvements.test.ts` 3 件・`known-cli-miss.test.ts` 9 件・`redaction-perf-scripts.test.ts` 12 件） | PASS |
+| 差分ファジング（比較元 `0478823`。現行 B との `baselineLeak` 込み）`redactText` | seed 1・16・2・3 を各 **20 万件**（計 80 万件）。全 4 本で `baselineLeak` 0 / `leak` 0 / `idem` 0 / `idemSub` 0 / `marker` 0 / **`absLeak` 0** / `overRedact*` 0 / `aoCrossesLine` 0、**終了コード 0**。`baselineMiss`（B にも同じ断片が残る。失敗ではない）: seed 1 が 3,192 件（K10 249・K2 943・K17 2,000。分類は報告用）、seed 16 が 3,025 件（241/856/1,928）、seed 2 が 3,140 件、seed 3 が 3,131 件。分類できない（`other`）は 0 件 |
+| 差分ファジング `--boundary` | seed 1・16・2・3 を各 **20 万件**（計 80 万件）。全 4 本で同じく全項目 0（`absLeak` 0・`baselineLeak` 0）、**終了コード 0**。`baselineMiss`: seed 1 が 3,599 件（249/1,350/2,000）、seed 16 が 3,386 件（241/1,217/1,928）、seed 2 が 3,492 件、seed 3 が 3,504 件 |
+| AO-029 の自己検査（`fuzz-redaction-ao029.ts`。seed 1・16・2・3 × 2 万件。絶対判定は各 1 万件） | 全シードで `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`baselineLeak` 0・`absLeak` 0。終了コード 0 |
+| 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
+| perf-ratio（既定 9 回。全出力を保存。負荷 1 分平均 5.8 → 1.1） | `failed` 0・FAIL 行 0。引数の配列は `redactText` 296 ms/3 MB・伸び 1.92 倍、返却境界 465 ms/3 MB・伸び 1.95 倍（上限 600 ms・3 倍） |
+| `npm test` | PASS（単体 2,679・統合 597・PoC 55。失敗 0） |
+
+### AO-029 独立再レビュー R19
+
+R19 は head `7f9344f`（R18 の方式変更）に対して No-Go。**本体の後退はない**（HIGH 0）。R18 の指摘は、方式変更により不要化か解消済み。残りは検査側の 2 件（MEDIUM）と 1 件（LOW）だった。
+
+| 指摘 | 対応 |
+|---|---|
+| M1（断片が重複すると後退を見逃す） | `baselineMiss` と `baselineLeak` が `includes(fragment)` で判定していた。**断片の出現ごと**に判定する方式に変えた（`scripts/lib/occurrences.ts`）: 出力を、伏せ字で区切った「残った断片の列」として入力へ位置合わせし（最も左と最も右の当てはめが一致するときだけ、位置が一意）、各出現が残ったかを求める。位置が決まらない（一意でない・入力に伏せ字の文字列がある）ときは、出現の個数で比べる。A が残した出現の中に、B が残さなかった出現があれば `baselineLeak`、免除（`baselineMiss`）も出現ごと。**自己検査**（`--self-check`）に、次の 3 例を入れた（各経路）: (1) 指摘の入力 `CANARYaZQ '--password='a" b' Bearer abc"one CANARYaZQ"` と、**15b6f81 の実際の出力**（`CANARYaZQ '--password=[REDACTED] CANARYaZQ"`。後半の断片が残る）— 旧方式は `kinds: []` で見逃した、(2) 残る個数が同じで位置だけが入れ替わる出力（B は後半を伏せ、A は前半を伏せて後半を残す）、(3) seed 1 の 915 番（断片 `Qc` が `CANARYaZQcmd` の中にも、末尾の `Token　Qc` にも出る）の、末尾だけを残した出力。B と同じ出力は、いずれも後退としない。単体検査（`tests/unit/fuzz-occurrences.test.ts` 9 件）で、位置合わせ・一意でない場合の `null`・個数の比較を確かめた |
+| M2（改善の固定集合から 4 行が抜けている） | **改善は 19 行が正しい**。R18 は、`CANARY` だけを数えて 15 行と誤った（行ごとの断片を数えなかった）。抜けていた 4 行（行 4 `cmd "--password=abc""x y C"` の `y C`・行 13 `["--password", "C"]` の `"C"`・行 23・24 の長い argv の `x` 24 個）を、両経路で固定集合に足した（**59 入力・126 組**）。この 4 行だけを B に戻した模擬関数は、両 fuzz の `--self-check` と単体テストで、その 4 行（8 組）で失敗する。AO-004 の読み方・受入条件・上の R18 の節の「15 行」「設計時の見積もり」という説明を、19 行に戻し、数え方を誤った経緯を記録した（R18 で「設計時の見積もり」と書いたのも誤りで撤回） |
+| L1（旧方式の説明が残る） | `fuzz-redaction-vs-main.ts` の 4 か所と `known-cli-miss.ts` の冒頭・K2・K10・K17 のコメントを、「分類専用で、合否には使わない。合否は、同じ経路の B にも同じ断片が残るかだけ」に直した |
+
+**R19 の再検証（head は PR に記載。実測の結果は、PR 本文にも同じ値を記載）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS・クリーン |
+| `fuzz-redaction-vs-main.ts --self-check`・`fuzz-redaction-ao029.ts --self-check` | PASS（40 アサーション・改善 126 組／17 アサーション・改善 126 組）。終了コード 0 |
+| 関連単体（`cli-improvements.test.ts` 4 件・`fuzz-occurrences.test.ts` 9 件・`known-cli-miss.test.ts` 9 件・`redaction-perf-scripts.test.ts` 12 件） | PASS |
+| 差分ファジング（比較元 `0478823`。現行 B との `baselineLeak` 込み・出現ごと）`redactText` | seed 1・16・2・3 を各 **20 万件**（計 80 万件）。全 4 本で `baselineLeak`・`leak`・`idem`・`idemSub`・`marker`・`absLeak`・`overRedact*`・`aoCrossesLine` が 0、**終了コード 0**。`baselineMiss`（B にも同じ出現が残る。失敗ではない）: seed 1 が 3,192 件（K10 249・K2 943・K17 2,000。分類は報告用）、seed 16 が 3,025 件（241/856/1,928）、seed 2 が 3,140 件、seed 3 が 3,131 件。分類できない（`other`）は 0 件 |
+| 差分ファジング `--boundary` | seed 1・16・2・3 を各 **20 万件**（計 80 万件）。全 4 本で同じく全項目 0、**終了コード 0**。`baselineMiss`: seed 1 が 3,599 件（249/1,350/2,000）、seed 16 が 3,386 件（241/1,217/1,928）、seed 2 が 3,492 件、seed 3 が 3,504 件 |
+| AO-029 の自己検査（`fuzz-redaction-ao029.ts`。seed 1・16・2・3 × 2 万件。絶対判定は各 1 万件） | 全シードで `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`baselineLeak` 0・`absLeak` 0。終了コード 0 |
+| 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
+| perf-ratio（既定 9 回。全出力を保存。負荷 1 分平均 4.5 → 1.0） | `failed` 0・FAIL 行 0。引数の配列は `redactText` 322 ms/3 MB・伸び 2.09 倍、返却境界 477 ms/3 MB・伸び 1.99 倍（上限 600 ms・3 倍） |
+| `npm test` | **R19 の報告の `npm test` は、最終コミットで再実行していなかった**: 配布物衛生の検査（`distribution-hygiene.test.ts` と `skill-mvp` 系の検査。スキーム語 `Bearer` に 8 文字以上の合成値が続く形）が、この行に書いた自己検査の入力の例（`Bearer` に続く合成値）に当たり、最終コミット `cb4e0de` で単体テストが 2 件失敗し、CI の Linux も失敗した（R20 の M3）。R20 で、この行の書き方を「`Bearer` に続く合成値」に直した。R20 では、dispatch.md を書き換えたあとにも `npm test` を再実行した |
+
+### AO-029 独立再レビュー R20
+
+R20 は head `cb4e0de`（R19 の対応）に対して No-Go。**本体には変更も後退もない**（HIGH 0。`src` の tree ID も一致）。R19 の M2・L1 は解消済み。**CI の Linux が失敗**した。
+
+| 指摘 | 対応 |
+|---|---|
+| M3（CI 失敗。最優先） | 配布物衛生の検査（`distribution-hygiene.test.ts` と `tests/phase1/skill-mvp.test.ts`。スキーム語 `Bearer` に 8 文字以上の合成値が続く形）が、dispatch.md の R19 の記録の `npm test` の行に書いた自己検査の入力の例に当たっていた。**R19 の報告の `npm test` PASS は、最終コミットで再実行していなかった**（自己検査のスクリプトの修正後には実行したが、そのあとに dispatch.md の行を書き足し、再実行せずにコミットした）ので、最終コミットでは単体テストが 2 件失敗した。**R20 で、その行を「`Bearer` に続く合成値」と書く形に直した**（検査と同じパターンで、docs・scripts・skills・ISSUE_BACKLOG.md を走査し、当たりが 0 件であることを確認）。**R20 では、dispatch.md を書き換えたあと・コミットしたあと・push したあとに、`npm test` を再実行した**（下の記録） |
+| M1（曖昧な位置合わせで、位置の入れ替わりを見逃す） | `alignKept` を、断片ごとに位置を決める方式に置き換えた（`alignStatus`）。当てはめ方が複数あるとき、入力の各文字を「確実に残った」「確実に伏せた」「不明」に分ける（各断片の、当てはめられる位置の範囲〔最も左と最も右の当てはめの間で文字列が合う位置〕を求め、そのすべてに含まれる文字は確実に残った、どこにも含まれない文字は確実に伏せた）。**無関係な曖昧さ（`x`）で、確定する位置（`Qc`）を失わない**（例 2）。出現ごとの比較は**保守的**: A が残す（または残すかもしれない）出現が、B の確実に残した出現でなければ、後退。A が確実に伏せた出現と、B が確実に残した出現だけが、後退でない。**例 1**（入力 `Qc Qc Qc Qc`・B `Qc [REDACTED]`・A `[REDACTED] Qc [REDACTED]`）と**例 2**（入力 `Qc x x x x Qc`・B `Qc [REDACTED]`・A `[REDACTED] x [REDACTED] Qc`）を、両経路の `--self-check` に入れた（`baselineLeak` かつ `absLeak`。B と同じ出力は後退でない）。単体テスト（`fuzz-occurrences.test.ts` 11 件）。位置合わせできない（null。探索の上限超過・出力が入力の伏せ字化として説明できない）ときだけ、出現の個数で比べる。生成器が一意な断片だけを作る方式は採らなかった（複合入力・K の形で、断片の重複を避けると生成の範囲が狭まるため） |
+| M2（AO-029 自己検査に旧方式の比較が残る） | `fuzz-redaction-ao029.ts` の `baselineLeak` の判定と `slReg`（基準 `0478823` との比較）を、同じ出現ごとの判定（`regressesVsBaseline`）に置き換えた。`--self-check` に、指摘の例（入力 `--api_key CANARY CANARY KEEPNEXT`、B `--api_key [REDACTED] CANARY KEEPNEXT`）と、残る位置が入れ替わる出力を足した（入力のままの出力は後退・B と同じ出力は後退でない）。部分文字列の衝突（`SLQZK` と `SLQZK2`）は、生成側で避けた（`SLQZK2` を `SLWYB` に変えた） |
+| L1（コメントと実装の不一致） | `cli-value.ts` の 2 か所（行継続で次の行の 1 語まで読む・次行の argv 要素を条件付きで読む）を、実装（K11・K12・R9 のとおり、次の物理行を対象外にする）に合わせて直した |
+
+**R20 の再検証（head は PR に記載。実測の結果は、PR 本文にも同じ値を記載）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS・クリーン |
+| `fuzz-redaction-vs-main.ts --self-check`・`fuzz-redaction-ao029.ts --self-check` | PASS（48 アサーション・改善 126 組／20 アサーション・改善 126 組）。終了コード 0 |
+| 関連単体（`fuzz-occurrences.test.ts` 11 件・`cli-improvements.test.ts` 4 件・`known-cli-miss.test.ts` 9 件・`redaction-perf-scripts.test.ts` 12 件） | PASS |
+| 差分ファジング（比較元 `0478823`。現行 B との `baselineLeak` 込み・出現ごと・保守的）`redactText` | seed 1・16・2・3 を各 **20 万件**（計 80 万件）。全 4 本で `baselineLeak`・`leak`・`idem`・`idemSub`・`marker`・`absLeak`・`overRedact*`・`aoCrossesLine` が 0、**終了コード 0**。`baselineMiss`: seed 1 が 3,192 件、seed 16 が 3,025 件、seed 2 が 3,140 件、seed 3 が 3,131 件（保守的な方式でも、R19 と同じ件数。曖昧さによる誤検出はなかった）。`other` 0 件 |
+| 差分ファジング `--boundary` | seed 1・16・2・3 を各 **20 万件**（計 80 万件）。全 4 本で同じく全項目 0、**終了コード 0**。`baselineMiss`: seed 1 が 3,599 件、seed 16 が 3,386 件、seed 2 が 3,492 件、seed 3 が 3,504 件 |
+| AO-029 の自己検査（`fuzz-redaction-ao029.ts`。seed 1・16・2・3 × 2 万件。絶対判定は各 1 万件） | 全シードで `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`baselineLeak` 0・`absLeak` 0。終了コード 0 |
+| 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
+| perf-ratio（既定 9 回。全出力を保存。負荷 1 分平均 4.1 → 1.2） | `failed` 0・FAIL 行 0。引数の配列は `redactText` 297 ms/3 MB・伸び 1.93 倍、返却境界 464 ms/3 MB・伸び 1.97 倍（上限 600 ms・3 倍） |
+| `npm test`・CI | 最終コミットでの結果は、PR 本文に記載（コミット・push のあとに再実行し、`gh pr checks 71` で CI の結果を確認した） |
 
 ### 未決・対象外（実装前に親が裁定するもの）
 

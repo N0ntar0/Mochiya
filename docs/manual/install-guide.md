@@ -56,7 +56,7 @@ node <mochiya>\scripts\install.ts install --project <project>
 | `.mochiya/models.yaml` | 個人設定。`config/models.example.yaml` の複製（**存在しない場合だけ**作ります。既存なら `--yes` を付けても変更しません） |
 | `.mochiya/install-manifest.json` | インストール台帳（§7） |
 
-`.mochiya/` は個人の契約情報を書く場所です。**`.gitignore` へ追加することを推奨します**（このスクリプトは `.gitignore` を変更しません）。導入後は T3 Code で **Restart agent session** を行い、`$mochiya`（Codex）/ `/mochiya`（Claude・Antigravity）で明示起動します。
+`.mochiya/` は個人の契約情報を書く場所です。**`.gitignore` へ追加することを推奨します**（このスクリプトは `.gitignore` を変更しません）。導入後は T3 Code で **Restart agent session**（コマンドパレット `Ctrl+K` / macOS は `Cmd+K` → `restart` で選択。[利用ガイド §2.3](phase1-skill-guide.md#23-t3-code-で読み込ませる)）を行い、`$mochiya`（Codex）/ `/mochiya`（Claude・Antigravity）で明示起動します。
 
 ### 冪等性と既存ファイルの扱い
 

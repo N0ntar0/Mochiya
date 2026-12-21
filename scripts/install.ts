@@ -155,7 +155,7 @@ function formatInstall(r: InstallResult, scope: InstallScope): string[] {
   if (!r.dryRun && r.manifestWritten) lines.push('インストール台帳: .mochiya/install-manifest.json（アンインストールはここに記録したファイルだけを消します）');
   if (!r.dryRun && scope === 'project') {
     lines.push('次の手順: .mochiya/ は個人設定です。.gitignore への追加を推奨します（このスクリプトは .gitignore を変更しません）。');
-    lines.push('          T3 Code では Restart agent session 後に $mochiya / /mochiya を明示起動します。診断: mochiya doctor --repo . --models .mochiya/models.yaml');
+    lines.push('          T3 Code では Restart agent session（コマンドパレット Ctrl+K / Cmd+K）後に $mochiya / /mochiya を明示起動します。診断: mochiya doctor --repo . --models .mochiya/models.yaml');
   }
   return lines;
 }

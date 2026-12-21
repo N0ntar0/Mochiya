@@ -1,7 +1,7 @@
 # Mochiya | GitHub Issue 索引・ロードマップ
 
 > **仕様正本は [GitHub Issues](https://github.com/N0ntar0/Mochiya/issues) です。**
-> 本ファイルは、論理 ID（`AO-001`〜`AO-029`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
+> 本ファイルは、論理 ID（`AO-001`〜`AO-031`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
 
 ## ドキュメントの役割分担
 
@@ -15,7 +15,7 @@
 
 ---
 
-## Issue 一覧（AO-001〜AO-029）
+## Issue 一覧（AO-001〜AO-031）
 
 | 論理 ID | GitHub Issue | Milestone | 状態 | 依存 | 主な関連文書 |
 |---|---|---|---|---|---|
@@ -48,6 +48,7 @@
 | **AO-027** | [#61 redactText：値の文法の取りこぼし（引用の連結・シェルのエスケープ・多重 JSON・CLI と Unicode 空白）](https://github.com/N0ntar0/Mochiya/issues/61) | Phase 3 - Autonomous Execution | Open（実装 PR 作成済み・独立レビュー待ち。コマンドライン引数の値の文法は AO-029 / #64 へ切り出し） | #59（関連・PR #60 の独立レビュー R3-3 / R3-4 / R3-5 / R4〜R8 由来。main にもある取りこぼし）。値の文法を [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md) に明文化し、引用の連結・シェルのエスケープ・多重 JSON・CLI の語・Unicode 空白・JWT 空白・短い Bearer・引用値の内側の語・Windows の空白入りユーザー名を実装。記録は [dispatch.md の AO-027 節](docs/research/dispatch.md) | [redact.ts](src/core/redaction/redact.ts), [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md) |
 | **AO-028** | [#62 伏せ字処理の性能（秘密キーの代入が密な入力の倍率・返却境界の接尾辞検査）](https://github.com/N0ntar0/Mochiya/issues/62) | Phase 3 - Autonomous Execution | Open（実装 PR 作成済み・独立レビュー待ち） | #59（関連・PR #60 の独立レビュー R8-1 / R8-2 由来）, #61（関連） | [redact.ts](src/core/redaction/redact.ts), [dag-runner.ts](src/core/orchestrator/dag-runner.ts), [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md) |
 | **AO-029** | [#64 redactText：コマンドライン引数の値のシェル文法（引用区画の内外・引用連結・複数行の引用）](https://github.com/N0ntar0/Mochiya/issues/64) | Phase 3 - Autonomous Execution | Open（設計 PR 作成済み・独立レビュー待ち。設計の Go の後に実装。**範囲は同じ物理行に縮小**: 次の物理行への継続〔C1・C2・代入の C1〕と次の行の argv は、ユーザー指示により将来の Issue の候補） | #61（関連・AO-027 の独立レビュー R2〜R5 で、同じ引用符が「外側の区画の閉じ」とも「シェルの引用の開き」とも読める曖昧さに起因する指摘が収束しなかったため、親の裁定で切り出し。AO-027 はコマンドライン引数の読みを base main と同じに戻した） | [redact.ts](src/core/redaction/redact.ts), [AO-004 §4.7（AO-029 の節）](docs/specs/AO-004-task-analysis-and-modes.md), [dispatch.md の AO-029 節](docs/research/dispatch.md) |
+| **AO-031** | [#73 独立レビューの収束規則（止める指摘の仕分けと回数の上限）](https://github.com/N0ntar0/Mochiya/issues/73) | Phase 3 - Autonomous Execution | Open（実装 PR 作成済み） | #4（関連）, #10（関連） | [AO-004 §6.4](docs/specs/AO-004-task-analysis-and-modes.md) |
 
 ---
 

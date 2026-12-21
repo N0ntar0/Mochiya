@@ -1,5 +1,5 @@
 /**
- * Mochiya Orchestrator Service（AO-009 / REQUIREMENTS §11 の最小 9 ツール契約）。
+ * Mochiya Orchestrator Service（AO-009 / REQUIREMENTS §11 の最小 10 ツール契約）。
  *
  * - 依存はコア（`ControllerCore` / `QuotaReservationManager` / `QuotaRefreshCoordinator` / `routeTask` /
  *   `planExecutionMode`）とポート（`QuotaStorage` / `AgentRunner` / `QuotaSource`）と注入カタログだけ。
@@ -27,6 +27,7 @@ import {
   ReasoningEffortSchema,
   TaskKindSchema,
   ReservationStatusSchema,
+  ReviewFindingSchema,
   RouteKeySchema,
   SkillModifierSchema,
   TaskAnalysisSchema,
@@ -109,6 +110,7 @@ import {
   isTerminalTaskStatus,
   isUnresolvedReservationStatus,
 } from '../core/state-machine/state-machine.ts';
+import { decideReview, maxReviewRounds } from '../core/review/convergence.ts';
 
 // ---------------------------------------------------------------------------
 // 公開定数
@@ -130,6 +132,7 @@ export const MOCHIYA_TOOL_NAMES = [
   'replan_task',
   'cancel_run',
   'get_model_statistics',
+  'assess_review',
 ] as const;
 export type MochiyaToolName = (typeof MOCHIYA_TOOL_NAMES)[number];
 
@@ -500,6 +503,14 @@ export const ToolInputSchemas = {
       includePolicyHistory: z.boolean().optional(),
     })
     .strict(),
+  assess_review: z
+    .object({
+      /** 変更（PR）単位の通算レビュー回数（1 始まり）。レビュアーやスレッドを替えても戻さない。 */
+      round: z.number().int().min(1).max(1000),
+      findings: z.array(ReviewFindingSchema).max(200),
+    })
+    .strict()
+    .refine((v) => new Set(v.findings.map((f) => f.id)).size === v.findings.length, { path: ['findings'], message: 'finding ids must be unique' }),
 } as const satisfies Record<MochiyaToolName, z.ZodTypeAny>;
 
 export type ToolInput<T extends MochiyaToolName> = z.infer<(typeof ToolInputSchemas)[T]>;
@@ -1086,6 +1097,8 @@ export class MochiyaOrchestratorService {
           return await this.cancelRun(args);
         case 'get_model_statistics':
           return this.getModelStatistics(args);
+        case 'assess_review':
+          return this.assessReview(args);
       }
     } catch (error) {
       if (error instanceof ToolInputError) throw error;
@@ -1495,6 +1508,7 @@ export class MochiyaOrchestratorService {
       mode: snapshot.mode,
       risk: snapshot.risk,
       approvalGates: snapshot.approvalGates,
+      review: { requirement: snapshot.review, maxRounds: maxReviewRounds(this.#policy) },
       selectedPlan:
         snapshot.candidatePlanId === null || snapshot.outcome !== 'selected'
           ? null
@@ -2927,6 +2941,19 @@ export class MochiyaOrchestratorService {
         filters: { kind: input.kind ?? null, routeId: routeFilter, runId: runFilter },
       },
       ...(history === null ? {} : { policyHistory: history }),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 10. assess_review
+  // -------------------------------------------------------------------------
+
+  /** 独立レビューの指摘を仕分け、次の行動を返す（AO-031）。何も保存しない。回数は呼出し側の申告に従う。 */
+  assessReview(args: unknown): MochiyaToolResult {
+    const input = parseInput('assess_review', args);
+    return this.#result('assess_review', true, {
+      ...decideReview({ round: input.round, maxRounds: maxReviewRounds(this.#policy), findings: input.findings }),
+      note: '止めるのは製品コードの後退・安全性の違反・データ破損・受入条件の未達と、CI 失敗だけ。独立レビューの要否と承認ゲートは変えない。回数は呼出し側の申告で、記録・強制はしない。',
     });
   }
 

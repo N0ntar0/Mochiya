@@ -181,6 +181,18 @@ disable-model-invocation: true
 - `reviewIndependence` を必ず報告: `independent`（別スレッドかつ関与者と異なるモデル/プロバイダー）／`non-independent`（同一モデルの新規スレッド・自己レビュー。**要件を満たさない**）／`unreviewed`（適格なレビュアー不在）。
 - 独立レビューを用意できなければ `PASS` にせず、`reviewStatus: unreviewed` / `non-independent` を理由付きで報告し、`high`/`critical` では `G-RESULT` を通さず完了宣言しない。
 
+### 7.4 レビューの収束（AO-031）
+
+レビューは欠陥を止めるために行い、指摘をゼロにするために続けない。
+
+- **依頼文に含める**: 下の「止める指摘」の定義、今が何回目か、2 回目以降は**修正差分だけ**が対象であること。指摘ごとに `severity`（HIGH / MEDIUM / LOW）・`subject`（`product` / `verification` = テストや検査ツール / `documentation`）・`impact`・`preExisting`（変更前からあるか）を付けてもらう。「反例を探し続けて」のような終わりのない頼み方をしない。
+- **止める指摘**: 製品コードの `regression`（後退）・`safety-violation`（秘密値の漏れ、認証・課金・承認の迂回）・`data-corruption`・`acceptance-unmet` と、`ci-failure` だけ。レビュアーの Go / No-Go の表記ではなく、この分類で決める。
+- **記録だけの指摘**: 検査ツール・文書への指摘、変更前からある問題（受入条件の未達を除く）、LOW、`impact: other`。Issue か PR に残し、これを理由に修正と再レビューを繰り返さない。変更前からある `safety-violation` は止めないが、必ずユーザーに報告する。
+- **分類は親が確かめる**: 止める指摘は再現してから直す。止めたくないために分類を下げない。HIGH なのに `other` のものは分類を見直す。
+- **回数の上限**: 変更（PR）単位で通算 `review.maxRounds` 回（既定 2 = 初回 + 修正差分の再レビュー）。レビュアー・モデル・スレッドを替えても数え直さない。上限でも止める指摘が残れば、**再レビューせず**、残った指摘・範囲を縮める案・中止する案を示してユーザーに決めてもらう。
+- **判定**: Mochiya MCP があれば、レビューのたびに `assess_review`（`round` と分類した指摘）を呼び、`accept` / `fix-and-rereview` / `escalate` に従う。無ければ上の規則で同じ判定をする。
+- **長時間の検証**（大規模なファジング・性能測定など）は、製品コードを変えたときの最終確認で 1 回だけ行う。検査側や文書だけの修正では、関連テストと CI で足りる。
+
 ## 8. 承認ゲート（Mode E・高リスク）
 
 | ゲート | タイミング | 示すもの |

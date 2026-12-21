@@ -68,3 +68,4 @@ npm test                   # 上記一括実行（型チェック・Skill同期�
 - Phase 完了時、高リスク変更（認証・秘密情報・永続化境界・課金・契約互換）、および主要 PR では、**実装・設計に関与していない別モデル（`reviewIndependence: independent`）による読み取り専用レビュー**を実施する。
 - レビュアーには実装者の結論だけでなく、**対象 Issue・関連仕様・差分・テスト証拠**を渡す。
 - 検出された指摘（HIGH / MEDIUM / LOW）と親の裁定・修正結果・再検証結果は PR および `docs/research/dispatch.md` に記録する。
+- 止める指摘の基準と回数の上限は [AO-004 §6.4](docs/specs/AO-004-task-analysis-and-modes.md) に従う。レビューのたびに `assess_review`（または同じ規則）で判定し、変更単位で通算 `review.maxRounds` 回（既定 2）を超えて自動で再レビューしない。

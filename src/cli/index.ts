@@ -36,9 +36,9 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseDocument, parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { SafeProcessRunner } from '../adapters/platform/process-runner.ts';
 import type { BinaryResolver, ProcessRunner } from '../core/contracts/ports.ts';
@@ -147,6 +147,8 @@ export interface CliDeps {
   now?: () => Date;
   /** 実行時の構成（サービス・ストレージ）。未指定なら `createDefaultRuntime`。 */
   createRuntime?: (options: CliRuntimeOptions) => CliRuntime | Promise<CliRuntime>;
+  /** 同梱の `config/` を探す Mochiya 本体の場所（テスト用。既定はこの CLI ファイルの位置から求める）。 */
+  toolRoot?: string;
   /** `--live` の実行時構成。未指定なら `createLiveRuntime`。 */
   createLiveRuntime?: (options: LiveRuntimeOptions) => LiveRuntime | Promise<LiveRuntime>;
   /** `--live` の外部プロセス実行（既定は `SafeProcessRunner`）。 */
@@ -394,16 +396,52 @@ async function openLiveRuntime(
   return runtime;
 }
 
-/** `--repo` / `--policy` / `--models` の解決（既定は `<repo>/config/` の匿名テンプレート）。 */
-function resolveConfigPaths(args: ParsedArgs, deps: CliDeps): { cwd: string; repoRoot: string; policyPath: string; modelsPath: string } {
-  const cwd = deps.cwd ?? process.cwd();
-  const repoRoot = resolve(cwd, args.repo ?? '.');
-  return {
-    cwd,
-    repoRoot,
-    policyPath: resolve(cwd, args.policy ?? join(repoRoot, 'config', 'policies.yaml')),
-    modelsPath: resolve(cwd, args.models ?? join(repoRoot, 'config', 'models.example.yaml')),
+/** Mochiya 本体の置き場所（この CLI ファイルの 2 つ上）。同梱の `config/` の探索先。 */
+const TOOL_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+/** CLI の設定パスの解決結果。 */
+export interface CliConfigPaths {
+  cwd: string;
+  /** 対象プロジェクト（T3 の起動先・Git 状態の読取り先）。既定は cwd。 */
+  repoRoot: string;
+  policyPath: string;
+  modelsPath: string;
+}
+
+/**
+ * `--repo` / `--policy` / `--models` の解決。明示した値は cwd 基準の相対パスとして解決する。
+ * 既定は `<repo>/config/` の匿名テンプレートで、そこに無ければ Mochiya 本体の同梱版へフォールバックする
+ * （`mochiya doctor` と同じ規則）。T3 Code は MCP を開いているプロジェクトのフォルダで起動するため、
+ * Mochiya 以外のフォルダから `--repo` なしで起動しても設定を読めるようにする。
+ * `repoRoot` 自体は対象プロジェクトを表すので、既定は cwd のまま変えない。
+ */
+export function resolveCliConfigPaths(
+  options: { repo: string | null; policy: string | null; models: string | null },
+  cwd: string,
+  toolRoot: string = TOOL_ROOT,
+): CliConfigPaths {
+  const repoRoot = resolve(cwd, options.repo ?? '.');
+  const pick = (explicit: string | null, file: string): string => {
+    if (explicit !== null) return resolve(cwd, explicit);
+    const local = join(repoRoot, 'config', file);
+    return existsSync(local) ? local : join(toolRoot, 'config', file);
   };
+  return { cwd, repoRoot, policyPath: pick(options.policy, 'policies.yaml'), modelsPath: pick(options.models, 'models.example.yaml') };
+}
+
+/** 設定ファイルが見つからない（使い方の誤りとして 1 行で報告する）。 */
+class ConfigFileMissingError extends Error {}
+
+/**
+ * 設定パスを解決し、既定のパス（明示していないもの）が見つからなければ `ConfigFileMissingError` にする。
+ * 明示したパスの読込エラーは、従来どおり各コマンドの文言で報告する。
+ */
+function resolveConfigPaths(args: ParsedArgs, deps: CliDeps): CliConfigPaths {
+  const paths = resolveCliConfigPaths(args, deps.cwd ?? process.cwd(), deps.toolRoot);
+  for (const [option, explicit, path] of [['--policy', args.policy, paths.policyPath], ['--models', args.models, paths.modelsPath]] as const) {
+    if (explicit === null && !existsSync(path)) throw new ConfigFileMissingError(`config file not found: ${path} (specify ${option} <file>, or --repo <dir> containing config/)`);
+  }
+  return paths;
 }
 
 async function withRuntime<T>(deps: CliDeps, args: ParsedArgs, fn: (runtime: CliRuntime) => Promise<T>): Promise<T> {
@@ -433,12 +471,8 @@ async function cmdDoctor(args: ParsedArgs, deps: CliDeps, out: CliWriter): Promi
   let liveInput: LiveDiagnostics | null = null;
   if (args.live) {
     const env = deps.env ?? process.env;
-    const runtimeOptions: CliRuntimeOptions = {
-      repoRoot,
-      dbPath: ':memory:',
-      policyPath: resolve(cwd, args.policy ?? join(repoRoot, 'config', 'policies.yaml')),
-      modelsPath: resolve(cwd, args.models ?? join(repoRoot, 'config', 'models.example.yaml')),
-    };
+    const { policyPath, modelsPath } = resolveConfigPaths(args, deps);
+    const runtimeOptions: CliRuntimeOptions = { repoRoot, dbPath: ':memory:', policyPath, modelsPath };
     const runtime = await openLiveRuntime(deps, args, runtimeOptions, cwd, env);
     try {
       liveInput = await runtime.diagnose();
@@ -939,6 +973,10 @@ export async function runCli(argv: readonly string[], deps: CliDeps = {}): Promi
         return await cmdStats(args, deps, out);
     }
   } catch (error) {
+    if (error instanceof ConfigFileMissingError) {
+      err.write(`mochiya: ${redactText(error.message)}\n`);
+      return EXIT.usage;
+    }
     if (error instanceof TaskInputError) {
       err.write(`mochiya: ${redactText(error.message)}\n`);
       return EXIT.usage;

@@ -4,13 +4,22 @@
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { classifyLostKeeps, followsSecretOnSameLine } from '../../scripts/fuzz-classify.ts';
+import { classifyLostKeeps, followsCliFlagOnSameLine, followsSecretOnSameLine } from '../../scripts/fuzz-classify.ts';
 import { redactText as legacyRedactText } from '../../src/core/redaction/legacy-redact.ts';
 import { redactTextPass } from '../../src/core/redaction/redact.ts';
 
 const EOLS = ['\n', '\r\n', '\r'] as const;
 
 describe('AO-027 R12 M3: ファザーの分類の行境界（LF・CRLF・単独の CR）', () => {
+  it('followsCliFlagOnSameLine: 目印が、同じ物理行の秘密キーのフラグの後ろにあるときだけ真。次の物理行（LF・CRLF・CR）の目印は偽', () => {
+    assert.equal(followsCliFlagOnSameLine("args='--password=don't'\\nname='KEEPaa'", 'KEEPaa'), true, 'JSON でエスケープされた改行は、同じ物理行');
+    assert.equal(followsCliFlagOnSameLine('run --api_key x KEEPaa', 'KEEPaa'), true);
+    for (const eol of ['\n', '\r\n', '\r']) assert.equal(followsCliFlagOnSameLine(`run --api_key x${eol}KEEPaa`, 'KEEPaa'), false, JSON.stringify(eol));
+    assert.equal(followsCliFlagOnSameLine('run --verbose x KEEPaa', 'KEEPaa'), false, '秘密キーでないフラグ');
+    assert.equal(followsCliFlagOnSameLine('KEEPaa --api_key x', 'KEEPaa'), false, 'フラグの前の目印');
+    assert.equal(followsCliFlagOnSameLine('no flag here', 'KEEPaa'), false);
+  });
+
   it('followsSecretOnSameLine: 目印が秘密値と同じ行にあるときだけ真。単独の CR の後ろの目印は、別の行', () => {
     for (const eol of EOLS) {
       const next = `password="CANARYaZQ Bearer ""${eol}"KEEPda`;

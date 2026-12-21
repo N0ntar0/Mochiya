@@ -41,7 +41,7 @@ import { selectLatestApproval } from '../quality-gate/gate.ts';
 import { displayRouteId } from '../quota/cache.ts';
 import { canonicalRouteId, evaluateRetryBudget, isDeferrableInputWait } from '../recovery/failure-classifier.ts';
 import type { FailureSignal, RetryBudgetEvaluation } from '../recovery/failure-classifier.ts';
-import { isSensitiveKey, redactAoPass, redactComposedPassShared, redactComposedShared, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
+import { isSensitiveKey, redactAoPass, withCliValueGrammar, redactComposedPassShared, redactComposedShared, redactText, summarizeError, type ExtraRangeCollector } from '../redaction/redact.ts';
 import { collectWordRanges, hasEmbeddedSecret as legacyHasEmbeddedSecret, lastSuffixToScan, legacyRedactReturnedTrackedWithFacts } from '../redaction/legacy-returned.ts';
 import { canTransitionRun, isTerminalRunStatus } from '../state-machine/state-machine.ts';
 
@@ -373,14 +373,20 @@ function hasEmbeddedSecretBeyondBaseWith(word: string, pruneInert: boolean): boo
  * 同じ語の判定は 1 回の呼出しの中（各回の入力をまたいで）で使い回す。判定結果は呼出しの外に残さない。
  */
 export function redactReturnedText(text: string): string {
-  const legacyVerdicts = new Map<string, boolean>();
-  return redactComposedShared(text, (current, facts) => legacyRedactReturnedTrackedWithFacts(current, legacyVerdicts, facts), createReturnedWordCollector(legacyVerdicts));
+  // AO-029 の適用条件（物理改行なし・既存の伏せ字なし）を、公開関数の入口で判定する（AO-004 §4.7 の R9）
+  return withCliValueGrammar(text, () => {
+    const legacyVerdicts = new Map<string, boolean>();
+    return redactComposedShared(text, (current, facts) => legacyRedactReturnedTrackedWithFacts(current, legacyVerdicts, facts), createReturnedWordCollector(legacyVerdicts));
+  });
 }
 
 /** 返却境界の 1 回分の処理（固定点まで反復しない）。次の行の保護の検査が、境界自身の 1 回目の出力を基準にするために公開している。通常は `redactReturnedText` を使う。 */
 export function redactReturnedTextPass(text: string): string {
-  const legacyVerdicts = new Map<string, boolean>();
-  return redactComposedPassShared(text, (current, facts) => legacyRedactReturnedTrackedWithFacts(current, legacyVerdicts, facts), createReturnedWordCollector(legacyVerdicts));
+  // 公開の 1 回分の関数も、自分の入力に AO-029 の適用条件を適用する
+  return withCliValueGrammar(text, () => {
+    const legacyVerdicts = new Map<string, boolean>();
+    return redactComposedPassShared(text, (current, facts) => legacyRedactReturnedTrackedWithFacts(current, legacyVerdicts, facts), createReturnedWordCollector(legacyVerdicts));
+  });
 }
 
 /**

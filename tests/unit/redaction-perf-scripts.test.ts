@@ -28,11 +28,29 @@ describe('AO-028 R5-L2: スクリプトの引数の検査', () => {
     assert.equal(run('fuzz-redaction-vs-main.ts', ['--count', '10', '--seed', '0']).status, 2);
   });
 
+  it('両 fuzz の --self-check（R17）: 入力をそのまま返す模擬の実装を判定すると漏れを検出する（K2 の構造に当たらない 388 番・リテラルの `\\t` の後ろのフラグを含む）', () => {
+    for (const script of ['fuzz-redaction-vs-main.ts', 'fuzz-redaction-ao029.ts']) {
+      const result = run(script, ['--self-check']);
+      assert.equal(result.status, 0, `${script}: ${result.stdout}${result.stderr}`);
+      assert.match(result.stdout, /self-check PASS \(\d+ assertions, 改善 \d+ 組\)/);
+      // 表示する数が、実行したアサーションの数（固定の文字列ではない）であること: 17 件ではなく、改善の維持の検査（B・入力そのままを返す関数の失敗）を含む
+      assert.ok(Number(/PASS \((\d+) assertions/.exec(result.stdout)![1]) >= 16, result.stdout);
+    }
+  });
+
   it('fuzz-redaction-vs-main --same-as: 比較元の指定がなければエラー、有効な件数なら比較して差 0 で成功', () => {
     assert.equal(run('fuzz-redaction-vs-main.ts', ['--same-as', '', '--count', '10']).status, 2);
     const ok = run('fuzz-redaction-vs-main.ts', ['--same-as', 'HEAD', '--count', '20']);
     assert.equal(ok.status, 0, ok.stderr);
     assert.match(ok.stdout, /"checked":40,"differ":0/);
+  });
+
+  it('fuzz-redaction-ao029（AO-029 の自己検査）: 無効な件数・種は終了 2。有効な件数なら、失敗・冪等性の破れ・後退が 0 件で成功する', () => {
+    for (const count of ['0', '1.5', 'abc', '50_000']) assert.equal(run('fuzz-redaction-ao029.ts', ['--count', count]).status, 2, `--count ${count}`);
+    assert.equal(run('fuzz-redaction-ao029.ts', ['--seed', '0']).status, 2);
+    const ok = run('fuzz-redaction-ao029.ts', ['--count', '300', '--seed', '3']);
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /"fails":0,"idemFails":0,"passFixedFails":0,"slReg":0/);
   });
 
   it('perf-ratio-redaction: `--only` がどの入力にも当たらなければ、測定 0 件のまま成功にせず、非 0 で終わる。無効な `--runs` もエラー', () => {

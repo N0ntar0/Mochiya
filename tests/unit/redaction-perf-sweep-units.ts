@@ -128,6 +128,27 @@ export const SWEEP_FRONT_TAIL: readonly SweepShape[] = FRONT_UNITS.flatMap((fron
   })),
 );
 
+/**
+ * AO-029（Issue #64）: コマンドライン引数の値の文法の形。AO-029 は、物理改行を含まない入力にだけ適用する（AO-004 §4.7 の R9）ので、単位に改行を含めない。
+ * 短い単位の反復（フラグが密に並ぶ）と、頭の名前が重なる入力（`('--password.').repeat(n) + ' x'`）で、フラグごとの語の読み・区画の判定が 2 乗にならないことを見る。
+ */
+export const CLI_VALUE_UNITS: readonly string[] = [
+  '--password x ', '--password=x ', '--password "a ', '--password \\"a ', '--password \\\\\\"a ', '--password\u3000x\u3000', '["--password", "a"],', '"--password=x" ',
+  'x "--password=a" ', '--api_key one\\ ', '"--password one\\\\\\ntwoCANARY" ', '--token=a,"b c" ', '-p --password= ', '--password=""',
+];
+/** 引用符の直前のバックスラッシュを 30〜80 個と変えた、閉じない引用符の値の前置き（語の読みの予算を使い切る）。 */
+export const CLI_EXHAUST_PREFIX: string = Array.from({ length: 51 }, (_, k) => `--password ${'\\'.repeat(30 + k)}"a `).join('');
+export const CLI_EXHAUSTED_UNITS: readonly string[] = [
+  '--password [REDACTED:a ', '--password [REDACTED:\\"a ', '["--api_key","[REDACTED:abc ', '--password \\"[REDACTED:a ', '--api_key=a ', '["--password", "a"], ', '"--password","\\"a",',
+];
+export const SWEEP_CLI_VALUE_SHAPES: readonly SweepShape[] = [
+  ...CLI_VALUE_UNITS.map((unit) => ({ name: `AO-029: ${JSON.stringify(unit)} の反復`, build: (size: number) => repeatTo(unit, size) })),
+  { name: "AO-029: ('--password.') の反復 + ' x'", build: (size: number) => '--password.'.repeat(Math.floor(size / 11)) + ' x' },
+  // 予算を使い切った後の反復（独立レビュー R13 の H2・M1）: 前置きは、引用符の直前のバックスラッシュを 30〜80 個と変えた閉じない引用符の値（互いに閉じにならないので、頭ごとに行末まで走査して予算を使い切る）。
+  // 後ろの単位は、枯渇後に値が行末までになる形で、伏せ字の判定（`[REDACTED:` で始まる値）・argv の要素・`=` 形を含む
+  ...CLI_EXHAUSTED_UNITS.map((unit) => ({ name: `AO-029: 予算の枯渇 + ${JSON.stringify(unit)} の反復`, build: (size: number) => CLI_EXHAUST_PREFIX + repeatTo(unit, size) })),
+];
+
 /** CI の性能回帰テストに使う代表: 前 6 × 本体 4（バックスラッシュ列・文字・ASCII 空白・全角空白）× 終端すべて（240 形）+ 空の区画の反復すべて（48 形）。 */
 const REPRESENTATIVE_PREFIXES = new Set(['password="', '--password ', '--password=', 'Bearer ', '"secret": "', 'Cookie: "']);
 const REPRESENTATIVE_BODIES = new Set(['\\', 'a', ' ', '　']);
@@ -148,6 +169,7 @@ export const SWEEP_SHAPES_REPRESENTATIVE: readonly SweepShape[] = [
   { name: 'R4-H3', build: (size) => ('Cookie:"pwd="\n'.repeat(Math.floor(size / 28)) + '"' + '\\\n '.repeat(size)).slice(0, size) },
   { name: 'R5-H4', build: (size) => repeatTo('"--pwd=x"\n', size) },
   { name: 'R4-H4', build: (size) => 'pwd=""'.repeat(Math.floor(size / 12)) + 'a' + '\v'.repeat(size / 2 - 1) },
+  ...SWEEP_CLI_VALUE_SHAPES,
 ];
 
 /** 3 回計測した最小の時間（ミリ秒）。CI の実行環境の揺れ（GC・他のジョブ）で 1 回だけ遅い計測を、2 乗傾向の誤検出にしない。 */

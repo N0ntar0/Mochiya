@@ -4,7 +4,7 @@
  * 種別ごとの判定:
  * - `normal`（ファイル名・文章・JWT・`key=value`）: 2.5 倍以内。
  * - `assign`（秘密キーの代入が密に並ぶ入力。AO-028 の R8-1）: 2.5 倍以内（目標は 2.0 倍以内）。
- * - `dense`（秘密値が密に並ぶ混在の入力）: 2.5 倍以内。
+ * - `dense`（秘密値が密に並ぶ混在の入力。AO-029 のコマンドライン引数が 1 行に密に並ぶ入力を含む）: 2.5 倍以内。
  * - `paths`（返却境界で、異なる語が大量に並ぶ入力。AO-028 の R8-2。base も遅いので、返却境界の比の上限は 1.0 倍）: 返却境界は base 以下で、4.5 MB が 5000 ms 未満。`redactText` は 2.5 倍以内。
  * - `new`（**base が検出しない形式だけが密に並ぶ入力**: JSON 空白入りの JWT・短い Basic / Bearer / Token の値）: 比較の分母が「何もしない処理」になり、検出単位が短く密なほど比が際限なく悪化するため、比ではなく**絶対条件**で判定する
  *   （AO-027 独立レビュー R11 の再裁定。AO-028 で 3 MB あたりの上限を 1000 ms から 600 ms に締めた）: 2 乗の傾向がない（1.5 MB → 3 MB が 3.0 倍未満）、3 MB あたり 600 ms 未満。base との比は参考として表示する。
@@ -63,6 +63,12 @@ const INPUTS: ReadonlyArray<readonly [string, string, Kind] | readonly [string, 
   ['assign token: NNNNNN (4.5 MB)', Array.from({ length: 320_000 }, (_, i) => `token: ${String(i).padStart(6, '0')}`).join('\n') + '\n', 'assign'],
   ['dense', ('token=abcdefghij1234 password: "hello world" Bear' + 'er abcdefgh\n').repeat(60_000), 'dense'],
   ['dense (token= 350k lines)', Array.from({ length: 350_000 }, (_, i) => `token=abcdef${i}`).join('\n'), 'dense'],
+  // AO-029（#64）: コマンドライン引数の値の文法は、物理改行を含まない入力にだけ適用する。フラグが 1 行に密に並ぶ入力（4.5 MB 前後。単一の物理行）
+  ['cli flags (--password x , single line, 4.5 MB)', '--password x '.repeat(346_000), 'dense'],
+  ['cli flags (--password=x , single line, 4.5 MB)', '--password=x '.repeat(346_000), 'dense'],
+  ['cli flags (quoted "--password=x" , single line, 4.5 MB)', '"--password=x" '.repeat(300_000), 'dense'],
+  // base は引数の配列を読まない（新しい検出。`new`: 3 MB あたりの時間と、半分の長さからの伸びで判定）
+  ['cli flags (argv ["--password", "a"], single line, 4.5 MB)', '["--password", "a"],'.repeat(225_000), 'new'],
 ];
 
 const median = (values: number[]): number => values.sort((a, b) => a - b)[Math.floor(values.length / 2)]!;

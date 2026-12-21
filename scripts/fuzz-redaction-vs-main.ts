@@ -333,10 +333,14 @@ function cliValueGrammarApplies(input: string): boolean {
   return !/[\r\n]/.test(input) && !/\[REDACTED(?::[A-Z_]+)?\]|<HOME>/.test(input);
 }
 
-/** 既知の取りこぼし K10（JSON の文字列の中の、閉じのない `\"`: `{"cmd":"--password abc\" CANARY…"}`）の、断片の組か。 */
+/**
+ * 既知の取りこぼし K10 の、裁定済みの入力と断片の組か。組は 1 つだけ: 部品 `{"cmd":"--password abc\" <値>"}`（JSON の文字列の中の、閉じのない `\"`）の、`\"` + 空白の直後の値 `<値>`（英数字の 1 語）と、
+ * その値の断片（絶対判定が、値を分けた断片）。JSON 文字列化で包まれると `\"` のバックスラッシュが増えるので、連なりの長さは問わない。
+ * 値の語に含まれない断片（組にない漏れ）は許容しない。
+ */
 function isKnownCliMiss(input: string, fragment: string): boolean {
-  const open = input.indexOf('--password abc\\" ');
-  return open !== -1 && input.indexOf(fragment) > open;
+  for (const m of input.matchAll(/--password abc\\+" ([A-Za-z0-9]+)/g)) if (m[1]!.includes(fragment)) return true;
+  return false;
 }
 /** 既知の取りこぼし（K10）に当たった入力の件数（件数のみ。失敗ではない）。 */
 let knownCliMisses = 0;

@@ -8,14 +8,18 @@
  * - 範囲は、起点の行の行末を越えない。次の行への継続（バックスラッシュ + 改行）と、次の行の argv の要素は読まない（K11・K12）。
  * 適用条件（入力全体が物理改行なし・既存の完全な伏せ字なし。R9）は、呼び出し側（`redact.ts`）が判定する。
  */
+import { existingMarkerSpans } from './legacy-redact.ts';
+
 const BS = 92, DQ = 34, SQ = 39, LF = 10, CR = 13;
 const isIfs = (c: number) => c === 32 || c === 9 || c === LF || c === CR;
 const isWord = (c: number) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c === 95 || (c >= 97 && c <= 122);
 
 type Seg = [number, number];
+/** 返す範囲 `[開始, 終了, 起点]`。起点は、範囲を作ったフラグの頭の位置（行末で切る行の基準）。 */
+export type CliRange = [start: number, end: number, origin: number];
 type Mode = 'J' | 0 | 1 | 2 | 3;
 const MODES: readonly Mode[] = [0, 1, 2, 3];
-interface Ctx { lines: Lines; text: string; n: number; budget: number; sawAmbig: boolean; memo: Map<number, number>; isGap: (code: number) => boolean }
+interface Ctx { lines: Lines; text: string; n: number; budget: number; sawAmbig: boolean; isGap: (code: number) => boolean }
 
 // ---- 行末・行頭（改行位置の配列を 1 回だけ作り、二分探索で求める） ----
 class Lines {
@@ -125,6 +129,7 @@ function readWordMode(c: Ctx, from: number, segs: Seg[], mode: Mode): number {
     if (isIfs(ch)) break;
     if (ch === BS) {
       const j = runEnd(t, i); const r = j - i;
+      c.budget -= r; // バックスラッシュの連なりの走査も、文字数で課金する
       const nx = j < n ? t.charCodeAt(j) : -1;
       if (nx === LF || nx === CR) { i = j; break; } // 行継続（バックスラッシュ + 実際の改行）の次の行へは続けない（K11）
       if (nx !== -1 && (nx === 32 || nx === 9 || c.isGap(nx))) { i = j + 1; continue; }
@@ -206,17 +211,69 @@ function localEnclosureCloser(text: string, lines: Lines, pos: number, cache: { 
 
 const HEAD = /(?<=^|[^A-Za-z0-9_-]|\\+(?:[nrt]|[uU]00(?:20|09|0[aAdD])))(--?)([A-Za-z][A-Za-z0-9_.-]*)/g;
 
-function isRedactedOnly(t: string, a: number, b: number): boolean {
-  let i = a;
-  if (t.charCodeAt(i) !== 91) return false;
-  while (i < b) {
-    if (!t.startsWith('[REDACTED', i)) return false;
-    let k = i + 9;
-    if (t.charCodeAt(k) === 58) { while (k < b && t.charCodeAt(k) !== 93) k += 1; }
-    if (t.charCodeAt(k) !== 93) return false;
-    i = k + 1;
+/**
+ * 既存の完全な伏せ字（`existingMarkerSpans` と同じ判定）の位置の表。値の範囲 `[a, b)` が、完全な伏せ字だけで隙間なく並んでいるかを、二分探索で答える（O(log 伏せ字数)）。
+ * 伏せ字は、前の適用の出力で生じる（内部の固定点の反復の 2 回目以降）。範囲を作らないための判定なので、`[REDACTED:123]` のような中身が規則を満たさないものは伏せ字としない。
+ */
+class MarkerTable {
+  private readonly starts: number[] = [];
+  private readonly ends: number[] = [];
+  /** 伏せ字 k から始まる、隙間のない並びの末尾の位置。 */
+  private readonly runEnd: number[] = [];
+  constructor(text: string) {
+    if (!text.includes('[REDACTED') && !text.includes('<HOME>')) return;
+    const spans = existingMarkerSpans(text);
+    for (let k = 0; k < spans.length; k += 2) { this.starts.push(spans[k]!); this.ends.push(spans[k + 1]!); }
+    for (let k = this.starts.length - 1; k >= 0; k -= 1) {
+      this.runEnd[k] = k + 1 < this.starts.length && this.starts[k + 1] === this.ends[k] ? this.runEnd[k + 1]! : this.ends[k]!;
+    }
   }
-  return i === b;
+  private indexOf(arr: number[], v: number): number {
+    let lo = 0, hi = arr.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m]! < v) lo = m + 1; else hi = m; }
+    return lo < arr.length && arr[lo] === v ? lo : -1;
+  }
+  /** `[a, b)` が、完全な伏せ字だけで隙間なく埋まっているか。 */
+  coversExactly(a: number, b: number): boolean {
+    if (this.starts.length === 0) return false;
+    const k = this.indexOf(this.starts, a);
+    if (k === -1) return false;
+    const m = this.indexOf(this.ends, b);
+    return m !== -1 && m >= k && this.runEnd[k]! >= b;
+  }
+}
+
+// ---- argv の要素の閉じ引用符（R5）: 行ごとに 1 回だけ作る表。走査せず、二分探索で引く ----
+/**
+ * 1 つの物理行にある引用符を、「開き（引用符の種類 + 直前のバックスラッシュ r 個）に対する閉じ」の候補ごとに並べた表。
+ * 閉じは `findCloser` の 'J' と同じ規則: r = 0 の DQ は、バックスラッシュが次の 1 文字を飛ばす（直前の連なりが偶数）、r = 0 の SQ は最初の SQ、r ≥ 1 は直前の連なり run が run ≥ r かつ (run − r) % (2r + 2) = 0。
+ * 作る費用は、行の長さ + 行の引用符の直前の連なりの長さの和（共有予算の外の線形上限）。
+ */
+class QuoteTable {
+  private readonly byKey = new Map<number, number[]>();
+  constructor(text: string, ls: number, le: number) {
+    for (let k = ls; k < le; k += 1) {
+      const kind = text.charCodeAt(k);
+      if (kind !== DQ && kind !== SQ) continue;
+      let run = 0; while (k - 1 - run >= ls && text.charCodeAt(k - 1 - run) === BS) run += 1;
+      if (kind === SQ || run % 2 === 0) this.add(kind, 0, k);
+      // 直前の連なり run = (2j + 1) r + 2j（j ≥ 0）を満たす r ≥ 1 が、この引用符を閉じとする開きの連なり
+      for (let j = 0; 2 * j + 1 <= run; j += 1) { const rem = run - 2 * j; if (rem % (2 * j + 1) === 0) this.add(kind, rem / (2 * j + 1), k); }
+    }
+  }
+  private add(kind: number, r: number, pos: number): void {
+    const key = kind * 1_000_003 + r; let list = this.byKey.get(key);
+    if (list === undefined) { list = []; this.byKey.set(key, list); }
+    list.push(pos);
+  }
+  /** 位置 q の開き（種類 kind・直前の連なり r）より後ろで、最初の閉じ。なければ -1。 */
+  closerAfter(kind: number, r: number, q: number): number {
+    const list = this.byKey.get(kind * 1_000_003 + r);
+    if (list === undefined) return -1;
+    let lo = 0, hi = list.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (list[m]! <= q) lo = m + 1; else hi = m; }
+    return lo < list.length ? list[lo]! : -1;
+  }
 }
 
 /** 呼び出し元（`redact.ts`）が渡す依存。循環した import を避けるため、引数で受け取る。 */
@@ -229,25 +286,27 @@ export interface CliValueDeps {
 
 /**
  * コマンドライン引数の値（`--key value`・`--key=value`・引数の配列 `["--key", "value"]`）の範囲を、同じ物理行の中で集める（AO-004 §4.7 の AO-029）。
- * 返す範囲は `[開始, 終了)`。起点（フラグの頭）の行の行末を越えない。次の行への継続（バックスラッシュ + 改行）と、次の行の argv の要素は読まない（K11・K12）。
+ * 返す範囲は `[開始, 終了)` と起点（フラグの頭の位置）。範囲は、起点の行の行末を越えない。次の行への継続（バックスラッシュ + 改行）と、次の行の argv の要素は読まない（K11・K12）。
  * 呼び出し側が、適用条件（物理改行なし・既存の伏せ字なし。R9）を判定する。
  */
-export function collectCliValueRanges(text: string, deps: CliValueDeps): Array<[number, number]> {
+export function collectCliValueRanges(text: string, deps: CliValueDeps): CliRange[] {
   return collect(text, deps, undefined);
 }
 
 /** `collectCliValueRanges` と同じ範囲に加えて、**頭ごとに、その頭に到達した時点の残りの予算**を返す（予算を使い切った後の入力を、テストで観測するためのテスト口）。 */
-export function collectCliValueRangesObserved(text: string, deps: CliValueDeps): { ranges: Array<[number, number]>; headBudgets: number[] } {
+export function collectCliValueRangesObserved(text: string, deps: CliValueDeps): { ranges: CliRange[]; headBudgets: number[] } {
   const headBudgets: number[] = [];
   return { ranges: collect(text, deps, headBudgets), headBudgets };
 }
 
-function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undefined): Array<[number, number]> {
-  const out: Seg[] = [];
+function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undefined): CliRange[] {
+  const out: CliRange[] = [];
   if (!text.includes('-')) return out;
+  const markers = new MarkerTable(text);
+  const quoteTables = new Map<number, QuoteTable>();
   const isGap = deps.isGapCode;
   const lines = new Lines(text);
-  const c: Ctx = { lines, text, n: text.length, budget: 8 * text.length + 4096, sawAmbig: false, memo: new Map(), isGap };
+  const c: Ctx = { lines, text, n: text.length, budget: 8 * text.length + 4096, sawAmbig: false, isGap };
   const cache = { start: -1, closers: null as Int32Array | null };
   const sensitiveCache = new Map<string, boolean>();
   const sensitive = (name: string): boolean => { let v = sensitiveCache.get(name); if (v === undefined) { v = deps.isSensitiveKey(name); sensitiveCache.set(name, v); } return v; };
@@ -279,13 +338,13 @@ function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undef
         const qc = text.charCodeAt(q);
         if (qc === DQ || qc === SQ) {
           const le = lines.endOf(q);
-          // 要素は、閉じ引用符まで（通常時・予算を使い切った後とも同じ）。開始位置ごとに 1 回だけ探して覚える
-          const mk = -(q + 1); let cl = c.memo.get(mk);
-          if (cl === undefined) { cl = findCloser(c, q, r, le, 'J'); c.memo.set(mk, cl); }
+          // 要素は、閉じ引用符まで（通常時・予算を使い切った後とも同じ）。行ごとに 1 回だけ作る表を二分探索で引く（共有予算の外の線形上限。閉じがなければ走査しない）
+          const ls = lines.startOf(q); let qt = quoteTables.get(ls);
+          if (qt === undefined) { qt = new QuoteTable(text, ls, le); quoteTables.set(ls, qt); }
+          const cl = qt.closerAfter(qc, r, q);
           if (cl !== -1) {
-            // 適用は、閉じ引用符の後ろの同じ行に、閉じ記号（`,` `;` `]` `}` `)` と空白）しかない場合だけ
-            let e = cl + 1; while (e < le) { const cc = text.charCodeAt(e); if (cc === 44 || cc === 59 || cc === 93 || cc === 125 || cc === 41 || cc === 32 || cc === 9 || isGap(cc) || (cc === DQ && r >= 1 && text.charCodeAt(e - 1) !== BS)) e += 1; else break; }
-            if (!nextLine) { const inner1 = cl - r; const inner0 = q + 1; if (inner1 > inner0 && !isRedactedOnly(text, inner0, inner1)) out.push([inner0, inner1]); }
+            // 要素が次の物理行にある形は読まない（K12）。同じ物理行の要素だけ、閉じ引用符の手前までを伏せる
+            if (!nextLine) { const inner1 = cl - r; const inner0 = q + 1; if (inner1 > inner0 && !markers.coversExactly(inner0, inner1)) out.push([inner0, inner1, head]); }
           }
         }
       }
@@ -330,8 +389,7 @@ function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undef
         if (valueEndE1 === e2) { segsFinal.push([vs, segs2[0]![1]], ...segs2.slice(1)); } else segsFinal.push([vs, valueEndE1]);
       }
     }
-    for (const [a, b] of segsFinal) if (b > a && !isRedactedOnly(text, a, b)) out.push([a, b]);
+    for (const [a, b] of segsFinal) if (b > a && !markers.coversExactly(a, b)) out.push([a, b, head]);
   }
   return out;
 }
-

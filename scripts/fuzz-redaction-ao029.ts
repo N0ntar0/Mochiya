@@ -6,12 +6,14 @@
  * (iii) 冪等性 `f(f(x)) == f(x)`（`idemFails`）と、公開の 1 回分の関数の固定点 `pass(f(x)) == f(x)`（`passFixedFails`）。
  * 入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
  *
- * `legacyRedactText`（`legacy-redact.ts`）は、基準 `0478823` の写し（`redaction-legacy-tracked.test.ts` が同値性を検査している）。
+ * 比較元は、経路ごとに基準 `0478823` の写し: `redactText` は `legacyRedactText`（`legacy-redact.ts`）、返却境界は `legacyRedactReturnedTracked`（`legacy-returned.ts`。base の返却境界の処理）。
+ * 写しの同値性は `redaction-legacy-tracked.test.ts`・`redaction-perf-base.test.ts` が検査している。
  *
  * 使い方: `node scripts/fuzz-redaction-ao029.ts [--count 20000] [--seed 1]`（環境変数 `WRAP`: JSON 文字列化の割合。既定 0.25。`SAMPLES=1`: 失敗の入力を表示）
  * 終了コードは、失敗・冪等性の破れ・後退が 1 件でもあれば 1。
  */
 import { redactText as legacyRedactText } from '../src/core/redaction/legacy-redact.ts';
+import { legacyRedactReturnedTracked } from '../src/core/redaction/legacy-returned.ts';
 import { positiveIntArg, requireWellFormedOptions } from './lib/cli-args.ts';
 import { redactText, redactTextPass, withoutCliValueGrammar } from '../src/core/redaction/redact.ts';
 import { redactReturnedText, redactReturnedTextPass } from '../src/core/orchestrator/dag-runner.ts';
@@ -41,7 +43,7 @@ const FORMS: Array<(t: string) => string> = [
   (t) => `--api_key one\nBearer abc'x ${t}`, (t) => `--api_key one ${B}\n${t} --token=SLQZK2`,
 ];
 const wrapJson = (s: string): string => JSON.stringify(s).slice(1, -1);
-const PREFIX = '--password=""'.repeat(4000) + '\n';
+const PREFIX = '--password=""'.repeat(4000) + ' '; // 単一行の前置き（物理改行を含めない。含めると R9 で必ず無効になり、AO-029 の範囲を検査できない）
 const SL = ['--api_key SLQZK', '--api_key=SLQZK', 'API_KEY=SLQZK', '--api_key "SLQZK y"', "--api_key 'SLQZK y'", '--api_key SLQZK"x y"z', 'run --password SLQZK', '--token=SLQZK,"a b"'];
 const splitL = (t: string): string[] => t.split(/\r\n|\n|\r/);
 const FLAG = /(?<![-\w])--[A-Za-z]|API_KEY=|password=|token=|"password"/i;
@@ -83,7 +85,7 @@ for (let i = 0; i < count; i += 1) {
     if (fn(a) !== a) { idemFails += 1; if (samples.length < 14) samples.push(`IDEM ${label} ${JSON.stringify(text).slice(0, 200)} => ${JSON.stringify(a).slice(0, 120)}`); }
     if (pass(a) !== a) { passFixedFails += 1; if (samples.length < 14) samples.push(`PASSFIX ${label} ${JSON.stringify(text).slice(0, 200)} => ${JSON.stringify(a).slice(0, 120)}`); }
     // (i) 基準 0478823（base main）に対する秘密値の後退: 基準が伏せる `SLQZK` を、残さない
-    if (slForm || text.includes('SLQZK')) { const bm = legacyRedactText(text); if (a.includes('SLQZK') && !bm.includes('SLQZK') && !(label === 'boundary' && h.includes('SLQZK'))) { slReg += 1; if (samples.length < 14) samples.push(`SLREG ${label} ${JSON.stringify(text).slice(0, 160)}`); } }
+    if (slForm || text.includes('SLQZK')) { const bm = label === 'unit' ? legacyRedactText(text) : legacyRedactReturnedTracked(text).output; if (a.includes('SLQZK') && !bm.includes('SLQZK')) { slReg += 1; if (samples.length < 14) samples.push(`SLREG ${label} ${JSON.stringify(text).slice(0, 160)}`); } }
   }
 }
 console.log(JSON.stringify({ seed, count, fails, idemFails, passFixedFails, slReg, aSame, aDiff, aOnly }));

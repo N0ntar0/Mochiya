@@ -2328,7 +2328,7 @@ function collectAoRanges(text: string, facts: QuoteFacts = quoteFactsOf(text)): 
   // コマンドライン引数（`--key value`）の値の読み（AO-029、#64）。適用条件（入力全体が物理改行なし・既存の伏せ字なし）を満たすときだけ、同じ物理行の範囲を足す。
   // 満たさない入力は、base main と同じ（`legacy-redact.ts` の範囲に含まれる）。`--key=value` は、秘密キーの `=` 代入として読む
   if (hasColon || text.includes('=')) collectKeyValueRanges(text, ranges, reader);
-  if (cliValueApplies && !wordJudgeActive) for (const [a, b] of collectCliValueRanges(text, CLI_VALUE_DEPS)) pushRange(ranges, text, a, b, false, { origin: a });
+  if (cliValueApplies && !wordJudgeActive) for (const [a, b, origin] of collectCliValueRanges(text, CLI_VALUE_DEPS)) pushRange(ranges, text, a, b, false, { origin });
   // 既知のトークンは JWT（ヘッダーの JSON 空白を AO-027 で足した）だけ。ほかの形式は base の範囲に含まれる
   if (JWT_WHITESPACE_PREFIX.test(text)) collectWhitespaceJwtRanges(text, ranges);
   const settled = settleRanges(text, ranges, conditional, facts, reader);

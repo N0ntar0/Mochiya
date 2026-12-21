@@ -136,9 +136,17 @@ export const CLI_VALUE_UNITS: readonly string[] = [
   '--password x ', '--password=x ', '--password "a ', '--password \\"a ', '--password \\\\\\"a ', '--password\u3000x\u3000', '["--password", "a"],', '"--password=x" ',
   'x "--password=a" ', '--api_key one\\ ', '"--password one\\\\\\ntwoCANARY" ', '--token=a,"b c" ', '-p --password= ', '--password=""',
 ];
+/** 引用符の直前のバックスラッシュを 30〜80 個と変えた、閉じない引用符の値の前置き（語の読みの予算を使い切る）。 */
+export const CLI_EXHAUST_PREFIX: string = Array.from({ length: 51 }, (_, k) => `--password ${'\\'.repeat(30 + k)}"a `).join('');
+export const CLI_EXHAUSTED_UNITS: readonly string[] = [
+  '--password [REDACTED:a ', '--password [REDACTED:\\"a ', '["--api_key","[REDACTED:abc ', '--password \\"[REDACTED:a ', '--api_key=a ', '["--password", "a"], ', '"--password","\\"a",',
+];
 export const SWEEP_CLI_VALUE_SHAPES: readonly SweepShape[] = [
   ...CLI_VALUE_UNITS.map((unit) => ({ name: `AO-029: ${JSON.stringify(unit)} の反復`, build: (size: number) => repeatTo(unit, size) })),
   { name: "AO-029: ('--password.') の反復 + ' x'", build: (size: number) => '--password.'.repeat(Math.floor(size / 11)) + ' x' },
+  // 予算を使い切った後の反復（独立レビュー R13 の H2・M1）: 前置きは、引用符の直前のバックスラッシュを 30〜80 個と変えた閉じない引用符の値（互いに閉じにならないので、頭ごとに行末まで走査して予算を使い切る）。
+  // 後ろの単位は、枯渇後に値が行末までになる形で、伏せ字の判定（`[REDACTED:` で始まる値）・argv の要素・`=` 形を含む
+  ...CLI_EXHAUSTED_UNITS.map((unit) => ({ name: `AO-029: 予算の枯渇 + ${JSON.stringify(unit)} の反復`, build: (size: number) => CLI_EXHAUST_PREFIX + repeatTo(unit, size) })),
 ];
 
 /** CI の性能回帰テストに使う代表: 前 6 × 本体 4（バックスラッシュ列・文字・ASCII 空白・全角空白）× 終端すべて（240 形）+ 空の区画の反復すべて（48 形）。 */

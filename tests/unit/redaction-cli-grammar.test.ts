@@ -195,3 +195,124 @@ describe('AO-029: 予算を使い切った入力（R3 の費用・K16）。対�
     assert.equal(redactReturnedText(multi), baselineReturned(multi));
   });
 });
+
+/** 引用符の直前のバックスラッシュの個数を 30〜80 と変えた、閉じない引用符の値。どの引用符も互いの閉じにならないので、頭ごとに行末まで走査して、語の読みの予算（入力長の 8 倍 + 4096）を使い切る。 */
+const EXHAUST = Array.from({ length: 51 }, (_, k) => `--password ${B.repeat(30 + k)}"a `).join('');
+
+describe('AO-029: 予算を使い切った後の正例（`=` 形・argv の要素）と、走査量の課金', () => {
+  it('`=` 形: 枯渇後も、値が伏せられ、カナリアが残らない', () => {
+    const text = `${EXHAUST}--api_key=CANARY KEEP`;
+    const observed = collectCliValueRangesObserved(text, DEPS);
+    assert.ok(observed.headBudgets.at(-1)! <= 0, `残りの予算: ${observed.headBudgets.at(-1)}`);
+    assert.ok(observed.ranges.some(([a, b]) => text.slice(a, b).startsWith('CANARY')), '対象の値を覆う範囲がある');
+    assert.ok(!redactText(text).includes('CANARY'));
+    assert.ok(!redactReturnedText(text).includes('CANARY'));
+  });
+
+  it('argv の要素: 枯渇後も、要素の中身（閉じ引用符の手前まで）の範囲を作り、後ろの要素は含めない', () => {
+    const text = `${EXHAUST}["--api_key", "CANARY", "KEEP"]`;
+    const observed = collectCliValueRangesObserved(text, DEPS);
+    assert.ok(observed.headBudgets.at(-1)! <= 0, `残りの予算: ${observed.headBudgets.at(-1)}`);
+    const origin = text.lastIndexOf('--api_key');
+    const element = observed.ranges.filter(([a, b]) => text.slice(a, b) === 'CANARY');
+    assert.equal(element.length, 1, JSON.stringify(observed.ranges.slice(-3).map(([a, b]) => text.slice(a, b))));
+    assert.equal(element[0]![2], origin, 'argv の要素の範囲の起点は、フラグの頭');
+    assert.ok(!redactText(text).includes('CANARY'));
+    assert.ok(!redactReturnedText(text).includes('CANARY'));
+  });
+
+  it('R3 の走査は、文字数で課金される（バックスラッシュ 100 個の値で、消費が 100 以上）', () => {
+    const text = `--password a${B.repeat(100)}b --x --password a`;
+    const [first, second] = collectCliValueRangesObserved(text, DEPS).headBudgets;
+    assert.ok(first! - second! >= 100, `消費: ${first! - second!}`);
+  });
+
+  it('R5 は、共有予算に課金しない（深さの違う未閉鎖の要素 128 個でも、予算は減らない）', () => {
+    let text = '';
+    for (let i = 1; i <= 128; i += 1) text += `"--password",${B.repeat(i)}"x `;
+    const observed = collectCliValueRangesObserved(text, DEPS);
+    assert.equal(observed.headBudgets.at(-1), 8 * text.length + 4096);
+  });
+
+  it('R5 の閉じ引用符の表は、素朴な走査（閉じの規則の定義どおり）と同じ位置を返す（ランダムな 6000 行）', () => {
+    /** 定義どおりの走査: r = 0 の DQ はバックスラッシュが次の 1 文字を飛ばす・SQ は最初の SQ、r ≥ 1 は直前の連なり run が run ≥ r かつ (run − r) % (2r + 2) = 0。 */
+    const naiveCloser = (t: string, q: number, r: number): number => {
+      const kind = t[q]!;
+      if (r === 0) {
+        for (let k = q + 1; k < t.length; k += 1) {
+          if (t[k] === B && kind === '"') { k += 1; continue; }
+          if (t[k] === kind) return k;
+        }
+        return -1;
+      }
+      for (let k = q + 1; k < t.length; k += 1) {
+        if (t[k] !== kind) continue;
+        let run = 0; while (t[k - 1 - run] === B) run += 1;
+        if (run >= r && (run - r) % (2 * r + 2) === 0) return k;
+      }
+      return -1;
+    };
+    let seed = 20_260_721;
+    const next = (n: number): number => { seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0; return seed % n; };
+    const pieces = ['a', ' ', '"', "'", B, B, B + B, B.repeat(3), B.repeat(5)];
+    let withCloser = 0;
+    for (let n = 0; n < 6000; n += 1) {
+      const kind = next(2) === 0 ? '"' : "'";
+      const r = next(4) === 0 ? 0 : 1 + next(3);
+      let body = ''; for (let k = next(12); k > 0; k -= 1) body += pieces[next(pieces.length)];
+      const head = '["--password", ';
+      const text = `${head}${B.repeat(r)}${kind}${body}`;
+      const q = head.length + r;
+      const closer = naiveCloser(text, q, r);
+      const expected = closer !== -1 && closer - r > q + 1 ? text.slice(q + 1, closer - r) : null;
+      const found = collectCliValueRanges(text, DEPS).filter(([, , origin]) => origin === 2).map(([a, b]) => text.slice(a, b));
+      assert.deepEqual(found, expected === null ? [] : [expected], JSON.stringify(text));
+      if (expected !== null) withCloser += 1;
+    }
+    assert.ok(withCloser > 500, `閉じのある行が少ない: ${withCloser}`);
+  });
+});
+
+describe('AO-029: 既存の完全な伏せ字の判定は `existingMarkerSpans` と同じ（H1）', () => {
+  it('中身が規則を満たさない `[REDACTED:123]` は伏せ字ではなく、値として伏せる（両経路・両形）', () => {
+    for (const text of ['--api_key [REDACTED:123]', '["--api_key","[REDACTED:abc CANARY]"]']) {
+      for (const out of [redactText(text), redactReturnedText(text)]) {
+        assert.ok(!out.includes('123') && !out.includes('abc CANARY'), `${JSON.stringify(text)} → ${JSON.stringify(out)}`);
+        assert.ok(out.includes('[REDACTED]'), out);
+      }
+    }
+    assert.equal(redactText('--api_key [REDACTED:123]'), '--api_key [REDACTED]');
+    assert.equal(redactReturnedText('--api_key [REDACTED:123]'), '--api_key [REDACTED]');
+    assert.equal(redactText('["--api_key","[REDACTED:abc CANARY]"]'), '["--api_key","[REDACTED]"]');
+    assert.equal(redactReturnedText('["--api_key","[REDACTED:abc CANARY]"]'), '["--api_key","[REDACTED]"]');
+  });
+
+  it('収集関数: 完全な伏せ字だけで隙間なく埋まる値は範囲を作らない。そうでない値は作る', () => {
+    const rangesOf = (text: string): string[] => collectCliValueRanges(text, DEPS).map(([a, b]) => text.slice(a, b));
+    assert.deepEqual(rangesOf('--api_key [REDACTED]'), []);
+    assert.deepEqual(rangesOf('--api_key [REDACTED:API_KEY]'), []);
+    assert.deepEqual(rangesOf('--api_key [REDACTED][REDACTED:API_KEY]'), []);
+    assert.deepEqual(rangesOf('--api_key <HOME>'), []);
+    assert.deepEqual(rangesOf('["--api_key","[REDACTED]"]'), []);
+    assert.deepEqual(rangesOf('--api_key [REDACTED:123]'), ['[REDACTED:123]']);
+    assert.deepEqual(rangesOf('--api_key [REDACTED:]'), ['[REDACTED:]']);
+    assert.deepEqual(rangesOf('--api_key [REDACTED]x'), ['[REDACTED]x']);
+    assert.deepEqual(rangesOf('--api_key x[REDACTED]'), ['x[REDACTED]']);
+    assert.deepEqual(rangesOf('--api_key [REDACTED:abc'), ['[REDACTED:abc']);
+  });
+
+  it('伏せ字の判定は、前置きの長さ・伏せ字の数に対して線形（枯渇後に、行末までの値が `[REDACTED:` で始まる入力）', () => {
+    const unit = '--password [REDACTED:a ';
+    const time = (size: number): number => {
+      const text = EXHAUST + unit.repeat(Math.ceil(size / unit.length));
+      const start = performance.now();
+      collectCliValueRanges(text, DEPS);
+      return performance.now() - start;
+    };
+    time(16_384); // 暖機
+    const small = Math.max(time(32_768), 1);
+    const large = time(131_072);
+    // 4 倍の入力で、2 乗なら 16 倍。線形に近ければ 4 倍前後。余裕を見て 10 倍未満
+    assert.ok(large / small < 10, `32 KiB: ${small.toFixed(1)} ms, 128 KiB: ${large.toFixed(1)} ms`);
+  });
+});

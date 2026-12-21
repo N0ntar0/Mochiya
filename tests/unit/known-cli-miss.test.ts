@@ -98,6 +98,11 @@ describe('K2 の判定（isKnownCliMissK2）: 構造の定義と、dispatch.md �
     assert.equal(isKnownCliMissK2('"--password=abc" --token CANARYaZQ"', 'CANARYa'), false);
     assert.equal(isKnownCliMissK2('word"--password=abc" CANARYaZQ"', 'CANARYa'), false);
     assert.ok(isKnownCliMissK2('"--password=abc" CANARYaZQ"', 'CANARYa'), '閉じの後ろ');
+    // 独立再レビュー R17 の M1: 値の先頭を囲む引用符を閉じと誤認しない・リテラルのバックスラッシュ + t の後ろのフラグを見落とさない
+    assert.equal(isKnownCliMissK2(`cmd '--access.token='CANARYaZQ" CANARYbZQ' CANARYcZQ tail`, 'CANARYa'), false, '`=` の直後の `\'` は値を囲む引用符（閉じではない）');
+    assert.equal(isKnownCliMissK2(`cmd '--access.token='CANARYaZQ" CANARYbZQ' CANARYcZQ tail`, 'CANARYc'), true, '値を囲む引用符が閉じたあとの語');
+    assert.equal(isKnownCliMissK2('"--password=abc" --token\\tCANARYaZQ"', 'CANARYa'), false, 'リテラルの `\\t` の後ろの `--token` の値');
+    assert.equal(isKnownCliMissK2('"--password=abc" --token\\tCANARYaZQ"', 'CANARYa'), false);
   });
 });
 
@@ -117,5 +122,9 @@ describe('K17 の判定（isKnownCliMissK17）: 生成した JSON エスケー�
     assert.ok(!isKnownCliMissK17('run --api_key CANARYaZQ', 'CANARYa'));
     assert.ok(!isKnownCliMissK17(`run --verbose${B}fCANARYaZQ`, 'CANARYa'));
     assert.ok(!isKnownCliMissK17(`run --api_key${B}fCANARYaZQ`, ''));
+    // 独立再レビュー R17 の L1: 閉じ引用符のない形は許容しない
+    assert.ok(!isKnownCliMissK17('\t"--password=abc CANARYaZQ', 'CANARYa'));
+    assert.ok(!isKnownCliMissK17(`{"cmd":"cmd${B}t${B}"--password=abc CANARYaZQ KEEP"}`, 'CANARYa'), '閉じ引用符（`\\"`）が値の語の直後にない');
+    assert.ok(!isKnownCliMissK17(`{"cmd":"[${B}"--password${B}",${B}t${B}"CANARYaZQ]"}`, 'aZQ'), '閉じ引用符がない（argv の要素）');
   });
 });

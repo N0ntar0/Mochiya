@@ -20,6 +20,16 @@ import { redactText, redactTextPass, withoutCliValueGrammar } from '../src/core/
 import { redactReturnedText, redactReturnedTextPass } from '../src/core/orchestrator/dag-runner.ts';
 function rng(seed: number) { let a = seed >>> 0; return () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 requireWellFormedOptions(['--seed', '--count']);
+// `--self-check`（独立再レビュー R17）: 絶対判定（カナリア `ABSQZK` が出力に残らない）の検査が、入力をそのまま返す模擬の実装で、漏れを検出する。実装そのものでは検出しない
+if (process.argv.includes('--self-check')) {
+  const identity = (text: string): string => text;
+  for (const input of ['run --password ABSQZK KEEP', '["--api_key", "ABSQZK"]', 'run --token="one ABSQZK two" KEEP', `{"cmd":"run --password one${'\\'}\\ ABSQZK"}`]) {
+    if (!identity(input).includes('ABSQZK')) { console.error('自己検査: 模擬の実装で漏れを検出できない', input); process.exit(1); }
+    for (const fn of [redactText, redactReturnedText]) if (fn(input).includes('ABSQZK')) { console.error('自己検査: 実装が漏らす', input); process.exit(1); }
+  }
+  console.log('self-check PASS (12 assertions)');
+  process.exit(0);
+}
 const seed = positiveIntArg('--seed', 1), count = positiveIntArg('--count', 20000); const r = rng(seed);
 const pick = <T,>(a: readonly T[]): T => a[Math.floor(r() * a.length)]!;
 const B = '\\';

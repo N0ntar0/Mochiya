@@ -28,6 +28,14 @@ describe('AO-028 R5-L2: スクリプトの引数の検査', () => {
     assert.equal(run('fuzz-redaction-vs-main.ts', ['--count', '10', '--seed', '0']).status, 2);
   });
 
+  it('両 fuzz の --self-check（R17）: 入力をそのまま返す模擬の実装を判定すると漏れを検出する（K2 の構造に当たらない 388 番・リテラルの `\\t` の後ろのフラグを含む）', () => {
+    for (const script of ['fuzz-redaction-vs-main.ts', 'fuzz-redaction-ao029.ts']) {
+      const result = run(script, ['--self-check']);
+      assert.equal(result.status, 0, `${script}: ${result.stdout}${result.stderr}`);
+      assert.match(result.stdout, /self-check PASS/);
+    }
+  });
+
   it('fuzz-redaction-vs-main --same-as: 比較元の指定がなければエラー、有効な件数なら比較して差 0 で成功', () => {
     assert.equal(run('fuzz-redaction-vs-main.ts', ['--same-as', '', '--count', '10']).status, 2);
     const ok = run('fuzz-redaction-vs-main.ts', ['--same-as', 'HEAD', '--count', '20']);

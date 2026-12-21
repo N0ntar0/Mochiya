@@ -1092,7 +1092,9 @@ function selfCheck(): void {
   const identity: RedactFn = (input) => input;
   const redacted: RedactFn = () => '[REDACTED]';
   const sample = { tags: ['a'], extraFragments: [], abs: ['CANARYa', 'aZQ'], shellAbs: [], keeps: [], k10: [], k2: ['CANARYa', 'aZQ'], k17: [], comparisonAbs: [] };
-  for (const input of [`"--password 'CANARYaZQ'" CANARYbZQ ''CANARYcZQ' '`, '"--password=abc" --token CANARYaZQ']) {
+  // 入力をそのまま返す関数で、K2 の構造に当たらない入力（独立再レビュー R17: seed 16 の 388 番・リテラルの `\\t` の後ろのフラグ）を判定すると、`absLeak`・`baselineLeak` を検出する
+  const B = '\\';
+  for (const input of [`"--password 'CANARYaZQ'" CANARYbZQ ''CANARYcZQ' '`, '"--password=abc" --token CANARYaZQ', `cmd '--access.token='CANARYaZQ" CANARYbZQ' CANARYcZQ tail`, `"--password=abc" --token${B}tCANARYaZQ"`]) {
     assert.ok(classify(input, sample, redacted, identity).kinds.includes('leak'));
     assert.ok(classify(input, sample, identity, identity).kinds.includes('absLeak'));
     for (const route of ['redactText', 'redactReturnedText'] as const) {
@@ -1104,7 +1106,7 @@ function selfCheck(): void {
   assert.deepEqual(classify('prefix SYNTHETIC suffix', mixed, identity, identity, {
     route: 'redactReturnedText', output: 'prefix SYNTHETIC suffix', baseline: 'prefix [REDACTED] suffix',
   }).baselineLeaked, ['SYNTHETIC']);
-  console.log('self-check PASS (9 assertions)');
+  console.log('self-check PASS (15 assertions)');
 }
 
 async function main(): Promise<void> {

@@ -35,7 +35,7 @@ export function isKnownCliMiss(input: string, fragment: string): boolean {
  */
 export function isKnownCliMissK2(input: string, fragment: string): boolean {
   if (fragment === '' || /[\r\n]/.test(input)) return false;
-  const flag = /(?<quote>\\*["'])--?(?:password|api_key|access[.-]token|token|secret|client-secret)(?:=|[ \t])/gi;
+  const flag = /(?<![\w\\'"])(?<quote>\\*["'])--?(?:password|api_key|access[.-]token|token|secret|client-secret)(?:=|[ \t])/gi;
   for (const head of input.matchAll(flag)) {
     const opening = head.groups!.quote!;
     const afterHead = head.index + head[0].length;

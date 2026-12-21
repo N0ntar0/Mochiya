@@ -95,6 +95,8 @@ describe('K2 の判定（isKnownCliMissK2）: 構造の定義と、dispatch.md �
     assert.ok(!isKnownCliMissK2('"--password=abc" tail', 'CANARYa'), '入力にない断片');
     assert.equal(isKnownCliMissK2(`"--password 'CANARYaZQ'" CANARYbZQ ''CANARYcZQ' '`, 'CANARYa'), false);
     assert.equal(isKnownCliMissK2('"--password=abc" --token CANARYaZQ', 'CANARYa'), false);
+    assert.equal(isKnownCliMissK2('"--password=abc" --token CANARYaZQ"', 'CANARYa'), false);
+    assert.equal(isKnownCliMissK2('word"--password=abc" CANARYaZQ"', 'CANARYa'), false);
     assert.ok(isKnownCliMissK2('"--password=abc" CANARYaZQ"', 'CANARYa'), '閉じの後ろ');
   });
 });

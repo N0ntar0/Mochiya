@@ -2026,10 +2026,10 @@ R1〜R6 の指摘ごとの対応表は、この節の履歴（git の履歴）�
 | `"\"--api_key=CANQ46Z\" , CANQ47Z\" tail\nKEEPNEXT line"` | 含む（`B` 固定） | `CANQ47Z` / `CANQ47Z` | `CANQ47Z` | `CANQ47Z` |
 | `" \"--access.token=CANV4AZ\\ ,\" CANV4BZ'CANV4CZ\"\"]"` | 含まない | `CANV4BZ`・`CANV4CZ` / `CANV4BZ`・`CANV4CZ` | `CANV4BZ`・`CANV4CZ` | `CANV4BZ`・`CANV4CZ` |
 | `"\\\"--access.token=\"CANVFZZ\\\"CAN\"\"VG0Z\\\"CANVG1Z CANVG2Z\"'"` | 含まない | `CANVG2Z` / `CANVG2Z` | `CANVG2Z` | `CANVG2Z` |
-| `"\\\"--password='CANVJB'\"Z\\\"CANVJCZ CANVJDZ\"\\'CANVJEZ --verbose"` | 含まない | なし / `CANVJDZ`・`CANVJEZ` | `CANVJDZ`・`CANVJEZ` | `CANVJDZ`・`CANVJEZ` |
+| `"\\\"--password='CANVJB'\"Z\\\"CANVJCZ CANVJDZ\"\\'CANVJEZ --verbose"` | 含まない | なし / `CANVJDZ`・`CANVJEZ` | なし（R16） | `CANVJDZ`・`CANVJEZ` |
 | `"\"--Password='CANW9FZ'\" , CANW9GZ\"\"]\nKEEPNEXT line"` | 含む（`B` 固定） | `CANW9GZ` / `CANW9GZ` | `CANW9GZ` | `CANW9GZ` |
 | `" \"--api_key=CANYJTZ'\"CANYJUZ ''CANYJVZ' '"` | 含まない | `CANYJUZ`・`CANYJVZ` / `CANYJVZ` | `CANYJVZ` | `CANYJVZ` |
-| `"\\\"--access.token='CAN12U'\"WZ'CAN12UXZ\\\"CAN12UYZ \"\"CAN12UZZ\""` | 含まない | なし / `CAN12UZZ` | `CAN12UZZ` | `CAN12UZZ` |
+| `"\\\"--access.token='CAN12U'\"WZ'CAN12UXZ\\\"CAN12UYZ \"\"CAN12UZZ\""` | 含まない | なし / `CAN12UZZ` | なし（R16） | `CAN12UZZ` |
 | `"'--secret=CAN136V\"Z'CAN136WZ CAN1\"36XZ\\ CAN136YZ, \"u\":\"v\"}"` | 含まない | `CAN136WZ`・`CAN136YZ` / `CAN136YZ` | `CAN136YZ` | `CAN136YZ` |
 | `"'--secret=CAN19QNZ\\ ,\\ CAN19QOZ\\ ', CAN19QPZ' '\nKEEPNEXT line"` | 含む（`B` 固定） | `CAN19QOZ`・`CAN19QPZ` / `CAN19QOZ`・`CAN19QPZ` | `CAN19QOZ`・`CAN19QPZ` | `CAN19QOZ`・`CAN19QPZ` |
 | `" \"--api_key=CAN1DLLZ,CAN1DLMZ\\ ,\" CAN1DLNZ:CAN1DLOZ\"\"]"` | 含まない | `CAN1DLMZ`・`CAN1DLNZ`・`CAN1DLOZ` / `CAN1DLNZ`・`CAN1DLOZ` | `CAN1DLNZ`・`CAN1DLOZ` | `CAN1DLNZ`・`CAN1DLOZ` |
@@ -2241,7 +2241,7 @@ R14 の修正（head `7a9e48b`）の独立再レビュー（R15。No-Go。R14 �
 | LOW 1 | AO-004:332 の「入力長に対して線形時間で読む」 | **O((入力長 + フラグ数) log 入力長)** に統一した |
 | 追記 | AO-004 §4.7 と ISSUE_BACKLOG.md に #72（AO-030）を追記 | AO-004 §4.7 の状態の注記・§5 の K17 の行・ISSUE_BACKLOG.md（一覧と依存関係の流れ）に追記した |
 
-**`\"--password=''\"b CANARY"` の裁定**（AO-029 による後退か、K2 の型か）: **K2 の型として正当**（後退ではなく、K2 の裁定済み一覧に根拠付きで追加）。理由: 開き引用符 `\"` の閉じと、値 `''\"b` の中の `\"`（エスケープされた引用符。バックスラッシュの個数が開きと同じ）が、構文として区別できない（K2 の定義そのもの）。`B` が ` CANARY"` まで伏せるのは、AO-029 の範囲が付く前の、対のない引用符の最後の引用符までの延長（`settleRanges`）が働くため。AO-029 の範囲が付くと、その延長の対象から外れ、閉じで値が終わる。この系統は 660 通りの網羅（前置き 15 × フラグ 4 × 後置き 11）で 8 件（`\"`・`[\"` を前置きとする `''\"b` の形）で、いずれも `B` が（延長により）伏せていたもの。**直さない理由**: 閉じの位置を延長に合わせて動かすと、値の外（閉じの後ろ）の語を根拠なしに伏せる範囲が広がり、同じ行の伏せすぎが増える（K2 の本質的なトレードオフ）。回帰テストで、AO-029 の出力と `B` の差を固定した（`K2 の補足`）。K2 を空白形（`\"--password abc\"one CANARY"`）にも拡張した。
+**`\"--password=''\"b CANARY"` の裁定（R16 で更新）**。R15 ではこの系統を K2 の補足として許容した。実測では `redactText` の B は `collectKeyValueRanges` で、初回に [13,16)、2 回目に [13,33) を集める（各回の入力上の位置）。AO-029 ありの候補は初回に [13,18) を伏せ、2 回目に範囲を作らない。この差で候補に ` CANARY"` が残る。返却境界は B でも同じ断片を残す。R16 では不変条件で `redactText` の後退も修正した。返却境界の既知の残留は回帰テストに固定した。
 
 **再検証（修正後）**
 
@@ -2253,6 +2253,29 @@ R14 の修正（head `7a9e48b`）の独立再レビュー（R15。No-Go。R14 �
 | 自己検査（seed 1〜4 × 2 万件。絶対判定 各 1 万件） | `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`absLeak` 0（K17 の形〔AO-027 の空白の JSON エスケープ〕は生成しない） |
 | 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
 | perf-ratio（全出力を保存して確認） | `failed` 0・FAIL 行 0。引数の配列は 320〜465 ms / 3 MB（上限 600）・伸び 2.1 倍以下（上限 3）。密な入力は基準の 2.5 倍以内 |
+
+### AO-029 独立再レビュー R16 と親の裁定
+
+R16 は head `15b6f81` に対して No-Go。修正後の独立再レビューは未実施。
+
+| 指摘 | 裁定・修正 |
+|---|---|
+| HIGH 1 | `'--password='a" b' Bearer abc"one CANARY"` では、AO-029 の初回の置換が Bearer の先頭を消費し、後続パスで値が残った。両経路で AO-029 ありと B をそれぞれ固定点まで実行し、置換の座標を原文に戻して比較する。B が伏せた位置を候補が残すときは B を返す。AO-029 の範囲を採らなかった経路は比較を省く。両経路の出力の回帰テストと、同じカナリアが秘密値の外にも登場するテストを追加した。 |
+| MEDIUM 1 | K2 の許容を同じ引用符とバックスラッシュ深さで閉じた箇所より後ろの断片に限定し、次のフラグを越えて探さない。生成部品は条件を満たす断片だけを K2 候補として渡す。内側の引用符で始まる値と後続 `--token` の値の負例を追加した。`--self-check` は入力をそのまま返す関数で `leak`・`absLeak`・`baselineLeak` が失敗になることを検査する。 |
+| MEDIUM 2 | `0478823` の比較に現行 B との比較を追加した。任意に組み合わせた入力でも、生成した部品の `abs` を B との断片比較に渡す。seed 16・2 万件で修正前は `redactText` 5 件（2941、5700、12009、14426、18246）、返却境界 2 件（3021、5700）。両経路の B に対する許容リストは空。 |
+| LOW 1 | K2 補足の原因は上の `collectKeyValueRanges` の実測に訂正した。例外を設けず、不変条件で `redactText` の後退も修正する。返却境界の残留は B と同じ。 |
+
+比較を加えた最初の版では、密な CLI 入力の測定が 2.5 倍の閾値を超えた。閉じ引用符や条件付き範囲に影響せず、すでに同等以上の範囲に覆われている CLI 範囲は追加しない。両経路が同じ原文を走査する初回の引用符の位置・legacy の範囲を共有し、閉じ引用符や条件付き範囲がない場合は AO-027 の範囲も共有する。
+
+**R16 の再検証**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS |
+| 関連単体テスト・差分ファザーの `--self-check` | 173 件 PASS・9 アサーション PASS |
+| 差分ファジング（seed 16・2 万件ずつ） | `redactText` と返却境界ともに `baselineLeak` 0・`0478823` に対する `leak` 0・冪等性、伏せ字の分断、伏せすぎの後退 0。`absLeak` 各 9 件で終了コード 1。9 入力の全残留断片は両経路とも `15b6f81` と B に残ることを照合した。閉じの深さが異なる形や、対応する閉じがない形が含まれる。K2 の許容を広げず、絶対判定の失敗として残した。 |
+| `fuzz-redaction-ao029.ts`（seed 16） | 最終実装で 4,000 入力・絶対判定 2,000 入力。両経路の `fails`・`idemFails`・`passFixedFails`・`slReg`・`baselineLeak`・`absLeak` はすべて 0。初回走査の共有を追加する前に実施した 20,000 入力・絶対判定 10,000 入力でも全項目 0。 |
+| `npm test` | PASS。単体 2,675 件、統合 597 件、PoC ゲート 55 件。 |
 
 ### 未決・対象外（実装前に親が裁定するもの）
 

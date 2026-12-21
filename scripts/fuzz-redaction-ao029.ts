@@ -1,9 +1,10 @@
 /**
  * AO-029（Issue #64）の自己検査のファザー（AO-004 §4.7 の R9・§7 の (7)）。構造化した合成入力（外側の文脈・フラグの形・次の行・改行の種類・単一行化・予算を使い切る前置き）を無作為に作り、
- * `redactText` と返却境界（`redactReturnedText`）の**公開関数の最終出力**を、3 つの比較で検査する。
+ * `redactText` と返却境界（`redactReturnedText`）の**公開関数の最終出力**を、4 つの比較で検査する。
  * (i) 基準 `0478823`（base main。`legacy-redact.ts` は、その写し）に対する秘密値の後退: base が伏せる同じ行の秘密値（`SLQZK`）が、出力に残らない（`slReg`）。
  * (ii) 物理改行または既存の完全な伏せ字を含む入力は、出力が `B`（AO-029 なしの現行。`withoutCliValueGrammar`）と**完全に一致**する（伏せ字を除かない。入力ごと。`fails`）。
  * (iii) 冪等性 `f(f(x)) == f(x)`（`idemFails`）と、公開の 1 回分の関数の固定点 `pass(f(x)) == f(x)`（`passFixedFails`）。
+ * (iv) 現行 B が伏せるカナリアが、同じ経路の出力に残らない（`baselineLeak`、許容なし）。
  * 入力はすべて合成値で、実 LLM・認証・ネットワークは使わない。
  *
  * 比較元は、経路ごとに基準 `0478823` の写し: `redactText` は `legacyRedactText`（`legacy-redact.ts`）、返却境界は `legacyRedactReturnedTracked`（`legacy-returned.ts`。base の返却境界の処理）。
@@ -48,7 +49,7 @@ const PREFIX = '--password=""'.repeat(4000) + ' '; // 単一行の前置き（�
 const SL = ['--api_key SLQZK', '--api_key=SLQZK', 'API_KEY=SLQZK', '--api_key "SLQZK y"', "--api_key 'SLQZK y'", '--api_key SLQZK"x y"z', 'run --password SLQZK', '--token=SLQZK,"a b"'];
 const splitL = (t: string): string[] => t.split(/\r\n|\n|\r/);
 const FLAG = /(?<![-\w])--[A-Za-z]|API_KEY=|password=|token=|"password"/i;
-let aOnly = 0; let passFixedFails = 0; let fails = 0, idemFails = 0, slReg = 0, aSame = 0, aDiff = 0; const samples: string[] = []; const cats = new Map<string, number>();
+let baselineLeak = 0; let aOnly = 0; let passFixedFails = 0; let fails = 0, idemFails = 0, slReg = 0, aSame = 0, aDiff = 0; const samples: string[] = []; const cats = new Map<string, number>();
 for (let i = 0; i < count; i += 1) {
   const ctx = pick(OUTER); const cl = pick(CLOSERS);
   const t0 = r() < 0.5 ? 'CANARY' + token(Math.floor(r() * 6)) : token(1 + Math.floor(r() * 200));
@@ -82,6 +83,11 @@ for (let i = 0; i < count; i += 1) {
     if (nl) { if (a === h) aSame += 1; else aDiff += 1; }
     if (!ok) { fails += 1; const key = `${label} form${fi} ctx=${JSON.stringify(ctx)} eol=${JSON.stringify(eol)}`; cats.set(key, (cats.get(key) ?? 0) + 1); if (samples.length < 10) samples.push(`${label} ${JSON.stringify(text).slice(0, 230)} => ${JSON.stringify(a).slice(0, 170)} | B ${JSON.stringify(h).slice(0, 170)}`); }
     if (!mustBeB && a !== h) aOnly += 1;
+    const fragments = t0.startsWith('CANARY') ? ['CANARY', 'SLQZK'] : ['SLQZK'];
+    if (fragments.some((fragment) => text.includes(fragment) && !h.includes(fragment) && a.includes(fragment))) {
+      baselineLeak += 1;
+      if (samples.length < 14) samples.push(`BASELINELEAK ${label} ${JSON.stringify(text).slice(0, 200)}`);
+    }
     // (iii) 冪等性と、公開の 1 回分の関数の固定点
     if (fn(a) !== a) { idemFails += 1; if (samples.length < 14) samples.push(`IDEM ${label} ${JSON.stringify(text).slice(0, 200)} => ${JSON.stringify(a).slice(0, 120)}`); }
     if (pass(a) !== a) { passFixedFails += 1; if (samples.length < 14) samples.push(`PASSFIX ${label} ${JSON.stringify(text).slice(0, 200)} => ${JSON.stringify(a).slice(0, 120)}`); }
@@ -111,10 +117,10 @@ for (let i = 0; i < Math.floor(count / 2); i += 1) {
     if (out.includes('ABSQZK')) { absLeak += 1; if (absSamples.length < 8) absSamples.push(`${label} ${JSON.stringify(text).slice(0, 200)} => ${JSON.stringify(out).slice(0, 160)}`); }
   }
 }
-console.log(JSON.stringify({ seed, count, fails, idemFails, passFixedFails, slReg, absChecked, absLeak, aSame, aDiff, aOnly }));
+console.log(JSON.stringify({ seed, count, fails, idemFails, passFixedFails, slReg, baselineLeak, absChecked, absLeak, aSame, aDiff, aOnly }));
 const agg = new Map<string, number>(); for (const [k, v] of cats) { const kk = k.replace(/ form\d+/, ''); agg.set(kk, (agg.get(kk) ?? 0) + v); }
 for (const [k, v] of [...agg].sort((x, y) => y[1] - x[1]).slice(0, 10)) console.log(v, k);
 if (process.env.SAMPLES) for (const x of samples) console.log(x);
 if (absSamples.length > 0) for (const x of absSamples) console.log(`ABSLEAK ${x}`);
 
-process.exitCode = fails + idemFails + passFixedFails + slReg + absLeak > 0 ? 1 : 0;
+process.exitCode = fails + idemFails + passFixedFails + slReg + baselineLeak + absLeak > 0 ? 1 : 0;

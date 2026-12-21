@@ -856,19 +856,85 @@ function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange
   return changed ? mergeSecretRanges(merged) : merged;
 }
 
+/**
+ * 各置換の前後で、入力の文字が残る位置を追う。範囲は UTF-16 の座標で、置換の回ごとに
+ * [開始, 終了, 置換後の長さ] を昇順で記録する。引用符付きのマーカーも置換後のラベルとして扱う。
+ */
+class RedactionTrace {
+  usedCli = false;
+  private readonly edits: number[][] = [];
+  private current: number[] | undefined;
+
+  startBatch(): void {
+    this.current = undefined;
+  }
+
+  replace(start: number, end: number, length: number): void {
+    if (this.current === undefined) {
+      this.current = [];
+      this.edits.push(this.current);
+    }
+    this.current.push(start, end, length);
+  }
+
+  /** [現在の開始, 原文の開始, 長さ] の列を、置換の各回と順に突き合わせる。 */
+  survivors(length: number): number[] {
+    let spans = [0, 0, length];
+    for (const edits of this.edits) {
+      const next: number[] = [];
+      let edit = 0;
+      let shift = 0;
+      for (let i = 0; i < spans.length; i += 3) {
+        const start = spans[i]!;
+        const end = start + spans[i + 2]!;
+        let pos = start;
+        while (edit < edits.length && edits[edit]! < end) {
+          const from = edits[edit]!;
+          const to = edits[edit + 1]!;
+          if (from > pos) next.push(pos + shift, spans[i + 1]! + pos - start, from - pos);
+          pos = Math.max(pos, to);
+          if (to > end) break;
+          shift += edits[edit + 2]! - (to - from);
+          edit += 3;
+        }
+        if (pos < end) next.push(pos + shift, spans[i + 1]! + pos - start, end - pos);
+      }
+      spans = next;
+    }
+    return spans;
+  }
+}
+
+/** 候補に残る原文の文字が、すべて B にも残っているか。 */
+function preservesBaseline(candidate: readonly number[], baseline: readonly number[]): boolean {
+  let b = 0;
+  for (let c = 0; c < candidate.length; c += 3) {
+    let pos = candidate[c + 1]!;
+    const end = pos + candidate[c + 2]!;
+    while (pos < end) {
+      while (b < baseline.length && baseline[b + 1]! + baseline[b + 2]! <= pos) b += 3;
+      if (b === baseline.length || baseline[b + 1]! > pos) return false;
+      pos = baseline[b + 1]! + baseline[b + 2]!;
+    }
+  }
+  return true;
+}
+
 /** 統合した範囲を一括で置換する。 */
-function applySecretRanges(text: string, ranges: SecretRange[]): string {
-  return applyMergedRanges(text, mergeSecretRanges(ranges));
+function applySecretRanges(text: string, ranges: SecretRange[], trace?: RedactionTrace): string {
+  return applyMergedRanges(text, mergeSecretRanges(ranges), trace);
 }
 
 /** `mergeSecretRanges` が統合した範囲（開始位置の昇順・重ならない）を一括で置換する。 */
-function applyMergedRanges(text: string, mergedRanges: SecretRange[]): string {
+function applyMergedRanges(text: string, mergedRanges: SecretRange[], trace?: RedactionTrace): string {
   const merged = absorbExistingMarkers(text, mergedRanges);
   if (merged.length === 0) return text;
   let out = '';
   let cursor = 0;
+  trace?.startBatch();
   for (const range of merged) {
     const label = range.kind === 'mask' ? maskValue(text.slice(range.start, range.end)) : RANGE_LABELS[range.kind];
+    trace?.replace(range.start, range.end, label.length);
     out += text.slice(cursor, range.start) + label;
     cursor = range.end;
   }
@@ -2315,7 +2381,9 @@ export function withoutCliValueGrammar<T>(run: () => T): T {
  * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
  * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
  */
-function collectAoRanges(text: string, facts: QuoteFacts = quoteFactsOf(text)): SecretRange[] {
+function collectAoRanges(text: string, facts: QuoteFacts = quoteFactsOf(text), trace?: RedactionTrace, baseRanges: readonly LegacyTrackedRange[] = [], firstBase?: FirstBasePass): SecretRange[] {
+  const sharedAo = firstBase?.aoBeforeCli;
+  if (!cliValueApplies && sharedAo !== undefined) return finishAoRanges(text, sharedAo.slice());
   const ranges: SecretRange[] = [];
   // base main と同じコードの規則（URL 認証情報・ヘッダー行・既知のトークン〔JWT を除く〕・メールアドレス・識別子）は、`legacy-redact.ts` の範囲に常に含まれるので、ここでは集めない（二重に走査しない）
   const reader = createWordReader(text, facts);
@@ -2328,10 +2396,36 @@ function collectAoRanges(text: string, facts: QuoteFacts = quoteFactsOf(text)): 
   // コマンドライン引数（`--key value`）の値の読み（AO-029、#64）。適用条件（入力全体が物理改行なし・既存の伏せ字なし）を満たすときだけ、同じ物理行の範囲を足す。
   // 満たさない入力は、base main と同じ（`legacy-redact.ts` の範囲に含まれる）。`--key=value` は、秘密キーの `=` 代入として読む
   if (hasColon || text.includes('=')) collectKeyValueRanges(text, ranges, reader);
-  if (cliValueApplies && !wordJudgeActive) for (const [a, b, origin] of collectCliValueRanges(text, CLI_VALUE_DEPS)) pushRange(ranges, text, a, b, false, { origin });
+  if (cliValueApplies && !wordJudgeActive) {
+    const beforeCli = ranges.length;
+    // 閉じ引用符や条件付き範囲の成立に影響しないとき、同じ種別以上の base の範囲に収まる
+    // CLI 範囲を足しても、統合結果は変わらない。base 範囲を前に進めるだけで探せるものを省く。
+    const canSkipCovered = conditional.length === 0 && !ranges.some((range) => range.closer !== undefined);
+    let cover = 0;
+    let previousCli: SecretRange | undefined;
+    for (const [a, b, origin] of collectCliValueRanges(text, CLI_VALUE_DEPS)) {
+      if (canSkipCovered) {
+        if (previousCli !== undefined && previousCli.start <= a && previousCli.end >= b) continue;
+        while (cover < baseRanges.length && baseRanges[cover]!.end < b) cover += 1;
+        const range = baseRanges[cover];
+        if (range !== undefined && range.start <= a && (range.kind === 'mask' || range.kind === 'plain')) continue;
+      }
+      const count = ranges.length;
+      pushRange(ranges, text, a, b, false, { origin });
+      if (ranges.length > count) previousCli = ranges[count];
+    }
+    if (ranges.length !== beforeCli) {
+      if (trace !== undefined) trace.usedCli = true;
+      if (canSkipCovered && firstBase !== undefined) firstBase.aoBeforeCli = ranges.slice(0, beforeCli);
+    }
+  }
+  return finishAoRanges(text, ranges, { conditional, facts, reader });
+}
+
+function finishAoRanges(text: string, ranges: SecretRange[], context?: { conditional: ConditionalRange[]; facts: QuoteFacts; reader: WordReader }): SecretRange[] {
   // 既知のトークンは JWT（ヘッダーの JSON 空白を AO-027 で足した）だけ。ほかの形式は base の範囲に含まれる
   if (JWT_WHITESPACE_PREFIX.test(text)) collectWhitespaceJwtRanges(text, ranges);
-  const settled = settleRanges(text, ranges, conditional, facts, reader);
+  const settled = context === undefined ? ranges : settleRanges(text, ranges, context.conditional, context.facts, context.reader);
   collectHomeRanges(text, settled);
   return settled;
 }
@@ -2344,8 +2438,8 @@ export function countAoRangesOutsideOriginLine(text: string): number {
   return clipRangesToLineEnd(text, collectAoRanges(text));
 }
 
-function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, baseRanges: readonly LegacyTrackedRange[] = [], facts?: QuoteFacts): string {
-  const settled = collectAoRanges(text, facts);
+function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, baseRanges: readonly LegacyTrackedRange[] = [], facts?: QuoteFacts, trace?: RedactionTrace, firstBase?: FirstBasePass): string {
+  const settled = collectAoRanges(text, facts, trace, baseRanges, firstBase);
   // AO-027 の範囲は、その値の行末（改行の手前）を越えない（独立レビュー R10 の親の裁定）。行をまたぐ値は、和集合に含まれる base の範囲だけが扱う（AO-027 が次の行を初回から取り込まない）
   clipRangesToLineEnd(text, settled);
   // base main が（固定点の反復を含めて）伏せる範囲（入力の座標）を、常に含める（`redactComposed`）
@@ -2368,9 +2462,9 @@ function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, ba
       added = true;
     }
     // 語を 1 つも足さなかったなら、統合した範囲はそのまま使える（同じ範囲の統合をやり直さない）
-    if (!added) return applyMergedRanges(text, merged);
+    if (!added) return applyMergedRanges(text, merged, trace);
   }
-  return applySecretRanges(text, settled);
+  return applySecretRanges(text, settled, trace);
 }
 
 /** base の処理（固定点まで反復する）を、置換した範囲を入力の座標で記録しながら行う関数（`legacyRedactTracked` / `legacyRedactReturnedTracked`）。 */
@@ -2385,17 +2479,32 @@ export type SharedFactsBaseTracker = (text: string, facts: QuoteFacts) => { outp
 /** 固定点に達するまで 1 回分の処理を、結果を変える適用で繰り返す回数の上限（実際の入力では 2〜3 回で収束する。上限は無限ループの保険）。 */
 const MAX_REDACTION_PASSES = 8;
 
+/** 同じ原文を読む候補と B の初回で、引用符の位置と legacy の範囲を共有する。 */
+type FirstBasePass = {
+  input: string;
+  prepared?: { facts: QuoteFacts; tracked: ReturnType<SharedFactsBaseTracker> };
+  /** 閉じ引用符も条件付き範囲もないときの、CLI 範囲を加える前の AO-027 の範囲。 */
+  aoBeforeCli?: SecretRange[];
+};
+
 /**
  * AO-027 の規則による 1 回分の伏せ字化。`baseRanges` は、base の処理が（固定点の反復を含めて）伏せる範囲（`text` の座標）で、AO-027 の範囲と**統合してから**一括で置換する。
  */
-function composedPass(text: string, base: SharedFactsBaseTracker | undefined, baseKnownFixed: string | undefined, collectExtra: ExtraRangeCollector | undefined): { next: string; baseOutput: string | undefined } {
-  const withoutPem = text.replace(PEM_BLOCK, '[REDACTED:PRIVATE_KEY]');
+function composedPass(text: string, base: SharedFactsBaseTracker | undefined, baseKnownFixed: string | undefined, collectExtra: ExtraRangeCollector | undefined, trace?: RedactionTrace, firstBase?: FirstBasePass): { next: string; baseOutput: string | undefined } {
+  const pemMarker = '[REDACTED:PRIVATE_KEY]';
+  trace?.startBatch();
+  const withoutPem = trace === undefined ? text.replace(PEM_BLOCK, pemMarker) : text.replace(PEM_BLOCK, (match: string, start: number) => {
+    trace.replace(start, start + match.length, pemMarker.length);
+    return pemMarker;
+  });
+  const shared = firstBase?.input === text ? firstBase : undefined;
   // `withoutPem` が base の固定点そのもの（前の回の base の出力）なら、base は何も変えないので、再び実行しない
-  if (base === undefined || withoutPem === baseKnownFixed) return { next: redactSecretRanges(withoutPem, collectExtra), baseOutput: baseKnownFixed };
+  if (base === undefined || withoutPem === baseKnownFixed) return { next: redactSecretRanges(withoutPem, collectExtra, [], undefined, trace, shared), baseOutput: baseKnownFixed };
   // 引用符の位置の事実は、base の規則と AO-027 の規則で同じ入力に 1 回だけ求める
-  const facts = quoteFactsOf(withoutPem);
-  const tracked = base(withoutPem, facts);
-  return { next: redactSecretRanges(withoutPem, collectExtra, tracked.ranges, facts), baseOutput: tracked.output };
+  const facts = shared?.prepared?.facts ?? quoteFactsOf(withoutPem);
+  const tracked = shared?.prepared?.tracked ?? base(withoutPem, facts);
+  if (shared !== undefined && shared.prepared === undefined) shared.prepared = { facts, tracked };
+  return { next: redactSecretRanges(withoutPem, collectExtra, tracked.ranges, facts, trace, shared), baseOutput: tracked.output };
 }
 
 /**
@@ -2413,17 +2522,36 @@ export function redactComposed(text: string, base: BaseTracker, collectExtra?: E
 
 /** `redactComposed` の本体。base の処理に、同じ入力の引用符の位置の事実を渡す（内部用。`redactText` と返却境界の処理が使う）。 */
 export function redactComposedShared(text: string, base: SharedFactsBaseTracker | undefined, collectExtra?: ExtraRangeCollector, maxPasses: number = MAX_REDACTION_PASSES): string {
-  return withCliValueCondition(text, () => redactComposedFixedPoint(text, base, collectExtra, maxPasses));
+  return withCliValueCondition(text, () => {
+    // 置換のマーカーにハイフンはなく、ハイフンのない入力で CLI のフラグが新たに現れることはない。
+    if (!cliValueApplies || !text.includes('-')) return redactComposedFixedPoint(text, base, collectExtra, maxPasses);
+    const candidate = new RedactionTrace();
+    const firstBase: FirstBasePass = { input: text };
+    const output = redactComposedFixedPoint(text, base, collectExtra, maxPasses, candidate, firstBase);
+    if (!candidate.usedCli || output === REDACTED) return output;
+
+    // AO-029 の置換により後続パスの認証スキームやキーの文脈が変わる。両方を収束させ、
+    // B が伏せた元の位置が一つでも候補に残る場合は、B の出力を使う。
+    const baseline = new RedactionTrace();
+    const fallback = withoutCliValueGrammar(() => withCliValueCondition(text, () =>
+      redactComposedFixedPoint(text, base, collectExtra, maxPasses, baseline, firstBase)));
+    if (fallback === text || preservesBaseline(candidate.survivors(text.length), baseline.survivors(text.length))) return output;
+    return fallback;
+  });
 }
 
-function redactComposedFixedPoint(text: string, base: SharedFactsBaseTracker | undefined, collectExtra: ExtraRangeCollector | undefined, maxPasses: number): string {
+function redactComposedFixedPoint(text: string, base: SharedFactsBaseTracker | undefined, collectExtra: ExtraRangeCollector | undefined, maxPasses: number, trace?: RedactionTrace, firstBase?: FirstBasePass): string {
   let current = text;
   let baseOutput: string | undefined;
   for (let changes = 0; ; changes += 1) {
-    const pass = composedPass(current, base, baseOutput, collectExtra);
+    const pass = composedPass(current, base, baseOutput, collectExtra, trace, changes === 0 ? firstBase : undefined);
     baseOutput = pass.baseOutput;
     if (pass.next === current) return current;
-    if (changes >= maxPasses) return REDACTED;
+    if (changes >= maxPasses) {
+      trace?.startBatch();
+      trace?.replace(0, pass.next.length, REDACTED.length);
+      return REDACTED;
+    }
     current = pass.next;
   }
 }

@@ -30,29 +30,25 @@ export function isKnownCliMiss(input: string, fragment: string): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * 既知の取りこぼし K2 の判定。**構造の定義**（機械的に判定する。入力と残留断片の個別の組は、`known-cli-miss.test.ts` が dispatch.md の裁定済みの表で確かめる）:
- * 秘密キーの名前に見えるフラグ（`--name=`・`--name `）の前の同じ行に開き引用符があり（直前の隣接する引用符、または同じ行の先頭側の引用符。直前の 4 つまで）、
- * フラグより後ろの同じ行に、引用符（`"` または `'`。バックスラッシュの個数・種類を問わない）が現れ、残留断片が、**その最初の引用符より後ろ**にある。
- * 開きの閉じ引用符と、値の中の引用符・値を囲む引用符が、構文として区別できないために起こる（K2 の理由）。
- * 最初の引用符より前に残った断片（値そのもの）、開き引用符のない入力、フラグの後ろに引用符がない入力は、K2 ではない（失敗にする）。
+ * K2 は、フラグを開いた引用符と同じ形の閉じが値の中に当たり、その後ろに残る断片。
+ * 引用符の種類とバックスラッシュの深さを合わせる。別のフラグの値は照合範囲に含めない。
  */
 export function isKnownCliMissK2(input: string, fragment: string): boolean {
-  if (fragment === '') return false;
-  const fragmentAt: number[] = [];
-  for (let at = input.indexOf(fragment); at !== -1; at = input.indexOf(fragment, at + 1)) fragmentAt.push(at);
-  if (fragmentAt.length === 0) return false;
-  for (const m of input.matchAll(/(?<![A-Za-z0-9_-])--?[A-Za-z][A-Za-z0-9_.-]*[=\s]/g)) {
-    const head = m.index!;
-    const lineStart = Math.max(input.lastIndexOf('\n', head), input.lastIndexOf('\r', head)) + 1;
-    let hasOpener = false;
-    for (let k = head - 1; k >= lineStart; k -= 1) if (input[k] === '"' || input[k] === "'") { hasOpener = true; break; }
-    if (!hasOpener) continue;
-    let firstQuote = -1;
-    for (let k = head + m[0].length; k < input.length; k += 1) {
-      if (input[k] === '\n' || input[k] === '\r') break;
-      if (input[k] === '"' || input[k] === "'") { firstQuote = k; break; }
+  if (fragment === '' || /[\r\n]/.test(input)) return false;
+  const flag = /(?<quote>\\*["'])--?(?:password|api_key|access[.-]token|token|secret|client-secret)(?:=|[ \t])/gi;
+  for (const head of input.matchAll(flag)) {
+    const opening = head.groups!.quote!;
+    const afterHead = head.index + head[0].length;
+    const tail = input.slice(afterHead);
+    const nextFlag = tail.search(/(?<![\w-])--?[A-Za-z][\w.-]*[=\s]/);
+    const value = nextFlag === -1 ? tail : tail.slice(0, nextFlag);
+    const quotes = value.matchAll(/\\*["']/g);
+    for (const quote of quotes) {
+      if (quote[0] !== opening) continue;
+      const remainder = value.slice(quote.index + opening.length);
+      if (/["']/.test(remainder) && remainder.includes(fragment) && !value.slice(0, quote.index).includes(fragment)) return true;
+      break;
     }
-    if (firstQuote !== -1 && fragmentAt.some((at) => at > firstQuote)) return true;
   }
   return false;
 }

@@ -394,14 +394,30 @@ describe('AO-029: JSON エスケープ空白・AO-027 の空白の扱い（K17�
   });
 });
 
-describe('AO-029: K2 の補足（独立再レビュー R15）。閉じが値の中の引用符に当たる形は、残留を固定する', () => {
+describe('AO-029: 現行 B が伏せる範囲を維持する（R16）', () => {
   const input = `${B}"--password=''${B}"b CANARY"`;
-  it('`\\"--password=\'\'\\"b CANARY"`: AO-029 は値を `\'\'\\"b` までとし、` CANARY"` を残す（K2。`B` は行末まで伏せる）', () => {
-    assert.equal(redactText(input), `${B}"--password=[REDACTED] CANARY"`);
-    assert.equal(redactReturnedText(input), '[REDACTED] CANARY"', '返却境界は、語全体を置き換える。` CANARY"` が残る');
-    assert.equal(baselineText(input), `${B}"--password=[REDACTED]`, 'B は行末まで伏せる（既知。AO-029 の範囲が付くと、対のない引用符の延長の対象から外れる）');
+  it('K2 の補足では redactText は行末まで伏せ、返却境界は B と同じ断片が残る', () => {
+    assert.equal(baselineText(input), `${B}"--password=[REDACTED]`);
+    assert.equal(baselineReturned(input), '[REDACTED] CANARY"');
+    assert.equal(redactText(input), baselineText(input));
+    assert.equal(redactReturnedText(input), baselineReturned(input));
     assert.ok(collectCliValueRanges(input, DEPS).length > 0);
   });
+
+  it('CLI 値の置換が Bearer の先頭を消費する場合も、B の後続パスが伏せる値を両経路で伏せる', () => {
+    const text = `'--password='a" b' Bearer abc"one CANARY"`;
+    assert.equal(baselineText(text), `'--password='[REDACTED]' Bearer [REDACTED]`);
+    assert.equal(baselineReturned(text), `'[REDACTED]' Bearer [REDACTED]`);
+    assert.equal(redactText(text), baselineText(text));
+    assert.equal(redactReturnedText(text), baselineReturned(text));
+  });
+
+  it('秘密値と同じ文字列が別の位置にあるときは、元の位置ごとに判定する', () => {
+    const text = `CANARY '--password='a" b' Bearer abc"one CANARY"`;
+    assert.equal(redactText(text), `CANARY '--password='[REDACTED]' Bearer [REDACTED]`);
+    assert.equal(redactReturnedText(text), `CANARY '[REDACTED]' Bearer [REDACTED]`);
+  });
+
   it('開き引用符がない形（値の中の引用符があっても）は、残らない', () => {
     assert.ok(!redactText(`--password=abc CANARY`).includes('abc'));
     assert.ok(!redactText(`--password=''${B}"b CANARY"`).includes('CANARY'), '開き引用符がなければ、行末まで伏せる（K2 ではない）');

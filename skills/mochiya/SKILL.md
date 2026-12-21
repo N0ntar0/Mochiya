@@ -187,7 +187,7 @@ disable-model-invocation: true
 
 - **依頼文に含める**: 下の「止める指摘」の定義、今が何回目か、2 回目以降は**修正差分だけ**が対象であること。指摘ごとに `severity`（HIGH / MEDIUM / LOW）・`subject`（`product` / `verification` = テストや検査ツール / `documentation`）・`impact`・`preExisting`（変更前からあるか）を付けてもらう。「反例を探し続けて」のような終わりのない頼み方をしない。
 - **止める指摘**: 製品コードの `regression`（後退）・`safety-violation`（秘密値の漏れ、認証・課金・承認の迂回）・`data-corruption`・`acceptance-unmet` と、`ci-failure` だけ。レビュアーの Go / No-Go の表記ではなく、この分類で決める。
-- **記録だけの指摘**: 検査ツール・文書への指摘、変更前からある問題（受入条件の未達を除く）、LOW、`impact: other`。Issue か PR に残し、これを理由に修正と再レビューを繰り返さない。変更前からある `safety-violation` は止めないが、必ずユーザーに報告する。
+- **記録だけの指摘**: 検査ツール・文書への指摘、変更前からある問題（受入条件の未達を除く）、LOW、`impact: other`。ただし `ci-failure` は、対象・重大度・既存かどうかを問わず必ず止める。Issue か PR に残し、これを理由に修正と再レビューを繰り返さない。変更前からある `safety-violation` は止めないが、必ずユーザーに報告する。
 - **分類は親が確かめる**: 止める指摘は再現してから直す。止めたくないために分類を下げない。HIGH なのに `other` のものは分類を見直す。
 - **回数の上限**: 変更（PR）単位で通算 `review.maxRounds` 回（既定 2 = 初回 + 修正差分の再レビュー）。レビュアー・モデル・スレッドを替えても数え直さない。上限でも止める指摘が残れば、**再レビューせず**、残った指摘・範囲を縮める案・中止する案を示してユーザーに決めてもらう。
 - **判定**: Mochiya MCP があれば、レビューのたびに `assess_review`（`round` と分類した指摘）を呼び、`accept` / `fix-and-rereview` / `escalate` に従う。無ければ上の規則で同じ判定をする。

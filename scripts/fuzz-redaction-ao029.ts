@@ -15,19 +15,31 @@
  */
 import { redactText as legacyRedactText } from '../src/core/redaction/legacy-redact.ts';
 import { legacyRedactReturnedTracked } from '../src/core/redaction/legacy-returned.ts';
+import { improvementFailures, improvementPairs } from './lib/cli-improvements.ts';
 import { positiveIntArg, requireWellFormedOptions } from './lib/cli-args.ts';
 import { redactText, redactTextPass, withoutCliValueGrammar } from '../src/core/redaction/redact.ts';
 import { redactReturnedText, redactReturnedTextPass } from '../src/core/orchestrator/dag-runner.ts';
 function rng(seed: number) { let a = seed >>> 0; return () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 requireWellFormedOptions(['--seed', '--count']);
-// `--self-check`（独立再レビュー R17）: 絶対判定（カナリア `ABSQZK` が出力に残らない）の検査が、入力をそのまま返す模擬の実装で、漏れを検出する。実装そのものでは検出しない
+// `--self-check`（独立再レビュー R17・R18）: (1) 絶対判定（カナリア `ABSQZK` が出力に残らない）の検査が、入力をそのまま返す模擬の実装で漏れを検出し、実装そのものでは検出しない。
+// (2) 改善の維持: 固定した入力の集合（`lib/cli-improvements.ts`）で、実装は改善を保ち、B を返す関数と入力をそのまま返す関数は必ず失敗する。アサーションの数は、実行した数を数える
 if (process.argv.includes('--self-check')) {
+  let asserted = 0;
+  const check = (condition: boolean, message: string): void => {
+    asserted += 1;
+    if (!condition) { console.error(`自己検査の失敗: ${message}`); process.exit(1); }
+  };
   const identity = (text: string): string => text;
   for (const input of ['run --password ABSQZK KEEP', '["--api_key", "ABSQZK"]', 'run --token="one ABSQZK two" KEEP', `{"cmd":"run --password one${'\\'}\\ ABSQZK"}`]) {
-    if (!identity(input).includes('ABSQZK')) { console.error('自己検査: 模擬の実装で漏れを検出できない', input); process.exit(1); }
-    for (const fn of [redactText, redactReturnedText]) if (fn(input).includes('ABSQZK')) { console.error('自己検査: 実装が漏らす', input); process.exit(1); }
+    check(identity(input).includes('ABSQZK'), `模擬の実装で漏れを検出できない: ${input}`);
+    for (const fn of [redactText, redactReturnedText]) check(!fn(input).includes('ABSQZK'), `実装が漏らす: ${input}`);
   }
-  console.log('self-check PASS (12 assertions)');
+  const pairs = improvementPairs();
+  check(pairs > 0, '改善を固定した入力の集合が空');
+  check(improvementFailures(redactText, redactReturnedText).length === 0, '実装が、固定した改善を保たない');
+  check(improvementFailures((t) => withoutCliValueGrammar(() => redactText(t)), (t) => withoutCliValueGrammar(() => redactReturnedText(t))).length === pairs, 'B を返す関数が、固定した改善のすべてで失敗しない');
+  check(improvementFailures(identity, identity).length === pairs, '入力をそのまま返す関数が、固定した改善のすべてで失敗しない');
+  console.log(`self-check PASS (${asserted} assertions, 改善 ${pairs} 組)`);
   process.exit(0);
 }
 const seed = positiveIntArg('--seed', 1), count = positiveIntArg('--count', 20000); const r = rng(seed);

@@ -32,7 +32,9 @@ describe('AO-028 R5-L2: スクリプトの引数の検査', () => {
     for (const script of ['fuzz-redaction-vs-main.ts', 'fuzz-redaction-ao029.ts']) {
       const result = run(script, ['--self-check']);
       assert.equal(result.status, 0, `${script}: ${result.stdout}${result.stderr}`);
-      assert.match(result.stdout, /self-check PASS/);
+      assert.match(result.stdout, /self-check PASS \(\d+ assertions, 改善 \d+ 組\)/);
+      // 表示する数が、実行したアサーションの数（固定の文字列ではない）であること: 17 件ではなく、改善の維持の検査（B・入力そのままを返す関数の失敗）を含む
+      assert.ok(Number(/PASS \((\d+) assertions/.exec(result.stdout)![1]) >= 16, result.stdout);
     }
   });
 

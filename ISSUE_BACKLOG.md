@@ -1,7 +1,7 @@
 # Mochiya | GitHub Issue 索引・ロードマップ
 
 > **仕様正本は [GitHub Issues](https://github.com/N0ntar0/Mochiya/issues) です。**
-> 本ファイルは、論理 ID（`AO-001`〜`AO-029`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
+> 本ファイルは、論理 ID（`AO-001`〜`AO-030`）と GitHub Issue 番号の対応、依存関係、全体ロードマップを管理する**索引**です。要求仕様・実装範囲・受入条件の正本は各 GitHub Issue を参照してください（同一仕様を複数箇所で独立管理しません）。
 
 ## ドキュメントの役割分担
 
@@ -15,7 +15,7 @@
 
 ---
 
-## Issue 一覧（AO-001〜AO-029）
+## Issue 一覧（AO-001〜AO-030）
 
 | 論理 ID | GitHub Issue | Milestone | 状態 | 依存 | 主な関連文書 |
 |---|---|---|---|---|---|
@@ -48,6 +48,7 @@
 | **AO-027** | [#61 redactText：値の文法の取りこぼし（引用の連結・シェルのエスケープ・多重 JSON・CLI と Unicode 空白）](https://github.com/N0ntar0/Mochiya/issues/61) | Phase 3 - Autonomous Execution | Closed（コマンドライン引数の値の文法は AO-029 / #64 へ切り出した） | #59（関連・PR #60 の独立レビュー R3-3 / R3-4 / R3-5 / R4〜R8 由来。main にもある取りこぼし）。値の文法を [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md) に明文化し、引用の連結・シェルのエスケープ・多重 JSON・CLI の語・Unicode 空白・JWT 空白・短い Bearer・引用値の内側の語・Windows の空白入りユーザー名を実装。記録は [dispatch.md の AO-027 節](docs/research/dispatch.md) | [redact.ts](src/core/redaction/redact.ts), [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md) |
 | **AO-028** | [#62 伏せ字処理の性能（秘密キーの代入が密な入力の倍率・返却境界の接尾辞検査）](https://github.com/N0ntar0/Mochiya/issues/62) | Phase 3 - Autonomous Execution | Closed | #59（関連・PR #60 の独立レビュー R8-1 / R8-2 由来）, #61（関連） | [redact.ts](src/core/redaction/redact.ts), [dag-runner.ts](src/core/orchestrator/dag-runner.ts), [AO-004 §4.7](docs/specs/AO-004-task-analysis-and-modes.md) |
 | **AO-029** | [#64 redactText：コマンドライン引数の値のシェル文法（引用区画の内外・引用連結・複数行の引用）](https://github.com/N0ntar0/Mochiya/issues/64) | Phase 3 - Autonomous Execution | Open（実装 PR 作成済み・独立レビュー待ち。**範囲は同じ物理行に縮小**: 適用は、入力全体が物理改行なし・既存の完全な伏せ字なしのときだけ。次の物理行への継続と次の行の argv は、将来の Issue の候補） | #61（関連・AO-027 の独立レビュー R2〜R5 で、同じ引用符が「外側の区画の閉じ」とも「シェルの引用の開き」とも読める曖昧さに起因する指摘が収束しなかったため、親の裁定で切り出し。AO-027 はコマンドライン引数の読みを base main と同じに戻した） | [redact.ts](src/core/redaction/redact.ts), [AO-004 §4.7（AO-029 の節）](docs/specs/AO-004-task-analysis-and-modes.md), [dispatch.md の AO-029 節](docs/research/dispatch.md) |
+| **AO-030** | [#72 JSON エスケープされた空白（\t・\f・　 等）を CLI 値の区切りとして読む](https://github.com/N0ntar0/Mochiya/issues/72) | Phase 3 - Autonomous Execution | Open（AO-029 / PR #71 の独立再レビュー R15 の裁定で切り出し。AO-029 の既知の取りこぼし K17。**AO-029 による後退ではなく、main の出力 B から残っている**） | #64（関連・AO-029）。区切りと値の両方に読める形（`--api_key \foo`・`\f`）の裁定が必要で、区切りとして読むと値が残る・無関係な引数を伏せる後退になる（7a9e48b で発生し、9b92d6c の挙動に戻した） | [AO-004 §5 の K17](docs/specs/AO-004-task-analysis-and-modes.md), [cli-value.ts](src/core/redaction/cli-value.ts) |
 
 ---
 
@@ -67,7 +68,7 @@ Phase 1 (Closed): #4 [AO-004] / #5 [AO-005] → #6 [AO-006] (Skill MVP 実用開
 Phase 2A (Closed): #7 [AO-007] (Controller Core・永続化・状態管理 + CI / AGENTS.md)
 Phase 2B (Closed): #8 [AO-008] (Quota Manager・Model Router・原子予約)
 Phase 2C (Closed): #9 [AO-009] (MCP・CLI・T3 Adapter)
-Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正・Closed) / #35 [AO-021] (Closed) / #37 [AO-022] (Closed) / #38 [AO-023] (Closed) / #41 [AO-024] (Closed) / #57 [AO-025] (完遂ポリシー・Closed) / #59 [AO-026] (redactText の埋め込みトークン検出・Closed) → #61 [AO-027] (redactText の値の文法・Closed) / #62 [AO-028] (伏せ字処理の性能・Closed) → #64 [AO-029] (コマンドライン引数の値の文法) / #11 [AO-011] (任意 Workflows)
+Phase 3:          #10 [AO-010] (自律実行・worktree・品質ゲート・Closed) → #22 [AO-016] (実行時構成の実接続・明示 opt-in・Closed) → #26 [AO-017] (Codex 実機互換・Closed) / #27 [AO-018] (Closed) / #28 [AO-019] (Closed) / #32 [AO-020] (replan_task 修正・Closed) / #35 [AO-021] (Closed) / #37 [AO-022] (Closed) / #38 [AO-023] (Closed) / #41 [AO-024] (Closed) / #57 [AO-025] (完遂ポリシー・Closed) / #59 [AO-026] (redactText の埋め込みトークン検出・Closed) → #61 [AO-027] (redactText の値の文法・Closed) / #62 [AO-028] (伏せ字処理の性能・Closed) → #64 [AO-029] (コマンドライン引数の値の文法) → #72 [AO-030] (JSON エスケープ空白の区切り。K17) / #11 [AO-011] (任意 Workflows)
 Phase 4:          #12 [AO-012] (実績統計・#22 の実データを利用・Closed) → #13 [AO-013] (任意自動最適化・仕様のみ Closed)
 Phase 5:          #14 [AO-014] (インストール・汎用化・Closed) → #15 [AO-015]（Public化準備・Closed）
 ```

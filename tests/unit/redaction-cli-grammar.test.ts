@@ -357,26 +357,53 @@ describe('AO-029: 引用符の表は、引用符の種類ごとに独立して�
   });
 });
 
-describe('AO-029: JSON エスケープされた AO-027 の空白（`\\f`・`\\u000b`・`\\u00a0` など）も、フラグと値の区切り・頭の直前の区切りになる（R14 の差分ファジングで発見）', () => {
-  const ESCAPES = [`${B}f`, `${B}u000b`, `${B}u000c`, `${B}u00a0`, `${B}u2003`, `${B}u3000`, `${B}ufeff`, `${B}u0085`, `${B}u200b`, `${B}u2060`, `${B}${B}f`, `${B}${B}${B}${B}u000b`];
-  for (const esc of ESCAPES) {
-    it(`区切り ${JSON.stringify(esc)}: 値を伏せる（両経路）`, () => {
-      const text = `run --api_key${esc}CANARY KEEP`;
-      const picked = collectCliValueRanges(text, DEPS).map(([a, b]) => text.slice(a, b));
-      assert.deepEqual(picked, ['CANARY']);
-      assert.ok(!redactText(text).includes('CANARY'), redactText(text));
-      assert.ok(!redactReturnedText(text).includes('CANARY'), redactReturnedText(text));
-    });
-    it(`頭の直前の区切り ${JSON.stringify(esc)}: 頭として読む`, () => {
-      const text = `x${esc}--api_key CANARY KEEP`;
-      const picked = collectCliValueRanges(text, DEPS).map(([a, b]) => text.slice(a, b));
-      assert.deepEqual(picked, ['CANARY']);
-    });
+describe('AO-029: JSON エスケープ空白・AO-027 の空白の扱い（K17。#72〔AO-030〕に引き継ぐ。独立再レビュー R15 の裁定）', () => {
+  const wrap = (text: string, depth: number): string => { let x = text; for (let k = 0; k < depth; k += 1) x = JSON.stringify(x).slice(1, -1); return x; };
+  // 値の位置のバックスラッシュ + `f`・Unicode 空白は、7a9e48b（R14 の修正）で「区切り」として読んで後退した。9b92d6c の挙動（値の語として伏せる）に戻した
+  const PINS: Array<[string, string]> = [
+    [`--api_key ${B}foo KEEP`, '--api_key [REDACTED] KEEP'],
+    [`--api_key ${B}f KEEP`, '--api_key [REDACTED] KEEP'],
+    [`--api_key ${B}u000b KEEP`, '--api_key [REDACTED] KEEP'],
+    [`--api_key ${B}u3000x KEEP`, '--api_key [REDACTED] KEEP'],
+    ['--api_key \u3000x KEEP', '--api_key \u3000[REDACTED] KEEP'], // 実際の全角空白は、区切りとして読み飛ばす（空白は残る）
+  ];
+  for (const [input, expected] of PINS) {
+    for (let depth = 0; depth <= 2; depth += 1) {
+      it(`${JSON.stringify(input)}（JSON の包み ${depth} 段）は、値として伏せる（9b92d6c と同じ）`, () => {
+        const text = depth === 0 ? input : `{"cmd":"${wrap(input, depth)}"}`;
+        const want = depth === 0 ? expected : `{"cmd":"${expected}"}`;
+        assert.equal(redactText(text), want);
+        assert.equal(redactReturnedText(text), want);
+      });
+    }
   }
-  it('区切りでない文字（`\\q`・桁の足りない `\\u00a`・AO-027 の空白でない `\\u0041`）は、区切りにしない', () => {
+  it('`--api_key` + 全角空白だけ（値がない）は、AO-029 は範囲を作らない（9b92d6c と同じ）', () => {
+    assert.deepEqual(collectCliValueRanges('--api_key \u3000', DEPS), []);
+  });
+  it('区切りにしない文字（`\\q`・桁の足りない `\\u00a`・AO-027 の空白でない `\\u0041`）は、値の語として読む', () => {
     for (const esc of [`${B}q`, `${B}u00a`, `${B}u0041`]) {
       const text = `run --api_key${esc}CANARY KEEP`;
       assert.deepEqual(collectCliValueRanges(text, DEPS), [], JSON.stringify(esc));
     }
+  });
+  it('K17（#72 の対象）: JSON エスケープされた AO-027 の空白が、フラグと値の区切りの形は、値が残る（現行の取りこぼし。残留を固定し、後退・改善を検知する）', () => {
+    for (const esc of [`${B}f`, `${B}u000b`, `${B}u00a0`, `${B}u3000`]) {
+      const text = `run --api_key${esc}CANARY KEEP`;
+      assert.ok(redactText(text).includes('CANARY'), `K17 が解消した（#72 の仕様・K17 の記録を更新する）: ${JSON.stringify(esc)}`);
+    }
+  });
+});
+
+describe('AO-029: K2 の補足（独立再レビュー R15）。閉じが値の中の引用符に当たる形は、残留を固定する', () => {
+  const input = `${B}"--password=''${B}"b CANARY"`;
+  it('`\\"--password=\'\'\\"b CANARY"`: AO-029 は値を `\'\'\\"b` までとし、` CANARY"` を残す（K2。`B` は行末まで伏せる）', () => {
+    assert.equal(redactText(input), `${B}"--password=[REDACTED] CANARY"`);
+    assert.equal(redactReturnedText(input), '[REDACTED] CANARY"', '返却境界は、語全体を置き換える。` CANARY"` が残る');
+    assert.equal(baselineText(input), `${B}"--password=[REDACTED]`, 'B は行末まで伏せる（既知。AO-029 の範囲が付くと、対のない引用符の延長の対象から外れる）');
+    assert.ok(collectCliValueRanges(input, DEPS).length > 0);
+  });
+  it('開き引用符がない形（値の中の引用符があっても）は、残らない', () => {
+    assert.ok(!redactText(`--password=abc CANARY`).includes('abc'));
+    assert.ok(!redactText(`--password=''${B}"b CANARY"`).includes('CANARY'), '開き引用符がなければ、行末まで伏せる（K2 ではない）');
   });
 });

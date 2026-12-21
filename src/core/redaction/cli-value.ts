@@ -53,23 +53,12 @@ function jsonWs(t: string, j: number): { end: number; lf: boolean; cr: boolean }
   }
   return null;
 }
-/**
- * フラグと値の間の区切りになる JSON エスケープ空白（バックスラッシュの連なり + `n` `r` `t` `f` `u0020` `u0009` `u000a` `u000d`、または AO-027 の空白〔VT・FF・U+0085・Unicode 空白など〕の `uXXXX`）の終端。なければ -1。
- * 語の読み（`jsonWs`）は、JSON の改行・タブ・空白だけを語の終端として扱う。AO-027 の空白は、語の中の文字として読む。
- */
-function escSpace(t: string, pos: number, isGap: (code: number) => boolean): number {
+function escSpace(t: string, pos: number): number {
   if (t.charCodeAt(pos) !== BS) return -1;
   const j = runEnd(t, pos);
   const w = jsonWs(t, j);
-  if (w !== null) return w.end;
-  if (t[j] === 'f') return j + 1;
-  if ((t[j] === 'u' || t[j] === 'U') && j + 5 <= t.length) {
-    const hex = t.slice(j + 1, j + 5);
-    if (/^[0-9a-fA-F]{4}$/.test(hex) && isGap(parseInt(hex, 16))) return j + 5;
-  }
-  return -1;
+  return w === null ? -1 : w.end;
 }
-
 /** JSON エスケープ空白 w（バックスラッシュの連なりの後ろ）が、深さ d で 1 つの改行を表すときの終端（`\n`、または `\r` + `\n`）。表さなければ -1。 */
 function jsonLfEnd(t: string, w: { end: number; lf: boolean; cr: boolean }, d: number): number {
   if (w.lf) return w.end;
@@ -220,8 +209,7 @@ function localEnclosureCloser(text: string, lines: Lines, pos: number, cache: { 
   return cache.closers[pos - ls]!;
 }
 
-/** 頭の直前が JSON エスケープ空白（`\n` `\r` `\t` `\f` と、改行・タブ・空白・VT・FF・AO-027 の空白の `\uXXXX`）のときも、頭とする。 */
-const HEAD = /(?<=^|[^A-Za-z0-9_-]|\\+(?:[nrtf]|[uU](?:0020|0009|000[aAbBcCdD]|0085|00[aA]0|1680|180[eE]|200[0-9a-dA-D]|202[89]|202[fF]|205[fF]|2060|3000|[fF][eE][fF][fF])))(--?)([A-Za-z][A-Za-z0-9_.-]*)/g;
+const HEAD = /(?<=^|[^A-Za-z0-9_-]|\\+(?:[nrt]|[uU]00(?:20|09|0[aAdD])))(--?)([A-Za-z][A-Za-z0-9_.-]*)/g;
 
 /**
  * 既存の完全な伏せ字（`existingMarkerSpans` と同じ判定）の位置の表。値の範囲 `[a, b)` が、完全な伏せ字だけで隙間なく並んでいるかを、二分探索で答える（O(log 伏せ字数)）。
@@ -375,7 +363,7 @@ function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undef
       const g0 = p;
       for (;;) {
         if (p < lineEnd && isGap(text.charCodeAt(p))) { p += 1; continue; }
-        const e = p < lineEnd ? escSpace(text, p, isGap) : -1;
+        const e = p < lineEnd ? escSpace(text, p) : -1;
         if (e !== -1) { p = e; continue; }
         break;
       }

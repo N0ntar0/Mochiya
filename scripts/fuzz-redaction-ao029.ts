@@ -42,7 +42,8 @@ const FORMS: Array<(t: string) => string> = [
   (t) => `--api_key ${PEM},${t}`, (t) => `${PEM} it's Bearer abc'one ${t}'`, (t) => `${PEM}\n${t}`, (t) => `--api_key "abc${B}\nBearer abc"one KEEP" --api_key ${t}`, (t) => `foo'${B}\nBearer abc'one KEEP' --api_key ${t}`, (t) => `--password abc${B} ${t}\n    name=KEEP`,
   (t) => `--api_key one\nBearer abc'x ${t}`, (t) => `--api_key one ${B}\n${t} --token=SLQZK2`,
 ];
-const wrapJson = (s: string): string => JSON.stringify(s).slice(1, -1);
+/** JSON 文字列化を `depth` 回重ねる（外側の引用符は除く）。 */
+const wrapJson = (s: string, depth = 1): string => { let x = s; for (let k = 0; k < depth; k += 1) x = JSON.stringify(x).slice(1, -1); return x; };
 const PREFIX = '--password=""'.repeat(4000) + ' '; // 単一行の前置き（物理改行を含めない。含めると R9 で必ず無効になり、AO-029 の範囲を検査できない）
 const SL = ['--api_key SLQZK', '--api_key=SLQZK', 'API_KEY=SLQZK', '--api_key "SLQZK y"', "--api_key 'SLQZK y'", '--api_key SLQZK"x y"z', 'run --password SLQZK', '--token=SLQZK,"a b"'];
 const splitL = (t: string): string[] => t.split(/\r\n|\n|\r/);
@@ -58,7 +59,7 @@ for (let i = 0; i < count; i += 1) {
   const probeLine = splitL(FORMS[fi]!('PROBEX')).find((l) => l.includes('PROBEX')) ?? ''; const tOnFlagLine = FLAG.test(probeLine) || /Bearer|Basic|Token/.test(probeLine.replace('PROBEX', ''));
   const line2 = ind + (rest === '' ? t0 + cl : t0 + cl + sp + rest);
   let body = ctx + FORMS[fi]!(line2) + '\nKEEPNEXT'; let wrapped = false;
-  if (r() < Number(process.env.WRAP ?? 0.25)) { body = wrapJson(body); wrapped = true; }
+  if (r() < Number(process.env.WRAP ?? 0.25)) { body = wrapJson(body, 1 + Math.floor(r() * 3)); wrapped = true; } // 包みの深さは 1〜3（フラグの形ごとに、深さ 0〜3 を生成する）
   const slForm = !wrapped && r() < 0.3; const slText = slForm ? ctx + pick(SL) + (r() < 0.5 ? ' ' + pick(FOLLOW) : '') : '';
   if (slForm) body = slText + '\n' + body;
   if (r() < 0.35) body = body.replace(/\r\n|\n|\r/g, ' ');
@@ -88,9 +89,31 @@ for (let i = 0; i < count; i += 1) {
     if (slForm || text.includes('SLQZK')) { const bm = label === 'unit' ? legacyRedactText(text) : legacyRedactReturnedTracked(text).output; if (a.includes('SLQZK') && !bm.includes('SLQZK')) { slReg += 1; if (samples.length < 14) samples.push(`SLREG ${label} ${JSON.stringify(text).slice(0, 160)}`); } }
   }
 }
-console.log(JSON.stringify({ seed, count, fails, idemFails, passFixedFails, slReg, aSame, aDiff, aOnly }));
+// ---- 絶対判定（R14 の M4）: 同じ物理行のコマンドライン（空白形・`=` 形・引用・エスケープ空白・引数の配列）と、JSON の文字列に包んだ深さ 0〜3。
+// 値の位置のカナリア `ABSQZK` は、適用条件（物理改行なし・既存の伏せ字なし）を満たす入力の出力に、必ず残らない（両経路）。前置き `PREFIX`（予算を使い切る単一行）の有無も生成する。
+const ABS_NAMES = ['--password', '--api_key', '--token', '-client-secret', '--secret'];
+const ABS_VALUES = ['ABSQZK', 'one ABSQZK two', 'ABSQZKx', 'xABSQZK'];
+const ABS_FORMS: Array<(n: string, v: string, q: string) => string> = [
+  (n, v) => `run ${n} ${v.replace(/ /g, B + ' ')} KEEP`, (n, v, q) => `run ${n} ${q}${v}${q} KEEP`, (n, v) => `run ${n}=${v.replace(/ /g, B + ' ')} KEEP`, (n, v, q) => `run ${n}=${q}${v}${q} KEEP`,
+  (n, v, q) => `[${q}${n}${q}, ${q}${v}${q}]`, (n, v, q) => `[${q}run${q}, ${q}${n}${q}, ${q}${v}${q}, ${q}KEEPARG${q}]`, (n, v, q) => `{"args": [${q}${n}${q},${q}${v}${q}]}`,
+  (n, v, q) => `cmd ${n} one${q}two ${v}${q}three KEEP`, (n, v) => `${n}${pick(['\f', '\v', ' ', '　', ' '])}${v.replace(/ /g, B + ' ')} KEEP`,
+];
+let absChecked = 0, absLeak = 0; const absSamples: string[] = [];
+for (let i = 0; i < Math.floor(count / 2); i += 1) {
+  const q = pick(['"', "'"]); const depth = pick([0, 0, 1, 2, 3]);
+  const shell = pick(ABS_FORMS)(pick(ABS_NAMES), pick(ABS_VALUES), q);
+  const core = depth === 0 ? shell : `{"cmd":"${wrapJson(shell, depth)}"}`;
+  const text = (r() < 0.1 ? PREFIX : '') + core + pick(['', '', ' tail']);
+  absChecked += 1;
+  for (const [label, fn] of [['unit', redactText], ['boundary', redactReturnedText]] as const) {
+    const out = fn(text);
+    if (out.includes('ABSQZK')) { absLeak += 1; if (absSamples.length < 8) absSamples.push(`${label} ${JSON.stringify(text).slice(0, 200)} => ${JSON.stringify(out).slice(0, 160)}`); }
+  }
+}
+console.log(JSON.stringify({ seed, count, fails, idemFails, passFixedFails, slReg, absChecked, absLeak, aSame, aDiff, aOnly }));
 const agg = new Map<string, number>(); for (const [k, v] of cats) { const kk = k.replace(/ form\d+/, ''); agg.set(kk, (agg.get(kk) ?? 0) + v); }
 for (const [k, v] of [...agg].sort((x, y) => y[1] - x[1]).slice(0, 10)) console.log(v, k);
 if (process.env.SAMPLES) for (const x of samples) console.log(x);
+if (absSamples.length > 0) for (const x of absSamples) console.log(`ABSLEAK ${x}`);
 
-process.exitCode = fails + idemFails + passFixedFails + slReg > 0 ? 1 : 0;
+process.exitCode = fails + idemFails + passFixedFails + slReg + absLeak > 0 ? 1 : 0;

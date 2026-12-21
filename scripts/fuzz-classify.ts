@@ -17,6 +17,20 @@ export function followsSecretOnSameLine(input: string, keep: string, abs: readon
   return abs.some((fragment) => prefix.includes(fragment));
 }
 
+/** 秘密キーの名前のコマンドライン引数（空白形・`=` 形）の頭。 */
+const CLI_FLAG_HEAD = /(?:^|[^A-Za-z0-9_-])--?[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_-]?key|credential|authorization|cookie|pwd)[=\s\u0085\u00a0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]/i;
+
+/**
+ * 目印が、**同じ物理行**の前に、秘密キーの名前のコマンドライン引数の頭がある位置にあるか（AO-029 の許容: 起点のフラグと同じ物理行で消えた目印は、同じ行の伏せすぎ）。
+ * JSON 文字列化で複数行の部品が 1 行に結合された入力（`\n` がエスケープされた形）では、元の次の行の目印も、同じ物理行にある。次の物理行以降の消失は、この判定で許容しない。
+ */
+export function followsCliFlagOnSameLine(input: string, keep: string): boolean {
+  const at = input.indexOf(keep);
+  if (at === -1) return false;
+  const prefix = input.slice(Math.max(input.lastIndexOf('\n', at), input.lastIndexOf('\r', at)) + 1, at);
+  return CLI_FLAG_HEAD.test(prefix);
+}
+
 /**
  * 消えた目印（`lostKeeps`）を、目印ごとに分類する。許容の定義は、形ではなく機械的な条件（親の裁定）:
  * - 許容（`overRedactConflict` / `overRedactAssign`）: この実装の 1 回目の出力（`firstPass`）に目印が残り、その出力に比較元（`reference`）をかけると消える。

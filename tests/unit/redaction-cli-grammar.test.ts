@@ -227,6 +227,24 @@ describe('AO-029: 予算を使い切った後の正例（`=` 形・argv の要�
     assert.ok(first! - second! >= 100, `消費: ${first! - second!}`);
   });
 
+  it('R3 の走査は、二重引用符の中でバックスラッシュの次に飛ばす文字も課金する（`\\x` × 100 で、消費が 200 以上）', () => {
+    const text = `--password "${`${B}x`.repeat(100)}" --password b`;
+    const [first, second] = collectCliValueRangesObserved(text, DEPS).headBudgets;
+    assert.ok(first! - second! >= 200, `消費: ${first! - second!}`);
+    // 通常の文字 200 個と同じ以上
+    const plain = `--password "${'x'.repeat(200)}" --password b`;
+    const [p1, p2] = collectCliValueRangesObserved(plain, DEPS).headBudgets;
+    assert.ok(first! - second! >= p1! - p2! - 2, `エスケープ ${first! - second!} < 通常 ${p1! - p2!}`);
+  });
+
+  it('R3 の走査は、エスケープされた空白・引用符・任意の文字の 1 文字も課金する（語の中のバックスラッシュ + 1 文字 × 100）', () => {
+    for (const unit of [`${B} `, `${B}z`, `${B}'`]) {
+      const text = `--password ${unit.repeat(100)} --password b`;
+      const [first, second] = collectCliValueRangesObserved(text, DEPS).headBudgets;
+      assert.ok(first! - second! >= 200, `${JSON.stringify(unit)}: 消費 ${first! - second!}`);
+    }
+  });
+
   it('R5 は、共有予算に課金しない（深さの違う未閉鎖の要素 128 個でも、予算は減らない）', () => {
     let text = '';
     for (let i = 1; i <= 128; i += 1) text += `"--password",${B.repeat(i)}"x `;
@@ -314,5 +332,51 @@ describe('AO-029: 既存の完全な伏せ字の判定は `existingMarkerSpans` 
     const large = time(131_072);
     // 4 倍の入力で、2 乗なら 16 倍。線形に近ければ 4 倍前後。余裕を見て 10 倍未満
     assert.ok(large / small < 10, `32 KiB: ${small.toFixed(1)} ms, 128 KiB: ${large.toFixed(1)} ms`);
+  });
+});
+
+describe('AO-029: 引用符の表は、引用符の種類ごとに独立している（R14-M3）', () => {
+  it('連なりが非常に長い二重引用符は、単一引用符の要素の閉じにならない（種類と連なりの長さのキーが衝突しない）', () => {
+    // 旧実装のキー `種類 * 1_000_003 + r` は、(二重引用符, r = 5_000_015) と (単一引用符, r = 0) が同じ値になっていた
+    const run = 5_000_015;
+    const inner = `abc${B.repeat(run)}"def`;
+    const text = `["--password", '${inner}', "KEEP"]`;
+    const ranges = collectCliValueRanges(text, DEPS).filter(([, , origin]) => origin === 2);
+    assert.equal(ranges.length, 1);
+    const [a, b] = ranges[0]!;
+    assert.equal(b - a, inner.length);
+    assert.equal(text.slice(a, a + 6), 'abc' + B.repeat(3));
+    assert.equal(text.slice(b - 4, b), `${B}"def`.slice(-4));
+    assert.equal(text.slice(b), `', "KEEP"]`);
+  });
+
+  it('連なりが長い二重引用符・単一引用符が混ざる行でも、閉じ引用符は種類ごとに決まる（短い入力）', () => {
+    const text = `["--password", '${B.repeat(40)}"x${B.repeat(9)}"y', "--token", "${B.repeat(3)}'z'"]`;
+    const picked = collectCliValueRanges(text, DEPS).map(([a, b]) => text.slice(a, b));
+    assert.deepEqual(picked, [`${B.repeat(40)}"x${B.repeat(9)}"y`, `${B.repeat(3)}'z'`]);
+  });
+});
+
+describe('AO-029: JSON エスケープされた AO-027 の空白（`\\f`・`\\u000b`・`\\u00a0` など）も、フラグと値の区切り・頭の直前の区切りになる（R14 の差分ファジングで発見）', () => {
+  const ESCAPES = [`${B}f`, `${B}u000b`, `${B}u000c`, `${B}u00a0`, `${B}u2003`, `${B}u3000`, `${B}ufeff`, `${B}u0085`, `${B}u200b`, `${B}u2060`, `${B}${B}f`, `${B}${B}${B}${B}u000b`];
+  for (const esc of ESCAPES) {
+    it(`区切り ${JSON.stringify(esc)}: 値を伏せる（両経路）`, () => {
+      const text = `run --api_key${esc}CANARY KEEP`;
+      const picked = collectCliValueRanges(text, DEPS).map(([a, b]) => text.slice(a, b));
+      assert.deepEqual(picked, ['CANARY']);
+      assert.ok(!redactText(text).includes('CANARY'), redactText(text));
+      assert.ok(!redactReturnedText(text).includes('CANARY'), redactReturnedText(text));
+    });
+    it(`頭の直前の区切り ${JSON.stringify(esc)}: 頭として読む`, () => {
+      const text = `x${esc}--api_key CANARY KEEP`;
+      const picked = collectCliValueRanges(text, DEPS).map(([a, b]) => text.slice(a, b));
+      assert.deepEqual(picked, ['CANARY']);
+    });
+  }
+  it('区切りでない文字（`\\q`・桁の足りない `\\u00a`・AO-027 の空白でない `\\u0041`）は、区切りにしない', () => {
+    for (const esc of [`${B}q`, `${B}u00a`, `${B}u0041`]) {
+      const text = `run --api_key${esc}CANARY KEEP`;
+      assert.deepEqual(collectCliValueRanges(text, DEPS), [], JSON.stringify(esc));
+    }
   });
 });

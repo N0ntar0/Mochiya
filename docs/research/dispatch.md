@@ -2391,7 +2391,32 @@ R19 は head `7f9344f`（R18 の方式変更）に対して No-Go。**本体の�
 | AO-029 の自己検査（`fuzz-redaction-ao029.ts`。seed 1・16・2・3 × 2 万件。絶対判定は各 1 万件） | 全シードで `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`baselineLeak` 0・`absLeak` 0。終了コード 0 |
 | 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
 | perf-ratio（既定 9 回。全出力を保存。負荷 1 分平均 4.5 → 1.0） | `failed` 0・FAIL 行 0。引数の配列は `redactText` 322 ms/3 MB・伸び 2.09 倍、返却境界 477 ms/3 MB・伸び 1.99 倍（上限 600 ms・3 倍） |
-| `npm test` | PASS（単体 2,689・統合 597・PoC 55。失敗 0）。途中で、配布物衛生の検査（`Bearer` + 8 文字以上）が自己検査の入力 `Bearer CANARYaZQ` に当たったので、自己検査の合成値の語を `and` に変えた |
+| `npm test` | **R19 の報告の `npm test` は、最終コミットで再実行していなかった**: 配布物衛生の検査（`distribution-hygiene.test.ts` と `skill-mvp` 系の検査。スキーム語 `Bearer` に 8 文字以上の合成値が続く形）が、この行に書いた自己検査の入力の例（`Bearer` に続く合成値）に当たり、最終コミット `cb4e0de` で単体テストが 2 件失敗し、CI の Linux も失敗した（R20 の M3）。R20 で、この行の書き方を「`Bearer` に続く合成値」に直した。R20 では、dispatch.md を書き換えたあとにも `npm test` を再実行した |
+
+### AO-029 独立再レビュー R20
+
+R20 は head `cb4e0de`（R19 の対応）に対して No-Go。**本体には変更も後退もない**（HIGH 0。`src` の tree ID も一致）。R19 の M2・L1 は解消済み。**CI の Linux が失敗**した。
+
+| 指摘 | 対応 |
+|---|---|
+| M3（CI 失敗。最優先） | 配布物衛生の検査（`distribution-hygiene.test.ts` と `tests/phase1/skill-mvp.test.ts`。スキーム語 `Bearer` に 8 文字以上の合成値が続く形）が、dispatch.md の R19 の記録の `npm test` の行に書いた自己検査の入力の例に当たっていた。**R19 の報告の `npm test` PASS は、最終コミットで再実行していなかった**（自己検査のスクリプトの修正後には実行したが、そのあとに dispatch.md の行を書き足し、再実行せずにコミットした）ので、最終コミットでは単体テストが 2 件失敗した。**R20 で、その行を「`Bearer` に続く合成値」と書く形に直した**（検査と同じパターンで、docs・scripts・skills・ISSUE_BACKLOG.md を走査し、当たりが 0 件であることを確認）。**R20 では、dispatch.md を書き換えたあと・コミットしたあと・push したあとに、`npm test` を再実行した**（下の記録） |
+| M1（曖昧な位置合わせで、位置の入れ替わりを見逃す） | `alignKept` を、断片ごとに位置を決める方式に置き換えた（`alignStatus`）。当てはめ方が複数あるとき、入力の各文字を「確実に残った」「確実に伏せた」「不明」に分ける（各断片の、当てはめられる位置の範囲〔最も左と最も右の当てはめの間で文字列が合う位置〕を求め、そのすべてに含まれる文字は確実に残った、どこにも含まれない文字は確実に伏せた）。**無関係な曖昧さ（`x`）で、確定する位置（`Qc`）を失わない**（例 2）。出現ごとの比較は**保守的**: A が残す（または残すかもしれない）出現が、B の確実に残した出現でなければ、後退。A が確実に伏せた出現と、B が確実に残した出現だけが、後退でない。**例 1**（入力 `Qc Qc Qc Qc`・B `Qc [REDACTED]`・A `[REDACTED] Qc [REDACTED]`）と**例 2**（入力 `Qc x x x x Qc`・B `Qc [REDACTED]`・A `[REDACTED] x [REDACTED] Qc`）を、両経路の `--self-check` に入れた（`baselineLeak` かつ `absLeak`。B と同じ出力は後退でない）。単体テスト（`fuzz-occurrences.test.ts` 11 件）。位置合わせできない（null。探索の上限超過・出力が入力の伏せ字化として説明できない）ときだけ、出現の個数で比べる。生成器が一意な断片だけを作る方式は採らなかった（複合入力・K の形で、断片の重複を避けると生成の範囲が狭まるため） |
+| M2（AO-029 自己検査に旧方式の比較が残る） | `fuzz-redaction-ao029.ts` の `baselineLeak` の判定と `slReg`（基準 `0478823` との比較）を、同じ出現ごとの判定（`regressesVsBaseline`）に置き換えた。`--self-check` に、指摘の例（入力 `--api_key CANARY CANARY KEEPNEXT`、B `--api_key [REDACTED] CANARY KEEPNEXT`）と、残る位置が入れ替わる出力を足した（入力のままの出力は後退・B と同じ出力は後退でない）。部分文字列の衝突（`SLQZK` と `SLQZK2`）は、生成側で避けた（`SLQZK2` を `SLWYB` に変えた） |
+| L1（コメントと実装の不一致） | `cli-value.ts` の 2 か所（行継続で次の行の 1 語まで読む・次行の argv 要素を条件付きで読む）を、実装（K11・K12・R9 のとおり、次の物理行を対象外にする）に合わせて直した |
+
+**R20 の再検証（head は PR に記載。実測の結果は、PR 本文にも同じ値を記載）**
+
+| 測定 | 結果 |
+|---|---|
+| `npm run typecheck`・`git diff --check` | PASS・クリーン |
+| `fuzz-redaction-vs-main.ts --self-check`・`fuzz-redaction-ao029.ts --self-check` | PASS（48 アサーション・改善 126 組／20 アサーション・改善 126 組）。終了コード 0 |
+| 関連単体（`fuzz-occurrences.test.ts` 11 件・`cli-improvements.test.ts` 4 件・`known-cli-miss.test.ts` 9 件・`redaction-perf-scripts.test.ts` 12 件） | PASS |
+| 差分ファジング（比較元 `0478823`。現行 B との `baselineLeak` 込み・出現ごと・保守的）`redactText` | seed 1・16・2・3 を各 **20 万件**（計 80 万件）。全 4 本で `baselineLeak`・`leak`・`idem`・`idemSub`・`marker`・`absLeak`・`overRedact*`・`aoCrossesLine` が 0、**終了コード 0**。`baselineMiss`: seed 1 が 3,192 件、seed 16 が 3,025 件、seed 2 が 3,140 件、seed 3 が 3,131 件（保守的な方式でも、R19 と同じ件数。曖昧さによる誤検出はなかった）。`other` 0 件 |
+| 差分ファジング `--boundary` | seed 1・16・2・3 を各 **20 万件**（計 80 万件）。全 4 本で同じく全項目 0、**終了コード 0**。`baselineMiss`: seed 1 が 3,599 件、seed 16 が 3,386 件、seed 2 が 3,492 件、seed 3 が 3,504 件 |
+| AO-029 の自己検査（`fuzz-redaction-ao029.ts`。seed 1・16・2・3 × 2 万件。絶対判定は各 1 万件） | 全シードで `fails` 0・`idemFails` 0・`passFixedFails` 0・`slReg` 0・`baselineLeak` 0・`absLeak` 0。終了コード 0 |
+| 性能スイープ（単独実行） | 10 テスト PASS。閾値は緩めていない |
+| perf-ratio（既定 9 回。全出力を保存。負荷 1 分平均 4.1 → 1.2） | `failed` 0・FAIL 行 0。引数の配列は `redactText` 297 ms/3 MB・伸び 1.93 倍、返却境界 464 ms/3 MB・伸び 1.97 倍（上限 600 ms・3 倍） |
+| `npm test`・CI | 最終コミットでの結果は、PR 本文に記載（コミット・push のあとに再実行し、`gh pr checks 71` で CI の結果を確認した） |
 
 ### 未決・対象外（実装前に親が裁定するもの）
 

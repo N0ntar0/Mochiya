@@ -113,7 +113,7 @@ function findCloser(c: Ctx, q: number, r: number, lineEnd: number, mode: Mode): 
 
 /**
  * シェルの語の終端（排他的）。mode ごとに、バックスラッシュの個数の解釈が違う（J: 厳密な深さの対 / d: 深さ d の JSON 包みを復号したシェルの偶奇）。
- * 引用符は行をまたいで対にしない。行継続（バックスラッシュ + 実際の改行、または JSON に包まれた `\n`）は、次の行の 1 語へ続ける。
+ * 引用符は行をまたいで対にしない。**行継続（バックスラッシュ + 実際の改行、または JSON に包まれた `\n`）の次の行へは続けない**（K11。語は、その改行〔JSON の `\n` は、その `\n` を含めて〕で終わる。R9 により、適用する入力に物理改行はない）。
  */
 function readWordMode(c: Ctx, from: number, segs: Seg[], mode: Mode): number {
   const t = c.text; const n = c.n;
@@ -328,7 +328,7 @@ function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undef
       }
     }
     const lineEnd = lines.endOf(head);
-    // argv の要素対（R5）。フラグと要素が同じ物理行なら、後ろの有無を問わず適用。要素が次の行なら、閉じ引用符の後ろの同じ行に閉じ記号（`,` `;` `]` `}` `)` と空白）しかない場合だけ。要素は、閉じ引用符まで
+    // argv の要素対（R5）。フラグと要素が同じ物理行のときだけ、要素の中身（閉じ引用符の手前まで）を伏せる。**要素が次の物理行にある形は読まない**（K12。下の `nextLine` の分岐は、範囲を作らない）
     if (opener !== -1 && p < text.length && text.charCodeAt(runEnd(text, p)) === text.charCodeAt(opener) && runEnd(text, p) - p === openerRun) {
       let k = runEnd(text, p) + 1;
       while (k < text.length && isGap(text.charCodeAt(k))) k += 1;

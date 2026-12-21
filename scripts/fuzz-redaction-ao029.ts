@@ -16,6 +16,7 @@
 import { redactText as legacyRedactText } from '../src/core/redaction/legacy-redact.ts';
 import { legacyRedactReturnedTracked } from '../src/core/redaction/legacy-returned.ts';
 import { addedRowPairs, improvementFailures, improvementPairs, revertAddedRows } from './lib/cli-improvements.ts';
+import { alignStatus, leaksMoreThanBaseline, remainingOf } from './lib/occurrences.ts';
 import { positiveIntArg, requireWellFormedOptions } from './lib/cli-args.ts';
 import { redactText, redactTextPass, withoutCliValueGrammar } from '../src/core/redaction/redact.ts';
 import { redactReturnedText, redactReturnedTextPass } from '../src/core/orchestrator/dag-runner.ts';
@@ -34,6 +35,12 @@ if (process.argv.includes('--self-check')) {
     check(identity(input).includes('ABSQZK'), `模擬の実装で漏れを検出できない: ${input}`);
     for (const fn of [redactText, redactReturnedText]) check(!fn(input).includes('ABSQZK'), `実装が漏らす: ${input}`);
   }
+  // 断片の出現ごとの比較（R20 の M2）: 旧方式（`includes`）が見逃す例を、検出する
+  const dup = '--api_key CANARY CANARY KEEPNEXT';
+  const dupBaseline = '--api_key [REDACTED] CANARY KEEPNEXT';
+  check(regressesVsBaseline(dup, dup, dupBaseline, 'CANARY'), '入力のまま返す出力（B が前半を伏せる）が、後退として検出されない');
+  check(regressesVsBaseline(dup, '--api_key CANARY [REDACTED] KEEPNEXT', dupBaseline, 'CANARY'), '残る位置が入れ替わる出力が、後退として検出されない');
+  check(!regressesVsBaseline(dup, dupBaseline, dupBaseline, 'CANARY'), 'B と同じ出力は、後退ではない');
   const pairs = improvementPairs();
   check(pairs > 0, '改善を固定した入力の集合が空');
   check(improvementFailures(redactText, redactReturnedText).length === 0, '実装が、固定した改善を保たない');
@@ -47,6 +54,13 @@ if (process.argv.includes('--self-check')) {
 const seed = positiveIntArg('--seed', 1), count = positiveIntArg('--count', 20000); const r = rng(seed);
 const pick = <T,>(a: readonly T[]): T => a[Math.floor(r() * a.length)]!;
 const B = '\\';
+/**
+ * 出力 `out` が、B の出力 `baseOut` より多く（または別の位置の）断片を残すか。**断片の出現ごと**に判定する（`includes` ではない。独立再レビュー R20 の M2）。保守的（位置合わせが曖昧なら、後退に倒す）。
+ */
+function regressesVsBaseline(input: string, out: string, baseOut: string, fragment: string): boolean {
+  if (out === baseOut) return false;
+  return leaksMoreThanBaseline(remainingOf(input, out, alignStatus(input, out), fragment), remainingOf(input, baseOut, alignStatus(input, baseOut), fragment));
+}
 const REGEX_SPACE = [' ', '\t', '\v', '\f', ' ', '　', ' ', '﻿', ' ', ' ', ' ', ' '];
 const GAP_DIFF = ['\u0085', '᠎', '​', '‌', '‍', '⁠'];
 const SYMS = ['-', '_', '.', ':', '/', '"', "'", B, ']', ',', ')', '=', '`'];
@@ -65,7 +79,7 @@ const FORMS: Array<(t: string) => string> = [
   (t) => `it's Bearer abc'one ${t}'`, (t) => `it's password=abc'one ${t}'`, (t) => `it's --password=abc'one ${t}'`, (t) => `it's "password": abc'one ${t}'`,
   (t) => `--api_key "abc${B}\n${t}`, (t) => `--api_key "abc${B}\nBearer abc"one ${t}"`, (t) => `--api_key "Bearer 'x"\ny',${t}" SECOND`, (t) => `--api_key CANARY\n${t}`,
   (t) => `--api_key ${PEM},${t}`, (t) => `${PEM} it's Bearer abc'one ${t}'`, (t) => `${PEM}\n${t}`, (t) => `--api_key "abc${B}\nBearer abc"one KEEP" --api_key ${t}`, (t) => `foo'${B}\nBearer abc'one KEEP' --api_key ${t}`, (t) => `--password abc${B} ${t}\n    name=KEEP`,
-  (t) => `--api_key one\nBearer abc'x ${t}`, (t) => `--api_key one ${B}\n${t} --token=SLQZK2`,
+  (t) => `--api_key one\nBearer abc'x ${t}`, (t) => `--api_key one ${B}\n${t} --token=SLWYB`,
 ];
 /** JSON 文字列化を `depth` 回重ねる（外側の引用符は除く）。 */
 const wrapJson = (s: string, depth = 1): string => { let x = s; for (let k = 0; k < depth; k += 1) x = JSON.stringify(x).slice(1, -1); return x; };
@@ -108,7 +122,7 @@ for (let i = 0; i < count; i += 1) {
     if (!ok) { fails += 1; const key = `${label} form${fi} ctx=${JSON.stringify(ctx)} eol=${JSON.stringify(eol)}`; cats.set(key, (cats.get(key) ?? 0) + 1); if (samples.length < 10) samples.push(`${label} ${JSON.stringify(text).slice(0, 230)} => ${JSON.stringify(a).slice(0, 170)} | B ${JSON.stringify(h).slice(0, 170)}`); }
     if (!mustBeB && a !== h) aOnly += 1;
     const fragments = t0.startsWith('CANARY') ? ['CANARY', 'SLQZK'] : ['SLQZK'];
-    if (fragments.some((fragment) => text.includes(fragment) && !h.includes(fragment) && a.includes(fragment))) {
+    if (fragments.some((fragment) => text.includes(fragment) && regressesVsBaseline(text, a, h, fragment))) {
       baselineLeak += 1;
       if (samples.length < 14) samples.push(`BASELINELEAK ${label} ${JSON.stringify(text).slice(0, 200)}`);
     }
@@ -116,7 +130,7 @@ for (let i = 0; i < count; i += 1) {
     if (fn(a) !== a) { idemFails += 1; if (samples.length < 14) samples.push(`IDEM ${label} ${JSON.stringify(text).slice(0, 200)} => ${JSON.stringify(a).slice(0, 120)}`); }
     if (pass(a) !== a) { passFixedFails += 1; if (samples.length < 14) samples.push(`PASSFIX ${label} ${JSON.stringify(text).slice(0, 200)} => ${JSON.stringify(a).slice(0, 120)}`); }
     // (i) 基準 0478823（base main）に対する秘密値の後退: 基準が伏せる `SLQZK` を、残さない
-    if (slForm || text.includes('SLQZK')) { const bm = label === 'unit' ? legacyRedactText(text) : legacyRedactReturnedTracked(text).output; if (a.includes('SLQZK') && !bm.includes('SLQZK')) { slReg += 1; if (samples.length < 14) samples.push(`SLREG ${label} ${JSON.stringify(text).slice(0, 160)}`); } }
+    if (slForm || text.includes('SLQZK')) { const bm = label === 'unit' ? legacyRedactText(text) : legacyRedactReturnedTracked(text).output; if (text.includes('SLQZK') && regressesVsBaseline(text, a, bm, 'SLQZK')) { slReg += 1; if (samples.length < 14) samples.push(`SLREG ${label} ${JSON.stringify(text).slice(0, 160)}`); } }
   }
 }
 // ---- 絶対判定（R14 の M4）: 同じ物理行のコマンドライン（空白形・`=` 形・引用・エスケープ空白・引数の配列）と、JSON の文字列に包んだ深さ 0〜3。

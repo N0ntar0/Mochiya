@@ -49,7 +49,7 @@ import { hasFlag, nonNegativeIntArg, positiveIntArg, requireWellFormedOptions, s
 import assert from 'node:assert/strict';
 import { addedRowPairs, improvementFailures, improvementPairs, revertAddedRows } from './lib/cli-improvements.ts';
 import { isKnownCliMiss, isKnownCliMissK17, isKnownCliMissK2 } from './lib/known-cli-miss.ts';
-import { alignKept, leaksMoreThanBaseline, remainingOf } from './lib/occurrences.ts';
+import { alignStatus, leaksMoreThanBaseline, remainingOf } from './lib/occurrences.ts';
 
 type Rng = () => number;
 type RedactFn = (text: string) => string;
@@ -907,9 +907,9 @@ function classify(input: string, sample: Pick<Sample, 'tags' | 'extraFragments' 
   // 失敗から外す（`baselineMiss`。後退ではない）。B が伏せた断片が残る入力は、`baselineLeak` で失敗にする。B の出力がない呼出し（自己検査の模擬関数）は、免除しない。
   // K2・K10・K17 の構造の判定（`scripts/lib/known-cli-miss.ts`）は、報告用の分類にだけ使い、合否には使わない（本体の文法の二重の実装になり、正確にできないため）
   // 免除は、断片の**出現ごと**に判定する（`includes` ではなく、出力を入力に位置合わせして、B も同じ出現を残すかを見る。位置が決まらないときは、出現の個数。独立再レビュー R19 の M1）
-  const keptSubject = comparison === undefined ? null : alignKept(input, subOut);
-  const keptBaseline = comparison === undefined ? null : alignKept(input, comparison.baseline);
-  const unexcused = absLeaked.filter((fragment) => comparison === undefined || leaksMoreThanBaseline(remainingOf(input, subOut, keptSubject, fragment), remainingOf(input, comparison.baseline, keptBaseline, fragment)));
+  const keptSubject = comparison === undefined ? null : alignStatus(input, subOut);
+  const keptBaseline = comparison === undefined ? null : alignStatus(input, comparison.baseline);
+  const unexcused = absLeaked.filter((fragment) => comparison === undefined || (comparison.baseline !== subOut && leaksMoreThanBaseline(remainingOf(input, subOut, keptSubject, fragment), remainingOf(input, comparison.baseline, keptBaseline, fragment))));
   if (unexcused.length > 0) kinds.push('absLeak');
   else if (absLeaked.length > 0) {
     baselineMisses += 1;
@@ -1132,6 +1132,13 @@ async function selfCheck(): Promise<void> {
     const sample915 = { ...sample, tags: [], abs: [], k2: [], extraFragments: ['Qc'] };
     check(classify(input915, sample915, identity, identity, { route, output: tailKept, baseline: baseline915 }).kinds.includes('baselineLeak'), `915 番の末尾だけを残す: ${route}`);
     check(!classify(input915, sample915, identity, identity, { route, output: baseline915, baseline: baseline915 }).kinds.includes('baselineLeak'), `915 番: B と同じ出力は後退ではない: ${route}`);
+    // (4) R20 の例: 位置合わせが曖昧でも、保守的に失敗する（`baselineLeak` かつ `absLeak`）。無関係な曖昧さ（`x`）で、確定する位置（末尾の `Qc`）を失わない
+    const qcSample = { ...sample, tags: [], abs: ['Qc'], k2: [], extraFragments: ['Qc'] };
+    for (const [qcInput, qcOutput, qcBaseline] of [['Qc Qc Qc Qc', '[REDACTED] Qc [REDACTED]', 'Qc [REDACTED]'], ['Qc x x x x Qc', '[REDACTED] x [REDACTED] Qc', 'Qc [REDACTED]']] as const) {
+      const kinds = classify(qcInput, qcSample, identity, identity, { route, output: qcOutput, baseline: qcBaseline }).kinds;
+      check(kinds.includes('baselineLeak') && kinds.includes('absLeak'), `位置合わせが曖昧な後退（${qcInput}）: ${route}`);
+      check(!classify(qcInput, qcSample, identity, identity, { route, output: qcBaseline, baseline: qcBaseline }).kinds.some((k) => k === 'baselineLeak' || k === 'absLeak'), `B と同じ出力は後退ではない（${qcInput}）: ${route}`);
+    }
   }
   // B の比較は、混在入力の部品が返す個別の断片も比較する。
   const mixed = { ...sample, tags: [], abs: [], comparisonAbs: ['SYNTHETIC'] };

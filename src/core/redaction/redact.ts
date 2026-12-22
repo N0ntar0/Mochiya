@@ -862,6 +862,8 @@ function absorbExistingMarkers(text: string, merged: SecretRange[]): SecretRange
  */
 class RedactionTrace {
   usedCli = false;
+  /** AO-030 の読み（JSON エスケープ空白を区切りとする読み）を使ったか。 */
+  usedEscapedGaps = false;
   private readonly edits: number[][] = [];
   private current: number[] | undefined;
 
@@ -2337,6 +2339,8 @@ const CLI_VALUE_DEPS: CliValueDeps = { isSensitiveKey: (key) => isSensitiveTextK
 let cliValueApplies = true;
 /** 検査用: true の間は、入力にかかわらず AO-029 を適用しない（AO-029 なしの出力 `B` を求める）。 */
 let cliValueDisabled = false;
+/** false の間は、AO-030 の読みを使わない（AO-029 だけの出力を求める）。 */
+let cliEscapedGaps = true;
 /** 語を単独で検査する経路（`redactAoPass`）の間は true。AO-029 の規則を呼ばない。 */
 let wordJudgeActive = false;
 
@@ -2377,6 +2381,17 @@ export function withoutCliValueGrammar<T>(run: () => T): T {
   }
 }
 
+/** `run` の間、AO-030 の読みを使わない。 */
+function withoutEscapedGaps<T>(run: () => T): T {
+  const prev = cliEscapedGaps;
+  cliEscapedGaps = false;
+  try {
+    return run();
+  } finally {
+    cliEscapedGaps = prev;
+  }
+}
+
 /**
  * 伏せる範囲（URL 認証情報・認証スキーム・秘密キー・コマンドライン引数・ヘッダー・Cookie の値・既知のトークン・メールアドレス・ホームパス）を、
  * すべて同じ原文から集め、統合して一括で伏せる（AO-026 R2・R4）。
@@ -2403,7 +2418,7 @@ function collectAoRanges(text: string, facts: QuoteFacts = quoteFactsOf(text), t
     const canSkipCovered = conditional.length === 0 && !ranges.some((range) => range.closer !== undefined);
     let cover = 0;
     let previousCli: SecretRange | undefined;
-    for (const [a, b, origin] of collectCliValueRanges(text, CLI_VALUE_DEPS)) {
+    for (const [a, b, origin] of collectCliValueRanges(text, { ...CLI_VALUE_DEPS, escapedGaps: cliEscapedGaps, onEscapedGap: () => { if (trace !== undefined) trace.usedEscapedGaps = true; } })) {
       if (canSkipCovered) {
         if (previousCli !== undefined && previousCli.start <= a && previousCli.end >= b) continue;
         while (cover < baseRanges.length && baseRanges[cover]!.end < b) cover += 1;
@@ -2525,9 +2540,18 @@ export function redactComposedShared(text: string, base: SharedFactsBaseTracker 
   return withCliValueCondition(text, () => {
     // 置換のマーカーにハイフンはなく、ハイフンのない入力で CLI のフラグが新たに現れることはない。
     if (!cliValueApplies || !text.includes('-')) return redactComposedFixedPoint(text, base, collectExtra, maxPasses);
-    const candidate = new RedactionTrace();
+    let candidate = new RedactionTrace();
     const firstBase: FirstBasePass = { input: text };
-    const output = redactComposedFixedPoint(text, base, collectExtra, maxPasses, candidate, firstBase);
+    let output = redactComposedFixedPoint(text, base, collectExtra, maxPasses, candidate, firstBase);
+    if (candidate.usedEscapedGaps && output !== REDACTED) {
+      // AO-030 の置換が後続のフラグの頭を消すと、AO-029 の後続パスが伏せる値が残りうる。AO-029 だけの読みが伏せた元の位置が残る場合は、その出力を使う
+      const previous = new RedactionTrace();
+      const previousOutput = withoutEscapedGaps(() => redactComposedFixedPoint(text, base, collectExtra, maxPasses, previous, firstBase));
+      if (previousOutput !== text && !preservesBaseline(candidate.survivors(text.length), previous.survivors(text.length))) {
+        output = previousOutput;
+        candidate = previous;
+      }
+    }
     if (!candidate.usedCli || output === REDACTED) return output;
 
     // AO-029 の置換により後続パスの認証スキームやキーの文脈が変わる。両方を収束させ、

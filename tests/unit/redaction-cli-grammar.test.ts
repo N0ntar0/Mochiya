@@ -442,6 +442,10 @@ describe('AO-030: JSON エスケープ空白を、CLI 値の区切り・頭の�
     assert.equal(redactText(text), 'run --api_key [REDACTED] CANARY KEEP');
     assert.equal(redactReturnedText(text), 'run --api_key [REDACTED] CANARY KEEP');
   });
+  it('エスケープ空白の後ろの値が後続のフラグを含んでも、後続パスが伏せる値を残さない（独立レビュー R1-1）', () => {
+    const text = JSON.stringify({ cmd: `--api_key\f:--password one${B}\nCANARY KEEP` });
+    for (const out of [redactText(text), redactReturnedText(text)]) assert.ok(!out.includes('CANARY') && out.includes('KEEP'), JSON.stringify(out));
+  });
   it('長いエスケープ空白の並びでも、走査は線形', () => {
     const time = (size: number): number => {
       const text = `--password${`${B}f`.repeat(size)}x `.repeat(4) + `--password${B.repeat(size)}`.repeat(4) + `["--password"${`${B}t`.repeat(size)}`;

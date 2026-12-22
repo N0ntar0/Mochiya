@@ -135,19 +135,24 @@ for (let i = 0; i < count; i += 1) {
 }
 // ---- 絶対判定（R14 の M4）: 同じ物理行のコマンドライン（空白形・`=` 形・引用・エスケープ空白・引数の配列）と、JSON の文字列に包んだ深さ 0〜3。
 // 値の位置のカナリア `ABSQZK` は、適用条件（物理改行なし・既存の伏せ字なし）を満たす入力の出力に、必ず残らない（両経路）。前置き `PREFIX`（予算を使い切る単一行）の有無も生成する。
-// AO-027 の空白（FF・VT・NBSP・U+3000）の JSON エスケープが区切りになる形は、K17（#72〔AO-030〕）なので生成しない
+// 区切り・頭の直前・argv の `,` の前後には、AO-027 の空白も使う（包むと JSON エスケープになる。AO-030）。実際の空白とエスケープ空白が混ざる区切り（K17）は生成しない
 const ABS_NAMES = ['--password', '--api_key', '--token', '-client-secret', '--secret'];
 const ABS_VALUES = ['ABSQZK', 'one ABSQZK two', 'ABSQZKx', 'xABSQZK'];
+const ABS_SPACES = [' ', '\t', '\v', '\f', '\u0085', '\u00a0', '\u2003', '\u3000', '\ufeff'];
+/** ASCII 以外を `\uXXXX` で書く JSON 文字列化（`ensure_ascii` の出力）を `depth` 回重ねる。 */
+const wrapAsciiJson = (s: string, depth: number): string => { let x = s; for (let k = 0; k < depth; k += 1) x = wrapJson(x).replace(/[^\x00-\x7f]/g, (ch) => `${B}u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`); return x; };
 const ABS_FORMS: Array<(n: string, v: string, q: string) => string> = [
   (n, v) => `run ${n} ${v.replace(/ /g, B + ' ')} KEEP`, (n, v, q) => `run ${n} ${q}${v}${q} KEEP`, (n, v) => `run ${n}=${v.replace(/ /g, B + ' ')} KEEP`, (n, v, q) => `run ${n}=${q}${v}${q} KEEP`,
   (n, v, q) => `[${q}${n}${q}, ${q}${v}${q}]`, (n, v, q) => `[${q}run${q}, ${q}${n}${q}, ${q}${v}${q}, ${q}KEEPARG${q}]`, (n, v, q) => `{"args": [${q}${n}${q},${q}${v}${q}]}`,
   (n, v, q) => `cmd ${n} one${q}two ${v}${q}three KEEP`, (n, v) => `${n}${pick(['\t', ' ', '  '])}${v.replace(/ /g, B + ' ')} KEEP`,
+  (n, v) => `run ${n}${pick(ABS_SPACES)}${v.replace(/ /g, B + ' ')} KEEP`, (n, v, q) => `run${pick(ABS_SPACES)}${n}${pick(ABS_SPACES)}${q}${v}${q} KEEP`,
+  (n, v, q) => `cmd${pick(ABS_SPACES)}${q}${n}=abc ${v}${q} KEEP`, (n, v, q) => `[${q}${n}${q}${pick(['', ...ABS_SPACES])},${pick(ABS_SPACES)}${q}${v}${q}]`,
 ];
 let absChecked = 0, absLeak = 0; const absSamples: string[] = [];
 for (let i = 0; i < Math.floor(count / 2); i += 1) {
   const q = pick(['"', "'"]); const depth = pick([0, 0, 1, 2, 3]);
   const shell = pick(ABS_FORMS)(pick(ABS_NAMES), pick(ABS_VALUES), q);
-  const core = depth === 0 ? shell : `{"cmd":"${wrapJson(shell, depth)}"}`;
+  const core = depth === 0 ? shell : `{"cmd":"${(r() < 0.5 ? wrapJson : wrapAsciiJson)(shell, depth)}"}`;
   const text = (r() < 0.1 ? PREFIX : '') + core + pick(['', '', ' tail']);
   absChecked += 1;
   for (const [label, fn] of [['unit', redactText], ['boundary', redactReturnedText]] as const) {

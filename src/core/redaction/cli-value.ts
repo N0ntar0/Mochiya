@@ -59,6 +59,48 @@ function escSpace(t: string, pos: number): number {
   const w = jsonWs(t, j);
   return w === null ? -1 : w.end;
 }
+/** バックスラッシュの連なりの後ろ（位置 j）の、AO-027 の空白を含む JSON エスケープ空白（`jsonWs` に、`\f`・`\u000b`・`\u00a0`・`\u3000` などを足した集合）の終端。なければ -1（AO-030）。 */
+function jsonGapEnd(t: string, j: number, isGap: (code: number) => boolean): number {
+  const w = jsonWs(t, j);
+  if (w !== null) return w.end;
+  if (t[j] === 'f') return j + 1;
+  if (t[j] !== 'u' && t[j] !== 'U') return -1;
+  const hex = t.slice(j + 1, j + 5);
+  return /^[0-9A-Fa-f]{4}$/.test(hex) && isGap(Number.parseInt(hex, 16)) ? j + 5 : -1;
+}
+/** 位置 b の文字が、JSON エスケープ空白の最後の文字か（`cmd\t\"--password=…` の `t`。AO-030）。 */
+function endsJsonGap(t: string, b: number, isGap: (code: number) => boolean): boolean {
+  for (const j of [b, b - 4]) if (j >= 1 && t.charCodeAt(j - 1) === BS && jsonGapEnd(t, j, isGap) === b + 1) return true;
+  return false;
+}
+/** 実際の空白と JSON エスケープ空白（バックスラッシュの個数を問わない）を読み飛ばした位置。引用符の外の、argv の `,` の前後にだけ使う（AO-030）。 */
+function skipGaps(t: string, from: number, isGap: (code: number) => boolean): number {
+  let k = from;
+  for (;;) {
+    if (k < t.length && isGap(t.charCodeAt(k))) { k += 1; continue; }
+    const e = t.charCodeAt(k) === BS ? jsonGapEnd(t, runEnd(t, k), isGap) : -1;
+    if (e === -1) return k;
+    k = e;
+  }
+}
+/**
+ * フラグの名前の直後（位置 p）が JSON エスケープ空白のときの、値の開始位置。そうでなければ -1（AO-030）。
+ * 名前に直接続くエスケープ空白は、値の先頭ではあり得ないので区切りと読む。その連なりの長さが包みの深さを表すので、続くエスケープ空白は**同じ長さの連なりだけ**を区切りとし、
+ * 長さが違うもの（`\f\\foo` の `\\foo`）は値の先頭とする。実際の空白の後ろのエスケープ空白（`--api_key \f`）は、値の先頭とも読めるので対象にしない。
+ */
+function valueAfterJsonGap(t: string, p: number, isGap: (code: number) => boolean): number {
+  if (t.charCodeAt(p) !== BS) return -1;
+  const run = runEnd(t, p) - p;
+  let k = jsonGapEnd(t, p + run, isGap);
+  if (k === -1) return -1;
+  for (;;) {
+    if (k < t.length && isGap(t.charCodeAt(k))) { k += 1; continue; }
+    const j = runEnd(t, k);
+    const e = j - k === run ? jsonGapEnd(t, j, isGap) : -1;
+    if (e === -1) return k;
+    k = e;
+  }
+}
 /** JSON エスケープ空白 w（バックスラッシュの連なりの後ろ）が、深さ d で 1 つの改行を表すときの終端（`\n`、または `\r` + `\n`）。表さなければ -1。 */
 function jsonLfEnd(t: string, w: { end: number; lf: boolean; cr: boolean }, d: number): number {
   if (w.lf) return w.end;
@@ -209,7 +251,12 @@ function localEnclosureCloser(text: string, lines: Lines, pos: number, cache: { 
   return cache.closers[pos - ls]!;
 }
 
-const HEAD = /(?<=^|[^A-Za-z0-9_-]|\\+(?:[nrt]|[uU]00(?:20|09|0[aAdD])))(--?)([A-Za-z][A-Za-z0-9_.-]*)/g;
+const HEAD_BASE = /(?<=^|[^A-Za-z0-9_-]|\\+(?:[nrt]|[uU]00(?:20|09|0[aAdD])))(--?)([A-Za-z][A-Za-z0-9_.-]*)/g;
+/** `HEAD_BASE` に、頭の直前の AO-027 の空白の JSON エスケープ（`jsonGapEnd` と同じ集合）を足したもの（AO-030）。 */
+const HEAD = /(?<=^|[^A-Za-z0-9_-]|\\+(?:[nrtf]|[uU](?:00(?:20|09|0[aAbBcCdD]|85|[aA]0)|1680|180[eE]|20(?:0[0-9a-dA-D]|2[89fF]|5[fF]|60)|3000|[fF][eE][fF][fF])))(--?)([A-Za-z][A-Za-z0-9_.-]*)/g;
+
+/** 頭の直前が、`HEAD_BASE` の認める JSON エスケープ空白か。 */
+const HEAD_BASE_ESCAPE = /\\(?:[nrt]|[uU]00(?:20|09|0[aAdD]))$/;
 
 /**
  * 既存の完全な伏せ字（`existingMarkerSpans` と同じ判定）の位置の表。値の範囲 `[a, b)` が、完全な伏せ字だけで隙間なく並んでいるかを、二分探索で答える（O(log 伏せ字数)）。
@@ -285,6 +332,10 @@ export interface CliValueDeps {
   isSensitiveKey: (key: string) => boolean;
   /** AO-027 の追加空白（U+0085・U+180E・U+200B〜U+200D・U+2060 など）か。区切りの空白として読み飛ばす文字。 */
   isGapCode: (code: number) => boolean;
+  /** false のとき、AO-030 の読み（JSON エスケープ空白を区切りとする読み）を使わない（AO-029 だけの範囲）。既定は true。 */
+  escapedGaps?: boolean;
+  /** AO-030 の読みが、範囲に影響しうる形で使われたときに呼ぶ。 */
+  onEscapedGap?: () => void;
 }
 
 /**
@@ -308,33 +359,40 @@ function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undef
   const markers = new MarkerTable(text);
   const quoteTables = new Map<number, QuoteTable>();
   const isGap = deps.isGapCode;
+  const escapedGaps = deps.escapedGaps !== false;
   const lines = new Lines(text);
   const c: Ctx = { lines, text, n: text.length, budget: 8 * text.length + 4096, sawAmbig: false, isGap };
   const cache = { start: -1, closers: null as Int32Array | null };
   const sensitiveCache = new Map<string, boolean>();
   const sensitive = (name: string): boolean => { let v = sensitiveCache.get(name); if (v === undefined) { v = deps.isSensitiveKey(name); sensitiveCache.set(name, v); } return v; };
-  for (const m of text.matchAll(HEAD)) {
+  for (const m of text.matchAll(escapedGaps ? HEAD : HEAD_BASE)) {
     const head = m.index!; const name = m[0];
     if (!sensitive(name)) continue;
+    if (escapedGaps && head > 0 && isWord(text.charCodeAt(head - 1)) && !HEAD_BASE_ESCAPE.test(text.slice(Math.max(0, head - 6), head))) deps.onEscapedGap?.();
     if (headBudgets !== undefined) headBudgets.push(c.budget);
     let p = head + name.length;
-    let opener = -1, openerRun = 0;
+    let opener = -1, openerRun = 0, openerAfterJsonGap = false;
     {
       const q = head - 1;
       if (q >= 0 && (text.charCodeAt(q) === DQ || text.charCodeAt(q) === SQ)) {
         let b = q - 1; let r = 0; while (b >= 0 && text.charCodeAt(b) === BS) { r += 1; b -= 1; }
         const before = b >= 0 ? text.charCodeAt(b) : -1;
         if (before === -1 || (!isWord(before) && before !== DQ && before !== SQ)) { opener = q; openerRun = r; }
+        else if (escapedGaps && isWord(before) && endsJsonGap(text, b, isGap)) { opener = q; openerRun = r; openerAfterJsonGap = true; deps.onEscapedGap?.(); }
       }
     }
     const lineEnd = lines.endOf(head);
     // argv の要素対（R5）。フラグと要素が同じ物理行のときだけ、要素の中身（閉じ引用符の手前まで）を伏せる。**要素が次の物理行にある形は読まない**（K12。下の `nextLine` の分岐は、範囲を作らない）
     if (opener !== -1 && p < text.length && text.charCodeAt(runEnd(text, p)) === text.charCodeAt(opener) && runEnd(text, p) - p === openerRun) {
-      let k = runEnd(text, p) + 1;
-      while (k < text.length && isGap(text.charCodeAt(k))) k += 1;
+      const skip = (from: number): number => {
+        let k = from; while (k < text.length && isGap(text.charCodeAt(k))) k += 1;
+        if (!escapedGaps || text.charCodeAt(k) !== BS) return k;
+        const e = skipGaps(text, k, isGap); if (e !== k) deps.onEscapedGap?.();
+        return e;
+      };
+      let k = skip(runEnd(text, p) + 1);
       if (text.charCodeAt(k) === 44) {
-        k += 1;
-        while (k < text.length && isGap(text.charCodeAt(k))) k += 1;
+        k = skip(k + 1);
         const ch = text.charCodeAt(k); let nextLine = false;
         if ((ch === LF || ch === CR) && k < lineEnd + 3) { nextLine = true; while (k < text.length && isIfs(text.charCodeAt(k))) k += 1; }
         let q = k; let r = 0; if (text.charCodeAt(q) === BS) { const j = runEnd(text, q); r = j - q; q = j; }
@@ -367,6 +425,14 @@ function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undef
         if (e !== -1) { p = e; continue; }
         break;
       }
+      // 名前に直接続く JSON エスケープ空白の後ろの値（AO-030）。上の区切りの読みの範囲は残し、足すだけにする
+      const afterJsonGap = escapedGaps ? valueAfterJsonGap(text, g0, isGap) : -1;
+      if (afterJsonGap !== -1 && afterJsonGap !== p && afterJsonGap < lineEnd) {
+        const added: Seg[] = [];
+        deps.onEscapedGap?.();
+        readWord(c, afterJsonGap, added);
+        for (const [a, b] of added) if (b > a && !markers.coversExactly(a, b)) out.push([a, b, head]);
+      }
       if (p === g0) continue;
       vs = p;
     }
@@ -376,7 +442,7 @@ function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undef
     end = readWord(c, vs, segs);
     const isEq = text.charCodeAt(head + name.length) === 61 || (text.slice(head + name.length, vs).includes('='));
     let enclosedCloser = -1;
-    if (isEq && opener === -1) { const e = localEnclosureCloser(text, lines, vs, cache); if (e !== -1) enclosedCloser = e; }
+    if (isEq && (opener === -1 || openerAfterJsonGap)) { const e = localEnclosureCloser(text, lines, vs, cache); if (e !== -1) enclosedCloser = e; }
     if (enclosedCloser !== -1) { end = Math.min(end, enclosedCloser); segs.length = 0; segs.push([vs, end]); }
     let segsFinal = segs;
     if (opener !== -1 && isEq) {
@@ -388,7 +454,8 @@ function collect(text: string, deps: CliValueDeps, headBudgets: number[] | undef
         let punct = true; for (let k = cl + 1; k < e2; k += 1) { const ch = text.charCodeAt(k); if (!(ch === 44 || ch === 59 || ch === 41 || ch === 93 || ch === 125)) { punct = false; break; } }
         const valueEndE1 = punct ? cl - openerRun : e2;
         end = valueEndE1;
-        segsFinal = [];
+        // 開き引用符の直前がエスケープ空白の形は、開き引用符としない読みの範囲も残す（AO-030。従来伏せていた範囲を縮めない）
+        segsFinal = openerAfterJsonGap ? [...segs] : [];
         if (valueEndE1 === e2) { segsFinal.push([vs, segs2[0]![1]], ...segs2.slice(1)); } else segsFinal.push([vs, valueEndE1]);
       }
     }

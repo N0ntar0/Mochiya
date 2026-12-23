@@ -357,7 +357,7 @@ describe('AO-029: 引用符の表は、引用符の種類ごとに独立して�
   });
 });
 
-describe('AO-029: JSON エスケープ空白・AO-027 の空白の扱い（K17。#72〔AO-030〕に引き継ぐ。独立再レビュー R15 の裁定）', () => {
+describe('AO-029: JSON エスケープ空白・AO-027 の空白の扱い（独立再レビュー R15 の裁定）', () => {
   const wrap = (text: string, depth: number): string => { let x = text; for (let k = 0; k < depth; k += 1) x = JSON.stringify(x).slice(1, -1); return x; };
   // 値の位置のバックスラッシュ + `f`・Unicode 空白は、7a9e48b（R14 の修正）で「区切り」として読んで後退した。9b92d6c の挙動（値の語として伏せる）に戻した
   const PINS: Array<[string, string]> = [
@@ -386,11 +386,91 @@ describe('AO-029: JSON エスケープ空白・AO-027 の空白の扱い（K17�
       assert.deepEqual(collectCliValueRanges(text, DEPS), [], JSON.stringify(esc));
     }
   });
-  it('K17（#72 の対象）: JSON エスケープされた AO-027 の空白が、フラグと値の区切りの形は、値が残る（現行の取りこぼし。残留を固定し、後退・改善を検知する）', () => {
-    for (const esc of [`${B}f`, `${B}u000b`, `${B}u00a0`, `${B}u3000`]) {
-      const text = `run --api_key${esc}CANARY KEEP`;
-      assert.ok(redactText(text).includes('CANARY'), `K17 が解消した（#72 の仕様・K17 の記録を更新する）: ${JSON.stringify(esc)}`);
+});
+
+describe('AO-030: JSON エスケープ空白を、CLI 値の区切り・頭の直前・引用符と argv の隣で読む（Issue #72）', () => {
+  /** ASCII 以外も `\uXXXX` で書く JSON 文字列化を `depth` 回重ね、`{"cmd":"…"}` に入れる。 */
+  const wrapAscii = (text: string, depth: number): string => {
+    let x = text;
+    for (let k = 0; k < depth; k += 1) x = JSON.stringify(x).slice(1, -1).replace(/[^\x00-\x7f]/g, (ch) => `${B}u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    return depth === 0 ? x : `{"cmd":"${x}"}`;
+  };
+  const SPACES = ['\t', '\v', '\f', '\u0085', '\u00a0', '\u1680', '\u180e', '\u2003', '\u200b', '\u2028', '\u202f', '\u205f', '\u2060', '\u3000', '\ufeff'];
+  const FORMS: ReadonlyArray<readonly [string, (space: string) => string]> = [
+    ['フラグと値の間', (s) => `run --api_key${s}CANARY KEEP`],
+    ['フラグと引用符で囲む値の間', (s) => `run --api_key${s}"one CANARY" KEEP`],
+    ['連続する区切り', (s) => `run --api_key${s}\f CANARY KEEP`],
+    ['フラグの頭の直前', (s) => `cmd${s}--api_key CANARY KEEP`],
+    ['開き引用符の直前', (s) => `cmd${s}"--password=abc CANARY" KEEP`],
+    ['開き単一引用符の直前', (s) => `cmd${s}'--password=abc CANARY' KEEP`],
+    ['argv の `,` の前後', (s) => `["--password"${s},${s}"CANARY", "KEEP"]`],
+  ];
+  for (const [name, form] of FORMS) {
+    it(`${name}: 包みの深さ 0〜3 で値が残らず、後ろの語が残る`, () => {
+      for (const space of SPACES) {
+        for (let depth = 0; depth <= 3; depth += 1) {
+          const text = wrapAscii(form(space), depth);
+          for (const out of [redactText(text), redactReturnedText(text)]) {
+            assert.ok(!out.includes('CANARY'), `残留: ${JSON.stringify(text)} → ${JSON.stringify(out)}`);
+            assert.ok(out.includes('KEEP'), `伏せすぎ: ${JSON.stringify(text)} → ${JSON.stringify(out)}`);
+          }
+        }
+      }
+    });
+  }
+  it('整形された JSON の配列を文字列に包んだ形（`\\n` + インデント）は、次の要素を伏せる', () => {
+    for (let depth = 1; depth <= 3; depth += 1) {
+      const text = wrapAscii(JSON.stringify(['--password', 'CANARY', 'KEEP'], null, 2), depth);
+      for (const out of [redactText(text), redactReturnedText(text)]) assert.ok(!out.includes('CANARY') && out.includes('KEEP'), JSON.stringify(out));
     }
+  });
+  it('区切りの後ろの、バックスラッシュで始まる値は、先頭から伏せる（連なりの長さが違うエスケープを区切りとして消費しない）', () => {
+    for (let depth = 1; depth <= 3; depth += 1) {
+      const text = wrapAscii(`run --api_key\f${B}foo KEEP`, depth);
+      const want = `{"cmd":"run --api_key${B.repeat(2 ** (depth - 1))}f[REDACTED] KEEP"}`;
+      assert.equal(redactText(text), want);
+      assert.equal(redactReturnedText(text), want);
+    }
+  });
+  it('開き引用符の直前がエスケープ空白のとき、開き引用符としない読みの範囲も残す', () => {
+    const text = String.raw`{"cmd":"[\"run\",\n\"--password=abc\",\n\"KEEP\"]"}`;
+    const picked = collectCliValueRanges(text, DEPS).map(([a, b]) => text.slice(a, b));
+    assert.deepEqual(picked, [String.raw`abc\",\n\"KEEP\"]`, 'abc']);
+  });
+  it('K17（残る既知の取りこぼし）: 実際の空白の後ろのエスケープ空白は値の先頭とも読めるので、値として伏せ、次の語は伏せない', () => {
+    const text = `run --api_key ${B}f CANARY KEEP`;
+    assert.equal(redactText(text), 'run --api_key [REDACTED] CANARY KEEP');
+    assert.equal(redactReturnedText(text), 'run --api_key [REDACTED] CANARY KEEP');
+  });
+  it('エスケープ空白の後ろの値が後続のフラグを含んでも、後続パスが伏せる値を残さない（独立レビュー R1-1）', () => {
+    const text = JSON.stringify({ cmd: `--api_key\f:--password one${B}\nCANARY KEEP` });
+    for (const out of [redactText(text), redactReturnedText(text)]) assert.ok(!out.includes('CANARY') && out.includes('KEEP'), JSON.stringify(out));
+  });
+  it('後続パスの値を守るために読みを合わせても、同じ行の別のエスケープ空白の値を残さない（独立レビュー R2-1）', () => {
+    const later = `--api_key\f:--password one${B}\nCANARY KEEP`;
+    const pem = '-----BEGIN PRIVATE KEY----- QUJD -----END PRIVATE KEY-----';
+    for (const cmd of [`--token\fSECRET KEEP ${later}`, `${later} --token\fSECRET KEEP`, `${pem} --token\fSECRET KEEP ${later}`, `--token\fSECRET KEEP ${pem} ${later}`]) {
+      const text = JSON.stringify({ cmd });
+      for (const redact of [redactText, redactReturnedText]) {
+        const out = redact(text);
+        assert.ok(!out.includes('CANARY') && !out.includes('SECRET') && !out.includes('QUJD'), JSON.stringify(out));
+        assert.ok(out.includes('KEEP'), JSON.stringify(out));
+        assert.equal(redact(out), out);
+      }
+    }
+  });
+  it('AO-029 なしの読みへ戻る形でも、エスケープ空白の値を残さない', () => {
+    const text = `{"cmd":"--token${B}fSECRET KEEP"} '--password='a" b' Bearer abc"one CANARY"`;
+    for (const out of [redactText(text), redactReturnedText(text)]) assert.ok(!out.includes('SECRET') && !out.includes('CANARY') && out.includes('KEEP'), JSON.stringify(out));
+  });
+  it('長いエスケープ空白の並びでも、走査は線形', () => {
+    const time = (size: number): number => {
+      const text = `--password${`${B}f`.repeat(size)}x `.repeat(4) + `--password${B.repeat(size)}`.repeat(4) + `["--password"${`${B}t`.repeat(size)}`;
+      const start = performance.now(); collectCliValueRanges(text, DEPS); return performance.now() - start;
+    };
+    time(4096);
+    const small = Math.max(time(16_384), 2);
+    assert.ok(time(65_536) / small < 10);
   });
 });
 

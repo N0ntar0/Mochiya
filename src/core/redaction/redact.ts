@@ -922,6 +922,17 @@ function preservesBaseline(candidate: readonly number[], baseline: readonly numb
   return true;
 }
 
+/** 残った位置（`RedactionTrace.survivors`）に含まれない、原文の区間を、[開始, 終了] の列で `into` に足す。 */
+function maskedSpans(survivors: readonly number[], length: number, into: number[]): void {
+  let cursor = 0;
+  for (let k = 0; k < survivors.length; k += 3) {
+    const start = survivors[k + 1]!;
+    if (start > cursor) into.push(cursor, start);
+    cursor = start + survivors[k + 2]!;
+  }
+  if (cursor < length) into.push(cursor, length);
+}
+
 /** 統合した範囲を一括で置換する。 */
 function applySecretRanges(text: string, ranges: SecretRange[], trace?: RedactionTrace): string {
   return applyMergedRanges(text, mergeSecretRanges(ranges), trace);
@@ -2459,6 +2470,8 @@ function redactSecretRanges(text: string, collectExtra?: ExtraRangeCollector, ba
   clipRangesToLineEnd(text, settled);
   // base main が（固定点の反復を含めて）伏せる範囲（入力の座標）を、常に含める（`redactComposed`）
   for (const range of baseRanges) settled.push({ start: range.start, end: range.end, kind: range.kind });
+  // 複数の読みを合わせるとき（`combineReadings`）は、どれかの読みが伏せた位置を最も弱い種別で足す（ラベルは、この回の規則の範囲が決める）
+  if (firstBase?.masked !== undefined) for (const range of firstBase.masked) settled.push(range);
   if (collectExtra !== undefined) {
     // 呼び出し元が原文の上で決めた範囲は、ほかの範囲と同じく統合してから置換する（先に置換すると値の文法が変わる）
     let merged = mergeSecretRanges(settled);
@@ -2500,18 +2513,51 @@ type FirstBasePass = {
   prepared?: { facts: QuoteFacts; tracked: ReturnType<SharedFactsBaseTracker> };
   /** 閉じ引用符も条件付き範囲もないときの、CLI 範囲を加える前の AO-027 の範囲。 */
   aoBeforeCli?: SecretRange[];
+  /** 初回に必ず伏せる範囲（PEM を置換した後の座標）。`combineReadings` だけが渡す。 */
+  masked?: SecretRange[];
 };
+
+/**
+ * 複数の読みの結果を合わせる: どれかの読み（`traces`）が伏せた原文の位置を、初回にすべて伏せてから、固定点まで反復する。
+ * 後続の回は伏せる位置を増やすだけなので、結果は、どの読みが伏せた位置も残さない。
+ */
+function combineReadings(text: string, base: SharedFactsBaseTracker | undefined, collectExtra: ExtraRangeCollector | undefined, maxPasses: number, traces: readonly RedactionTrace[], firstBase: FirstBasePass, trace: RedactionTrace): string {
+  const pem = new RedactionTrace();
+  pem.startBatch();
+  replacePem(text, pem);
+  const kept = pem.survivors(text.length);
+  const masked: SecretRange[] = [];
+  for (const reading of traces) {
+    const spans: number[] = [];
+    maskedSpans(reading.survivors(text.length), text.length, spans);
+    // 原文の座標を、PEM を置換した後の座標へ移す（PEM のマーカー自体は範囲に含めない）。どちらも昇順の 2 ポインタ
+    let first = 0;
+    for (let k = 0; k < kept.length; k += 3) {
+      const from = kept[k + 1]!;
+      const to = from + kept[k + 2]!;
+      const shift = kept[k]! - from;
+      while (first < spans.length && spans[first + 1]! <= from) first += 2;
+      for (let m = first; m < spans.length && spans[m]! < to; m += 2) masked.push({ start: Math.max(spans[m]!, from) + shift, end: Math.min(spans[m + 1]!, to) + shift, kind: 'word' });
+    }
+  }
+  return redactComposedFixedPoint(text, base, collectExtra, maxPasses, trace, { ...firstBase, masked });
+}
+
+/** PEM の区画をマーカーに置き換える。 */
+function replacePem(text: string, trace?: RedactionTrace): string {
+  const pemMarker = '[REDACTED:PRIVATE_KEY]';
+  return trace === undefined ? text.replace(PEM_BLOCK, pemMarker) : text.replace(PEM_BLOCK, (match: string, start: number) => {
+    trace.replace(start, start + match.length, pemMarker.length);
+    return pemMarker;
+  });
+}
 
 /**
  * AO-027 の規則による 1 回分の伏せ字化。`baseRanges` は、base の処理が（固定点の反復を含めて）伏せる範囲（`text` の座標）で、AO-027 の範囲と**統合してから**一括で置換する。
  */
 function composedPass(text: string, base: SharedFactsBaseTracker | undefined, baseKnownFixed: string | undefined, collectExtra: ExtraRangeCollector | undefined, trace?: RedactionTrace, firstBase?: FirstBasePass): { next: string; baseOutput: string | undefined } {
-  const pemMarker = '[REDACTED:PRIVATE_KEY]';
   trace?.startBatch();
-  const withoutPem = trace === undefined ? text.replace(PEM_BLOCK, pemMarker) : text.replace(PEM_BLOCK, (match: string, start: number) => {
-    trace.replace(start, start + match.length, pemMarker.length);
-    return pemMarker;
-  });
+  const withoutPem = replacePem(text, trace);
   const shared = firstBase?.input === text ? firstBase : undefined;
   // `withoutPem` が base の固定点そのもの（前の回の base の出力）なら、base は何も変えないので、再び実行しない
   if (base === undefined || withoutPem === baseKnownFixed) return { next: redactSecretRanges(withoutPem, collectExtra, [], undefined, trace, shared), baseOutput: baseKnownFixed };
@@ -2543,13 +2589,16 @@ export function redactComposedShared(text: string, base: SharedFactsBaseTracker 
     let candidate = new RedactionTrace();
     const firstBase: FirstBasePass = { input: text };
     let output = redactComposedFixedPoint(text, base, collectExtra, maxPasses, candidate, firstBase);
-    if (candidate.usedEscapedGaps && output !== REDACTED) {
-      // AO-030 の置換が後続のフラグの頭を消すと、AO-029 の後続パスが伏せる値が残りうる。AO-029 だけの読みが伏せた元の位置が残る場合は、その出力を使う
+    const escapedGaps = candidate.usedEscapedGaps;
+    if (escapedGaps && output !== REDACTED) {
+      // AO-030 の置換が後続のフラグの頭を消すと、AO-029 の後続パスが伏せる値が残りうる。AO-029 だけの読みが伏せた元の位置が残る場合は、両方の読みを合わせる
       const previous = new RedactionTrace();
       const previousOutput = withoutEscapedGaps(() => redactComposedFixedPoint(text, base, collectExtra, maxPasses, previous, firstBase));
       if (previousOutput !== text && !preservesBaseline(candidate.survivors(text.length), previous.survivors(text.length))) {
-        output = previousOutput;
-        candidate = previous;
+        const combined = new RedactionTrace();
+        output = combineReadings(text, base, collectExtra, maxPasses, [candidate, previous], firstBase, combined);
+        combined.usedCli = true;
+        candidate = combined;
       }
     }
     if (!candidate.usedCli || output === REDACTED) return output;
@@ -2560,7 +2609,8 @@ export function redactComposedShared(text: string, base: SharedFactsBaseTracker 
     const fallback = withoutCliValueGrammar(() => withCliValueCondition(text, () =>
       redactComposedFixedPoint(text, base, collectExtra, maxPasses, baseline, firstBase)));
     if (fallback === text || preservesBaseline(candidate.survivors(text.length), baseline.survivors(text.length))) return output;
-    return fallback;
+    // AO-030 の読みを使った入力では、B だけに戻すとエスケープ空白の後ろの値が残るので、合わせる
+    return escapedGaps ? combineReadings(text, base, collectExtra, maxPasses, [candidate, baseline], firstBase, new RedactionTrace()) : fallback;
   });
 }
 

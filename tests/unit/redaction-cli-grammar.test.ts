@@ -446,6 +446,23 @@ describe('AO-030: JSON エスケープ空白を、CLI 値の区切り・頭の�
     const text = JSON.stringify({ cmd: `--api_key\f:--password one${B}\nCANARY KEEP` });
     for (const out of [redactText(text), redactReturnedText(text)]) assert.ok(!out.includes('CANARY') && out.includes('KEEP'), JSON.stringify(out));
   });
+  it('後続パスの値を守るために読みを合わせても、同じ行の別のエスケープ空白の値を残さない（独立レビュー R2-1）', () => {
+    const later = `--api_key\f:--password one${B}\nCANARY KEEP`;
+    const pem = '-----BEGIN PRIVATE KEY----- QUJD -----END PRIVATE KEY-----';
+    for (const cmd of [`--token\fSECRET KEEP ${later}`, `${later} --token\fSECRET KEEP`, `${pem} --token\fSECRET KEEP ${later}`, `--token\fSECRET KEEP ${pem} ${later}`]) {
+      const text = JSON.stringify({ cmd });
+      for (const redact of [redactText, redactReturnedText]) {
+        const out = redact(text);
+        assert.ok(!out.includes('CANARY') && !out.includes('SECRET') && !out.includes('QUJD'), JSON.stringify(out));
+        assert.ok(out.includes('KEEP'), JSON.stringify(out));
+        assert.equal(redact(out), out);
+      }
+    }
+  });
+  it('AO-029 なしの読みへ戻る形でも、エスケープ空白の値を残さない', () => {
+    const text = `{"cmd":"--token${B}fSECRET KEEP"} '--password='a" b' Bearer abc"one CANARY"`;
+    for (const out of [redactText(text), redactReturnedText(text)]) assert.ok(!out.includes('SECRET') && !out.includes('CANARY') && out.includes('KEEP'), JSON.stringify(out));
+  });
   it('長いエスケープ空白の並びでも、走査は線形', () => {
     const time = (size: number): number => {
       const text = `--password${`${B}f`.repeat(size)}x `.repeat(4) + `--password${B.repeat(size)}`.repeat(4) + `["--password"${`${B}t`.repeat(size)}`;
